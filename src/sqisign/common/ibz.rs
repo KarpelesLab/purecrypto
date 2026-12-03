@@ -750,11 +750,16 @@ impl Ibz {
     }
 
     /// `ibz_to_digits`: writes the `NUM_LIMBS(bitsize)` significant limbs of a
-    /// non-negative value.
+    /// non-negative value, leaving the rest of `target` as it is. That
+    /// count is secret for a secret value, so every limb the bound allows is
+    /// visited and written through a mask.
     pub(crate) fn to_digits(&self, target: &mut [u64]) {
-        let bl = self.bitsize();
-        let n = nlimbs(bl);
-        target[..n].copy_from_slice(&self.limbs[..n]);
+        let n = nlimbs(self.bitsize()) as u64;
+        let k = target.len().min((nlimbs(self.bitlen) + 1).min(IBZ_NLIMBS));
+        for i in 0..k {
+            let keep = (((i as u64).wrapping_sub(n) >> 63) & 1).wrapping_neg();
+            target[i] = ct_sel(core::hint::black_box(keep), self.limbs[i], target[i]);
+        }
     }
 
     /// `ibz_to_digit_array`: zero-fills `target` then writes the digits.
@@ -1475,8 +1480,11 @@ impl Ibz {
         let mut g = Ibz::INIT0;
         g.bitlen = n;
         g.limbs[..l].copy_from_slice(&ru[..l]);
-        cu_a.bitlen = cu_a.bitsize() + 1;
-        cu_b.bitlen = cu_b.bitsize() + 1;
+        // The reference tightens the coefficients' bounds to their bit sizes,
+        // which are secret; the public bound of the inputs holds them too
+        // (|u| <= |b| / gcd, |v| <= |a| / gcd) and gives the same values.
+        cu_a.set_bound(n);
+        cu_b.set_bound(n);
         (g, cu_a.cneg(a_neg), cu_b.cneg(b_neg))
     }
 
@@ -2605,6 +2613,12 @@ mod tests {
             };
             assert_eq!(a.bitsize(), ref_bitsize(&a), "{a:?}");
             assert_eq!(a.two_adic(), ref_two_adic(&a), "{a:?}");
+            let mut want = [7u64; IBZ_NLIMBS + 1];
+            let nd = nlimbs(ref_bitsize(&a));
+            want[..nd].copy_from_slice(&a.limbs[..nd]);
+            let mut got = [7u64; IBZ_NLIMBS + 1];
+            a.to_digits(&mut got);
+            assert_eq!(got, want, "{a:?}");
             assert_eq!(a.cmp(&b), ref_cmp(&a, &b), "{a:?} {b:?}");
             let n = nlimbs(a.bitlen);
             let m = nlimbs(b.bitlen);

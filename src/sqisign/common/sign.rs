@@ -46,7 +46,7 @@ pub(crate) struct SecretKey {
 
 fn sig_ibz_to_bytes(enc: &mut [u8], x: &Ibz, nbytes: usize) {
     let mut d = [0u64; 16];
-    x.to_digits(&mut d);
+    x.to_digit_array(&mut d);
     for i in 0..nbytes {
         enc[i] = (d[i / 8] >> ((i % 8) * 8)) as u8;
     }

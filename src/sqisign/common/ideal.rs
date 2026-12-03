@@ -457,16 +457,16 @@ pub(crate) fn quat_ideal_product_gram_matrix(lat: &QuatLattice) -> IbzMat4x4 {
 /// `quat_ideal_create_O0_inert`: returns `(ideal, is_inert)`.
 pub(crate) fn quat_ideal_create_o0_inert(gn: &QuatAlgElem, norm: &Ibz) -> (QuatIdeal, bool) {
     let mut inert_two = true;
+    // `val` is secret: the shifts run in constant time under the public
+    // bound of `norm` (the reference's bounds follow `val`).
     let val = norm.two_adic();
-    let n_even = Ibz::ONE.mul_2exp(val as u32);
-    let n_odd = norm.div_2exp(val as u32);
-    let _ = n_even;
+    let n_odd = norm.ct_shift(-val, norm.bitlen, norm.bitlen);
     let mut elem = *gn;
     let mut odd = QuatIdeal::new();
     let split = quat_ideal_create_o0_odd(&mut odd, &elem, &n_odd);
     let (n_odd, _) = quat_alg_norm(&split);
     let inert_odd = n_odd.is_one();
-    let mut n_even = Ibz::ONE.mul_2exp(val as u32);
+    let mut n_even = Ibz::ONE.ct_shl(val, norm.bitlen, norm.bitlen);
     if n_even.two_adic() > 0 {
         elem = quat_mod_o0(&elem, &n_even);
         let mut coeffs = quat_change_to_o0_basis(&elem);

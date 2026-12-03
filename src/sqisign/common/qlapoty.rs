@@ -356,7 +356,7 @@ fn quat_qlapoty_loop_two(
     let twoemd_n = twoe.sub(&delta_n);
     let quad_n = n.mul_2exp(2);
     let bound = Ibz::div(twoe, r).0;
-    let bound = bound.sqrt_floor();
+    let bound = bound.sqrt_floor_bounded(bound.get_bound() - 1).0;
     let mut sc_tc = None;
     let mut target = IbzVec2::new();
     while lambda.cmp(&bound) <= 0 {
