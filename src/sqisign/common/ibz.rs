@@ -4,21 +4,27 @@
 //! tracked bit-length bound `bitlen` (`−2^(bitlen−1) < value < 2^(bitlen−1)`).
 //! The bound is part of the observable behaviour — e.g. the number of bytes
 //! `ibz_rand_interval` draws depends on it — so every function updates it
-//! exactly as the reference does, and the limb-level routines are ported
-//! line by line. Algorithms whose result is mathematically determined
-//! (division, square roots, modular exponentiation, primality) use local
-//! implementations that produce the same values, bounds and randomness draws.
+//! as the reference does, with three exceptions where the reference's bound
+//! depends on a secret predicate and a public one that holds the same value
+//! is used instead (`modulo`, `gcd(0, 0)`, `sqrt_mod_p` of a non-residue;
+//! see each). Algorithms whose result is mathematically determined
+//! (division, gcd and the extended Euclidean coefficients, square roots,
+//! modular exponentiation, Jacobi symbols, primality) use local
+//! implementations that produce the same values, bounds and randomness
+//! draws; the reference's own routines are kept in a test-only module and
+//! the unit tests compare the two.
 //!
-//! Constant time in the values (with public bit-length bounds): the
-//! `ct_*` family and the `*_ct` helpers, add/sub/neg/mul and the shifts,
+//! Constant time in the values, with public bit-length bounds: the `ct_*`
+//! family and the `*_ct` helpers, add/sub/neg/mul and the shifts,
 //! comparisons, `bitsize`, `two_adic`, the zero/one tests and `to_digits`,
-//! the Montgomery context and modular exponentiation, and
-//! `Ibz::rand_interval_secret_bound` / `Ibz::sqrt_floor_bounded`'s
-//! bound handling. Still variable time, like the reference: division
-//! (`mp_divmod`, `div`, `modulo`), gcd/xgcd/`invmod` (Lehmer), the
-//! primality tests' trial division, Jacobi symbols and squaring loops, the
-//! Newton square root and Tonelli–Shanks. The plan is in
-//! `docs/sqisign-constant-time.md`.
+//! division and `modulo` (Knuth's algorithm over the bounds' widths),
+//! gcd/xgcd/`invmod` (Bernstein–Yang divsteps), Jacobi and Legendre
+//! symbols, the Montgomery context and modular exponentiation, the Newton
+//! square root, Tonelli–Shanks for a public prime, the primality test's
+//! stages, and `Ibz::rand_interval_secret_bound`. The primality test and
+//! the square-root routine declassify per-stage and per-draw verdicts
+//! where the reference returns early or retries (see `bpsw` and
+//! `Ibz::sqrt_mod_p`). The plan is in `docs/sqisign-constant-time.md`.
 
 #![allow(dead_code)]
 #![allow(clippy::needless_range_loop)]

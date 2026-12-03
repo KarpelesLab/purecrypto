@@ -53,7 +53,7 @@ change inlining; compare file by file.
 | 1 | opt-in `sqisign_lvl1_full` harness case + baseline inventory | done | 383 (baseline) |
 | 2 | leaks in the code the module claims constant time (curve, theta, pairings/dlog, LLL); declassify degenerate-input verdicts and the published curves | done | 363 |
 | 3 | big-integer layer: public bounds (A), compare/bitsize (D), `Ibz::mul`/loop-bound leftovers (H), Montgomery context and modexp (E), and the PRNG-draw-length decision (G) | done | 202 |
-| 4 | big-integer CT algorithms: division (B), gcd/xgcd/invmod (C), primality/Jacobi/Legendre/sqrt (F) | to do | |
+| 4 | big-integer CT algorithms: division (B), gcd/xgcd/invmod (C), primality/Jacobi/Legendre/sqrt (F) | done | 81 |
 | 5 | quaternion, Qlapoty and id2iso control flow; verdict declassification with written key-independence arguments; then make `sqisign_lvl1_full` a default CI case and add levels III and V | to do | |
 
 ### Step 2 results
@@ -187,24 +187,118 @@ Cost (100 key generations + 100 signatures, release, Zen 5): level I
 +24 %). Almost all of it is primality testing at the candidates' public
 width instead of their bit size.
 
-## Remaining inventory (after step 3)
+### Step 4 results
 
-202 sites: 136 in the big-integer layer (`ibz.rs`), 66 in the layers above.
+Fixed (each output-identical, KATs byte-exact; the reference's routines
+are kept in a test-only `reference` module of `ibz.rs` and unit tests
+compare every rewritten routine with them):
+
+- **B, division**: `div` and `modulo` divide `|a|` by `|b|` over the limb
+  counts of the two bounds (Knuth's algorithm D): the divisor is
+  normalised by a constant-time shift of its secret bit size, each
+  quotient digit comes from a Möller–Granlund 2-by-1 division with a
+  reciprocal from the bit-serial `ct_div128_by64`, the at-most-two
+  corrections are masked add-backs, and signs are applied with masks.
+  `modulo` returns `b`'s bound: the reference's is one bit larger exactly
+  when `a < 0` and `b ∤ a`, a secret predicate, while the value lies in
+  `[0, |b|)` either way. The KATs are byte-exact both with this bound and
+  with the reference's looser `b.bitlen + 1` on every remainder (which
+  only made levels III and V about an order of magnitude slower), so the
+  bound acts as a size, not as part of a value.
+- **C, gcd / xgcd / invmod**: Bernstein–Yang divsteps over the inputs'
+  public bound, in the signed-62 form of `crate::bignum::safegcd`
+  generalised to a runtime width and a secret modulus, with the original
+  divstep and the Theorem 11.2 iteration bound plus a round of margin.
+  The gcd removes the common power of two by constant-time shifts and
+  runs the divsteps on the odd input. The extended Euclidean
+  coefficients the reference returns are pinned down by a closed form:
+  for `X ≥ Y ≥ 0`, `Y = 0` gives `(X, 1, 0)`; otherwise, with `X' = X/g`
+  and `Y' = Y/g`, `s` is the representative of `X'⁻¹ mod Y'` in
+  `(−Y'/2, Y'/2]` and `t = (1 − s·X')/Y'`. Equivalently, with whichever of
+  `Y'`, `X'` is odd as the modulus (`Y'` when both are), the other's
+  coefficient is the symmetric representative of its inverse, and the
+  cofactor follows by an exact division. One constant-time inversion
+  modulo an odd number, a product and one exact division give the
+  reference's values and bounds; the unit tests check every pair of small
+  values under several bounds and thousands of random and structured
+  pairs. `gcd(0, 0)` keeps the inputs' bound (the reference's is 1; every
+  caller treats a zero gcd as an error).
+- **F, primality, Jacobi, square roots**:
+  - `legendre` runs binary (Stein) Jacobi steps for the public bound sum;
+    `mod_digit` (trial division, the non-residue search) reduces with a
+    multiply-by-reciprocal estimate instead of `u128 %` (`__umodti3`);
+    `find_jacobi_minus_one` tests every base and selects the first hit;
+    `sqrt_m1_mod_verified` computes in full and returns `(root, ok)`.
+  - `bpsw`: every stage runs in constant time and ends with one
+    declassified verdict where the reference returns early: the small
+    cases and the trial division by every prime up to 509 (decided only
+    for `n < 2`, an even `n`, a small factor or a prime up to 509), the
+    Miller–Rabin rounds, and the strong Lucas test. Miller–Rabin is one
+    binary ladder over the public bound of `n − 1`: after position `i` the
+    accumulator is `x^⌊(n−1)/2^i⌋`, which is `x^d` at `i = s` and the
+    squaring chain below, so the verdict is read off positions `1..s` with
+    masks (base 2 doubles instead of multiplying). The Lucas test
+    declassifies the perfect-square verdict, computes all 128 Selfridge
+    candidates' symbols (`(n mod |D| / |D|)` with reciprocity, on one limb)
+    and selects the first `−1` with masks (a run of 128 `+1` has
+    probability about `2⁻⁵⁵` and is declassified to continue the
+    reference's search), then reads its verdict off the Lucas chain over
+    the public bound of `n + 1` the same way. A failed stage discards the
+    candidate in every caller, so what the stage verdicts show beyond the
+    final one concerns discarded candidates. The extra rounds still draw
+    the reference's bytes.
+  - `sqrt_floor_bounded` runs `bits(cap) + 4` constant-time Newton steps
+    (from `2^⌈b/2⌉ ≤ 2·√a` the relative error obeys `ε' ≤ ε²/2`) and keeps
+    the root through a mask once a step stops decreasing.
+  - `sqrt_mod_p` is called with the fixed prime norms, so `p` and the
+    2-adic valuation `s` of `p − 1` are public. Its Tonelli–Shanks root is
+    `a^((q+1)/2)·c^k` for the unique `k ∈ [0, 2^(s−1))` that squares to
+    `a`; `k` is found bit by bit on a fixed `O(s²)` schedule with masked
+    multiplications. The non-residue draws stay the reference's, each
+    draw's verdict declassified (a fresh uniform draw is a non-residue
+    with probability exactly 1/2 whatever the secret is).
+
+Result: **81 sites** (202 after step 3), 183 contexts (1,448).
+`sqisign_lvl1_field_ladders` is still at 0 errors.
+
+| file | after step 3 | after step 4 |
+|---|---|---|
+| `ibz.rs` | 136 | 13 |
+| `ideal.rs` | 29 | 28 |
+| `quat.rs` | 18 | 19 |
+| `qlapoty.rs` | 17 | 19 |
+| `id2iso.rs` | 2 | 2 |
+
+The 13 left in `ibz.rs` are the arithmetic and comparisons of
+`quat_qlapoty_loop_one` on its square roots, whose bounds are the
+reference's secret ones (category A below), and one verdict of `is_one`
+branched on by its caller (`quat_ideal_create_o0_odd`), reported inside
+the inlined helper. As in step 3, a few verdict branches surface in the
+callers now that the routine below them no longer branches
+(`ibz_cornacchia_prime` on the `sqrt(−1)` verdict, `quat_qlapoty_loop_one`).
+
+Cost (100 key generations + 100 signatures per level, release, user CPU
+time, the step-3 build and this one measured back to back on a shared,
+loaded Zen 5): level I 7.1 → 9.0 s (+28 %), level III 22.3 → 31.4 s
+(+40 %), level V 53.3 → 69.1 s (+30 %). In a profile of one level-III
+key generation and signature, gcd takes 15 % of the time, modular
+inversion 11 % and primality testing 26 %: the first two run at the
+inputs' public bounds, often far above the values, and the extra
+Miller–Rabin rounds use a binary ladder (a squaring and a multiplication
+per bit) instead of the 4-bit window.
+
+## Remaining inventory (after step 4)
+
+81 sites: 13 in the big-integer layer (`ibz.rs`), 68 in the layers above.
 
 ### Big-integer layer (`ibz.rs`)
 
-Grouped by the first big-integer routine on the stack that is not a
-generic helper. The counts are approximate: this grouping keys sites slightly
-differently from the table above and sums to 131 of the 136.
+Categories B, C, D, E, F, G (except below) and H are closed. Left:
 
 | cat | sites | what | step |
 |---|---|---|---|
-| C | 65 | gcd, xgcd, `invmod` (Lehmer: `lehmer_step`, `mp_lehmer_inner`, `mp_lehmer_combine`, `mul_small_signed`, `strip`), including the add/sub/mul/`set_bound` sites on the coefficients, whose bounds follow the secret Lehmer steps. Fix: safegcd (Bernstein–Yang) over a fixed iteration count | 4 |
-| B | 29 | division: `mp_divmod` (incl. the `__udivti3` software division), `div`, `modulo` (incl. its sign-dependent bound), the normalisation in `abs_limbs`. Fix: fixed-width CT long division (`ct_div128_by64` exists) | 4 |
-| F | 33 | `bpsw` (small-value cases, trial division with `mod_digit`), `mr_round` (squaring loop over `s`), `strong_lucas` (Selfridge search via `jacobi_small`, final squaring loop), `legendre`, `find_jacobi_minus_one`, `sqrt_m1_mod_verified`, the Newton loop of `sqrt_floor_bounded`, Tonelli–Shanks | 4 |
-| A | 4 | bounds still secret outside B, C and F: the square roots in `quat_qlapoty_loop_one` (see below) | 5 |
-
-Categories D, E, G (except below) and H are closed.
+| A | 12 | `quat_qlapoty_loop_one`'s square roots carry the reference's (secret) bounds, so the `mul`/`cmp`/`cneg`/`sign_mask` loops over them follow a secret length (see the G residual) | 5 |
+| — | 1 | `is_one` inlined into `quat_ideal_create_o0_odd`, which branches on the verdict | 5 |
 
 **G residual**: `quat_qlapoty_loop_one` draws its two coefficients below
 square roots that carry the reference's (secret) bounds, so those draws
@@ -228,7 +322,7 @@ Each is a branch on a secret value or on a verdict computed from one.
 | `ideal.rs` `quat_lattice_sample_from_ball` (559, 571, 583) | box-is-zero tests; rejection whose acceptance rate depends on the secret lattice | analysis, or a fixed-trial sampler with CT selection | 5 |
 | `ideal.rs` `quat_ideal_small_equivalent_coprime_enumeration` (725, 726, 733) | `found`, primality/coprimality test, early return | declassify the per-trial verdict with a written argument; CT body | 5 |
 | `ideal.rs` `quat_ideal_shortest_equivalent` (609, 634, 642, 661, 666), `quat_ideal_intersect_o0` (312), `quat_response_element` (796, 805), `quat_random_ideal_o0_given_arbitrary_odd_norm` (289) | degenerate-norm and coprimality verdicts, the `2x > N` normalisation | declassify the structural verdicts (abort on malformed input); CT select for the normalisation | 5 |
-| `quat.rs` `ibz_cornacchia_prime` (838–853), `quat_represent_integer` (919, 929) | `p ≡ 1 mod 4` early return, `sqrt(−1)` failure, the search's zero and verdict tests | declassify per-candidate verdicts with an argument, or CT Cornacchia | 5 |
+| `quat.rs` `ibz_cornacchia_prime` (838–856), `quat_represent_integer` (919, 929) | `p ≡ 1 mod 4` early return, `sqrt(−1)` failure, the search's zero and verdict tests | declassify per-candidate verdicts with an argument, or CT Cornacchia | 5 |
 | `quat.rs` `ibz_vec_4_scalar_div` (369), `quat_lattice_contains` (781), `ibz_vec_2_is_zero`, `ibz_vec_4_is_zero`, `ibz_mat_2x2_normalize`, `ibz_mat_2x2_inv_with_det_as_denom`, `ibz_vec_2_gaussian_gcd`, `quat_alg_make_primitive` | `&&` short circuits and branches on zero and sign tests | combine masks; CT selects | 5 |
 | `qlapoty.rs` `quat_qlapoty_initialize_bounds` (133–156), `quat_qlapoty_loop_one` (219–325), `quat_qlapoty_loop_two` (362–413), `quat_qlapoty_normeq` (460) | case splits on secret bounds and parities; rejections with targets derived from the secret response; the G residual above | CT selects; verdict arguments + CT bodies | 5 |
 | `id2iso.rs` `id2iso_kernel_dlogs_to_ideal_even` (150), `dim2id2iso_ideal_to_isogeny_qlapoty` (224) | branch on the parity of a dlog-derived secret; retry verdict | CT select; declassify the verdict | 5 |
@@ -247,6 +341,8 @@ data-dependent control flow is partly visible only through `ibz`):
 | prime-norm sampling (`ideal.rs:243`) | key-independent: declassify |
 | small-equivalent enumeration (`ideal.rs:720–728`) | plausibly key-independent (fresh coefficients; success density set by public bounds): declassify with an argument, CT body |
 | extra Miller–Rabin rounds (G) | **done** (step 3): stream length handled in constant time; the per-round verdicts are part of F |
+| primality-test stages (F) | **done** (step 4): each stage constant time with one declassified verdict; a failure discards the candidate |
+| Tonelli–Shanks non-residue draws | **done** (step 4): fresh uniform draws, each a non-residue with probability 1/2; per-draw verdict declassified |
 | ball sampling (`ideal.rs:585`) | acceptance rate depends on the secret lattice: needs analysis |
 | Qlapoty searches, `represent_integer`, Cornacchia | target derived from the secret response: per-loop analysis |
 | torsion-basis hint searches | **done** (step 2): run on declassified published curves |

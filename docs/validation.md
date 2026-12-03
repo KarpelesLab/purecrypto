@@ -1247,7 +1247,15 @@ on a secret is a bug:
   (never true for a well-formed key) and its three coprimality verdicts
   on ideal norms (a shared factor between a ~half-size prime and a
   public or random norm has negligible probability for a well-formed
-  key); each failure aborts the signature or the import.
+  key); each failure aborts the signature or the import. In the
+  big-integer layer: the primality test's per-stage verdicts (small
+  cases and trial division, each Miller–Rabin round, the strong Lucas
+  test with its perfect-square check), where the reference returns
+  early — a failed stage discards the candidate in every caller; the
+  "no Selfridge parameter among the first 128" verdict (probability
+  about 2⁻⁵⁵); and the per-draw non-residue verdict of the square root
+  modulo the fixed prime norms (each draw fresh and uniform, a
+  non-residue with probability exactly 1/2).
 - **QR-UOV signing** (`qruov`): the rank of the signing system, i.e.
   whether a vinegar assignment is abandoned and how many salts are tried
   (specification v3.0, Appendix A, treats it as observable), each salt and
