@@ -371,6 +371,15 @@ impl Mode {
     }
 }
 
+/// Most reply bytes one exchange buffers. The whole reply is held in memory
+/// (it is hashed and written out once complete), so without a cap a server
+/// that streams without end grows the client until it is killed.
+const MAX_REPLY_BYTES: usize = 64 << 20;
+
+/// Application error code the client closes with when the reply exceeds
+/// [`MAX_REPLY_BYTES`].
+const REPLY_TOO_LARGE: u64 = 0x1;
+
 /// One echo round trip in progress: the payload going out and the reply
 /// coming back. Started before the handshake for 0-RTT, after it otherwise.
 struct Exchange {
@@ -439,6 +448,20 @@ impl Exchange {
         Ok(ex)
     }
 
+    /// Appends received bytes to the reply, or — past [`MAX_REPLY_BYTES`] —
+    /// closes the connection with an application error and fails.
+    fn take_reply(&mut self, qc: &mut QuicConnection, data: &[u8]) -> Result<(), String> {
+        if self.reply.len().saturating_add(data.len()) > MAX_REPLY_BYTES {
+            let _ = qc.close(REPLY_TOO_LARGE, b"reply too large");
+            return Err(format!(
+                "server reply exceeds {} MiB; closing the connection",
+                MAX_REPLY_BYTES >> 20
+            ));
+        }
+        self.reply.extend_from_slice(data);
+        Ok(())
+    }
+
     /// Advances the exchange: writes as much payload as the peer's credit
     /// allows, reads what arrived. Returns `true` once the reply is
     /// complete.
@@ -459,7 +482,7 @@ impl Exchange {
         match self.mode {
             Mode::Datagram => {
                 while let Some(d) = qc.recv_datagram() {
-                    self.reply.extend_from_slice(&d);
+                    self.take_reply(qc, &d)?;
                     self.datagrams_owed = self.datagrams_owed.saturating_sub(1);
                 }
                 let expired = self.datagram_deadline.is_some_and(|t| Instant::now() >= t);
@@ -482,7 +505,7 @@ impl Exchange {
                     }
                     let mut buf = [0u8; 16 * 1024];
                     while let Ok((n, fin)) = qc.read(id, &mut buf) {
-                        self.reply.extend_from_slice(&buf[..n]);
+                        self.take_reply(qc, &buf[..n])?;
                         if fin {
                             self.reply_fin = true;
                         }
@@ -875,6 +898,9 @@ pub(crate) fn run_client(args: Args) {
         }
 
         if let Some(e) = failure {
+            // Send any CONNECTION_CLOSE the failure queued (an oversized
+            // reply closes with an application error) before exiting.
+            let _ = io.drain_outbound(&mut qc);
             eprintln!("purecrypto: {e}");
             if qc.close_info().is_some() {
                 eprintln!("{}", close_line(&qc));
