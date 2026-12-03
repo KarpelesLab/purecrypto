@@ -481,7 +481,7 @@ pub unsafe extern "C" fn pc_tls_cfg_set_alpn(
         }
         let mut out: Vec<Vec<u8>> = Vec::with_capacity(n);
         for i in 0..n {
-            let p = unsafe { *protocols.add(i) };
+            let p = unsafe { protocols.add(i).read_unaligned() };
             if p.is_null() {
                 return PcStatus::NullPointer;
             }
@@ -532,7 +532,7 @@ pub unsafe extern "C" fn pc_tls_cfg_set_groups(
         }
         let mut out: Vec<crate::tls::NamedGroup> = Vec::with_capacity(n);
         for i in 0..n {
-            let cp = unsafe { *codepoints.add(i) };
+            let cp = unsafe { codepoints.add(i).read_unaligned() };
             let Some(g) = crate::tls::NamedGroup::from_codepoint(cp) else {
                 return PcStatus::Unsupported;
             };

@@ -308,7 +308,7 @@ pub unsafe extern "C" fn pc_quic_cfg_set_alpn(
         }
         let mut out: Vec<Vec<u8>> = Vec::with_capacity(n);
         for i in 0..n {
-            let p = unsafe { *protocols.add(i) };
+            let p = unsafe { protocols.add(i).read_unaligned() };
             if p.is_null() {
                 return PcStatus::NullPointer;
             }

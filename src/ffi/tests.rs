@@ -162,6 +162,23 @@ fn aead_decrypt_roundtrips_and_rejects_tampering() {
     }
 }
 
+/// Caller arrays handed across the C boundary carry no alignment promise the
+/// Rust side may rely on: `pc_tls_cfg_set_groups` (and the ALPN / DNS-name
+/// pointer-array setters) read each element with `read_unaligned` rather than
+/// an aligned deref, so a `u16` list starting at an odd address is accepted.
+#[test]
+fn tls_cfg_set_groups_accepts_unaligned_codepoints() {
+    // x25519 (0x001D) then secp256r1 (0x0017), native-endian, at offset 1.
+    let mut raw = [0u8; 1 + 2 * 2];
+    raw[1..3].copy_from_slice(&0x001Du16.to_ne_bytes());
+    raw[3..5].copy_from_slice(&0x0017u16.to_ne_bytes());
+    let cfg = tls::pc_tls_cfg_new(0, 0x0304);
+    assert!(!cfg.is_null());
+    let st = unsafe { tls::pc_tls_cfg_set_groups(cfg, raw.as_ptr().add(1).cast::<u16>(), 2) };
+    unsafe { tls::pc_tls_cfg_free(cfg) };
+    assert_eq!(st, PcStatus::Ok);
+}
+
 /// The KDF entry points surface a parameter the KDF itself rejects — a zero
 /// PBKDF2 iteration count, an HKDF output past `255 * HashLen` — as
 /// `PC_UNSUPPORTED` with nothing written, rather than as a caught panic

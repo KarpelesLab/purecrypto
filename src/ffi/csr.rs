@@ -46,7 +46,7 @@ pub unsafe extern "C" fn pc_csr_create_rsa(
         }
         let mut dns: Vec<&str> = Vec::with_capacity(dns_count);
         for i in 0..dns_count {
-            let p = unsafe { *dns_names.add(i) };
+            let p = unsafe { dns_names.add(i).read_unaligned() };
             if p.is_null() {
                 return core::ptr::null_mut();
             }
