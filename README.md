@@ -168,6 +168,7 @@ known limitations for each row live in [docs/validation.md](docs/validation.md).
 | `frodokem` | FrodoKEM and ephemeral eFrodoKEM, 640/976/1344 × AES/SHAKE (ISO/IEC 18033-2 Amd 2), no allocator needed (opt-in) |
 | `ntruprime` | NTRU Prime round 3: Streamlined NTRU Prime sntrup653–1277 (sntrup761 is OpenSSH's) and NTRU LPRime ntrulpr653–1277, no allocator needed (opt-in) |
 | `mceliece` | Classic McEliece KEM, all ten round-4 parameter sets (348864 … 8192128f), constant time (opt-in) |
+| `bike` | BIKE Level 1/3/5 code-based KEM (round-4 spec v5.2, official KATs), constant-time, no allocator needed (opt-in) |
 | `mldsa` | ML-DSA-44/65/87 (FIPS 204), hedged and deterministic |
 | `slhdsa` | SLH-DSA, all 12 parameter sets (FIPS 205) |
 | `falcon` | Falcon-512/1024 (FN-DSA, FIPS 206 draft) with a constant-time emulated-float sampler |

@@ -266,6 +266,9 @@ ntruprime = ["hash", "cipher", "rng"]
 # are 261 KB - 1.36 MB, so keys and the key-generation work buffers live on
 # the heap; encapsulation and decapsulation use stack scratch only.
 mceliece = ["hash", "rng", "alloc"]
+# BIKE Level 1/3/5 (round-4 code-based KEM, spec v5.2). no_std + no-alloc:
+# SHA3-384 / SHAKE256 and the RNG trait only. Opt-in.
+bike = ["hash", "rng"]
 # Falcon / FN-DSA (FIPS 206 draft) — Falcon-512 and Falcon-1024: key
 # generation, signing, and verification. Signing uses an emulated constant-time
 # IEEE-754 double (FPEMU) for the FFT, LDL tree, and Gaussian sampler, so no
