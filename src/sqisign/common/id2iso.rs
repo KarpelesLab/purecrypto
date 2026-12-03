@@ -146,15 +146,21 @@ pub(crate) fn id2iso_kernel_dlogs_to_ideal_even(
     let mut split_test = QuatAlgElem::set(1, 1, 1, 0, 0);
     split_test = quat_alg_mul(&gn, &split_test);
     let (_content, n) = quat_alg_make_primitive(&split_test, &MAXORD_O0);
-    let split;
-    if !n.is_odd() {
-        split_test.coord = ibz_vec_4_scalar_div(&n, &split_test.coord).0;
-        gn = split_test;
-        split = QuatAlgElem::set(1, 1, -1, 0, 0);
-        two_pow = Ibz::ONE.mul_2exp(f as u32 - 1);
-    } else {
-        split = QuatAlgElem::set(1, 1, 0, 0, 0);
-    }
+    // The case split on the parity of the (secret) content is a masked
+    // select of both outcomes; each value carries the larger of the two
+    // bounds (the same values), and the ideal's norm `2^(f−1)` or `2^f` is
+    // a secret value under a public bound.
+    let even = !n.odd_mask();
+    let one = Ibz::ONE.with_bound(n.get_bound());
+    let d = Ibz::ct_select(n.zero_mask(), &one, &n);
+    split_test.coord = ibz_vec_4_scalar_div(&d, &split_test.coord).0;
+    gn = quat_alg_elem_select(even, &split_test, &gn);
+    let split = quat_alg_elem_select(
+        even,
+        &QuatAlgElem::set(1, 1, -1, 0, 0),
+        &QuatAlgElem::set(1, 1, 0, 0, 0),
+    );
+    two_pow = Ibz::ct_select(even, &Ibz::ONE.mul_2exp(f as u32 - 1), &two_pow);
     let ideal = quat_ideal_create_o0_pow_two(&gn, &two_pow).unwrap_or_else(QuatIdeal::new);
     (ideal, split)
 }
@@ -220,10 +226,12 @@ pub(crate) fn dim2id2iso_ideal_to_isogeny_qlapoty(
 ) -> Option<(QuatAlgElem, Ibz, EcCurve, EcBasis)> {
     let (beta1, d1, theta) = quat_qlapoty(prng_default, ideal)?;
     // Only a degenerate input ideal (a corrupted secret key) yields these;
-    // applying such an endomorphism would divide by zero.
-    if beta1.denom.is_zero() || theta.denom.is_zero() {
+    // applying such an endomorphism would divide by zero. Declassified
+    // verdict (never true for a well-formed key; the operation aborts).
+    if crate::ct::declassify_value(beta1.denom.zero_mask() | theta.denom.zero_mask()) != 0 {
         return None;
     }
+
     let two_e = Ibz::ONE.mul_2exp(TORSION_EVEN_POWER as u32);
     let (d1_inv, _) = Ibz::invmod(&d1, &two_e);
     let apply = quat_alg_elem_scalar_mul(&d1_inv, &theta);

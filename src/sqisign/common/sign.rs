@@ -362,7 +362,11 @@ pub(crate) fn sign(
     };
     vec = ibz_mat_2x2_eval(&sk.mat_bacan_to_ba0_two, &vec);
     let (ideal_chall_two, chall_split) = id2iso_kernel_dlogs_to_ideal_even(&vec, CHALLENGE_BITS);
-    if ideal_chall_two.norm.is_zero() {
+    // Declassified: a zero norm marks the (never occurring) failure of the
+    // challenge ideal's construction (see `quat_ideal_create_o0_pow_two`,
+    // which declassifies the same verdict); the norm is otherwise `2^f` or
+    // `2^(f−1)`, never zero.
+    if crate::ct::declassify_value(ideal_chall_two.norm.zero_mask()) != 0 {
         return false;
     }
 
