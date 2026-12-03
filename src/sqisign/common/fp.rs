@@ -25,6 +25,15 @@ const P_INV_NEG: u64 = {
     x.wrapping_neg()
 };
 
+/// Passes a selection mask through an optimisation barrier, so LLVM cannot
+/// see that it is 0 or all-ones and lower the masked arithmetic into a
+/// branch on it — which it did for the final subtraction of
+/// [`mont_mul_raw`] and for [`Fp::select`] (found by the Valgrind harness).
+#[inline(always)]
+const fn opaque_mask(m: u64) -> u64 {
+    core::hint::black_box(m)
+}
+
 /// `(a + b) mod p` on raw limbs, both inputs in `[0, p)`.
 const fn add_mod_raw(a: &[u64; NL], b: &[u64; NL]) -> [u64; NL] {
     let mut r = [0u64; NL];
@@ -47,7 +56,7 @@ const fn add_mod_raw(a: &[u64; NL], b: &[u64; NL]) -> [u64; NL] {
         i += 1;
     }
     // keep t when carry == 1 or borrow == 0
-    let keep_t = (carry | (borrow ^ 1)).wrapping_neg();
+    let keep_t = opaque_mask((carry | (borrow ^ 1)).wrapping_neg());
     let mut i = 0;
     while i < NL {
         r[i] = (t[i] & keep_t) | (r[i] & !keep_t);
@@ -103,7 +112,7 @@ const fn mont_mul_raw(a: &[u64; NL], b: &[u64; NL]) -> [u64; NL] {
         j += 1;
     }
     // keep r if t_hi != 0 or no borrow
-    let keep_r = ((t_hi != 0) as u64 | (borrow ^ 1)).wrapping_neg();
+    let keep_r = opaque_mask(((t_hi != 0) as u64 | (borrow ^ 1)).wrapping_neg());
     let mut j = 0;
     while j < NL {
         r[j] = (r[j] & keep_r) | (t[j] & !keep_r);
@@ -213,7 +222,7 @@ impl Fp {
             borrow = ((d >> 64) as u64) & 1;
         }
         // add p back if borrow
-        let mask = borrow.wrapping_neg();
+        let mask = opaque_mask(borrow.wrapping_neg());
         let mut carry = 0u64;
         for i in 0..NL {
             let s = r[i] as u128 + (P[i] & mask) as u128 + carry as u128;
@@ -339,7 +348,7 @@ impl Fp {
     /// `a0` if `ctl == 0`, `a1` if `ctl == 0xFFFFFFFF`.
     #[inline]
     pub(crate) fn select(a0: &Fp, a1: &Fp, ctl: u32) -> Fp {
-        let cw = (ctl as i32) as i64 as u64;
+        let cw = opaque_mask((ctl as i32) as i64 as u64);
         let mut r = [0u64; NL];
         for i in 0..NL {
             r[i] = a0.0[i] ^ (cw & (a0.0[i] ^ a1.0[i]));
@@ -350,7 +359,7 @@ impl Fp {
     /// Swaps `a` and `b` if the low bit of `ctl` is set.
     #[inline]
     pub(crate) fn cswap(a: &mut Fp, b: &mut Fp, ctl: u32) {
-        let m = ((ctl & 1) as u64).wrapping_neg();
+        let m = opaque_mask(((ctl & 1) as u64).wrapping_neg());
         for i in 0..NL {
             let t = m & (a.0[i] ^ b.0[i]);
             a.0[i] ^= t;

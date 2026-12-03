@@ -371,7 +371,9 @@ fn xdblmul(
     let mut diff1a = rr[1];
     let mut diff1b = rr[2];
     rr[2] = ec_xadd(&rr[1], &rr[2], pq);
-    if ec_has_zero_coordinate(&rr[2]) != 0 {
+    // `rr[2]` is `P + Q` whichever order the secret `sigma` picked, a
+    // function of the public basis only: the verdict is public.
+    if crate::ct::declassify_value(ec_has_zero_coordinate(&rr[2])) != 0 {
         return None;
     }
     let mut diff2a = rr[2];
