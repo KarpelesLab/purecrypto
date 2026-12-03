@@ -2364,8 +2364,19 @@ impl<R: RngCore> ServerConnection12<R> {
         // INFO_SCSV` pseudo-suite (0x00FF). When signalled we MUST echo
         // `renegotiation_info` in our ServerHello — strict clients (OpenSSL)
         // abort with `handshake_failure` otherwise.
-        self.peer_offered_reneg_info = ext::find(&ch.extensions, ExtensionType::RENEGOTIATION_INFO)
-            .is_some()
+        //
+        // The legacy path only ever runs an initial handshake (a
+        // renegotiation stays at TLS 1.2, refused above), so RFC 5746 §3.6
+        // applies: the extension MUST be well-formed with an empty
+        // `renegotiated_connection`, else `handshake_failure` — as on the
+        // 1.2 path.
+        let reneg_info = ext::find(&ch.extensions, ExtensionType::RENEGOTIATION_INFO)
+            .map(ext::parse_renegotiation_info)
+            .transpose()?;
+        if reneg_info.as_ref().is_some_and(|inner| !inner.is_empty()) {
+            return Err(Error::HandshakeFailure);
+        }
+        self.peer_offered_reneg_info = reneg_info.is_some()
             || ch
                 .cipher_suites
                 .contains(&crate::tls::codec::CipherSuite(0x00ff));
@@ -5111,6 +5122,41 @@ mod tests {
         let ticket = seal_test_ticket(&mut issuer, None, created);
         assert!(resumes(None, &ticket));
         assert!(!resumes(Some("a.example"), &ticket));
+    }
+
+    /// T12-3 / RFC 5746 §3.6: on an initial legacy (TLS 1.0) handshake a
+    /// `renegotiation_info` extension MUST carry an empty
+    /// `renegotiated_connection`; a non-empty one (or a malformed body) is
+    /// refused, as on the 1.2 path.
+    #[cfg(feature = "tls-legacy")]
+    #[test]
+    fn legacy_server_rejects_non_empty_initial_renegotiation_info() {
+        let legacy = || {
+            test_rsa_server_config()
+                .with_min_version(ProtocolVersion::TLSv1_0)
+                .with_require_ems(false)
+        };
+        let (s, r) = legacy_ch_result(
+            legacy(),
+            alloc::vec![ext::renegotiation_info_empty()],
+            b"s12-legacy-ri-empty",
+        );
+        r.unwrap();
+        assert!(s.peer_offered_reneg_info);
+
+        let (_, r) = legacy_ch_result(
+            legacy(),
+            alloc::vec![ext::renegotiation_info(&[0x11; 12])],
+            b"s12-legacy-ri-full",
+        );
+        assert!(matches!(r, Err(Error::HandshakeFailure)), "{r:?}");
+
+        let (_, r) = legacy_ch_result(
+            legacy(),
+            alloc::vec![(ExtensionType::RENEGOTIATION_INFO, alloc::vec![0x05])],
+            b"s12-legacy-ri-bad",
+        );
+        assert!(r.is_err(), "malformed renegotiation_info must be refused");
     }
 
     /// RFC 5246 §7.4.1.2: `SessionID<0..32>`. A longer one is rejected with
