@@ -9344,3 +9344,127 @@ fn ca_issue_ledger_failure_names_the_delivered_serial() {
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "important\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// CLI-5: `crl -verify` / `-is-revoked` checked only the signature. A stale
+/// (or not-yet-valid) CRL, one whose issuer is not the CA's subject, or one
+/// signed by a CA whose keyUsage lacks cRLSign must be refused with exit 2;
+/// `-no_check_time` skips only the time check.
+#[test]
+fn crl_verify_checks_time_issuer_and_crl_sign() {
+    use purecrypto::ec::Ed25519PrivateKey;
+    use purecrypto::rng::OsRng;
+    use purecrypto::x509::extension::{KeyUsageBits, basic_constraints, key_usage};
+    use purecrypto::x509::{
+        CertSigner, Certificate, CrlBuilder, CrlReason, DistinguishedName, Time, Validity,
+    };
+
+    let dir = std::env::temp_dir().join(format!("pc_crl_checks_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = |n: &str| dir.join(n).to_str().unwrap().to_string();
+
+    let key = Ed25519PrivateKey::generate(&mut OsRng);
+    let signer = CertSigner::Ed25519(&key);
+    let ca_dn = DistinguishedName::common_name("CRL Checks CA");
+    let validity = Validity::new(
+        Time::utc(2000, 1, 1, 0, 0, 0),
+        Time::utc(2099, 1, 1, 0, 0, 0),
+    );
+    let good_ca = Certificate::self_signed_with_extensions(
+        &signer,
+        &ca_dn,
+        &validity,
+        1,
+        &[
+            basic_constraints(true, None),
+            key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
+        ],
+    )
+    .unwrap();
+    std::fs::write(p("good.crt"), good_ca.to_pem()).unwrap();
+    // Same name, same key, but not allowed to sign CRLs.
+    let no_crl_sign = Certificate::self_signed_with_extensions(
+        &signer,
+        &ca_dn,
+        &validity,
+        2,
+        &[
+            basic_constraints(true, None),
+            key_usage(KeyUsageBits::KEY_CERT_SIGN),
+        ],
+    )
+    .unwrap();
+    std::fs::write(p("nocrlsign.crt"), no_crl_sign.to_pem()).unwrap();
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let write_crl = |name: &str, issuer: &DistinguishedName, this: u64, next: u64| {
+        let mut b = CrlBuilder::new(issuer, Time::from_unix(this), Some(Time::from_unix(next)));
+        b.revoke(
+            &[0x42],
+            Time::from_unix(this),
+            Some(CrlReason::KeyCompromise),
+        );
+        b.crl_number(1);
+        let crl = b.sign(&signer).unwrap();
+        std::fs::write(p(name), crl.to_pem()).unwrap();
+    };
+    write_crl("current.crl", &ca_dn, now - 3600, now + 86_400);
+    write_crl("stale.crl", &ca_dn, now - 10 * 86_400, now - 86_400);
+    write_crl("future.crl", &ca_dn, now + 86_400, now + 10 * 86_400);
+    write_crl(
+        "other_issuer.crl",
+        &DistinguishedName::common_name("Somebody Else"),
+        now - 3600,
+        now + 86_400,
+    );
+
+    let good = p("good.crt");
+    let verify = |crl: &str, ca: &str, extra: &[&str]| {
+        let crl = p(crl);
+        let mut argv = vec!["crl", "-in", &crl, "-CAfile", ca, "-verify"];
+        argv.extend_from_slice(extra);
+        run_status(&argv)
+    };
+
+    let (out, err, code) = verify("current.crl", &good, &[]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("verify OK"), "{out}");
+
+    for (crl, what) in [("stale.crl", "stale"), ("future.crl", "not yet valid")] {
+        let (out, err, code) = verify(crl, &good, &[]);
+        assert_eq!(code, Some(2), "{crl} accepted: {out}{err}");
+        assert!(err.contains(what), "{crl}: {err}");
+        assert!(!out.contains("verify OK"), "{crl}: {out}");
+        // -is-revoked without a CA still refuses to answer from it.
+        let path = p(crl);
+        let (out, _e, code) = run_status(&["crl", "-in", &path, "-is-revoked", "-serial", "0x42"]);
+        assert_eq!(code, Some(2), "{crl} -is-revoked answered: {out}");
+        assert!(!out.contains("revoked"), "{out}");
+        // ...and -no_check_time is the explicit override.
+        let (out, err, code) = verify(crl, &good, &["-no_check_time"]);
+        assert_eq!(code, Some(0), "{crl} -no_check_time: {out}{err}");
+        let (out, _e, code) = run_status(&[
+            "crl",
+            "-in",
+            &path,
+            "-is-revoked",
+            "-serial",
+            "0x42",
+            "-no_check_time",
+        ]);
+        assert_eq!((out.trim(), code), ("revoked", Some(0)));
+    }
+
+    let (out, err, code) = verify("other_issuer.crl", &good, &[]);
+    assert_eq!(code, Some(2), "issuer mismatch accepted: {out}{err}");
+    assert!(err.contains("issuer"), "{err}");
+
+    let (out, err, code) = verify("current.crl", &p("nocrlsign.crt"), &[]);
+    assert_eq!(code, Some(2), "CA without cRLSign accepted: {out}{err}");
+    assert!(err.contains("cRLSign"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

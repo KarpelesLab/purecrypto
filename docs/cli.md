@@ -418,11 +418,18 @@ text nor a revocation answer is printed for a list that did not verify.
 Giving `-CAfile` verifies the list whether or not `-verify` is spelled out;
 without `-CAfile` the list is used as-is, unauthenticated.
 
+Verification under `-CAfile` checks the signature, that the CRL's issuer is
+byte-for-byte the CA certificate's subject, and that the CA's keyUsage (when it
+has one) includes `cRLSign`. With `-verify` or `-is-revoked` the list must
+also be current: a CRL whose `thisUpdate` is in the future or whose
+`nextUpdate` has passed is an error (exit `2`). `-no_check_time` skips that
+time check, e.g. to inspect an archived CRL.
+
 | Exit status | Meaning |
 | --- | --- |
 | `0` | Success. With `-is-revoked`: the serial **is** revoked. |
 | `1` | `-is-revoked` only: the serial is **not** revoked. |
-| `2` | Any error: bad usage, an unreadable or unparsable CRL or CA file, an invalid `-serial`, a failed signature check. |
+| `2` | Any error: bad usage, an unreadable or unparsable CRL or CA file, an invalid `-serial`, a failed verification (signature, issuer, cRLSign), a stale or not-yet-valid CRL. |
 
 An error is therefore never mistaken for "not revoked":
 `purecrypto crl ... -is-revoked; [ $? -eq 1 ]` is true only for a list that
