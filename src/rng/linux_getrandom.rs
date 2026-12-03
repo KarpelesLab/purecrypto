@@ -16,6 +16,11 @@
 //! Architectures supported: x86_64, aarch64, armv7 (EABI, both ARM and Thumb
 //! instruction sets) and riscv64. On any other Linux arch [`try_getrandom`]
 //! returns `Err(NotImplemented)` and the caller falls back to `/dev/urandom`.
+//! The 32-bit-pointer ABIs of the 64-bit architectures (x86_64 x32, aarch64
+//! ILP32) are deliberately treated as unsupported: there a `*mut u8`/`usize`
+//! operand fills only the low half of the 64-bit argument register, leaving
+//! the upper bits the kernel reads undefined (and x32 also needs a different
+//! syscall number), so they take the `/dev/urandom` fallback too.
 //! On kernels older than 3.17 the syscall returns `ENOSYS`; the caller falls
 //! back transparently.
 //!
@@ -73,8 +78,8 @@ pub(super) enum Error {
     target_os = "linux",
     not(miri),
     any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
+        all(target_arch = "x86_64", target_pointer_width = "64"),
+        all(target_arch = "aarch64", target_pointer_width = "64"),
         target_arch = "arm",
         target_arch = "riscv64",
     )
@@ -100,8 +105,8 @@ pub(super) fn try_getrandom(buf: &mut [u8]) -> Result<(), Error> {
     target_os = "linux",
     not(miri),
     any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
+        all(target_arch = "x86_64", target_pointer_width = "64"),
+        all(target_arch = "aarch64", target_pointer_width = "64"),
         target_arch = "arm",
         target_arch = "riscv64",
     )
@@ -141,7 +146,8 @@ fn fill_with(
 }
 
 /// Catch-all stub for Linux on unsupported architectures (e.g. mips64,
-/// powerpc64, s390x), and for **Miri**, which cannot execute the raw syscall
+/// powerpc64, s390x, and the 32-bit-pointer x32 / aarch64-ILP32 ABIs), and
+/// for **Miri**, which cannot execute the raw syscall
 /// `asm!`. Reports unimplemented so the caller falls back to `/dev/urandom`
 /// (which Miri supports under `-Zmiri-disable-isolation`).
 #[cfg(all(
@@ -149,8 +155,8 @@ fn fill_with(
     any(
         miri,
         not(any(
-            target_arch = "x86_64",
-            target_arch = "aarch64",
+            all(target_arch = "x86_64", target_pointer_width = "64"),
+            all(target_arch = "aarch64", target_pointer_width = "64"),
             target_arch = "arm",
             target_arch = "riscv64",
         ))
@@ -162,7 +168,11 @@ pub(super) fn try_getrandom(_buf: &mut [u8]) -> Result<(), Error> {
 
 /// x86_64: `syscall` instruction, syscall number 318, args in rdi/rsi/rdx,
 /// return in rax. `syscall` clobbers rcx (return address) and r11 (rflags).
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
 unsafe fn getrandom_syscall(buf: *mut u8, len: usize, flags: u32) -> isize {
     let ret: isize;
     unsafe {
@@ -182,7 +192,11 @@ unsafe fn getrandom_syscall(buf: *mut u8, len: usize, flags: u32) -> isize {
 
 /// aarch64: `svc #0` instruction, syscall number 278 (asm-generic), args in
 /// x0/x1/x2, syscall number in x8, return in x0.
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "aarch64",
+    target_pointer_width = "64"
+))]
 unsafe fn getrandom_syscall(buf: *mut u8, len: usize, flags: u32) -> isize {
     let ret: isize;
     unsafe {
@@ -261,8 +275,8 @@ mod tests {
         target_os = "linux",
         not(miri), // exercises the raw syscall asm, which Miri cannot execute
         any(
-            target_arch = "x86_64",
-            target_arch = "aarch64",
+            all(target_arch = "x86_64", target_pointer_width = "64"),
+            all(target_arch = "aarch64", target_pointer_width = "64"),
             target_arch = "arm",
             target_arch = "riscv64",
         )
@@ -282,8 +296,8 @@ mod tests {
         target_os = "linux",
         not(miri), // exercises the raw syscall asm, which Miri cannot execute
         any(
-            target_arch = "x86_64",
-            target_arch = "aarch64",
+            all(target_arch = "x86_64", target_pointer_width = "64"),
+            all(target_arch = "aarch64", target_pointer_width = "64"),
             target_arch = "arm",
             target_arch = "riscv64",
         )
@@ -308,8 +322,8 @@ mod tests {
         target_os = "linux",
         not(miri),
         any(
-            target_arch = "x86_64",
-            target_arch = "aarch64",
+            all(target_arch = "x86_64", target_pointer_width = "64"),
+            all(target_arch = "aarch64", target_pointer_width = "64"),
             target_arch = "arm",
             target_arch = "riscv64",
         )
@@ -338,8 +352,8 @@ mod tests {
         target_os = "linux",
         not(miri),
         any(
-            target_arch = "x86_64",
-            target_arch = "aarch64",
+            all(target_arch = "x86_64", target_pointer_width = "64"),
+            all(target_arch = "aarch64", target_pointer_width = "64"),
             target_arch = "arm",
             target_arch = "riscv64",
         )

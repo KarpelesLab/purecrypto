@@ -1001,8 +1001,13 @@ mod hugepages {
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64"),
+        target_pointer_width = "64",
         not(miri)
     ))]
+    // The 32-bit-pointer ABIs (x86_64 x32, aarch64 ILP32) are excluded: a
+    // `*mut u8`/`usize` operand fills only the low half of the 64-bit
+    // argument register there, leaving the upper bits the kernel reads
+    // undefined. They get the no-op `imp` below.
     #[allow(unsafe_code)] // the raw syscall
     mod imp {
         /// `MADV_HUGEPAGE` (`include/uapi/asm-generic/mman-common.h`).
@@ -1060,6 +1065,7 @@ mod hugepages {
     #[cfg(not(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64"),
+        target_pointer_width = "64",
         not(miri)
     )))]
     mod imp {
