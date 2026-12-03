@@ -313,6 +313,115 @@ fn mp_div_qlen(ulen: usize, vlen: usize) -> usize {
 }
 
 // ---------------------------------------------------------------------------
+// Constant-time division over public widths.
+// ---------------------------------------------------------------------------
+
+/// Scratch width of the constant-time division: a dividend of up to twice
+/// the integer width over a divisor of up to the integer width.
+const DS: usize = 3 * IBZ_NLIMBS + 2;
+
+/// Bit length of the unsigned `x[..n]` (`0` for zero), by a masked scan.
+fn ct_bitlen_raw(x: &[u64], n: usize) -> i32 {
+    let mut b = 0i32;
+    for (i, &w) in x[..n].iter().enumerate() {
+        b = ct_sel_i32(ct_nz(w), i as i32 * NB + ct_limb_bit_length(w), b);
+    }
+    b
+}
+
+/// `⌊(2^128 − 1)/d⌋ − 2^64` for a normalised `d` (top bit set), the
+/// reciprocal of Möller–Granlund's 2-by-1 division, computed with the
+/// constant-time bit-serial division.
+fn ct_reciprocal(d: u64) -> u64 {
+    ct_div128_by64(!d, u64::MAX, d)
+}
+
+/// `⌊(u1·2^64 + u0)/d⌋` for a normalised `d` and `u1 < d`, with `recip`
+/// from [`ct_reciprocal`] (Möller–Granlund, "Improved division by invariant
+/// integers", Algorithm 4), its two adjustments masked.
+fn ct_div2by1(u1: u64, u0: u64, d: u64, recip: u64) -> u64 {
+    let p = recip as u128 * u1 as u128 + ((u1 as u128) << 64 | u0 as u128);
+    let mut q1 = ((p >> 64) as u64).wrapping_add(1);
+    let q0 = p as u64;
+    let mut r = u0.wrapping_sub(q1.wrapping_mul(d));
+    // r > q0 (as unsigned): q1 − 1, r + d.
+    let m = core::hint::black_box(
+        (((q0 as u128).wrapping_sub(r as u128) >> 64) as u64 & 1).wrapping_neg(),
+    );
+    q1 = q1.wrapping_add(m);
+    r = r.wrapping_add(d & m);
+    // r ≥ d: q1 + 1.
+    let ge = core::hint::black_box((((r as u128).wrapping_sub(d as u128) >> 64) as u64 & 1) ^ 1);
+    q1.wrapping_add(ge)
+}
+
+/// Unsigned `u[..ul] / v[..vl]`, constant time in the values: the widths
+/// `ul`, `vl` are public and may include leading zero limbs. Writes the
+/// quotient to `q[..ul]` and the remainder to `r[..vl]`. A zero divisor
+/// is treated as `1` (quotient `u`, remainder `0`) rather than trapping.
+///
+/// Knuth's algorithm D on a divisor normalised by a constant-time shift of
+/// its secret bit size up to the top of `vl` limbs: every quotient digit
+/// costs one constant-time 128/64 division (the estimate from the top two
+/// digits, clamped to `2^64 − 1`), a multiply-subtract and two masked
+/// add-backs (the estimate is at most two too large, Knuth's theorem B).
+fn ct_divmod_raw(q: &mut [u64], r: &mut [u64], u: &[u64], ul: usize, v: &[u64], vl: usize) {
+    debug_assert!(ul >= 1 && vl >= 1 && ul + vl <= DS && vl < WIDE);
+    let mut vn = [0u64; DS];
+    vn[..vl].copy_from_slice(&v[..vl]);
+    let vb = ct_bitlen_raw(&vn, vl);
+    let vz = !ct_nz(vb as u64);
+    vn[0] |= vz & 1;
+    let s = 64 * vl as i32 - (vb | (vz & 1) as i32);
+    let max_shift = 64 * vl as i32;
+    mp_shl_ct(&mut vn, vl, s, max_shift);
+    let mut un = [0u64; DS];
+    un[..ul].copy_from_slice(&u[..ul]);
+    mp_shl_ct(&mut un, ul + vl, s, max_shift);
+    // `u·2^s < 2^(64·ul) · 2^s ≤ vn · 2^(64·ul)`, so the quotient has `ul`
+    // digits and the window above digit `ul − 1` starts below `vn`.
+    let d = vn[vl - 1];
+    let recip = ct_reciprocal(d);
+    for j in (0..ul).rev() {
+        let top = un[j + vl];
+        let next = un[j + vl - 1];
+        let eq = !ct_nz(top ^ d);
+        let mut qhat = ct_sel(eq, u64::MAX, ct_div2by1(top & !eq, next, d, recip));
+        let mut carry = 0u64;
+        let mut borrow = 0u64;
+        for i in 0..vl {
+            let p = qhat as u128 * vn[i] as u128 + carry as u128;
+            carry = (p >> 64) as u64;
+            let t = (un[i + j] as u128).wrapping_sub(p as u64 as u128 + borrow as u128);
+            un[i + j] = t as u64;
+            borrow = ((t >> 64) as u64) & 1;
+        }
+        let t = (un[j + vl] as u128).wrapping_sub(carry as u128 + borrow as u128);
+        un[j + vl] = t as u64;
+        // The window is `un[j..=j+vl] − neg·2^(64·(vl+1))`.
+        let mut neg = ((t >> 64) as u64) & 1;
+        for _ in 0..2 {
+            let m = core::hint::black_box(neg.wrapping_neg());
+            let mut c = 0u64;
+            for i in 0..vl {
+                let s = un[i + j] as u128 + (vn[i] & m) as u128 + c as u128;
+                un[i + j] = s as u64;
+                c = (s >> 64) as u64;
+            }
+            let s = un[j + vl] as u128 + c as u128;
+            un[j + vl] = s as u64;
+            qhat = qhat.wrapping_sub(neg);
+            neg ^= ((s >> 64) as u64) & 1;
+        }
+        q[j] = qhat;
+    }
+    let mut rem = [0u64; WIDE];
+    rem[..vl].copy_from_slice(&un[..vl]);
+    mp_shift_ct(&mut rem, vl + 1, -s, max_shift);
+    r[..vl].copy_from_slice(&rem[..vl]);
+}
+
+// ---------------------------------------------------------------------------
 // Lehmer (Jebelean double-digit) helpers, ported verbatim.
 // ---------------------------------------------------------------------------
 
@@ -933,26 +1042,41 @@ impl Ibz {
         (abs_a, abs_b, l, ulen, vlen, a_neg, b_neg)
     }
 
-    /// `ibz_div`: truncating division, returns `(quotient, remainder)`.
-    pub(crate) fn div(a: &Ibz, b: &Ibz) -> (Ibz, Ibz) {
-        let (abs_a, abs_b, _l, ulen, vlen, a_neg, b_neg) = Ibz::abs_limbs(a, b);
+    /// `|a|` over the public width of `a`'s bound (higher limbs zero),
+    /// that width, and the sign mask.
+    fn abs_raw(&self) -> ([u64; IBZ_NLIMBS], usize, u64) {
+        let neg = self.sign_mask();
+        let c = self.cneg(neg);
+        let n = nlimbs(self.bitlen);
+        let mut l = [0u64; IBZ_NLIMBS];
+        l[..n].copy_from_slice(&c.limbs[..n]);
+        (l, n, neg)
+    }
+
+    /// `|a| = q·|b| + r` with `0 ≤ r < |b|`, in constant time over the
+    /// public widths of the bounds: `(q, r, sign(a), sign(b))`, `q` under
+    /// `a`'s bound and `r` under `b`'s, both non-negative.
+    fn divmod_abs(a: &Ibz, b: &Ibz) -> (Ibz, Ibz, u64, u64) {
+        let (ua, la, a_neg) = a.abs_raw();
+        let (ub, lb, b_neg) = b.abs_raw();
+        let mut qb = [0u64; DS];
+        let mut rb = [0u64; DS];
+        ct_divmod_raw(&mut qb, &mut rb, &ua, la, &ub, lb);
         let mut q = Ibz::INIT0;
-        let mut r = Ibz::INIT0;
-        let mut qb = [0u64; WS];
-        let mut rb = [0u64; WS];
-        mp_divmod(&mut qb, &mut rb, &abs_a.limbs, ulen, &abs_b.limbs, vlen);
-        let qn = (ulen + 1).min(IBZ_NLIMBS);
-        q.limbs[..qn].copy_from_slice(&qb[..qn]);
-        r.limbs[..vlen].copy_from_slice(&rb[..vlen]);
+        q.limbs[..la].copy_from_slice(&qb[..la]);
         q.bitlen = a.bitlen;
+        let mut r = Ibz::INIT0;
+        r.limbs[..lb].copy_from_slice(&rb[..lb]);
         r.bitlen = b.bitlen;
-        if a_neg != b_neg {
-            q = q.neg();
-        }
-        if a_neg != 0 {
-            r = r.neg();
-        }
-        (q, r)
+        (q, r, a_neg, b_neg)
+    }
+
+    /// `ibz_div`: truncating division, returns `(quotient, remainder)`
+    /// under the bounds of `a` and `b`. Constant time in the values (the
+    /// reference's Knuth division and sign fix-ups branch on them).
+    pub(crate) fn div(a: &Ibz, b: &Ibz) -> (Ibz, Ibz) {
+        let (q, r, a_neg, b_neg) = Ibz::divmod_abs(a, b);
+        (q.cneg(a_neg ^ b_neg), r.cneg(a_neg))
     }
 
     /// `ibz_div_2exp` (logical shift of the stored limbs, like the reference).
@@ -998,22 +1122,28 @@ impl Ibz {
         res
     }
 
-    /// `ibz_mod`: non-negative remainder (`|b|` ignored sign).
+    /// `ibz_mod`: the remainder in `[0, |b|)`, constant time in the values.
+    ///
+    /// The bound is `b`'s. The reference reaches a negative remainder of a
+    /// negative `a` and adds `|b|` to it, which leaves the bound one bit
+    /// larger exactly when `a < 0` and `b ∤ a`, a secret predicate. The
+    /// value is in `[0, |b|)` either way and fits `b`'s bound, so the bound
+    /// here is always `b`'s: it sizes the later arithmetic, never a value
+    /// (the KATs agree with the reference with this bound and with the
+    /// looser `b.bitlen + 1` throughout).
     pub(crate) fn modulo(a: &Ibz, b: &Ibz) -> Ibz {
-        let (abs_a, abs_b, _l, ulen, vlen, a_neg, b_neg) = Ibz::abs_limbs(a, b);
-        let mut r = Ibz::INIT0;
-        let mut qb = [0u64; WS];
-        let mut rb = [0u64; WS];
-        mp_divmod(&mut qb, &mut rb, &abs_a.limbs, ulen, &abs_b.limbs, vlen);
-        r.limbs[..vlen].copy_from_slice(&rb[..vlen]);
-        r.bitlen = b.bitlen;
-        if a_neg != 0 {
-            r = r.neg();
+        let (_, r, a_neg, _) = Ibz::divmod_abs(a, b);
+        let (ub, lb, _) = b.abs_raw();
+        let flip = a_neg & r.ct_nonzero_mask();
+        // |b| − r for a negative a with a nonzero remainder, else r.
+        let mut out = r;
+        let mut borrow = 0u64;
+        for i in 0..lb {
+            let d = (ub[i] as u128).wrapping_sub(r.limbs[i] as u128 + borrow as u128);
+            borrow = ((d >> 64) as u64) & 1;
+            out.limbs[i] = ct_sel(flip, d as u64, r.limbs[i]);
         }
-        if !r.is_positive() {
-            r = if b_neg != 0 { r.sub(b) } else { r.add(b) };
-        }
-        r
+        out
     }
 
     /// `ibz_mod2exp`.
@@ -2607,6 +2737,142 @@ mod tests {
         plain.fill(&mut x);
         ct.fill(&mut y);
         assert_eq!(x, y);
+    }
+
+    /// The reference `ibz_div` (Knuth D on the stripped magnitudes, sign
+    /// fix-ups by branches).
+    fn ref_div(a: &Ibz, b: &Ibz) -> (Ibz, Ibz) {
+        let (abs_a, abs_b, _l, ulen, vlen, a_neg, b_neg) = Ibz::abs_limbs(a, b);
+        let mut q = Ibz::INIT0;
+        let mut r = Ibz::INIT0;
+        let mut qb = [0u64; WS];
+        let mut rb = [0u64; WS];
+        mp_divmod(&mut qb, &mut rb, &abs_a.limbs, ulen, &abs_b.limbs, vlen);
+        let qn = (ulen + 1).min(IBZ_NLIMBS);
+        q.limbs[..qn].copy_from_slice(&qb[..qn]);
+        r.limbs[..vlen].copy_from_slice(&rb[..vlen]);
+        q.bitlen = a.bitlen;
+        r.bitlen = b.bitlen;
+        if a_neg != b_neg {
+            q = q.neg();
+        }
+        if a_neg != 0 {
+            r = r.neg();
+        }
+        (q, r)
+    }
+
+    /// The reference `ibz_mod`.
+    fn ref_modulo(a: &Ibz, b: &Ibz) -> Ibz {
+        let (abs_a, abs_b, _l, ulen, vlen, a_neg, b_neg) = Ibz::abs_limbs(a, b);
+        let mut r = Ibz::INIT0;
+        let mut qb = [0u64; WS];
+        let mut rb = [0u64; WS];
+        mp_divmod(&mut qb, &mut rb, &abs_a.limbs, ulen, &abs_b.limbs, vlen);
+        r.limbs[..vlen].copy_from_slice(&rb[..vlen]);
+        r.bitlen = b.bitlen;
+        if a_neg != 0 {
+            r = r.neg();
+        }
+        if !r.is_positive() {
+            r = if b_neg != 0 { r.sub(b) } else { r.add(b) };
+        }
+        r
+    }
+
+    /// Value, bound and every limb inside the bound.
+    fn same(a: &Ibz, b: &Ibz) -> bool {
+        let n = nlimbs(a.bitlen);
+        a.bitlen == b.bitlen && a.limbs[..n] == b.limbs[..n]
+    }
+
+    /// A nonzero divisor-shaped sample: random, small, or a power of two,
+    /// any sign.
+    fn sample_nonzero(r: &mut Rng) -> Ibz {
+        loop {
+            let x = match r.next() % 4 {
+                0 => Ibz::set((r.next() % 7) as i64 - 3, 2 + (r.next() % 300) as i32),
+                1 => {
+                    let k = (r.next() % 200) as u32;
+                    let x = Ibz::ONE
+                        .mul_2exp(k)
+                        .with_bound(k as i32 + 2 + (r.next() % 80) as i32);
+                    if r.next() & 1 == 1 { x.neg() } else { x }
+                }
+                _ => sample(r),
+            };
+            if !x.is_zero() {
+                return x;
+            }
+        }
+    }
+
+    #[test]
+    fn ct_div2by1_matches_u128() {
+        let mut r = Rng(0x0dd5_eed5_1234_5678);
+        for i in 0..200000 {
+            let d = match i % 4 {
+                0 => 1 << 63,
+                1 => u64::MAX,
+                _ => r.next() | 1 << 63,
+            };
+            let u1 = match i % 3 {
+                0 => d - 1,
+                1 => 0,
+                _ => r.next() % d,
+            };
+            let u0 = if i % 5 == 0 { u64::MAX } else { r.next() };
+            let want = (((u1 as u128) << 64 | u0 as u128) / d as u128) as u64;
+            assert_eq!(
+                ct_div2by1(u1, u0, d, ct_reciprocal(d)),
+                want,
+                "{u1:x}{u0:016x} / {d:x}"
+            );
+        }
+    }
+
+    #[test]
+    fn ct_division_matches_reference() {
+        let mut r = Rng(0xd1d1_5eed_0bad_cafe);
+        for round in 0..20000 {
+            let a = if round % 9 == 0 {
+                sample_nonzero(&mut r)
+            } else {
+                sample(&mut r)
+            };
+            let b = match round % 5 {
+                0 => a.abs().add(&Ibz::ONE).with_bound(a.bitlen + 1),
+                1 => {
+                    // a multiple of b
+                    let b = sample_nonzero(&mut r).with_bound(1 + (r.next() % 400) as i32);
+                    if b.is_zero() {
+                        continue;
+                    }
+                    let k = Ibz::set((r.next() % 1000) as i64 - 500, 12);
+                    let m = b.mul(&k);
+                    let (q, rr) = Ibz::div(&m, &b);
+                    let (wq, wr) = ref_div(&m, &b);
+                    assert!(same(&q, &wq) && same(&rr, &wr), "{m:?} / {b:?}");
+                    b
+                }
+                _ => sample_nonzero(&mut r),
+            };
+            if b.is_zero() {
+                continue;
+            }
+            let (q, rr) = Ibz::div(&a, &b);
+            let (wq, wr) = ref_div(&a, &b);
+            assert!(same(&q, &wq), "q {a:?} / {b:?}: {q:?} vs {wq:?}");
+            assert!(same(&rr, &wr), "r {a:?} / {b:?}: {rr:?} vs {wr:?}");
+            assert_eq!(q.limbs, wq.limbs, "{a:?} / {b:?}");
+            let m = Ibz::modulo(&a, &b);
+            let wm = ref_modulo(&a, &b);
+            assert_eq!(m.cmp(&wm), 0, "{a:?} mod {b:?}");
+            assert_eq!(m.bitlen, b.bitlen);
+            assert!(wm.bitlen == b.bitlen || wm.bitlen == (b.bitlen + 1).min(MAXB));
+            let n = nlimbs(m.bitlen);
+            assert_eq!(m.limbs[..n], wm.limbs[..n], "{a:?} mod {b:?}");
+        }
     }
 
     #[test]
