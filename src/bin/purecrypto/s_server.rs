@@ -504,7 +504,7 @@ fn run_tcp(
         };
         eprintln!("handshake complete: {v_str}");
         if let Some(name) = conn.peer_server_name() {
-            eprintln!("SNI: {name}");
+            eprintln!("SNI: {}", crate::util::terminal_safe(name));
         }
         crate::ech::report_server(conn, ech);
         if let Some(p) = conn.alpn_selected() {
@@ -657,7 +657,7 @@ fn handshake_failed(
         let _ = sock.flush();
     }
     if let Some(name) = conn.peer_server_name() {
-        eprintln!("SNI: {name}");
+        eprintln!("SNI: {}", crate::util::terminal_safe(name));
     }
     crate::ech::report_server(conn, ech);
     die(format!("{what}: {e:?}"))

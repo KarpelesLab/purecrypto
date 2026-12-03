@@ -2167,6 +2167,89 @@ fn s_server_echo_sends_close_notify_on_exit() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// CLI-2: the client-chosen SNI is printed by `s_server`; the library only
+/// checks it is UTF-8, so an ESC (or a newline forging a log line) in it
+/// must come out escaped, not raw.
+#[test]
+fn s_server_escapes_client_sni() {
+    use purecrypto::ec::Ed25519PrivateKey;
+    use purecrypto::rng::OsRng;
+    use purecrypto::tls::{Config, Connection};
+    use purecrypto::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
+
+    let dir = std::env::temp_dir().join(format!("pc_s_server_sni_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cert_path = dir.join("server.pem");
+    let key_path = dir.join("server.key");
+    let key = Ed25519PrivateKey::generate(&mut OsRng);
+    let validity = Validity::new(
+        Time::utc(2024, 1, 1, 0, 0, 0),
+        Time::utc(2034, 1, 1, 0, 0, 0),
+    );
+    let cert = Certificate::self_signed_general(
+        &CertSigner::Ed25519(&key),
+        &DistinguishedName::common_name("127.0.0.1"),
+        &validity,
+        1,
+        false,
+        &["127.0.0.1"],
+    )
+    .unwrap();
+    std::fs::write(&cert_path, cert.to_pem()).unwrap();
+    std::fs::write(&key_path, key.to_pkcs8_pem()).unwrap();
+
+    let server_proc = spawn_server_wait_listening(&[
+        "s_server",
+        "-cert",
+        cert_path.to_str().unwrap(),
+        "-key",
+        key_path.to_str().unwrap(),
+        "-accept",
+        "0",
+    ]);
+    let port = server_proc.port;
+
+    // Build a real ClientHello for a placeholder name, then splice control
+    // characters into the SNI bytes (same length, so every length prefix
+    // stays valid).
+    let cfg = Config::builder()
+        .tls_only()
+        .rng(std::sync::Arc::new(OsRng))
+        .verify_certificates(false)
+        .server_name("zzzzsnimarkerzzzz.example")
+        .build();
+    let mut conn = Connection::client(&cfg).expect("client config");
+    let _ = conn.handshake();
+    let mut hello = conn.pop().unwrap_or_default();
+    let marker = b"zzzzsnimarkerzzzz";
+    let at = hello
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .expect("SNI in ClientHello");
+    hello[at..at + marker.len()].copy_from_slice(b"zzzz\x1b[31mINJ\nfake");
+    let mut sock = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    sock.write_all(&hello).unwrap();
+    // Wait for the server's first flight (so the ClientHello was processed),
+    // then abort with a fatal handshake_failure alert.
+    let mut buf = [0u8; 8192];
+    let _ = sock.read(&mut buf);
+    let _ = sock.write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]);
+    let _ = sock.flush();
+    while matches!(sock.read(&mut buf), Ok(n) if n > 0) {}
+    drop(sock);
+    let stderr = server_proc.finish_with_stderr();
+    assert!(stderr.contains("SNI: "), "SNI not reported: {stderr}");
+    assert!(
+        !stderr.contains('\x1b'),
+        "raw ESC from the SNI reached the terminal: {stderr:?}"
+    );
+    assert!(
+        !stderr.lines().any(|l| l.starts_with("fake")),
+        "SNI newline forged a log line: {stderr:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// FC-3: a server that drops the TCP connection *without* sending
 /// close_notify has truncated the stream (or an on-path attacker has). The
 /// data received so far is still printed, but s_client must warn and exit
