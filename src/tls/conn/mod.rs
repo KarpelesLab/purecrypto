@@ -2782,6 +2782,83 @@ mod loopback_tests {
         assert_eq!(client2.take_received_plaintext(), b"resumed-pong");
     }
 
+    /// RFC 8446 §4.6.1 / RFC 6066 §3: a ticket issued for one server name
+    /// does not resume a connection to another, even when the client
+    /// presents it (here: a session whose name was rewritten) and the
+    /// certificate covers both names. The server quietly runs a full
+    /// handshake instead.
+    #[cfg(feature = "std")]
+    #[test]
+    fn tls13_ticket_does_not_resume_under_another_sni() {
+        let mut krng = HmacDrbg::<Sha256>::new(b"sni-bind-key", b"nonce", &[]);
+        let key = Ed25519PrivateKey::generate(&mut krng);
+        let cert = Certificate::self_signed_general(
+            &CertSigner::Ed25519(&key),
+            &DistinguishedName::common_name("loopback.example"),
+            &Validity::new(
+                Time::utc(2024, 1, 1, 0, 0, 0),
+                Time::utc(2034, 1, 1, 0, 0, 0),
+            ),
+            1,
+            false,
+            &["loopback.example", "other.example"],
+        )
+        .unwrap();
+        let cert_der = cert.to_der().to_vec();
+        let run = |name: &str,
+                   session: Option<super::StoredSession>,
+                   seed: &[u8]|
+         -> (ClientConnection, ServerConnection<HmacDrbg<Sha256>>) {
+            let mut roots = RootCertStore::new();
+            roots.add_der(cert_der.clone()).unwrap();
+            let mut cfg = client_config(roots);
+            if let Some(s) = session {
+                cfg = cfg.with_session(s);
+            }
+            let server_config =
+                ServerConfig::with_ed25519(alloc::vec![cert_der.clone()], key.clone())
+                    .with_ticket_key([0xa6u8; 32]);
+            let mut crng = HmacDrbg::<Sha256>::new(seed, b"c", &[]);
+            let mut client = ClientConnection::new_with_offer(
+                cfg,
+                name,
+                &mut crng,
+                &[CipherSuite::AES_128_GCM_SHA256],
+                &[NamedGroup::X25519],
+            );
+            let mut server =
+                ServerConnection::new(server_config, HmacDrbg::<Sha256>::new(seed, b"s", &[]));
+            for _ in 0..16 {
+                let c = client.write_tls();
+                if !c.is_empty() {
+                    server.read_tls(&c);
+                    server.process_new_packets().unwrap();
+                }
+                let s = server.write_tls();
+                if !s.is_empty() {
+                    client.read_tls(&s);
+                    client.process_new_packets().unwrap();
+                }
+                if c.is_empty() && s.is_empty() {
+                    break;
+                }
+            }
+            assert!(client.is_handshake_complete() && server.is_handshake_complete());
+            (client, server)
+        };
+
+        let (mut c1, _) = run("loopback.example", None, b"sni-bind-1");
+        let session = c1.take_session().expect("ticket issued");
+        // Same name: resumes.
+        let (_, s2) = run("loopback.example", Some(session.clone()), b"sni-bind-2");
+        assert!(s2.psk_used(), "same SNI must resume");
+        // Another name: the ticket does not open, full handshake.
+        let mut moved = session;
+        moved.server_name = "other.example".into();
+        let (_, s3) = run("other.example", Some(moved), b"sni-bind-3");
+        assert!(!s3.psk_used(), "a ticket must not resume under another SNI");
+    }
+
     /// mTLS happy path: server requires a client cert, client presents an
     /// Ed25519 chain signed by a root the server trusts, both sides reach
     /// `Connected` and exchange app data.

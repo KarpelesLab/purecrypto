@@ -3849,7 +3849,12 @@ impl<R: RngCore> ServerConnection<R> {
         // Encrypt: 12-byte GCM nonce ‖ AES-256-GCM(plain) ‖ 16-byte tag,
         // bound to the TLS 1.3 ticket AAD. (`plain` and its PSK are wiped
         // on drop, and `seal_ticket13` scrubs the serialised copy.)
-        let ticket = seal_ticket13(&mut self.rng, &key, TICKET13_AAD, &plain);
+        let ticket = seal_ticket13(
+            &mut self.rng,
+            &key,
+            &ticket13_aad(self.peer_server_name.as_deref()),
+            &plain,
+        );
         drop(plain);
         // `NewSessionTicket.ticket` is `opaque ticket<1..2^16-1>`
         // (RFC 8446 §4.6.1). A client leaf that still fits the plaintext's
@@ -4278,6 +4283,12 @@ impl<R: RngCore> ServerConnection<R> {
         // clock is guaranteed non-zero here, so the age check is
         // unconditional — a clock-less build never reaches this point.
         let ticket_lifetime = self.config.ticket_lifetime;
+        // The server name this ClientHello asks for: a ticket only opens
+        // under the one it was issued for (`ticket13_aad`). A malformed
+        // `server_name` fails the handshake on the regular parse later.
+        let sni: Option<alloc::string::String> =
+            ext::find(&ch.extensions, ExtensionType::SERVER_NAME)
+                .and_then(|body| ext::parse_server_name(body).ok().flatten());
 
         // RFC 8446 §4.2.11: pick the first identity whose ticket decrypts
         // cleanly. Then verify its binder; mismatch is fatal.
@@ -4335,7 +4346,9 @@ impl<R: RngCore> ServerConnection<R> {
                 continue;
             };
             let (now, clock_live) = (*now, *clock_live);
-            let Some(decrypted) = decrypt_ticket(ticket_key, ticket, now, ticket_lifetime) else {
+            let Some(decrypted) =
+                decrypt_ticket(ticket_key, sni.as_deref(), ticket, now, ticket_lifetime)
+            else {
                 continue;
             };
             // A PSK handshake skips client authentication, so it can only
@@ -4627,13 +4640,44 @@ pub(crate) fn seal_ticket13<R: RngCore>(
 /// (lifetime enforcement explicitly disabled) skips both comparisons; the
 /// caller is responsible for supplying a real `now_secs` (see
 /// `ServerConnection::ticket_now`).
+///
+/// `sni` is the server name of the resuming ClientHello: the ticket only
+/// opens when it matches the one it was issued under (see
+/// [`ticket13_aad`]).
 fn decrypt_ticket(
     key: &[u8; 32],
+    sni: Option<&str>,
     ticket: &[u8],
     now_secs: u64,
     ticket_lifetime_secs: u32,
 ) -> Option<TicketPlaintext> {
-    open_ticket13(key, TICKET13_AAD, ticket, now_secs, ticket_lifetime_secs)
+    open_ticket13(
+        key,
+        &ticket13_aad(sni),
+        ticket,
+        now_secs,
+        ticket_lifetime_secs,
+    )
+}
+
+/// The associated data a TLS 1.3 ticket is sealed under: [`TICKET13_AAD`],
+/// extended with the SNI `host_name` of the issuing handshake (ASCII
+/// case-folded) when it carried one. A session is bound to the server name
+/// it was established for (RFC 8446 §4.6.1, RFC 6066 §3): a ClientHello
+/// presenting the ticket under a different name — or with/without SNI when
+/// the issuing one was the other way — fails to open it and simply runs a
+/// full handshake. Binding the name into the AEAD instead of the plaintext
+/// leaves the layout shared with DTLS 1.3 untouched; tickets sealed before
+/// the binding (under the bare AAD) still resume only when no SNI was sent.
+fn ticket13_aad(sni: Option<&str>) -> Vec<u8> {
+    let mut aad = TICKET13_AAD.to_vec();
+    if let Some(name) = sni {
+        // NUL never occurs in `TICKET13_AAD`, so the extension is
+        // unambiguous.
+        aad.extend_from_slice(b"\0sni\0");
+        aad.extend(name.bytes().map(|b| b.to_ascii_lowercase()));
+    }
+    aad
 }
 
 /// [`decrypt_ticket`] under an explicit associated-data string: the DTLS
@@ -5008,6 +5052,28 @@ mod tests {
         wire
     }
 
+    /// A TLS 1.3 ticket is bound to the SNI of the handshake that issued
+    /// it (RFC 8446 §4.6.1, RFC 6066 §3): it opens for the same name (ASCII
+    /// case-insensitively) and for no other — nor without SNI, nor does a
+    /// no-SNI ticket open under a name.
+    #[test]
+    fn ticket_is_bound_to_issuing_sni() {
+        let key = [0x5bu8; 32];
+        let now = TEST_TICKET_NOW;
+        let named = synth_ticket_with_aad(
+            &key,
+            now,
+            b"",
+            &super::ticket13_aad(Some("Loopback.Example")),
+        );
+        assert!(super::decrypt_ticket(&key, Some("loopback.example"), &named, now, 0).is_some());
+        assert!(super::decrypt_ticket(&key, Some("other.example"), &named, now, 0).is_none());
+        assert!(super::decrypt_ticket(&key, None, &named, now, 0).is_none());
+        let unnamed = synth_ticket(&key, now, b"");
+        assert!(super::decrypt_ticket(&key, None, &unnamed, now, 0).is_some());
+        assert!(super::decrypt_ticket(&key, Some("loopback.example"), &unnamed, now, 0).is_none());
+    }
+
     /// RFC 8446 §4.6.1: a ticket now records the cipher suite its issuing
     /// handshake ran, because 0-RTT keys are derived under it. A legacy
     /// (`TICKET13_FORMAT`) ticket still resumes, but names no suite and is
@@ -5019,7 +5085,7 @@ mod tests {
         let now = TEST_TICKET_NOW;
 
         // Legacy layout: decodes, but carries no suite.
-        let legacy = super::decrypt_ticket(&key, &synth_ticket(&key, now, b""), now, 0)
+        let legacy = super::decrypt_ticket(&key, None, &synth_ticket(&key, now, b""), now, 0)
             .expect("legacy ticket still resumes");
         assert!(
             legacy.suite.is_none(),
@@ -5045,7 +5111,7 @@ mod tests {
         wire.extend_from_slice(&nonce);
         wire.extend_from_slice(&buf);
         wire.extend_from_slice(&tag);
-        let decoded = super::decrypt_ticket(&key, &wire, now, 0).expect("v2 ticket decodes");
+        let decoded = super::decrypt_ticket(&key, None, &wire, now, 0).expect("v2 ticket decodes");
         assert_eq!(decoded.suite, Some(suite));
     }
 
@@ -5057,14 +5123,14 @@ mod tests {
     fn decrypt_ticket_rejects_cross_format_and_legacy_tickets() {
         let key = [0x5au8; 32];
         let now = TEST_TICKET_NOW;
-        assert!(super::decrypt_ticket(&key, &synth_ticket(&key, now, b""), now, 0).is_some());
+        assert!(super::decrypt_ticket(&key, None, &synth_ticket(&key, now, b""), now, 0).is_some());
 
         // Same plaintext, sealed under the TLS 1.2 AAD.
         let t12 = synth_ticket_with_aad(&key, now, b"", super::super::ticket12::TICKET12_AAD);
-        assert!(super::decrypt_ticket(&key, &t12, now, 0).is_none());
+        assert!(super::decrypt_ticket(&key, None, &t12, now, 0).is_none());
         // ... and under the empty AAD older builds used.
         let legacy = synth_ticket_with_aad(&key, now, b"", &[]);
-        assert!(super::decrypt_ticket(&key, &legacy, now, 0).is_none());
+        assert!(super::decrypt_ticket(&key, None, &legacy, now, 0).is_none());
 
         // A real TLS 1.2 ticket (its own plaintext layout) under the same key.
         let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::new(b"xfmt", b"nonce", &[]);
@@ -5078,7 +5144,7 @@ mod tests {
         }
         .encode();
         let real12 = super::super::ticket12::seal_ticket(&mut rng, &key, &plain12);
-        assert!(super::decrypt_ticket(&key, &real12, now, 0).is_none());
+        assert!(super::decrypt_ticket(&key, None, &real12, now, 0).is_none());
     }
 
     /// E-2 (HIGH #7) — RFC 8446 §4.6.1 + §8.1: `decrypt_ticket` MUST reject
@@ -5095,33 +5161,33 @@ mod tests {
         let wire = synth_ticket(&key, creation, b"");
 
         // Lifetime enforcement disabled: accepted.
-        assert!(super::decrypt_ticket(&key, &wire, creation, 0).is_some());
+        assert!(super::decrypt_ticket(&key, None, &wire, creation, 0).is_some());
 
         // A ticket carrying no timestamp at all (what a clock-less build used
         // to mint, and which could never be expired) is refused outright,
         // even with lifetime enforcement disabled.
         let timeless = synth_ticket(&key, 0, b"");
-        assert!(super::decrypt_ticket(&key, &timeless, creation, 0).is_none());
-        assert!(super::decrypt_ticket(&key, &timeless, creation, 7200).is_none());
+        assert!(super::decrypt_ticket(&key, None, &timeless, creation, 0).is_none());
+        assert!(super::decrypt_ticket(&key, None, &timeless, creation, 7200).is_none());
 
         // Within lifetime: accepted.
-        assert!(super::decrypt_ticket(&key, &wire, creation + 30, 7200).is_some());
+        assert!(super::decrypt_ticket(&key, None, &wire, creation + 30, 7200).is_some());
 
         // Lifetime exceeded by far: rejected.
-        assert!(super::decrypt_ticket(&key, &wire, now, 7200).is_none());
+        assert!(super::decrypt_ticket(&key, None, &wire, now, 7200).is_none());
 
         // Lifetime exceeded by 1 s past the 60 s skew window: rejected.
-        assert!(super::decrypt_ticket(&key, &wire, creation + 7200 + 61, 7200).is_none());
+        assert!(super::decrypt_ticket(&key, None, &wire, creation + 7200 + 61, 7200).is_none());
 
         // Within the skew window: still accepted.
-        assert!(super::decrypt_ticket(&key, &wire, creation + 7200 + 30, 7200).is_some());
+        assert!(super::decrypt_ticket(&key, None, &wire, creation + 7200 + 30, 7200).is_some());
 
         // Future ticket (clock smear) beyond skew: rejected.
         let wire_future = synth_ticket(&key, creation + 3600, b"");
-        assert!(super::decrypt_ticket(&key, &wire_future, creation, 7200).is_none());
+        assert!(super::decrypt_ticket(&key, None, &wire_future, creation, 7200).is_none());
 
         // ticket_lifetime == 0 disables the age check (debugging escape hatch).
-        assert!(super::decrypt_ticket(&key, &wire, now, 0).is_some());
+        assert!(super::decrypt_ticket(&key, None, &wire, now, 0).is_some());
     }
 
     // RFC 8446 §4.2.11: pre_shared_key MUST be the last extension in the
@@ -6428,7 +6494,7 @@ mod tests {
             let rec = read_record(&out).unwrap().unwrap();
             let nst = NewSessionTicket::decode(&rec.fragment[4..]).unwrap();
             let seal = server.ticket_seal_key().unwrap();
-            super::decrypt_ticket(&seal, &nst.ticket, TEST_TICKET_NOW, 0).unwrap()
+            super::decrypt_ticket(&seal, None, &nst.ticket, TEST_TICKET_NOW, 0).unwrap()
         };
 
         // A full handshake stamps the leaf with the issuance time.
@@ -6448,15 +6514,15 @@ mod tests {
         let seal = [0x47u8; 32];
         let stale_auth = TEST_TICKET_NOW - lifetime as u64 - 61;
         let t = synth_authenticated_ticket(&seal, TEST_TICKET_NOW, &leaf, stale_auth);
-        assert!(super::decrypt_ticket(&seal, &t, TEST_TICKET_NOW, lifetime).is_none());
+        assert!(super::decrypt_ticket(&seal, None, &t, TEST_TICKET_NOW, lifetime).is_none());
         let t = synth_authenticated_ticket(&seal, TEST_TICKET_NOW, &leaf, original);
-        assert!(super::decrypt_ticket(&seal, &t, TEST_TICKET_NOW, lifetime).is_some());
+        assert!(super::decrypt_ticket(&seal, None, &t, TEST_TICKET_NOW, lifetime).is_some());
         // An authentication time after issuance, or never stamped, is not
         // something this engine mints.
         let t = synth_authenticated_ticket(&seal, TEST_TICKET_NOW, &leaf, TEST_TICKET_NOW + 1);
-        assert!(super::decrypt_ticket(&seal, &t, TEST_TICKET_NOW, lifetime).is_none());
+        assert!(super::decrypt_ticket(&seal, None, &t, TEST_TICKET_NOW, lifetime).is_none());
         let t = synth_authenticated_ticket(&seal, TEST_TICKET_NOW, &leaf, 0);
-        assert!(super::decrypt_ticket(&seal, &t, TEST_TICKET_NOW, lifetime).is_none());
+        assert!(super::decrypt_ticket(&seal, None, &t, TEST_TICKET_NOW, lifetime).is_none());
     }
 
     /// RFC 8446 §4.2.8.2: P-256/P-384 key shares must be uncompressed
