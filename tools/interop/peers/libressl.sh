@@ -29,6 +29,10 @@
 # (the runner's OpenSSL: LibreSSL's own signs with SHA-1, which
 # purecrypto's signature policy refuses) that `-status_url` points at.
 #
+# No RFC 7919 FFDHE groups in TLS 1.3 (`tls_key_share_new` maps EC group
+# ids only; DHE is TLS 1.2 with server parameters), so no `groups`
+# subcommand and no FFDHE case.
+#
 # Subcommands and environment: see ../README.md.
 
 set -euo pipefail

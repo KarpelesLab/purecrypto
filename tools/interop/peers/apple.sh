@@ -26,6 +26,11 @@
 # handshake come in; see apple/README.md), so the facts follow the `data:`
 # lines in its log.
 #
+# FFDHE: the SPI's tls_key_exchange_group_t names ffdhe2048..8192 (a
+# "legacy" group set in SecProtocolHelper.m), but the stack underneath is
+# BoringSSL-derived and upstream BoringSSL has no FFDHE key share. Not
+# verified on a Mac, so no `groups` subcommand (no FFDHE case) for now.
+#
 # Subcommands and environment: see ../README.md.
 
 set -euo pipefail

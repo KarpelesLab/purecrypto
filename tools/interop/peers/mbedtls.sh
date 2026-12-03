@@ -45,6 +45,7 @@ mbed_group() {
         p256) echo secp256r1 ;;
         p384) echo secp384r1 ;;
         p521) echo secp521r1 ;;
+        ffdhe*) echo "$1" ;;
     esac
 }
 mbed_suite() {
@@ -329,12 +330,25 @@ verify_dtls() {
     return $ok
 }
 
+# The opt-in groups (run.sh's OPT_GROUPS): every RFC 7919 FFDHE group, in
+# TLS 1.3 — the default TF-PSA-Crypto configuration has PSA_WANT_ALG_FFDH
+# and PSA_WANT_DH_RFC7919_2048..8192, and ssl_client2 / ssl_server2 take
+# `groups=ffdhe2048` etc. (programs/ssl/ssl_test_lib.c). The debug log
+# names them as such (`DHE group name: ffdhe2048`, `write selected_group:
+# ffdhe2048`). (No DTLS 1.3 in Mbed TLS.)
+cmd_groups() {
+    case ${CASE_PROTO:-} in
+        tls13) echo "ffdhe2048 ffdhe3072 ffdhe4096 ffdhe6144 ffdhe8192" ;;
+    esac
+}
+
 case ${1:-} in
     info) "$CLIENT" build_version=1 2>/dev/null | sed -n 's/^build version: //p' ;;
     protos) echo "tls13 tls12 dtls12" ;;
+    groups) cmd_groups ;;
     supports) cmd_supports ;;
     server) server_args; start_bg_server idle "$SERVER" "${ARGS[@]}" ;;
     client) cmd_client ;;
     verify) cmd_verify ;;
-    *) echo "usage: $0 info|protos|supports|server|client|verify" >&2; exit 2 ;;
+    *) echo "usage: $0 info|protos|groups|supports|server|client|verify" >&2; exit 2 ;;
 esac

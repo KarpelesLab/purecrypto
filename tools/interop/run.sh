@@ -148,6 +148,27 @@ peer_speaks() {
     return 1
 }
 
+# The opt-in groups: the RFC 7919 finite-field ones (NamedGroup 0x0100 to
+# 0x0104). purecrypto negotiates them in TLS 1.3 and DTLS 1.3 only, and
+# only when a key_exchange_groups list names them (`-groups` here), never
+# by default. Unlike GROUPS_ALL they are not run against every peer: many
+# stacks have no FFDHE at all (BoringSSL, LibreSSL, SChannel, Apple), so
+# an adapter opts in with `groups`, asked once per protocol with
+# CASE_PROTO set (tls13, dtls13), listing the ones its tools can be driven
+# with. Each gets a plain handshake and a HelloRetryRequest to it, in both
+# roles, with cert=p256 suite=aes128gcm (the group is orthogonal to the
+# certificate and the suite, which the plain product already covers).
+OPT_GROUPS="ffdhe2048 ffdhe3072 ffdhe4096 ffdhe6144 ffdhe8192"
+peer_groups() {
+    local g out=""
+    for g in $(CASE_PROTO=$1 "${ADAPTER[@]}" groups 2>/dev/null || true); do
+        case " $OPT_GROUPS " in
+            *" $g "*) out="$out $g" ;;
+        esac
+    done
+    echo "$out"
+}
+
 matrix() {
     local role cert group suite feat proto
     for role in peer-server peer-client; do
@@ -182,6 +203,11 @@ matrix() {
         # mTLS with every certificate kind as the CLIENT identity.
         for cert in $CERTS; do
             echo "proto=tls13 role=$role cert=$cert group=x25519 suite=aes128gcm feat=mtls"
+        done
+        # The opt-in (FFDHE) groups the peer implements.
+        for group in $(peer_groups tls13); do
+            echo "proto=tls13 role=$role cert=p256 group=$group suite=aes128gcm feat=plain"
+            echo "proto=tls13 role=$role cert=p256 group=$group suite=aes128gcm feat=hrr"
         done
     done
     for proto in dtls13 dtls12; do
@@ -218,6 +244,14 @@ matrix() {
                         echo "proto=$proto role=$role cert=p256 group=x25519 suite=aes128gcm feat=$feat" ;;
                 esac
             done
+            # The opt-in (FFDHE) groups: DTLS 1.3 only (purecrypto's DTLS
+            # 1.2 engines, like its TLS 1.2 ones, have no DHE suites).
+            if [ $proto = dtls13 ]; then
+                for group in $(peer_groups dtls13); do
+                    echo "proto=$proto role=$role cert=p256 group=$group suite=aes128gcm feat=plain"
+                    echo "proto=$proto role=$role cert=p256 group=$group suite=aes128gcm feat=hrr"
+                done
+            fi
         done
     done
 }
@@ -375,6 +409,7 @@ pc_group() {
         x25519mlkem768) echo X25519MLKEM768 ;;
         secp256r1mlkem768) echo SecP256r1MLKEM768 ;;
         secp384r1mlkem1024) echo SecP384r1MLKEM1024 ;;
+        ffdhe2048|ffdhe3072|ffdhe4096|ffdhe6144|ffdhe8192) echo "$1" ;;
         *) echo "" ;;
     esac
 }
@@ -430,6 +465,9 @@ pc_supports() {
     fi
     case $CASE_FEAT in
         ocsp) [ -n "$OCSP" ] || skip "no openssl to generate an OCSP response" ;;
+    esac
+    case $CASE_PROTO/$CASE_GROUP in
+        tls12/ffdhe*|dtls12/ffdhe*) skip "purecrypto's (D)TLS 1.2 engines have no DHE suites (FFDHE is TLS 1.3 / DTLS 1.3 only)" ;;
     esac
     if is_dtls; then
         case $CASE_FEAT in

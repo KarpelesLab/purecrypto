@@ -54,6 +54,7 @@ gt_group() {
         x25519mlkem768) echo GROUP-X25519-MLKEM768 ;;
         secp256r1mlkem768) echo GROUP-SECP256R1-MLKEM768 ;;
         secp384r1mlkem1024) echo GROUP-SECP384R1-MLKEM1024 ;;
+        ffdhe*) echo "GROUP-FFDHE${1#ffdhe}" ;;
     esac
 }
 gt_group_desc() {
@@ -65,6 +66,7 @@ gt_group_desc() {
         x25519mlkem768) echo "HYBRID-X25519-MLKEM768" ;;
         secp256r1mlkem768) echo "HYBRID-SECP256R1-MLKEM768" ;;
         secp384r1mlkem1024) echo "HYBRID-SECP384R1-MLKEM1024" ;;
+        ffdhe*) echo "DHE-FFDHE${1#ffdhe}" ;;
     esac
 }
 gt_curve() {
@@ -446,8 +448,21 @@ connections() {
     esac
 }
 
+# The opt-in groups (run.sh's OPT_GROUPS): the RFC 7919 FFDHE groups this
+# build lists (`GROUP-FFDHE2048` .. `GROUP-FFDHE8192` in `gnutls-cli -l`;
+# GnuTLS negotiates them in TLS 1.3 since 3.6.0, and NORMAL enables them).
+cmd_groups() {
+    local g out=""
+    [ "${CASE_PROTO:-}" = tls13 ] || return 0
+    for g in 2048 3072 4096 6144 8192; do
+        has_algo "GROUP-FFDHE$g" && out="$out ffdhe$g"
+    done
+    echo "$out"
+}
+
 case ${1:-} in
     info) "$GNUTLS_CLI" --version | head -1 ;;
+    groups) cmd_groups ;;
     supports) cmd_supports ;;
     server)
         [ "$CASE_FEAT" = extpsk ] && psk_setup
@@ -455,5 +470,5 @@ case ${1:-} in
     supervise) shift; cmd_supervise "$@" ;;
     client) cmd_client ;;
     verify) cmd_verify ;;
-    *) echo "usage: $0 info|supports|server|client|verify" >&2; exit 2 ;;
+    *) echo "usage: $0 info|groups|supports|server|client|verify" >&2; exit 2 ;;
 esac

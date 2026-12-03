@@ -12,6 +12,9 @@
 # client half-closes on stdin EOF, the server exits when it reads ours), so
 # the runner is told through `quirks` not to demand one.
 #
+# No RFC 7919 FFDHE groups (`kNamedGroups` in ssl/ssl_key_share.cc lists
+# none), so this adapter has no `groups` subcommand and gets no FFDHE case.
+#
 # Subcommands and environment: see ../README.md.
 
 set -euo pipefail

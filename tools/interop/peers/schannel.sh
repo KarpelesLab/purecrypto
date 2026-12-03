@@ -24,6 +24,11 @@
 # The CI image's TLS policy leaves out curve25519 and ChaCha20; the
 # workflow appends them to the policy before running the matrix.
 #
+# SChannel has no RFC 7919 FFDHE group (none in Microsoft's "TLS Supported
+# Groups" table for Windows 11 24H2 / Server 2025, enabled or not; its
+# TLS 1.3 key exchange is ECDHE and ML-KEM only), so no `groups`
+# subcommand and no FFDHE case.
+#
 # Subcommands and environment: see ../README.md.
 
 set -euo pipefail

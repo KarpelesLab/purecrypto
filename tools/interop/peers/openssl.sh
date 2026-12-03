@@ -26,12 +26,16 @@ ossl_group() {
         x25519mlkem768) echo X25519MLKEM768 ;;
         secp256r1mlkem768) echo SecP256r1MLKEM768 ;;
         secp384r1mlkem1024) echo SecP384r1MLKEM1024 ;;
+        ffdhe*) echo "$1" ;;
     esac
 }
 # A regex for the group as the connection summaries spell it: a classical
 # group shows as `Peer Temp Key: X25519, 253 bits` / `Peer Temp Key: ECDH,
 # prime256v1, 256 bits` (`Server Temp Key:` on 3.0), a KEM hybrid as
-# `Negotiated TLS1.3 group: X25519MLKEM768`.
+# `Negotiated TLS1.3 group: X25519MLKEM768`, an RFC 7919 group as
+# `Peer Temp Key: DH, 2048 bits` (3.5; `Server Temp Key:` on 3.0 — in TLS
+# 1.3 a DH key can only come from a named FFDHE group, and the purecrypto
+# side checks the name).
 ossl_group_re() {
     case $1 in
         x25519) echo "^(Peer|Server) Temp Key: X25519, 253 bits" ;;
@@ -41,6 +45,7 @@ ossl_group_re() {
         x25519mlkem768) echo "^(Negotiated TLS1.3 group|Peer Temp Key): X25519MLKEM768" ;;
         secp256r1mlkem768) echo "^(Negotiated TLS1.3 group|Peer Temp Key): SecP256r1MLKEM768" ;;
         secp384r1mlkem1024) echo "^(Negotiated TLS1.3 group|Peer Temp Key): SecP384r1MLKEM1024" ;;
+        ffdhe*) echo "^((Peer|Server) Temp Key: DH, ${1#ffdhe} bits|Negotiated TLS1.3 group: $1)" ;;
     esac
 }
 # The group as `Supported groups:` lists it.
@@ -53,6 +58,7 @@ ossl_group_offer_name() {
         x25519mlkem768) echo X25519MLKEM768 ;;
         secp256r1mlkem768) echo SecP256r1MLKEM768 ;;
         secp384r1mlkem1024) echo SecP384r1MLKEM1024 ;;
+        ffdhe*) echo "$1" ;;
     esac
 }
 ossl_suite() {
@@ -314,8 +320,19 @@ cmd_verify() {
     return $ok
 }
 
+# The opt-in groups (run.sh's OPT_GROUPS): every RFC 7919 FFDHE group, in
+# TLS 1.3, since 3.0 — 3.0's default supported_groups already lists
+# ffdhe2048..ffdhe8192 (`supported_groups_default` in ssl/t1_lib.c) and
+# `-groups` takes their names. (No DTLS 1.3 in OpenSSL.)
+cmd_groups() {
+    case ${CASE_PROTO:-} in
+        tls13) echo "ffdhe2048 ffdhe3072 ffdhe4096 ffdhe6144 ffdhe8192" ;;
+    esac
+}
+
 case ${1:-} in
     info) "$OPENSSL" version ;;
+    groups) cmd_groups ;;
     supports) cmd_supports ;;
     server)
         case $CASE_FEAT in
@@ -324,5 +341,5 @@ case ${1:-} in
         esac ;;
     client) cmd_client ;;
     verify) cmd_verify ;;
-    *) echo "usage: $0 info|supports|server|client|verify" >&2; exit 2 ;;
+    *) echo "usage: $0 info|groups|supports|server|client|verify" >&2; exit 2 ;;
 esac

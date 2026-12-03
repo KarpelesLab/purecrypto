@@ -33,7 +33,7 @@ A case is a set of `key=value` words:
 | `proto` | `tls13`, `tls12` (the TLS 1.2 fallback case), `dtls13`, `dtls12` (see [DTLS](#dtls)) |
 | `role`  | `peer-server` (purecrypto is the client), `peer-client` (purecrypto is the server) |
 | `cert`  | `rsa2048`, `p256`, `p384`, `ed25519`, `mldsa65`, `large` (a > 16 KiB chain) |
-| `group` | `x25519`, `p256`, `p384`, `p521`, `x25519mlkem768`, `secp256r1mlkem768`, `secp384r1mlkem1024` |
+| `group` | `x25519`, `p256`, `p384`, `p521`, `x25519mlkem768`, `secp256r1mlkem768`, `secp384r1mlkem1024`; the opt-in `ffdhe2048` … `ffdhe8192` (see [FFDHE](#ffdhe)) |
 | `suite` | `aes128gcm`, `aes256gcm`, `chacha20` |
 | `feat`  | see below |
 
@@ -64,6 +64,30 @@ the *client* identity):
 | `rsl` | RFC 8449 `record_size_limit` (with a payload over the limit) | `-record_size_limit 512` |
 | `large-chain` | a certificate chain over 16 KiB (must span records) | `cert=large` |
 | `tls12` | the peer speaks TLS 1.2 only; purecrypto negotiates down — with a P-256 and an Ed25519 server identity (RFC 8422: EdDSA under the `ECDHE_ECDSA` suites), and once more as `mtls` with an Ed25519 client identity | `-min_protocol TLSv1.2` |
+
+### FFDHE
+
+The RFC 7919 finite-field groups `ffdhe2048` … `ffdhe8192` (NamedGroup
+0x0100–0x0104) are opt-in on the purecrypto side — negotiated in TLS 1.3
+and DTLS 1.3 only when `-groups` names them, never by default — and many
+stacks have none, so they are not in the shared group list: an adapter
+lists the ones its tools can be driven with in its `groups` subcommand
+(asked per protocol, `tls13` / `dtls13`), and each listed group gets a
+`plain` and an `hrr` case in both roles (`cert=p256`, `suite=aes128gcm`).
+A peer without `groups` gets no FFDHE case at all. Who lists what, and
+why:
+
+| peer | FFDHE groups | source |
+|---|---|---|
+| `openssl-system`, `openssl-src` | all five, TLS 1.3 (OpenSSL has no DTLS 1.3) | 3.0's default `supported_groups` already lists them (`ssl/t1_lib.c`) |
+| `gnutls`, `gnutls-src` | those `gnutls-cli -l` lists (all five on 3.8), TLS 1.3 | TLS 1.3 FFDHE since 3.6.0 |
+| `mbedtls` | all five, TLS 1.3 (no DTLS 1.3) | `PSA_WANT_ALG_FFDH` + `PSA_WANT_DH_RFC7919_*` in the default TF-PSA-Crypto config |
+| `wolfssl` | `ffdhe2048`, TLS 1.3 **and DTLS 1.3** | the build defines `HAVE_FFDHE_2048` only, and the example tools pin no other (`-y`) |
+| `boringssl` | none | `kNamedGroups` (`ssl/ssl_key_share.cc`) has no FFDHE |
+| `apple` | none (unverified) | the SPI's group enum names FFDHE (`SecProtocolPriv.h`, a "legacy" group set), but the stack underneath is BoringSSL-derived; not listed until tried on a macOS runner |
+| `libressl` | none | its TLS 1.3 key shares are EC / X25519 / ML-KEM only (`tls_key_share_new` maps EC group ids) |
+| `schannel` | none | not among SChannel's supported groups (Microsoft's "TLS Supported Groups" table) |
+| `wolfssl-driver` | none | the `wolfssl` peer covers libwolfssl's FFDHE |
 
 The purecrypto side's expectations come from the case (`pc_verify` in
 `run.sh`, reading the `key: value` report `s_client` / `s_server` print —
@@ -139,6 +163,7 @@ in the runner needs to change.
 |---|---|
 | `info` | print the peer's version on stdout |
 | `protos` | (optional) print the space-separated protocols the peer speaks, from `tls13 tls12 dtls13 dtls12`; default `tls13 tls12`. Listing a DTLS version adds its matrix (see [DTLS](#dtls)) |
+| `groups` | (optional) print the space-separated opt-in groups (`ffdhe2048` … `ffdhe8192`) the peer can be driven with for `CASE_PROTO` (`tls13` or `dtls13`, set by the runner); default none. See [FFDHE](#ffdhe) |
 | `quirks` | (optional) print space-separated tokens for documented tool limitations the runner should allow for: `no-close-notify` (the tool never sends `close_notify`, so its absence is not a failure), `hrr-expected` (the peer client offers the case's group but pre-shares no key for it, so a non-`hrr` case must reach it through a HelloRetryRequest — required, not merely tolerated). Asked once at setup for the peer as a whole and again for every case (with `CASE_*` set), so a limitation can be declared for one case only |
 | `supports` | exit 0 to run the case; exit 3 with the reason on stdout to SKIP it; anything else is an error |
 | `server` | start the peer server in the background, wait until it is listening, write the port to `$WORK/server.port` and the pid to `$WORK/server.pid`, then exit 0. Logs go to `$WORK/server.out` / `server.err`. The runner kills the pid (and `$WORK/feeder.pid`, if any) when the case is over. Shell adapters get this from `lib.sh`'s `start_bg_server`, which also picks a free port and retries collisions |

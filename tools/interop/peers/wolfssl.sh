@@ -89,6 +89,7 @@ wolf_group_name() {
         x25519mlkem768) echo X25519MLKEM768 ;;
         secp256r1mlkem768) echo SecP256r1MLKEM768 ;;
         secp384r1mlkem1024) echo SecP384r1MLKEM1024 ;;
+        ffdhe2048) echo FFDHE_2048 ;;
     esac
 }
 # The server's option pinning the case's group (accept-set of one; a
@@ -102,6 +103,9 @@ server_group_opt() {
         x25519mlkem768) echo "--pqc X25519MLKEM768" ;;
         secp256r1mlkem768) echo "--pqc SecP256r1MLKEM768" ;;
         secp384r1mlkem1024) echo "--pqc SecP384r1MLKEM1024" ;;
+        # `-y`: a key share for FFDHE_2048 and nothing else in
+        # supported_groups (`--force-curve` takes ECC names only).
+        ffdhe2048) echo "-y" ;;
     esac
 }
 # The client's option sharing (only) the case's group, or empty when the
@@ -113,6 +117,8 @@ client_group_opt() {
         x25519mlkem768) echo "--pqc X25519MLKEM768" ;;
         secp256r1mlkem768) echo "--pqc SecP256r1MLKEM768" ;;
         secp384r1mlkem1024) echo "--pqc SecP384r1MLKEM1024" ;;
+        # `-y`: shares FFDHE_2048 only.
+        ffdhe2048) echo "-y" ;;
         *) echo "" ;;
     esac
 }
@@ -428,14 +434,28 @@ cmd_verify() {
     return $ok
 }
 
+# The opt-in groups (run.sh's OPT_GROUPS), TLS 1.3 and DTLS 1.3 alike:
+# ffdhe2048 only. configure defines HAVE_FFDHE_2048 whenever DH and TLS 1.3
+# are on (the larger groups need HAVE_FFDHE_3072.. defines the CI build
+# does not set), and the example tools can pin no other FFDHE group anyway:
+# `-y` is FFDHE_2048 alone on both sides. A client sending no key share
+# (`-J`, the hrr cases) still lists FFDHE_2048 in its supported_groups
+# (TLSX_PopulateSupportedGroups), so the purecrypto server can ask for it.
+cmd_groups() {
+    case ${CASE_PROTO:-} in
+        tls13|dtls13) echo ffdhe2048 ;;
+    esac
+}
+
 case ${1:-} in
     info) enter_home && echo "wolfSSL $(wolf_version) ($WOLFSSL_HOME)" ;;
     protos) echo "tls13 tls12 dtls13 dtls12" ;;
+    groups) cmd_groups ;;
     quirks) cmd_quirks ;;
     supports) cmd_supports ;;
     # shellcheck disable=SC2046
     server) enter_home && start_bg_server idle "$SERVER" $(server_args) ;;
     client) cmd_client ;;
     verify) cmd_verify ;;
-    *) echo "usage: $0 info|protos|quirks|supports|server|client|verify" >&2; exit 2 ;;
+    *) echo "usage: $0 info|protos|groups|quirks|supports|server|client|verify" >&2; exit 2 ;;
 esac

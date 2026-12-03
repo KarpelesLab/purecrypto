@@ -16,6 +16,9 @@
 # installs one next to the examples). The driver prints `key: value` facts
 # per connection (see driver.c), which `verify` checks.
 #
+# No `groups` subcommand: libwolfssl's FFDHE (ffdhe2048, TLS 1.3 and DTLS
+# 1.3) is the `wolfssl` peer's.
+#
 # Subcommands and environment: see ../README.md.
 
 set -euo pipefail
