@@ -94,6 +94,8 @@ pub mod mac;
 #[cfg(feature = "falcon")]
 pub mod falcon;
 
+#[cfg(feature = "faest")]
+pub mod faest;
 #[cfg(feature = "frodokem")]
 pub mod frodokem;
 #[cfg(feature = "mayo")]

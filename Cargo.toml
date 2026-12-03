@@ -287,6 +287,11 @@ falcon = ["hash", "rng"]
 # parameter sets, keygen + sign + verify. no_std and allocation-free: the
 # expanded public map is regenerated from its AES-128-CTR seed on the fly.
 mayo = ["hash", "cipher", "rng"]
+# FAEST v3 (NIST additional signatures, round 3): VOLE-in-the-head
+# signatures over AES-128/192/256 and Even–Mansour Rijndael, all twelve
+# parameter sets. Needs `alloc` (the GGM forest and VOLE matrices run to
+# megabytes) and `cipher` for the constant-time AES behind the PRG/OWF.
+faest = ["hash", "cipher", "rng", "alloc"]
 # ML-DSA (FIPS 204) signatures. Needs alloc for the variable-width signature
 # encoding; the polynomial arithmetic itself is on the stack.
 mldsa = ["hash", "rng"]
