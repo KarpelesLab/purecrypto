@@ -147,7 +147,7 @@ known limitations for each row live in [docs/validation.md](docs/validation.md).
 | `rng` | `RngCore`/`CryptoRng`, HMAC-DRBG, `OsRng` (Unix, Linux `getrandom(2)`, Windows, Apple, WASI, browser wasm) |
 | `bignum` | Const-generic `Uint` and runtime `BoxedUint`, Montgomery arithmetic, constant-time modexp |
 | `rsa` | Key generation (512 to 65536 bits), PKCS#1 v1.5, OAEP, PSS, blinded CRT with fault check, PKCS#1 DER/PEM; opt-in `*_insecure` loaders for legacy keys down to 256 bits (default floor 1024) |
-| `dh` | Finite-field DH over RFC 3526 groups 14 to 18 plus RFC 4419 group exchange |
+| `dh` | Finite-field DH over RFC 3526 groups 14 to 18, RFC 7919 `ffdhe2048`–`ffdhe8192` (also negotiable in TLS 1.3 / DTLS 1.3), plus RFC 4419 group exchange |
 | `dsa` | FIPS 186-4 DSA (2048/224, 2048/256, 3072/256) with RFC 6979 nonces, for legacy interop (opt-in) |
 | `bls` | BLS12-381 pairing, RFC 9380 hash-to-curve, BLS signatures (Basic, message augmentation, proof of possession, aggregation) (opt-in) |
 | `bn254` | BN254 (`alt_bn128`) pairing, EIP-196/197 encodings and the `ecPairing` check, RFC 9380 SVDW hash-to-curve, BLS signatures (`min_pk` / `min_sig`, all three draft schemes, aggregation; non-standard documented ciphersuite IDs); gnark-crypto-compatible; ~100-bit security, for interop (opt-in, allocator-free) |

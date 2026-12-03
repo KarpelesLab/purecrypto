@@ -447,6 +447,34 @@ mod tests {
         assert!(alice.shared_secret(&carol.public_key()).is_ok());
     }
 
+    /// RFC 7919 groups against OpenSSL 3.5 as a differential oracle
+    /// (`testdata/rfc7919_ffdhe.txt` `kat` lines: an OpenSSL private key
+    /// `x_a`, an OpenSSL peer public value `y_b`, and the shared secret
+    /// OpenSSL derived with `dh_pad:1`, i.e. the fixed-width TLS 1.3 form).
+    #[test]
+    fn ffdhe_shared_secret_matches_openssl() {
+        use super::super::groups::{ffdhe2048, ffdhe3072, ffdhe4096};
+        use crate::test_util::from_hex_vec;
+        const DATA: &str = include_str!("../../testdata/rfc7919_ffdhe.txt");
+        let mut seen = 0;
+        for line in DATA.lines().filter(|l| l.starts_with("kat ")) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let group = match f[1] {
+                "ffdhe2048" => ffdhe2048(),
+                "ffdhe3072" => ffdhe3072(),
+                "ffdhe4096" => ffdhe4096(),
+                other => panic!("unexpected group {other}"),
+            };
+            let x = DhPrivateKey::from_bytes(group.clone(), &from_hex_vec(f[2])).unwrap();
+            let y = DhPublicKey::from_bytes(group.clone(), &from_hex_vec(f[3])).unwrap();
+            let z = x.shared_secret(&y).unwrap();
+            assert_eq!(z.as_bytes(), from_hex_vec(f[4]).as_slice(), "{}", f[1]);
+            assert_eq!(z.as_bytes().len(), group.byte_size());
+            seen += 1;
+        }
+        assert_eq!(seen, 3);
+    }
+
     #[test]
     fn group14_keyx_roundtrip() {
         let mut rng = HmacDrbg::<Sha256>::new(b"dh-group14", b"nonce", &[]);

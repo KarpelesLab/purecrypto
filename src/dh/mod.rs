@@ -1,4 +1,5 @@
-//! Finite-field Diffie-Hellman over RFC 3526 MODP safe-prime groups,
+//! Finite-field Diffie-Hellman over RFC 3526 MODP safe-prime groups, the
+//! RFC 7919 negotiated FFDHE groups (`ffdhe2048` … `ffdhe8192`),
 //! RFC 4419 group-exchange (caller-supplied custom group), and explicit
 //! prime-order-subgroup groups (RFC 5114, ANSI X9.42) via
 //! [`DhGroup::from_params`].
@@ -46,5 +47,8 @@ mod key;
 #[cfg(feature = "key")]
 mod key_impl;
 
-pub use groups::{DhGroup, group14, group15, group16, group17, group18};
+pub use groups::{
+    DhGroup, ffdhe2048, ffdhe3072, ffdhe4096, ffdhe6144, ffdhe8192, group14, group15, group16,
+    group17, group18,
+};
 pub use key::{DhPrivateKey, DhPublicKey, Error, SharedSecret};
