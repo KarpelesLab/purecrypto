@@ -2266,9 +2266,19 @@ impl<R: RngCore> ServerConnection<R> {
                     return Err(e);
                 }
                 Err(_) => {
-                    // No `encrypted_client_hello` extension at all. Treat as
-                    // a non-ECH CH — no state, no signal patch, no
-                    // retry_configs.
+                    // `EchDecodeError` covers both "no
+                    // `encrypted_client_hello` extension" and "the extension
+                    // is present but its outer form does not parse". Only
+                    // the former may proceed as a non-ECH CH (no state, no
+                    // signal patch, no retry_configs); a malformed extension
+                    // is a `decode_error` abort. A CH that does not decode
+                    // at all fails on the regular decode below.
+                    if let Ok(outer) = ClientHello::decode(body)
+                        && ext::find(&outer.extensions, ExtensionType::ENCRYPTED_CLIENT_HELLO)
+                            .is_some()
+                    {
+                        return Err(Error::Decode);
+                    }
                     None
                 }
             }
@@ -5469,6 +5479,73 @@ mod tests {
         // The replay-key MUST be the selected (index-1) binder, NOT binders[0].
         assert_eq!(accepted.selected_binder, real_binder);
         assert_ne!(accepted.selected_binder, junk_binder);
+    }
+
+    /// A present-but-malformed outer `encrypted_client_hello` extension is
+    /// a `decode_error` abort, not a ClientHello without ECH.
+    #[cfg(feature = "ech")]
+    #[test]
+    fn ech_server_aborts_on_malformed_outer_extension() {
+        use crate::hpke::{HpkeAead, HpkeKdf, HpkeKem};
+        use crate::rng::HmacDrbg;
+        use crate::tls::ech::HpkeSymCipherSuite;
+        use crate::tls::ech::keys::{EchKeyPair, EchKeyRing};
+
+        let suites = alloc::vec![HpkeSymCipherSuite {
+            kdf_id: HpkeKdf::HkdfSha256.id(),
+            aead_id: HpkeAead::Aes128Gcm.id(),
+        }];
+        let pair = EchKeyPair::generate(
+            &mut HmacDrbg::<Sha256>::new(b"ech-malformed", b"nonce", &[]),
+            HpkeKem::DhkemX25519HkdfSha256,
+            0x11,
+            b"public.example",
+            64,
+            suites,
+        )
+        .expect("ech keygen");
+        let config = pair.config().clone();
+        let ring = EchKeyRing::from_pairs(alloc::vec![pair]);
+        let ech_server = crate::tls::ech::EchServer::new(ring, ring_to_config_list(&config));
+        let mut crng = HmacDrbg::<Sha256>::new(b"ech-malformed-c", b"nonce", &[]);
+        let share = X25519PrivateKey::generate(&mut crng).public_key().to_vec();
+        let hello = |ech_body: Option<Vec<u8>>| {
+            let mut extensions = alloc::vec![
+                ext::client_supported_versions(),
+                ext::supported_groups_list(&[NamedGroup::X25519]),
+                ext::signature_algorithms(),
+                ext::client_key_shares(&[(NamedGroup::X25519, share.clone())]),
+            ];
+            if let Some(b) = ech_body {
+                extensions.push((ExtensionType::ENCRYPTED_CLIENT_HELLO, b));
+            }
+            ClientHello {
+                legacy_version: 0x0303,
+                random: [0x66; 32],
+                session_id: Vec::new(),
+                cipher_suites: alloc::vec![CipherSuite::AES_128_GCM_SHA256],
+                extensions,
+            }
+            .encode()
+        };
+        let server_for = || {
+            ServerConnection::new(
+                test_server_config().with_ech_server(ech_server.clone()),
+                HmacDrbg::<Sha256>::new(b"ech-malformed-s", b"nonce", &[]),
+            )
+        };
+
+        // Outer type byte, then a truncated body.
+        let ch = hello(Some(alloc::vec![0x00, 0x00, 0x01]));
+        assert_eq!(
+            server_for().on_client_hello(hs_type::CLIENT_HELLO, &ch[4..], &ch),
+            Err(Error::Decode)
+        );
+        // Control: no extension at all is a plain handshake.
+        let ch = hello(None);
+        server_for()
+            .on_client_hello(hs_type::CLIENT_HELLO, &ch[4..], &ch)
+            .expect("a ClientHello without ECH proceeds");
     }
 
     /// Wave 3b.1 — the ECH server decap → SH signal patch path. The
