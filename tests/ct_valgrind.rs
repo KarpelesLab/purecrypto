@@ -24,9 +24,10 @@
 //!
 //! Usage: `ct_valgrind [--positive-control] [--list] [FILTER...]`. With
 //! filters, only cases whose name contains one of them run. A few opt-in
-//! cases (`OPT_IN_CASES`, e.g. `sqisign_lvl1_full`) cover code documented as
-//! variable time; they are excluded from the default run and run only when a
-//! filter names them exactly. With
+//! cases (`OPT_IN_CASES`: `sqisign_lvl3_full`, `sqisign_lvl5_full`) are too
+//! slow under memcheck for every CI job; they are excluded from the default
+//! run and run only when a filter names them exactly (CI runs them in a step
+//! of its own on the 64-bit jobs). With
 //! `--positive-control`, runs a deliberately variable-time function instead,
 //! which memcheck MUST flag — CI asserts that it does, which is what makes a
 //! clean run of the real cases meaningful. With `CT_REQUIRE_VALGRIND=1` in
@@ -61,11 +62,6 @@
 //! * DES/3DES and Blowfish / `bcrypt_pbkdf` (key-dependent S-box tables), and
 //!   the table-driven hashes (Streebog, Whirlpool, MD2, ...);
 //! * Falcon key generation and secret-key import (variable-time NTRU solve);
-//! * SQIsign key generation and signing as a whole (the quaternion layer is
-//!   variable time, as in the reference): only its constant-time `GF(p²)`
-//!   arithmetic and curve ladders are checked by default, through
-//!   `ct::hooks`; the opt-in case `sqisign_lvl1_full` runs the whole of
-//!   level-I keygen + sign to measure what is left;
 //! * Argon2d/Argon2id data-dependent addressing and scrypt's `Integerify`;
 //! * FF1's radix arithmetic on the digits (data-dependent by construction).
 //!
@@ -3130,40 +3126,61 @@ fn gost256() -> String {
     format!("pk={} sig={} vko={}", hex8(&pkb), hex8(&sigb), hex8(&k[..]))
 }
 
-/// SQIsign: key generation and signing are documented as variable time (the
-/// quaternion layer, as in the reference), so only what the module claims
-/// constant time is checked, through `ct::hooks`: `GF(p²)` arithmetic and
-/// the curve ladders on secret scalars.
+/// SQIsign: `GF(p²)` arithmetic and the curve ladders on secret scalars,
+/// through `ct::hooks` (a focused check of the field and curve layers; the
+/// `sqisign_lvl*_full` cases below run whole key generations and
+/// signatures).
 fn sqisign_lvl1_field_ladders() -> String {
     let out = hooks::sqisign_lvl1_field_and_ladders(&secret_bytes::<178>(795));
     hex8(public(&out[..]))
 }
 
-/// SQIsign level I, key generation and signing as a whole — **opt-in**
-/// (see [`OPT_IN_CASES`]): the quaternion layer and parts of the
-/// ideal-to-isogeny translation are documented as variable time, so this
-/// case is expected to be flagged today. It measures the remaining
-/// variable-time surface for the constant-time rework.
+/// SQIsign key generation and signing as a whole, at one level.
 ///
 /// Key generation draws its 48-byte seed from [`TaintRng`]; only the public
 /// key is declassified. Signing uses a key generated on public randomness
 /// whose secret part (everything after the embedded public key) is then
 /// classified, with secret signing randomness from [`TaintRng`]; only the
-/// final signature is declassified.
-fn sqisign_lvl1_full() -> String {
-    use purecrypto::sqisign::{SqisignL1PrivateKey, SqisignL1PublicKey};
-    let pk_len = SqisignL1PublicKey::LEN;
-    let (_sk, pk) = SqisignL1PrivateKey::generate(&mut TaintRng::new(820));
-    let kg = hex8(public(pk.to_bytes()));
-    let (sk, pk) = SqisignL1PrivateKey::generate(&mut public_rng(821));
-    classify(&sk.to_bytes()[pk_len..]);
-    let sig = sk
-        .sign(&mut TaintRng::new(822), b"ct_valgrind message")
-        .unwrap();
-    declassify(&sig);
-    assert!(pk.verify(b"ct_valgrind message", &sig));
-    format!("pk={kg} sig={}", hex8(&sig))
+/// final signature is declassified. The searches' per-trial verdicts are
+/// declassified inside the library (the documented residual, see
+/// `docs/validation.md`, "Declassification points").
+macro_rules! sqisign_full_case {
+    ($name:ident, $sk:ident, $pk:ident, $tag:expr) => {
+        fn $name() -> String {
+            use purecrypto::sqisign::{$pk, $sk};
+            let pk_len = $pk::LEN;
+            let (_sk, pk) = $sk::generate(&mut TaintRng::new($tag));
+            let kg = hex8(public(pk.to_bytes()));
+            let (sk, pk) = $sk::generate(&mut public_rng($tag + 1));
+            classify(&sk.to_bytes()[pk_len..]);
+            let sig = sk
+                .sign(&mut TaintRng::new($tag + 2), b"ct_valgrind message")
+                .unwrap();
+            declassify(&sig);
+            assert!(pk.verify(b"ct_valgrind message", &sig));
+            format!("pk={kg} sig={}", hex8(&sig))
+        }
+    };
 }
+
+sqisign_full_case!(
+    sqisign_lvl1_full,
+    SqisignL1PrivateKey,
+    SqisignL1PublicKey,
+    820
+);
+sqisign_full_case!(
+    sqisign_lvl3_full,
+    SqisignL3PrivateKey,
+    SqisignL3PublicKey,
+    830
+);
+sqisign_full_case!(
+    sqisign_lvl5_full,
+    SqisignL5PrivateKey,
+    SqisignL5PublicKey,
+    840
+);
 
 /// SNOVA: key generation from a secret seed (`seed_pk ‖ seed_sk`; the
 /// library declassifies `seed_pk`, which is part of the public key), then
@@ -3487,6 +3504,7 @@ const CASES: &[Case] = &[
     ("faest128f", faest128f),
     ("gost256", gost256),
     ("sqisign_lvl1_field_ladders", sqisign_lvl1_field_ladders),
+    ("sqisign_lvl1_full", sqisign_lvl1_full),
     ("uov_is_pkc_skc", uov_is_pkc_skc),
     ("uov_ip_pkc", uov_ip_pkc),
     ("uov_ip_pkc_skc", uov_ip_pkc_skc),
@@ -3497,17 +3515,22 @@ const CASES: &[Case] = &[
     ("mqom_sign", mqom_sign),
 ];
 
-/// Cases that are NOT part of the default run (and so not of CI): they
-/// cover code documented as variable time and are expected to be flagged.
-/// One runs only when a command-line filter names it *exactly*, e.g.
+/// Cases that are NOT part of the default run: SQIsign levels III and V,
+/// which take about 35 s and 55 s under memcheck on x86_64 (several times
+/// that on the 32-bit targets) against about 10 s for level I. CI runs them
+/// in a separate step on the 64-bit jobs. One runs only when a command-line
+/// filter names it *exactly*, e.g.
 ///
 /// ```text
 /// valgrind --tool=memcheck --track-origins=yes --error-limit=no \
-///   --expensive-definedness-checks=yes ct_valgrind sqisign_lvl1_full
+///   --expensive-definedness-checks=yes ct_valgrind sqisign_lvl3_full sqisign_lvl5_full
 /// ```
 ///
 /// (a substring filter such as `sqisign` selects only the default cases).
-const OPT_IN_CASES: &[Case] = &[("sqisign_lvl1_full", sqisign_lvl1_full)];
+const OPT_IN_CASES: &[Case] = &[
+    ("sqisign_lvl3_full", sqisign_lvl3_full),
+    ("sqisign_lvl5_full", sqisign_lvl5_full),
+];
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

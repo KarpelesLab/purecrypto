@@ -52,6 +52,7 @@ jobs:
           - name: x86_64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            sqisign_levels: true
           - name: x86_64, portable
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
@@ -63,6 +64,7 @@ jobs:
           - name: aarch64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            sqisign_levels: true
           - name: aarch64, portable
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
@@ -215,17 +217,34 @@ jobs:
             "${supp[@]}" "$CT_BIN" 2>&1 | tee memcheck.log
           exit "${PIPESTATUS[0]}"
 
+      # SQIsign key generation + signing at levels III and V (level I is in
+      # the default run above). Several minutes under memcheck, so only on
+      # one job per 64-bit architecture: the code is the same generic code
+      # as level I, instantiated with larger integer widths, and none of it
+      # depends on the CPU dispatch or the base-point tables.
+      - name: Constant-time check under memcheck (SQIsign levels III, V)
+        id: check_sqisign
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.sqisign_levels }}
+        run: |
+          set +e -uo pipefail
+          CT_REQUIRE_VALGRIND=1 valgrind --tool=memcheck --error-exitcode=1 \
+            --track-origins=yes --leak-check=no --errors-for-leak-kinds=none \
+            --num-callers=40 --error-limit=no --expensive-definedness-checks=yes \
+            "$CT_BIN" sqisign_lvl3_full sqisign_lvl5_full 2>&1 | tee memcheck-sqisign.log
+          exit "${PIPESTATUS[0]}"
+
       # On failure, disassemble around every reported instruction so a
       # finding can be read off the actual machine code.
       - name: Disassemble the flagged instructions
-        if: ${{ !cancelled() && steps.check.outcome == 'failure' }}
+        if: ${{ !cancelled() && (steps.check.outcome == 'failure' || steps.check_sqisign.outcome == 'failure') }}
         run: |
           set -uo pipefail
           case "${{ matrix.target }}" in
             armv7-*) objdump=arm-linux-gnueabihf-objdump ;;
             *) objdump=objdump ;;
           esac
-          grep -E '^==[0-9]+==\s+at 0x[0-9A-Fa-f]+:' memcheck.log \
+          cat memcheck.log memcheck-sqisign.log 2>/dev/null \
+            | grep -E '^==[0-9]+==\s+at 0x[0-9A-Fa-f]+:' \
             | sed -E 's/^==[0-9]+==\s+at 0x([0-9A-Fa-f]+):.*/\1/' | sort -u | head -n 60 \
             | while read -r addr; do
                 echo "::group::0x$addr"
