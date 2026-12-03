@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.7](https://github.com/KarpelesLab/purecrypto/compare/v0.10.6...v0.10.7) - 2026-12-03
+
+### Added
+
+- *(key)* wire GOST, MAYO, CROSS, FAEST, SQIsign and RSA-KEM into the key facade
+- *(sqisign)* key generation and signing, byte-exact with the round-3 KATs
+- *(sqisign)* SQIsign round-3 verification for NIST levels I/III/V
+- *(faest)* add FAEST v3 signatures (all 12 parameter sets)
+- *(rsa)* add RSA-KEM (ISO/IEC 18033-2 11.5, RFC 9690)
+- *(ffi)* name the FFDHE groups in purecrypto.h
+- *(tls)* negotiate the RFC 7919 FFDHE groups in TLS 1.3 and DTLS 1.3
+- *(dh)* add the RFC 7919 FFDHE groups ffdhe2048 through ffdhe8192
+- *(mayo)* MAYO_1/2/3/5 signatures (Round 3 specification)
+- *(gost)* GOST R 34.10-2012 signatures and VKO key agreement
+- *(hqc)* add HQC-1/3/5 KEM (specification v5.1)
+- *(bike)* add BIKE Level 1/3/5 KEM (round-4 spec v5.2)
+- *(mceliece)* additive-FFT decoder, README and CI lean-feature entry
+- *(mceliece)* Classic McEliece KEM, all ten round-4 parameter sets
+- *(cross)* CROSS signatures (spec v2.2), all 18 parameter sets
+- *(ntruprime)* add Streamlined NTRU Prime and NTRU LPRime KEMs
+- *(frodokem)* add FrodoKEM and eFrodoKEM (640/976/1344 x AES/SHAKE)
+- *(ntru)* add the NTRU round-3 KEM (HPS-2048-509/677, HPS-4096-821, HRSS-701)
+
+### Fixed
+
+- rustfmt module order and gate GOST-only Weierstrass accessors
+
+### Other
+
+- *(interop)* run the RFC 7919 FFDHE groups against the peers that have them
+- *(cli)* -groups / -key-shares parse the FFDHE group names
+- clean up for Rust 1.100 rustfmt and clippy
+- *(rng)* add the NIST PQCgenKAT AES-256 CTR_DRBG for reproducing PQC .rsp KATs
+
 ## [0.10.6](https://github.com/KarpelesLab/purecrypto/compare/v0.10.5...v0.10.6) - 2026-11-11
 
 ### Other
