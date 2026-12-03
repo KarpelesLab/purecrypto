@@ -58,14 +58,26 @@
 //!   published — the public-key curve, the auxiliary curve and the challenge
 //!   curve — are treated as public once normalised; the commitment curve is
 //!   not.
-//! * The quaternion layer (ideal arithmetic, the big-integer layer's
-//!   division, gcd/xgcd/modular inversion, modular exponentiation and bounds
-//!   derived from values, primality tests, rejection-sampling loops, the
-//!   norm-equation solver) and parts of the ideal-to-isogeny translation are
-//!   still **variable time** in secret data, as in the reference (whose
-//!   constant-time test suite explicitly exempts them). Key generation and
-//!   signing may therefore leak timing information about the secret key;
-//!   avoid exposing signing timings to attackers.
+//! * In the big-integer layer, comparisons and bit-size scans, the
+//!   Montgomery arithmetic and modular exponentiation (a fixed window over
+//!   the exponent's public bound) are constant time, and the bit-length
+//!   bounds that size the other routines' loops are public except inside
+//!   the routines listed below. Where the reference draws a number of
+//!   random bytes that depends on a secret value's bit size (the extra
+//!   Miller–Rabin witnesses, the response sampler, the norm-equation
+//!   coefficients of signing), the same bytes are drawn without branching
+//!   on, or indexing memory with, that length or the resulting stream
+//!   position.
+//! * Still **variable time** in secret data, as in the reference (whose
+//!   constant-time test suite explicitly exempts them): the big-integer
+//!   division, gcd/xgcd/modular inversion, the inner steps of the primality
+//!   tests and of square roots (trial division, Jacobi symbols, the
+//!   Miller–Rabin squaring loop, Newton iterations), and the quaternion layer
+//!   (ideal arithmetic, rejection-sampling loops, the norm-equation solver)
+//!   and parts of the ideal-to-isogeny translation, which branch on secret
+//!   values. Key generation and signing may therefore leak timing
+//!   information about the secret key; avoid exposing signing timings to
+//!   attackers.
 //! * Verification handles only public data.
 //!
 //! Private-key bytes and the drawn seeds are zeroized; intermediate values

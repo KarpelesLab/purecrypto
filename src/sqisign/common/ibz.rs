@@ -9,8 +9,16 @@
 //! (division, square roots, modular exponentiation, primality) use local
 //! implementations that produce the same values, bounds and randomness draws.
 //!
-//! Like the reference, everything here except the `ct_*` family and the
-//! `*_ct` helpers is variable time.
+//! Constant time in the values (with public bit-length bounds): the
+//! `ct_*` family and the `*_ct` helpers, add/sub/neg/mul and the shifts,
+//! comparisons, `bitsize`, `two_adic`, the zero/one tests and `to_digits`,
+//! the Montgomery context and modular exponentiation, and
+//! `Ibz::rand_interval_secret_bound` / `Ibz::sqrt_floor_bounded`'s
+//! bound handling. Still variable time, like the reference: division
+//! (`mp_divmod`, `div`, `modulo`), gcd/xgcd/`invmod` (Lehmer), the
+//! primality tests' trial division, Jacobi symbols and squaring loops, the
+//! Newton square root and Tonelli–Shanks. The plan is in
+//! `docs/sqisign-constant-time.md`.
 
 #![allow(dead_code)]
 #![allow(clippy::needless_range_loop)]
