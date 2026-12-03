@@ -342,10 +342,14 @@ impl FalconPublicKey {
     /// Verify `sig` over `msg` under this public key, requiring the
     /// [`Format::Padded`] encoding that [`FalconPrivateKey::sign`] emits.
     ///
-    /// Returns `Ok(true)` for a valid signature, `Ok(false)` for a
-    /// well-formed-but-invalid one, and `Err` if the signature is structurally
-    /// malformed (wrong length, bad header, non-canonical compression). Never
-    /// panics.
+    /// Returns `Ok(true)` for a valid signature and `Err` if the signature's
+    /// framing is malformed (wrong length for the format, or a header byte
+    /// naming the wrong degree or the other encoding). Everything past the
+    /// framing yields `Ok(false)`: an `s` body that fails to decompress or is
+    /// not canonically encoded (including surplus trailing bytes in the
+    /// compressed format), and a signature that decodes but does not verify.
+    /// Callers should therefore treat anything other than `Ok(true)` as a
+    /// rejection. Never panics.
     ///
     /// Falcon defines two encodings of the same signature, and accepting both
     /// makes signatures malleable: an attacker can rewrite a valid compressed
