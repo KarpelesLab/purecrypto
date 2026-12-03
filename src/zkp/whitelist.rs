@@ -495,8 +495,8 @@ pub fn sign<R: RngCore + CryptoRng>(
 /// or longer than [`MAX_KEYS`], or if a public key is not a valid curve point;
 /// [`Error::Malformed`] if a public key has a bad length or SEC1 tag;
 /// [`Error::Verification`] if the proof's ring size does not match the key
-/// lists, if an `R` value is the point at infinity, or if the ring does not
-/// close.
+/// lists, if a derived ring key or an `R` value is the point at infinity, or
+/// if the ring does not close.
 pub fn verify(
     proof: &Whitelist,
     online_pubkeys: &[CompressedPoint],
@@ -512,6 +512,12 @@ pub fn verify(
     let mut e = challenge(&proof.e0, &m, 0, 0);
     let mut r = [0u8; 33];
     for (i, (si, ki)) in proof.s.iter().zip(keys.iter()).enumerate() {
+        // A ring key at infinity contributes nothing to `R`, so anyone could
+        // close the ring at that position without a secret; reject it, as the
+        // surjection and range-proof verifiers do. The ring is public.
+        if bool::from(ki.is_identity()) {
+            return Err(Error::Verification);
+        }
         // `from_bytes_be` cannot fail: `Whitelist` only ever holds canonical
         // scalars, but fail closed rather than unwrap.
         let s = Scalar::from_bytes_be(si).map_err(|_| Error::Verification)?;
@@ -610,6 +616,23 @@ mod tests {
                 verify(&parsed, &on, &off, &sub).unwrap();
             }
         }
+    }
+
+    /// A ring key at infinity (`K_i = P_i + H(Q_i + W)·(Q_i + W) = O`) is
+    /// rejected by `verify`, even though a ring can be closed through it.
+    #[test]
+    fn ring_key_at_infinity_rejected() {
+        let (mut on, off, sub, osk, ssk) = ring(2, 0);
+        // Choose P_1 = -tweak·t with t = Q_1 + W, so K_1 is the identity.
+        let q = AffinePoint::from_sec1(&off[1]).unwrap().to_projective();
+        let w = AffinePoint::from_sec1(&sub).unwrap().to_projective();
+        let t = q.add(&w);
+        let tweak = Scalar::from_bytes_be_reduce(&Sha256::digest(&ser_point(&t)));
+        on[1] = ser_point(&t.mul(&tweak).negate());
+        let (keys, _) = ring_keys(&on, &off, &sub).unwrap();
+        assert!(bool::from(keys[1].is_identity()));
+        let proof = sign(&osk, &ssk, &on, &off, &sub, 0, &mut DetRng(7)).unwrap();
+        assert_eq!(verify(&proof, &on, &off, &sub), Err(Error::Verification));
     }
 
     /// The nonce is hedged: a stuck RNG (every draw identical) must still
