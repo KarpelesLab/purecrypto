@@ -6,7 +6,8 @@
 
 use super::ec::{
     EcBaryCoordinates, EcBasis, EcCurve, EcPoint, ec_apply_isomorphism, ec_curve_normalize_a24,
-    ec_dbl, ec_is_equal, ec_is_two_torsion, ec_points_to_bary_coordinates, ec_theta_to_montgomery,
+    ec_dbl, ec_is_equal, ec_is_two_torsion, ec_points_to_bary_coordinates,
+    ec_theta_to_montgomery_ct,
 };
 use super::fp2::Fp2;
 
@@ -224,22 +225,19 @@ struct ThetaGluing {
     codomain: ThetaPoint,
 }
 
+/// All-ones if the 2-torsion kernel points are valid, as a mask (no early
+/// exit on the points' values).
 fn verify_two_torsion(
     k1_2: &ThetaCouplePoint,
     k2_2: &ThetaCouplePoint,
     e12: &ThetaCoupleCurve,
-) -> bool {
-    if ec_is_two_torsion(&k1_2.p1, &e12.e1) == 0
-        || ec_is_two_torsion(&k1_2.p2, &e12.e2) == 0
-        || ec_is_two_torsion(&k2_2.p1, &e12.e1) == 0
-        || ec_is_two_torsion(&k2_2.p2, &e12.e2) == 0
-    {
-        return false;
-    }
-    if ec_is_equal(&k1_2.p1, &k2_2.p1) != 0 || ec_is_equal(&k1_2.p2, &k2_2.p2) != 0 {
-        return false;
-    }
-    true
+) -> u32 {
+    ec_is_two_torsion(&k1_2.p1, &e12.e1)
+        & ec_is_two_torsion(&k1_2.p2, &e12.e2)
+        & ec_is_two_torsion(&k2_2.p1, &e12.e1)
+        & ec_is_two_torsion(&k2_2.p2, &e12.e2)
+        & !ec_is_equal(&k1_2.p1, &k2_2.p1)
+        & !ec_is_equal(&k1_2.p2, &k2_2.p2)
 }
 
 /// xDBLADD specialised to the gluing (`PQ.z = 1`, A24 normalised).
@@ -467,31 +465,29 @@ fn gluing_basis_compute(
     GluingChangeCoordMatrix { m }
 }
 
+/// The gluing isogeny, and an all-ones mask if the kernel is invalid (the
+/// verdict is left to the caller, see [`theta_chain_compute_impl`]).
 fn gluing_compute(
     e12: &ThetaCoupleCurve,
     k1_8: &ThetaCouplePoint,
     k2_8: &ThetaCouplePoint,
     dual_codomain_bool: bool,
     verify: bool,
-) -> Option<ThetaGluing> {
+) -> (ThetaGluing, u32) {
     let k1_4 = theta_dbl_couple_point(k1_8, e12);
     let k2_4 = theta_dbl_couple_point(k2_8, e12);
     let k1_2 = theta_dbl_couple_point(&k1_4, e12);
     let k2_2 = theta_dbl_couple_point(&k2_4, e12);
-    if verify && !verify_two_torsion(&k1_2, &k2_2, e12) {
-        return None;
+    let mut invalid = 0u32;
+    if verify {
+        invalid |= !verify_two_torsion(&k1_2, &k2_2, e12);
     }
     let m = gluing_basis_compute(&k1_4, &k2_4);
     let tt1 = to_squared_theta(&gluing_couple_point_to_theta(&m, k1_8));
     let tt2 = to_squared_theta(&gluing_couple_point_to_theta(&m, k2_8));
-    if (tt1.t.is_zero() & tt2.t.is_zero()) == 0 {
-        return None;
-    }
-    if (tt1.x.is_zero() | tt2.x.is_zero() | tt1.y.is_zero() | tt2.z.is_zero() | tt1.z.is_zero())
-        != 0
-    {
-        return None;
-    }
+    invalid |= !(tt1.t.is_zero() & tt2.t.is_zero());
+    invalid |=
+        tt1.x.is_zero() | tt2.x.is_zero() | tt1.y.is_zero() | tt2.z.is_zero() | tt1.z.is_zero();
     let mut codomain = ThetaPoint {
         x: tt1.x.mul(&tt2.x),
         y: tt1.y.mul(&tt2.x),
@@ -523,13 +519,16 @@ fn gluing_compute(
     if !dual_codomain_bool {
         codomain = theta_hadamard(&codomain);
     }
-    Some(ThetaGluing {
-        inv_image_k1_8,
-        inv_image_k2_8,
-        m,
-        inv_dual_theta_null,
-        codomain,
-    })
+    (
+        ThetaGluing {
+            inv_image_k1_8,
+            inv_image_k2_8,
+            m,
+            inv_dual_theta_null,
+            codomain,
+        },
+        invalid,
+    )
 }
 
 fn gluing_eval_point_bary(
@@ -572,32 +571,33 @@ fn gluing_eval_point_bary(
     }
 }
 
+/// The image of `p`, and an all-ones mask if `p` is not in the special
+/// position the evaluation needs (verdict left to the caller).
 fn gluing_eval_point_special_case(
     p: &ThetaCouplePoint,
     phi: &ThetaGluing,
     dual_codomain_bool: bool,
-) -> Option<ThetaPoint> {
+) -> (ThetaPoint, u32) {
     let t = to_squared_theta(&gluing_couple_point_to_theta(&phi.m, p));
-    if t.t.is_zero() == 0 {
-        return None;
-    }
+    let invalid = !t.t.is_zero();
     let image = ThetaPoint {
         x: t.x.mul(&phi.inv_dual_theta_null.x),
         y: t.y.mul(&phi.inv_dual_theta_null.y),
         z: t.z.mul(&phi.inv_dual_theta_null.z),
         t: Fp2::ZERO,
     };
-    Some(if !dual_codomain_bool {
+    let image = if !dual_codomain_bool {
         theta_hadamard(&image)
     } else {
         image
-    })
+    };
+    (image, invalid)
 }
 
 const SPACE_MAX: usize = 16;
 
-/// Reference `gluing_start_chain`; returns the new `current` index, or
-/// `None` on failure.
+/// Reference `gluing_start_chain`; returns the new `current` index and an
+/// all-ones mask on failure (verdict left to the caller).
 #[allow(clippy::too_many_arguments)]
 fn gluing_start_chain(
     theta_q1: &mut [ThetaPoint; SPACE_MAX],
@@ -609,7 +609,7 @@ fn gluing_start_chain(
     p12: &[ThetaCouplePoint],
     ker: &ThetaKernelCouplePoints,
     mode: i8,
-) -> Option<(ThetaGluing, isize)> {
+) -> (ThetaGluing, isize, u32) {
     let mut current = 0usize;
     let mut t11 = [ThetaCouplePoint::ZERO; SPACE_MAX];
     let mut t12 = [ThetaCouplePoint::ZERO; SPACE_MAX];
@@ -662,9 +662,11 @@ fn gluing_start_chain(
         p1: t21[current].p1,
         p2: t22[current].p1,
     };
-    let first_step = gluing_compute(e12, &k1_8, &k2_8, false, mode == -1)?;
+    let (first_step, mut invalid) = gluing_compute(e12, &k1_8, &k2_8, false, mode == -1);
     for j in 0..pts.len() {
-        pts[j] = gluing_eval_point_special_case(&p12[j], &first_step, false)?;
+        let (pt, bad) = gluing_eval_point_special_case(&p12[j], &first_step, false);
+        pts[j] = pt;
+        invalid |= bad;
     }
     let ac1 = ec_points_to_bary_coordinates(&k1_8.p1, &t11[0].p1, &t11[current].p2);
     let ac2 = ec_points_to_bary_coordinates(&k1_8.p2, &t12[0].p1, &t12[current].p2);
@@ -686,7 +688,7 @@ fn gluing_start_chain(
         theta_q2[j] = gluing_eval_point_bary(&ac1, &ac2, &first_step, &inv_phi_k2, false);
         todo[j] -= 1;
     }
-    Some((first_step, current as isize - 1))
+    (first_step, current as isize - 1, invalid)
 }
 
 // ---- theta_isogenies.c
@@ -776,7 +778,7 @@ fn theta_chain_compute_impl(
     todo[0] = n;
     let mut theta_q1 = [ThetaPoint::ZERO; SPACE_MAX];
     let mut theta_q2 = [ThetaPoint::ZERO; SPACE_MAX];
-    let (first_step, cur) = gluing_start_chain(
+    let (first_step, cur, mut invalid) = gluing_start_chain(
         &mut theta_q1,
         &mut theta_q2,
         &mut pts[..num_p],
@@ -786,7 +788,7 @@ fn theta_chain_compute_impl(
         p12,
         ker,
         mode,
-    )?;
+    );
     let mut current = cur;
 
     let mut step = ThetaStructure {
@@ -821,7 +823,21 @@ fn theta_chain_compute_impl(
         i += 1;
     }
     let dual_null_pt = theta_extract_dual_null_point(&step);
-    splitting_to_elliptic_product(p12, &dual_null_pt, &mut pts[..num_p], mode as i32)
+    let (codomain, bad) =
+        splitting_to_elliptic_product(p12, &dual_null_pt, &mut pts[..num_p], mode as i32);
+    invalid |= bad;
+    // Declassified verdict, the chain's only one outside verification
+    // (`verify` above is set only in mode -1, which handles public data).
+    // The degenerate cases of the gluing and splitting steps (a zero theta
+    // coordinate, a point not of product form, an invalid theta null point)
+    // do not occur for the kernel of a (2^n, 2^n)-isogeny between products
+    // of elliptic curves, which is what key generation and signing build.
+    // Every step above runs in full whatever the outcome; a failure aborts
+    // the operation (key generation retries with a fresh ideal).
+    if crate::ct::declassify_value(invalid) != 0 {
+        return None;
+    }
+    Some(codomain)
 }
 
 /// Computes the `(2^n, 2^n)` chain, pushing `p12` through it in place.
@@ -873,14 +889,15 @@ fn splitting_change_coord_to_product_theta_struct(p: &ThetaPoint) -> ThetaPoint 
     }
 }
 
-fn splitting_tensor_product_to_couple_point(p: &ThetaPoint) -> Option<ThetaCouplePoint> {
-    if theta_is_product_theta_point(p) == 0 {
-        return None;
-    }
-    Some(ThetaCouplePoint {
-        p2: EcPoint { x: p.x, z: p.y },
-        p1: EcPoint { x: p.x, z: p.z },
-    })
+/// The couple point, and an all-ones mask if `p` is not of product form.
+fn splitting_tensor_product_to_couple_point(p: &ThetaPoint) -> (ThetaCouplePoint, u32) {
+    (
+        ThetaCouplePoint {
+            p2: EcPoint { x: p.x, z: p.y },
+            p1: EcPoint { x: p.x, z: p.z },
+        },
+        !theta_is_product_theta_point(p),
+    )
 }
 
 fn splitting_check_valid_theta_null_point(th: &EcPoint) -> bool {
@@ -889,41 +906,48 @@ fn splitting_check_valid_theta_null_point(th: &EcPoint) -> bool {
     th.x.is_zero() == 0 && th.z.is_zero() == 0 && xx.is_equal(&zz) == 0
 }
 
+/// The product of elliptic curves, and an all-ones mask on a degenerate
+/// input (verdict left to the caller, see [`theta_chain_compute_impl`]).
+/// `index` is public.
 fn splitting_to_elliptic_product(
     p12: &mut [ThetaCouplePoint],
     dual_null_point: &ThetaPoint,
     pts: &mut [ThetaPoint],
     index: i32,
-) -> Option<ThetaCoupleCurve> {
+) -> (ThetaCoupleCurve, u32) {
     let d = splitting_change_coord_to_product_theta_struct(dual_null_point);
-    if (d.x.is_zero() | d.y.is_zero() | d.z.is_zero() | d.t.is_zero()) != 0 {
-        return None;
-    }
-    let th1th2 = splitting_tensor_product_to_couple_point(&d)?;
+    let mut invalid = d.x.is_zero() | d.y.is_zero() | d.z.is_zero() | d.t.is_zero();
+    let (th1th2, bad) = splitting_tensor_product_to_couple_point(&d);
+    invalid |= bad;
     for j in 0..pts.len() {
         pts[j] = splitting_change_coord_to_product_theta_struct(&pts[j]);
-        p12[j] = splitting_tensor_product_to_couple_point(&pts[j])?;
+        let (pt, bad) = splitting_tensor_product_to_couple_point(&pts[j]);
+        p12[j] = pt;
+        invalid |= bad;
     }
     if index == -1 && !splitting_check_valid_theta_null_point(&th1th2.p2) {
-        return None;
+        // Verification only (public data).
+        invalid = u32::MAX;
     }
     let mut e12 = ThetaCoupleCurve {
         e1: EcCurve::INIT,
         e2: EcCurve::INIT,
     };
     if index == 0 || index == 1 || index == -1 {
-        let (e, m) = ec_theta_to_montgomery(&th1th2.p1)?;
+        let (e, m, bad) = ec_theta_to_montgomery_ct(&th1th2.p1);
+        invalid |= bad;
         e12.e1 = e;
         for item in p12.iter_mut().take(pts.len()) {
             ec_apply_isomorphism(&mut item.p1, &m);
         }
     }
     if index == 0 || index == 2 {
-        let (e, m) = ec_theta_to_montgomery(&th1th2.p2)?;
+        let (e, m, bad) = ec_theta_to_montgomery_ct(&th1th2.p2);
+        invalid |= bad;
         e12.e2 = e;
         for item in p12.iter_mut().take(pts.len()) {
             ec_apply_isomorphism(&mut item.p2, &m);
         }
     }
-    Some(e12)
+    (e12, invalid)
 }

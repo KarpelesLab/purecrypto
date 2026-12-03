@@ -153,9 +153,9 @@ pub(crate) fn ec_is_equal(p: &EcPoint, q: &EcPoint) -> u32 {
 }
 
 pub(crate) fn ec_is_two_torsion(p: &EcPoint, e: &EcCurve) -> u32 {
-    if ec_is_zero(p) != 0 {
-        return 0;
-    }
+    // The point at infinity is not 2-torsion here; masked rather than an
+    // early return, since `p` may be secret.
+    let not_inf = !ec_is_zero(p);
     let t0 = p.x.add(&p.z).sqr();
     let t1 = p.x.sub(&p.z).sqr();
     let t2 = t0.sub(&t1);
@@ -164,7 +164,7 @@ pub(crate) fn ec_is_two_torsion(p: &EcPoint, e: &EcCurve) -> u32 {
     let t1 = t1.mul(&e.c);
     let t1 = t1.add(&t1);
     let t0 = t1.add(&t2);
-    p.x.is_zero() | t0.is_zero()
+    not_inf & (p.x.is_zero() | t0.is_zero())
 }
 
 pub(crate) fn ec_is_four_torsion(p: &EcPoint, e: &EcCurve) -> u32 {
@@ -314,11 +314,10 @@ fn xdblmul(
     kbits: usize,
     curve: &EcCurve,
 ) -> Option<EcPoint> {
+    // Degenerate inputs are detected here but only acted on at the end, so
+    // the ladder runs the same way whatever the (possibly secret) points.
     let invalid_input =
         ec_has_zero_coordinate(p) | ec_has_zero_coordinate(q) | ec_has_zero_coordinate(pq);
-    if invalid_input != 0 {
-        return None;
-    }
     let bitk0 = k.is_odd() as u64;
     let bitl0 = l.is_odd() as u64;
     let maskk0 = bitk0.wrapping_neg();
@@ -371,11 +370,8 @@ fn xdblmul(
     let mut diff1a = rr[1];
     let mut diff1b = rr[2];
     rr[2] = ec_xadd(&rr[1], &rr[2], pq);
-    // `rr[2]` is `P + Q` whichever order the secret `sigma` picked, a
-    // function of the public basis only: the verdict is public.
-    if crate::ct::declassify_value(ec_has_zero_coordinate(&rr[2])) != 0 {
-        return None;
-    }
+    // `rr[2]` is `P + Q` whichever order the secret `sigma` picked.
+    let invalid = invalid_input | ec_has_zero_coordinate(&rr[2]);
     let mut diff2a = rr[2];
     let mut diff2b = *pq;
     let a_is_zero = curve.a.is_zero() != 0;
@@ -406,6 +402,14 @@ fn xdblmul(
     let mut s = select_point(&rr[0], &rr[1], mevens);
     let maskk = (bitk0 & bitl0).wrapping_neg();
     s = select_point(&s, &rr[2], maskk);
+    // Declassified verdict: `P`, `Q`, `P − Q` and `P + Q` have a zero
+    // coordinate only if one of them is the point at infinity or the
+    // 2-torsion point `(0, 0)`, which a basis of `E[2^f]` with `f >= 2` (what
+    // every caller passes) never contains. Failure therefore means a
+    // malformed input, and the caller aborts the whole operation.
+    if crate::ct::declassify_value(invalid) != 0 {
+        return None;
+    }
     Some(s)
 }
 
@@ -504,22 +508,27 @@ pub(crate) fn ec_biscalar_mul(
     pq: &EcBasis,
     curve: &EcCurve,
 ) -> Option<EcPoint> {
-    if pq.pmq.z.is_zero() != 0 {
-        return None;
-    }
     if kbits == 1 {
-        if ec_is_two_torsion(&pq.p, curve) == 0
-            || ec_is_two_torsion(&pq.q, curve) == 0
-            || ec_is_two_torsion(&pq.pmq, curve) == 0
-        {
-            return None;
-        }
+        let valid = !pq.pmq.z.is_zero()
+            & ec_is_two_torsion(&pq.p, curve)
+            & ec_is_two_torsion(&pq.q, curve)
+            & ec_is_two_torsion(&pq.pmq, curve);
         let bp = scalar_p[0] & 1;
         let bq = scalar_q[0] & 1;
         let t0 = select_point(&EcPoint::INF, &pq.q, bq.wrapping_neg());
         let t1 = select_point(&pq.p, &pq.pmq, bq.wrapping_neg());
-        Some(select_point(&t0, &t1, bp.wrapping_neg()))
+        let r = select_point(&t0, &t1, bp.wrapping_neg());
+        // Declassified verdict: a basis of `E[2]` is three distinct points of
+        // order 2, so this fails only on a malformed basis, and the caller
+        // aborts the whole operation.
+        if crate::ct::declassify_value(valid) == 0 {
+            return None;
+        }
+        Some(r)
     } else {
+        // `P − Q` at infinity is rejected by `xdblmul` (which checks every
+        // input coordinate), so the reference's separate early check on
+        // `PQ.z` is not repeated here.
         let mut e = *curve;
         let sp = Ibz::copy_bits(scalar_p, kbits as i32);
         let sq = Ibz::copy_bits(scalar_q, kbits as i32);
@@ -987,6 +996,21 @@ fn ec_find_max_coefficient_in_list(list: &[Fp2; 6]) -> (Fp2, u8) {
 
 /// Canonical Montgomery model from a level-2 theta null point.
 pub(crate) fn ec_theta_to_montgomery(th: &EcPoint) -> Option<(EcCurve, EcChangeCoordMatrix)> {
+    let (e, m, invalid) = ec_theta_to_montgomery_ct(th);
+    // Declassified verdict: see `ec_theta_to_montgomery_ct`.
+    if crate::ct::declassify_value(invalid) != 0 {
+        return None;
+    }
+    Some((e, m))
+}
+
+/// [`ec_theta_to_montgomery`] without the abort: also returns an all-ones
+/// mask if the theta null point is invalid (a zero Montgomery coefficient
+/// denominator). The model is computed either way, so the caller can act on
+/// the verdict once. An honest chain never produces an invalid null point
+/// (it would mean the isogeny's codomain is not a product of elliptic
+/// curves); a failure aborts the whole operation.
+pub(crate) fn ec_theta_to_montgomery_ct(th: &EcPoint) -> (EcCurve, EcChangeCoordMatrix, u32) {
     let ma = th.x.neg();
     let mb = th.z.neg();
     let ia = th.x.mul_by_i(0);
@@ -1008,9 +1032,7 @@ pub(crate) fn ec_theta_to_montgomery(th: &EcPoint) -> Option<(EcCurve, EcChangeC
     coefs[1] = mont2.z;
     coefs[2] = mont3.z;
     Fp2::batched_inv(&mut coefs[..3]);
-    if coefs[0].is_zero() != 0 {
-        return None;
-    }
+    let invalid = coefs[0].is_zero();
     coefs[0] = mont1.x.mul(&coefs[0]);
     coefs[1] = mont2.x.mul(&coefs[1]);
     coefs[2] = mont3.x.mul(&coefs[2]);
@@ -1020,16 +1042,17 @@ pub(crate) fn ec_theta_to_montgomery(th: &EcPoint) -> Option<(EcCurve, EcChangeC
     let (a, max) = ec_find_max_coefficient_in_list(&coefs);
     e.a = a;
     ec_normalize_curve_and_a24(&mut e);
+    // Non-short-circuit `|`: `max` is secret.
     let sel = |c: bool| -> u32 { (c as u32).wrapping_neg() };
     let mut m = EcChangeCoordMatrix {
-        a: Fp2::select(&th.z, &ma, sel(max == 1 || max == 4)),
-        b: Fp2::select(&th.x, &th.z, sel(max == 1 || max == 4)),
-        c: Fp2::select(&th.z, &mb, sel(max == 2 || max == 3 || max == 4)),
-        d: Fp2::select(&th.x, &ma, sel(max == 0 || max == 1 || max == 5)),
+        a: Fp2::select(&th.z, &ma, sel((max == 1) | (max == 4))),
+        b: Fp2::select(&th.x, &th.z, sel((max == 1) | (max == 4))),
+        c: Fp2::select(&th.z, &mb, sel((max == 2) | (max == 3) | (max == 4))),
+        d: Fp2::select(&th.x, &ma, sel((max == 0) | (max == 1) | (max == 5))),
     };
-    m.a = Fp2::select(&m.a, &ia, sel(max == 2 || max == 5));
-    m.b = Fp2::select(&m.b, &ib, sel(max == 2 || max == 5));
-    Some((e, m))
+    m.a = Fp2::select(&m.a, &ia, sel((max == 2) | (max == 5)));
+    m.b = Fp2::select(&m.b, &ib, sel((max == 2) | (max == 5)));
+    (e, m, invalid)
 }
 
 /// Replaces `E` by its canonical model through the given 4-torsion point,
