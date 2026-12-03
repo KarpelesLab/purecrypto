@@ -5882,7 +5882,15 @@ mod audit_2026_09 {
         cfg.key_share_groups = Some(alloc::vec![NamedGroup::SECP256R1]);
         let mut client = client13(cfg, b"l5-client");
         let mut server = server13(server_cfg, b"l5-server");
+        assert!(client.holds_ephemeral_keys_for_test());
+        // The HelloRetryRequest asks for X25519MLKEM768: the keys must
+        // survive it for the retried hello's share, and (DTLS-A3) be gone
+        // once the final ServerHello's key agreement is done.
         assert!(pump13(&mut client, &mut server));
+        assert!(
+            !client.holds_ephemeral_keys_for_test(),
+            "ephemeral key-exchange secrets must not outlive the ServerHello"
+        );
         app_data_round_trip(&mut client, &mut server);
     }
 

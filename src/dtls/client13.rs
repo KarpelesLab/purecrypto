@@ -420,12 +420,16 @@ pub struct DtlsClientConnection13 {
     /// Random + key material. The ECDHE scalar of every group is drawn up
     /// front — cheap, the public point is only computed when a share is
     /// built — so the `key_share` of whichever group the server selects via
-    /// HelloRetryRequest can be made without an RNG.
-    x25519: X25519PrivateKey,
-    p256: BoxedEcdhPrivateKey,
-    p384: BoxedEcdhPrivateKey,
+    /// HelloRetryRequest can be made without an RNG. All of the ephemeral
+    /// key material below is dropped (and so wiped) once the final
+    /// ServerHello's key agreement is done (`drop_ephemeral_keys`): it has
+    /// no further use, and must not outlive the handshake (forward secrecy
+    /// against a later memory compromise).
+    x25519: Option<X25519PrivateKey>,
+    p256: Option<BoxedEcdhPrivateKey>,
+    p384: Option<BoxedEcdhPrivateKey>,
     /// Ephemeral P-521 key, for secp521r1.
-    p521: BoxedEcdhPrivateKey,
+    p521: Option<BoxedEcdhPrivateKey>,
     /// Ephemeral ML-KEM-768 key, shared by the X25519MLKEM768 and
     /// SecP256r1MLKEM768 shares (RFC 9954 §3.2 allows it). Expanded from
     /// `mlkem_seeds` the first time a share needs it.
@@ -670,10 +674,10 @@ impl DtlsClientConnection13 {
             key_updates_received: 0,
             key_update_window_start: Duration::from_secs(0),
             clock_driven: false,
-            x25519,
-            p256,
-            p384,
-            p521,
+            x25519: Some(x25519),
+            p256: Some(p256),
+            p384: Some(p384),
+            p521: Some(p521),
             mlkem: None,
             mlkem_seeds,
             mlkem1024: None,
@@ -2153,6 +2157,10 @@ impl DtlsClientConnection13 {
             CidState::negotiated(local, peer, core::mem::take(&mut self.cid_pool))
         });
         self.psk_accepted = psk_selected;
+        // The shared secret is computed and this is the final ServerHello
+        // (a HelloRetryRequest returned earlier): the ephemeral keys have
+        // no further use.
+        self.drop_ephemeral_keys();
         // The early-data write key served its purpose: nothing may be
         // written under epoch 1 once the server has answered (RFC 9147
         // §5.6). A server that did not take the PSK, or picked another
@@ -2351,7 +2359,7 @@ impl DtlsClientConnection13 {
                 let peer: [u8; 32] = server_pub.try_into().map_err(|_| Error::Decode)?;
                 // RFC 7748 §6.1 / RFC 8446 §7.4.2: reject all-zero output.
                 let mut ss = self
-                    .x25519
+                    .eph(&self.x25519)?
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::IllegalParameter)?;
                 let out = ss.to_vec();
@@ -2361,7 +2369,7 @@ impl DtlsClientConnection13 {
             NamedGroup::SECP256R1 => {
                 let peer = super::peer_uncompressed_point(CurveId::P256, server_pub)?;
                 let ss = self
-                    .p256
+                    .eph(&self.p256)?
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::PeerMisbehaved)?;
                 Ok(ss)
@@ -2369,7 +2377,7 @@ impl DtlsClientConnection13 {
             NamedGroup::SECP384R1 => {
                 let peer = super::peer_uncompressed_point(CurveId::P384, server_pub)?;
                 let ss = self
-                    .p384
+                    .eph(&self.p384)?
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::PeerMisbehaved)?;
                 Ok(ss)
@@ -2390,7 +2398,7 @@ impl DtlsClientConnection13 {
                 let mut ml_ss = mlkem.decapsulate(&MlKem768Ciphertext::from_bytes(ct));
                 // RFC 8446 §7.4.2: reject all-zero X25519 contribution.
                 let mut x_ss = self
-                    .x25519
+                    .eph(&self.x25519)?
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::IllegalParameter)?;
                 // Combined secret: ML-KEM shared secret first, then X25519.
@@ -2406,16 +2414,16 @@ impl DtlsClientConnection13 {
             // secp521r1 and the NIST-curve hybrids (RFC 10024) are shared
             // with the TLS 1.3 engine; the caller wipes the copy it gets.
             NamedGroup::SECP521R1 => {
-                kex::ecdhe_client(&self.p521, server_pub).map(|s| s.as_slice().to_vec())
+                kex::ecdhe_client(self.eph(&self.p521)?, server_pub).map(|s| s.as_slice().to_vec())
             }
             NamedGroup::SECP256R1MLKEM768 => {
                 let mlkem = self.mlkem.as_ref().ok_or(Error::IllegalParameter)?;
-                kex::p256_mlkem768_client(&self.p256, mlkem, server_pub)
+                kex::p256_mlkem768_client(self.eph(&self.p256)?, mlkem, server_pub)
                     .map(|s| s.as_slice().to_vec())
             }
             NamedGroup::SECP384R1MLKEM1024 => {
                 let mlkem = self.mlkem1024.as_ref().ok_or(Error::IllegalParameter)?;
-                kex::p384_mlkem1024_client(&self.p384, mlkem, server_pub)
+                kex::p384_mlkem1024_client(self.eph(&self.p384)?, mlkem, server_pub)
                     .map(|s| s.as_slice().to_vec())
             }
             _ => Err(Error::HandshakeFailure),
@@ -2809,6 +2817,45 @@ impl DtlsClientConnection13 {
         Ok(())
     }
 
+    /// An ephemeral key that must still be held: one that
+    /// `drop_ephemeral_keys` already released is a state error.
+    fn eph<'a, K>(&self, key: &'a Option<K>) -> Result<&'a K, Error> {
+        key.as_ref().ok_or(Error::InappropriateState)
+    }
+
+    /// Drops — and so wipes (every key type zeroizes on drop) — the
+    /// ephemeral key-exchange material once the final ServerHello's shared
+    /// secret is in the key schedule. A HelloRetryRequest never gets here,
+    /// so the keys a retried ClientHello needs survive until then.
+    fn drop_ephemeral_keys(&mut self) {
+        self.x25519 = None;
+        self.p256 = None;
+        self.p384 = None;
+        self.p521 = None;
+        self.mlkem = None;
+        self.mlkem1024 = None;
+        crate::zeroize::Zeroize::zeroize(&mut self.mlkem_seeds.d);
+        crate::zeroize::Zeroize::zeroize(&mut self.mlkem_seeds.z);
+        crate::zeroize::Zeroize::zeroize(&mut self.mlkem1024_seeds.d);
+        crate::zeroize::Zeroize::zeroize(&mut self.mlkem1024_seeds.z);
+        crate::zeroize::Zeroize::zeroize(&mut self.ffdhe_seed[..]);
+        self.ffdhe = Vec::new();
+    }
+
+    /// Test-only: whether any ephemeral key-exchange secret is still held.
+    #[cfg(test)]
+    pub(crate) fn holds_ephemeral_keys_for_test(&self) -> bool {
+        self.x25519.is_some()
+            || self.p256.is_some()
+            || self.p384.is_some()
+            || self.p521.is_some()
+            || self.mlkem.is_some()
+            || self.mlkem1024.is_some()
+            || !self.ffdhe.is_empty()
+            || self.mlkem_seeds.d != [0; 32]
+            || self.ffdhe_seed.iter().any(|&b| b != 0)
+    }
+
     /// The ML-KEM-768 decapsulation key, expanded from its seeds on first
     /// use.
     fn mlkem768(&mut self) -> &MlKem768DecapsKey {
@@ -2829,17 +2876,17 @@ impl DtlsClientConnection13 {
     /// Our X25519 public key: taken from the X25519 share, or the tail of
     /// the X25519MLKEM768 one, when either is already built; otherwise the
     /// scalar multiplication.
-    fn x25519_public(&self) -> [u8; 32] {
+    fn x25519_public(&self) -> Option<[u8; 32]> {
         for (g, share) in &self.share_cache {
             match *g {
-                NamedGroup::X25519 => return share.as_slice().try_into().expect("32 bytes"),
+                NamedGroup::X25519 => return Some(share.as_slice().try_into().expect("32 bytes")),
                 NamedGroup::X25519MLKEM768 => {
-                    return share[share.len() - 32..].try_into().expect("32 bytes");
+                    return Some(share[share.len() - 32..].try_into().expect("32 bytes"));
                 }
                 _ => {}
             }
         }
-        self.x25519.public_key()
+        self.x25519.as_ref().map(X25519PrivateKey::public_key)
     }
 
     /// The serialised `key_share` entry for `group`, built once per
@@ -2850,14 +2897,14 @@ impl DtlsClientConnection13 {
             return Some(share.clone());
         }
         let share = match group {
-            NamedGroup::X25519 => self.x25519_public().to_vec(),
-            NamedGroup::SECP256R1 => self.p256.public_key().to_sec1(),
-            NamedGroup::SECP384R1 => self.p384.public_key().to_sec1(),
-            NamedGroup::SECP521R1 => self.p521.public_key().to_sec1(),
+            NamedGroup::X25519 => self.x25519_public()?.to_vec(),
+            NamedGroup::SECP256R1 => self.p256.as_ref()?.public_key().to_sec1(),
+            NamedGroup::SECP384R1 => self.p384.as_ref()?.public_key().to_sec1(),
+            NamedGroup::SECP521R1 => self.p521.as_ref()?.public_key().to_sec1(),
             NamedGroup::X25519MLKEM768 => {
                 // Client share: ML-KEM-768 encapsulation key ‖ X25519 key
                 // (draft-ietf-tls-ecdhe-mlkem §3.1.1).
-                let x = self.x25519_public();
+                let x = self.x25519_public()?;
                 let mut share = self.mlkem768().encapsulation_key().to_bytes().to_vec();
                 share.extend_from_slice(&x);
                 share
@@ -2865,12 +2912,12 @@ impl DtlsClientConnection13 {
             NamedGroup::SECP256R1MLKEM768 => {
                 self.mlkem768();
                 let mlkem = self.mlkem.as_ref().expect("expanded above");
-                kex::p256_mlkem768_client_share(&self.p256, mlkem)
+                kex::p256_mlkem768_client_share(self.p256.as_ref()?, mlkem)
             }
             NamedGroup::SECP384R1MLKEM1024 => {
                 self.mlkem1024();
                 let mlkem = self.mlkem1024.as_ref().expect("expanded above");
-                kex::p384_mlkem1024_client_share(&self.p384, mlkem)
+                kex::p384_mlkem1024_client_share(self.p384.as_ref()?, mlkem)
             }
             g if kex::is_ffdhe(g) => {
                 let sk = kex::ffdhe_key(g, &self.ffdhe_seed)?;
