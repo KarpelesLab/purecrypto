@@ -2833,6 +2833,18 @@ impl<R: RngCore> ServerConnection12<R> {
                 }
             }
         }
+        // RFC 6066 §3: a session may only be resumed under the server name
+        // it was established for. The ticket is bound to the SNI of the
+        // handshake that issued it (and the current ClientHello's on
+        // resumption — `peer_server_name` is settled before `try_resume`),
+        // so a ticket presented under another name fails to open and the
+        // server runs a full handshake. No SNI adds nothing, keeping
+        // SNI-less tickets compatible.
+        if let Some(name) = self.peer_server_name.as_deref() {
+            mac.update(b"sni");
+            mac.update(&(name.len() as u32).to_be_bytes());
+            mac.update(name.to_ascii_lowercase().as_bytes());
+        }
         let out = mac.finalize();
         let mut bound = [0u8; 32];
         bound.copy_from_slice(out.as_ref());
@@ -5059,6 +5071,46 @@ mod tests {
         assert!(same.try_resume(&ticket, &[TICKET_SUITE]).is_some());
         let mut other = ticket_engine(cfg(Some(ticket_test_crls(b"crl-b"))));
         assert!(other.try_resume(&ticket, &[TICKET_SUITE]).is_none());
+    }
+
+    /// T12-2 / RFC 6066 §3: a ticket is only resumable under the server name
+    /// of the handshake that issued it; under another name (or none, or
+    /// from an SNI-less handshake under a name) the server falls back to a
+    /// full handshake. Host names compare ASCII-case-insensitively.
+    #[test]
+    fn tls12_ticket_is_bound_to_the_server_name() {
+        use crate::x509::Time;
+        let engine_for = |sni: Option<&str>| {
+            let mut e = ticket_engine(
+                test_rsa_server_config()
+                    .with_ticket_key([0x36u8; 32])
+                    .with_verification_time(Time::utc(2026, 1, 1, 0, 0, 0)),
+            );
+            e.peer_server_name = sni.map(alloc::string::String::from);
+            e
+        };
+        let resumes = |sni: Option<&str>, ticket: &[u8]| {
+            engine_for(sni)
+                .try_resume(ticket, &[TICKET_SUITE])
+                .is_some()
+        };
+        let mut issuer = engine_for(Some("a.example"));
+        let created = issuer.ticket_now().unwrap();
+        let ticket = seal_test_ticket(&mut issuer, None, created);
+
+        assert!(resumes(Some("a.example"), &ticket));
+        assert!(resumes(Some("A.Example"), &ticket));
+        assert!(
+            !resumes(Some("b.example"), &ticket),
+            "a ticket must not resume under another server name"
+        );
+        assert!(!resumes(None, &ticket));
+
+        // An SNI-less ticket resumes only without SNI.
+        let mut issuer = engine_for(None);
+        let ticket = seal_test_ticket(&mut issuer, None, created);
+        assert!(resumes(None, &ticket));
+        assert!(!resumes(Some("a.example"), &ticket));
     }
 
     /// RFC 5246 §7.4.1.2: `SessionID<0..32>`. A longer one is rejected with
