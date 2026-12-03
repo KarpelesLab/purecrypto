@@ -55,6 +55,9 @@ const ENCRYPT_OPS: [&str; 4] = ["encrypt", "wrapKey", "deriveKey", "deriveBits"]
 pub struct JweRecipient {
     header: Option<Object>,
     encrypted_key: Vec<u8>,
+    /// The complete header (protected ∪ shared unprotected ∪ `header`),
+    /// built and validated once at parse time by `check_headers`.
+    merged: Object,
 }
 
 impl JweRecipient {
@@ -83,6 +86,26 @@ pub struct Jwe {
     tag: Vec<u8>,
 }
 
+/// The union of the protected, shared unprotected and per-recipient
+/// headers, which must be disjoint.
+fn merge_headers(
+    protected: &Object,
+    unprotected: Option<&Object>,
+    header: Option<&Object>,
+) -> Result<Object, Error> {
+    let members: Vec<(String, Value)> = [Some(protected), unprotected, header]
+        .into_iter()
+        .flatten()
+        .flat_map(|o| {
+            o.iter()
+                .map(|(name, value)| (String::from(name), value.clone()))
+        })
+        .collect();
+    // Overlap between the three is a duplicate name, which
+    // `from_members` rejects in one pass over the union.
+    Object::from_members(members)
+}
+
 impl Jwe {
     /// Parses either serialization: JSON when the text starts with `{`,
     /// compact otherwise.
@@ -102,13 +125,14 @@ impl Jwe {
             return Err(Error::Malformed);
         };
         let protected = json::parse_object_bytes(&base64url::decode(h)?)?;
-        let jwe = Jwe {
+        let mut jwe = Jwe {
             protected_b64: String::from(h),
             protected,
             unprotected: None,
             recipients: alloc::vec![JweRecipient {
                 header: None,
                 encrypted_key: base64url::decode(ek)?,
+                merged: Object::new(),
             }],
             aad_b64: None,
             iv: base64url::decode(iv)?,
@@ -135,6 +159,7 @@ impl Jwe {
                     Some(s) => base64url::decode(s)?,
                     None => Vec::new(),
                 },
+                merged: Object::new(),
             })
         };
         let recipients = match obj.get_array("recipients")? {
@@ -157,7 +182,7 @@ impl Jwe {
         if let Some(aad) = &aad_b64 {
             base64url::decode(aad)?;
         }
-        let jwe = Jwe {
+        let mut jwe = Jwe {
             protected_b64: String::from(protected_b64),
             protected,
             unprotected,
@@ -174,7 +199,11 @@ impl Jwe {
     /// Structural header validation for every recipient: disjoint header
     /// locations, `enc` protected, well-formed `crit` (and, as no
     /// extension is understood, absent), `zip` protected and known.
-    fn check_headers(&self) -> Result<(), Error> {
+    ///
+    /// Also stores each recipient's merged header, so `alg`, `kid` and the
+    /// decryption paths read it instead of re-merging (a deep clone and
+    /// sort of every header member) on each call.
+    fn check_headers(&mut self) -> Result<(), Error> {
         self.protected.require_str("enc")?;
         if let Some(u) = &self.unprotected
             && (u.contains("enc") || u.contains("zip"))
@@ -186,13 +215,18 @@ impl Jwe {
         {
             return Err(Error::UnsupportedAlgorithm);
         }
-        for r in &self.recipients {
+        for r in &mut self.recipients {
             if let Some(h) = &r.header
                 && (h.contains("enc") || h.contains("zip"))
             {
                 return Err(Error::Malformed);
             }
-            let merged = self.merged_header(r)?;
+            r.merged = merge_headers(
+                &self.protected,
+                self.unprotected.as_ref(),
+                r.header.as_ref(),
+            )?;
+            let merged = &r.merged;
             merged.require_str("alg")?;
             merged.get_str("kid")?;
             if let Some(crit) = merged.get_array("crit")? {
@@ -209,26 +243,6 @@ impl Jwe {
             }
         }
         Ok(())
-    }
-
-    /// The union of the protected, shared unprotected and per-recipient
-    /// headers, which must be disjoint.
-    fn merged_header(&self, r: &JweRecipient) -> Result<Object, Error> {
-        let members: Vec<(String, Value)> = [
-            Some(&self.protected),
-            self.unprotected.as_ref(),
-            r.header.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .flat_map(|o| {
-            o.iter()
-                .map(|(name, value)| (String::from(name), value.clone()))
-        })
-        .collect();
-        // Overlap between the three is a duplicate name, which
-        // `from_members` rejects in one pass over the union.
-        Object::from_members(members)
     }
 
     /// The protected header.
@@ -254,14 +268,14 @@ impl Jwe {
     /// The `alg` of recipient `index` (from its complete header).
     pub fn alg(&self, index: usize) -> Result<KeyAlg, Error> {
         let r = self.recipients.get(index).ok_or(Error::Malformed)?;
-        let h = self.merged_header(r)?;
+        let h = &r.merged;
         KeyAlg::from_name(h.require_str("alg")?).ok_or(Error::UnsupportedAlgorithm)
     }
 
     /// The `kid` of recipient `index` (from its complete header).
     pub fn kid(&self, index: usize) -> Option<String> {
         let r = self.recipients.get(index)?;
-        let h = self.merged_header(r).ok()?;
+        let h = &r.merged;
         h.get_str("kid").ok().flatten().map(String::from)
     }
 
@@ -289,7 +303,7 @@ impl Jwe {
         let mut pbes2_budget = MAX_PBES2_ITERATIONS;
         for r in &self.recipients {
             let attempt = (|| {
-                let header = self.merged_header(r)?;
+                let header = &r.merged;
                 let enc = self.enc()?;
                 let alg = KeyAlg::from_name(header.require_str("alg")?)
                     .ok_or(Error::UnsupportedAlgorithm)?;
@@ -314,7 +328,7 @@ impl Jwe {
         key: &Jwk,
         pbes2_budget: &mut u64,
     ) -> Result<Vec<u8>, Error> {
-        let header = self.merged_header(r)?;
+        let header = &r.merged;
         let enc = self.enc()?;
         let alg =
             KeyAlg::from_name(header.require_str("alg")?).ok_or(Error::UnsupportedAlgorithm)?;
@@ -324,7 +338,7 @@ impl Jwe {
         if zip {
             return Err(Error::Unsupported("zip"));
         }
-        let cek = unwrap_cek(alg, enc, key, &header, &r.encrypted_key, pbes2_budget)?;
+        let cek = unwrap_cek(alg, enc, key, header, &r.encrypted_key, pbes2_budget)?;
         let aad = self.aad();
         let pt = content_decrypt(enc, &cek, &self.iv, &aad, &self.ciphertext, &self.tag)?;
         if zip {
