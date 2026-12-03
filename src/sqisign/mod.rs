@@ -42,20 +42,30 @@
 //!
 //! # Side channels
 //!
-//! This follows the reference implementation's posture, which is *not* fully
-//! constant time:
+//! Key generation and signing are **not yet fully constant time**. The work
+//! to make them so is in progress and tracked in `docs/sqisign-constant-time.md`;
+//! the state today:
 //!
 //! * `GF(p²)` arithmetic (Montgomery, fully reduced, mask-based selects),
-//!   the curve ladders and bi-ladders, torsion-basis hints, pairings and
-//!   the theta-model isogeny chains are constant time in secret data, as in
-//!   the reference's `gf`, `ec` and `hd` modules.
-//! * The lattice-reduction package is the reference's constant-time one.
-//! * The quaternion layer (ideal arithmetic, big-integer gcd/division,
-//!   primality tests, rejection-sampling loops) and parts of the
-//!   ideal-to-isogeny translation are **variable time** in secret data, as in
-//!   the reference (whose constant-time test suite explicitly exempts them).
-//!   Key generation and signing may therefore leak timing information about
-//!   the secret key; avoid exposing signing timings to attackers.
+//!   the curve ladders and bi-ladders, the torsion-basis hints, the pairings
+//!   and their discrete logarithms, the theta-model isogeny chains and the
+//!   lattice-reduction package are constant time in secret data. Under the
+//!   Valgrind harness's full level-I key generation + signing run they show
+//!   no secret-dependent branch or memory index, directly or through the
+//!   big-integer helpers they call. Degenerate-input checks on secret points
+//!   are computed as masks and only the final abort verdict is made public
+//!   (it fails only on malformed input). The curves whose coefficient is
+//!   published — the public-key curve, the auxiliary curve and the challenge
+//!   curve — are treated as public once normalised; the commitment curve is
+//!   not.
+//! * The quaternion layer (ideal arithmetic, the big-integer layer's
+//!   division, gcd/xgcd/modular inversion, modular exponentiation and bounds
+//!   derived from values, primality tests, rejection-sampling loops, the
+//!   norm-equation solver) and parts of the ideal-to-isogeny translation are
+//!   still **variable time** in secret data, as in the reference (whose
+//!   constant-time test suite explicitly exempts them). Key generation and
+//!   signing may therefore leak timing information about the secret key;
+//!   avoid exposing signing timings to attackers.
 //! * Verification handles only public data.
 //!
 //! Private-key bytes and the drawn seeds are zeroized; intermediate values

@@ -1072,7 +1072,9 @@ Every entry runs the positive control, then the full case list.
   `sqisign_lvl1_full`, outside the default run and CI, that runs level-I
   key generation (secret seed) and signing (classified private key, secret
   randomness) end to end and is expected to be flagged: it measures the
-  remaining variable-time surface for the constant-time rework. Run it by
+  remaining variable-time surface for the constant-time rework (plan,
+  progress and the remaining findings:
+  [sqisign-constant-time.md](sqisign-constant-time.md)). Run it by
   naming it exactly (a substring filter does not select opt-in cases):
   `valgrind --tool=memcheck --track-origins=yes --error-limit=no
   --expensive-definedness-checks=yes <ct_valgrind binary> sqisign_lvl1_full`
@@ -1223,11 +1225,23 @@ on a secret is a bug:
   primes are present, distinct and usable (it selects the CRT or
   full-width path), the identity check of an affine conversion on a
   prime-order curve (`[k]P` is the identity iff `k ≡ 0 mod n` or `P` is),
-  and whether a DSA `k` has an inverse mod the (prime) `q`; likewise
-  SQIsign's bi-ladder check that `P + Q` (whichever order the secret bits
-  pick) has no zero coordinate, a function of the public basis only, and
-  the BIKE secret-key import's weight check.
-  and whether a DSA `k` has an inverse mod the (prime) `q`.
+  and whether a DSA `k` has an inverse mod the (prime) `q`; likewise the
+  BIKE secret-key import's weight check.
+- **SQIsign** (see [sqisign-constant-time.md](sqisign-constant-time.md)):
+  the abort verdicts of the degenerate-input checks on secret points,
+  each computed as a mask while the work runs in full and declassified
+  once at the end — the bi-ladder (`P`, `Q`, `P − Q`, `P + Q` with a zero
+  coordinate, and the `E[2]` basis check of the one-bit case), the
+  theta-to-Montgomery conversion (invalid theta null point) and the whole
+  (2^n, 2^n) theta chain (gluing and splitting degeneracies). A basis of
+  `E[2^f]` and the kernel of an isogeny between elliptic products never
+  hit these cases, so a failure means malformed input and aborts the
+  operation (key generation retries with a fresh ideal). Also the
+  normalised Montgomery coefficient of the curves that are published:
+  `E_pk` (the public key), `E_aux` (the signature's `e_aux_a`) and
+  `E_chall` (recomputed by the verifier from the public key and the
+  signature), declassified before their torsion-basis hint searches; the
+  commitment curve is not declassified.
 - **QR-UOV signing** (`qruov`): the rank of the signing system, i.e.
   whether a vinegar assignment is abandoned and how many salts are tried
   (specification v3.0, Appendix A, treats it as observable), each salt and
