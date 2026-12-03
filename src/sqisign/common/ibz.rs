@@ -21,7 +21,9 @@
 //! gcd/xgcd/`invmod` (Bernstein–Yang divsteps), Jacobi and Legendre
 //! symbols, the Montgomery context and modular exponentiation, the Newton
 //! square root, Tonelli–Shanks for a public prime, the primality test's
-//! stages, and `Ibz::rand_interval_secret_bound`. The primality test and
+//! stages, `Ibz::rand_interval_secret_bound`, and the masks and selects
+//! the quaternion layer builds on (`one_mask`, `odd_mask`,
+//! `Ibz::ct_select`, [`ct_mask`]). The primality test and
 //! the square-root routine declassify per-stage and per-draw verdicts
 //! where the reference returns early or retries (see `bpsw` and
 //! `Ibz::sqrt_mod_p`). The plan is in `docs/sqisign-constant-time.md`.
@@ -2480,7 +2482,42 @@ fn ct_div128_by64(xhi: u64, xlo: u64, y: u64) -> u64 {
     q
 }
 
+/// An all-ones mask for `true`, zero for `false`. The barrier keeps LLVM
+/// from turning a mask built from a comparison back into a branch on it.
+#[inline]
+pub(crate) fn ct_mask(b: bool) -> u64 {
+    core::hint::black_box(b as u64).wrapping_neg()
+}
+
 impl Ibz {
+    /// All-ones iff the value is one (every limb of the bound is read).
+    pub(crate) fn one_mask(&self) -> u64 {
+        let mut acc = self.limbs[0] ^ 1;
+        for &x in &self.limbs[1..nlimbs(self.bitlen)] {
+            acc |= x;
+        }
+        !ct_nz(acc)
+    }
+
+    /// All-ones iff the value is odd.
+    #[inline]
+    pub(crate) fn odd_mask(&self) -> u64 {
+        core::hint::black_box(self.limbs[0] & 1).wrapping_neg()
+    }
+
+    /// `if m { a } else { b }` for an all-ones / all-zeros mask `m`, under
+    /// the public bound `max(a.bitlen, b.bitlen)` (both are sign-extended
+    /// to it first, so the value is exactly the selected one).
+    pub(crate) fn ct_select(m: u64, a: &Ibz, b: &Ibz) -> Ibz {
+        let bl = a.bitlen.max(b.bitlen);
+        let a = a.with_bound(bl);
+        let mut out = b.with_bound(bl);
+        for i in 0..nlimbs(bl) {
+            out.limbs[i] = ct_sel(m, a.limbs[i], out.limbs[i]);
+        }
+        out
+    }
+
     /// `ibz_ct_nonzero_mask`: all-ones iff `a != 0`.
     pub(crate) fn ct_nonzero_mask(&self) -> u64 {
         let mut acc = 0u64;

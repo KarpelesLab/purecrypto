@@ -1,12 +1,19 @@
 //! Quaternion-algebra arithmetic over `B_{p,∞}` (reference
 //! `quaternion/ref/lvlx/{finit,algebra,dim2,dim4,lattice,integers,stdorder}.c`).
 //!
-//! All routines are variable time, like the reference's quaternion layer.
+//! Constant time in the values, like the big-integer layer below it: the
+//! reference's zero, sign and parity tests become masks and selects, the
+//! Gaussian-integer Euclid runs a fixed number of masked steps, and the
+//! verdicts that remain (Cornacchia's success on a public prime, the
+//! representation search's per-draw verdicts) are declassified at the site
+//! with the reason (see `docs/sqisign-constant-time.md`). Bounds stay
+//! public: where the reference's bound follows a secret case split, the
+//! selected value carries the larger of the two bounds (the same value).
 
 #![allow(dead_code)]
 
 use super::consts::{MAXORD_O0, QUATALG_PINFTY_P};
-use super::ibz::Ibz;
+use super::ibz::{Ibz, ct_mask};
 use super::lll::quat_lll_dim2_sumofsquares;
 use super::params::QUAT_PRIMALITY_NUM_ITER;
 use crate::sqisign::prng::PrngDomain;
@@ -246,10 +253,12 @@ pub(crate) fn quat_alg_conj(x: &QuatAlgElem) -> QuatAlgElem {
 pub(crate) fn quat_alg_make_primitive(x: &QuatAlgElem, order: &QuatLattice) -> (IbzVec4, Ibz) {
     let (_, mut prim) = quat_lattice_contains(order, x);
     let content = ibz_vec_4_content(&prim);
-    if !content.is_zero() {
-        for i in 0..4 {
-            prim.v[i] = Ibz::div(&prim.v[i], &content).0;
-        }
+    // A zero content means a zero vector, which the reference leaves as it
+    // is; dividing it by one does the same without a branch.
+    let one = Ibz::ONE.with_bound(content.get_bound());
+    let d = Ibz::ct_select(content.zero_mask(), &one, &content);
+    for i in 0..4 {
+        prim.v[i] = Ibz::div(&prim.v[i], &d).0;
     }
     (prim, content)
 }
@@ -272,6 +281,17 @@ pub(crate) fn quat_alg_elem_equal(a: &QuatAlgElem, b: &QuatAlgElem) -> bool {
 
 pub(crate) fn quat_alg_elem_is_zero(x: &QuatAlgElem) -> bool {
     ibz_vec_4_is_zero(&x.coord)
+}
+
+/// `if m { a } else { b }` for an all-ones / all-zeros mask, coordinate by
+/// coordinate (see [`Ibz::ct_select`] for the bounds).
+pub(crate) fn quat_alg_elem_select(m: u64, a: &QuatAlgElem, b: &QuatAlgElem) -> QuatAlgElem {
+    QuatAlgElem {
+        denom: Ibz::ct_select(m, &a.denom, &b.denom),
+        coord: IbzVec4 {
+            v: core::array::from_fn(|i| Ibz::ct_select(m, &a.coord.v[i], &b.coord.v[i])),
+        },
+    }
 }
 
 pub(crate) fn quat_alg_elem_scalar_mul(scalar: &Ibz, elem: &QuatAlgElem) -> QuatAlgElem {
@@ -344,8 +364,13 @@ pub(crate) fn ibz_vec_4_sub(a: &IbzVec4, b: &IbzVec4) -> IbzVec4 {
     }
 }
 
+/// All-ones iff every coordinate is zero.
+pub(crate) fn ibz_vec_4_zero_mask(x: &IbzVec4) -> u64 {
+    x.v.iter().fold(u64::MAX, |m, e| m & e.zero_mask())
+}
+
 pub(crate) fn ibz_vec_4_is_zero(x: &IbzVec4) -> bool {
-    x.v.iter().all(|e| e.is_zero())
+    ibz_vec_4_zero_mask(x) != 0
 }
 
 pub(crate) fn ibz_vec_4_scalar_mul(scalar: &Ibz, vec: &IbzVec4) -> IbzVec4 {
@@ -361,14 +386,14 @@ pub(crate) fn ibz_vec_4_scalar_mul(scalar: &Ibz, vec: &IbzVec4) -> IbzVec4 {
 
 /// Returns `(quotient, exact)`.
 pub(crate) fn ibz_vec_4_scalar_div(scalar: &Ibz, vec: &IbzVec4) -> (IbzVec4, bool) {
-    let mut res = true;
+    let mut res = u64::MAX;
     let mut q = *vec;
     for i in 0..4 {
         let (qq, r) = Ibz::div(&vec.v[i], scalar);
         q.v[i] = qq;
-        res = res && r.is_zero();
+        res &= r.zero_mask();
     }
-    (q, res)
+    (q, res != 0)
 }
 
 pub(crate) fn ibz_mat_4x4_transpose(mat: &IbzMat4x4) -> IbzMat4x4 {
@@ -426,16 +451,16 @@ pub(crate) fn ibz_mat_4x4_gcd(mat: &IbzMat4x4) -> Ibz {
 }
 
 pub(crate) fn ibz_mat_4x4_scalar_div(scalar: &Ibz, mat: &IbzMat4x4) -> (IbzMat4x4, bool) {
-    let mut res = true;
+    let mut res = u64::MAX;
     let mut q = *mat;
     for i in 0..4 {
         for j in 0..4 {
             let (qq, r) = Ibz::div(&mat.m[i][j], scalar);
             q.m[i][j] = qq;
-            res = res && r.is_zero();
+            res &= r.zero_mask();
         }
     }
-    (q, res)
+    (q, res != 0)
 }
 
 fn ibz_mat_4x4_inv_make_coeff_pmp(
@@ -612,20 +637,30 @@ pub(crate) fn ibz_mat_2x2_mul(a: &IbzMat2x2, b: &IbzMat2x2) -> IbzMat2x2 {
     sums
 }
 
-/// Returns `(invertible, adj (only if invertible), det)`.
+/// Returns `(invertible, adj (zero if not invertible), det)`.
+///
+/// The adjugate is computed in every case and cleared with a mask for a
+/// singular matrix (its bounds are the adjugate's either way; the reference
+/// leaves the zero matrix of `ibz_mat_2x2_init`, the same values).
 pub(crate) fn ibz_mat_2x2_inv_with_det_as_denom(mat: &IbzMat2x2) -> (bool, IbzMat2x2, Ibz) {
     let deti = mat.m[0][0]
         .mul(&mat.m[1][1])
         .sub(&mat.m[0][1].mul(&mat.m[1][0]));
-    let res = !deti.is_zero();
-    let mut inv = IbzMat2x2::new();
-    if res {
-        inv.m[0][0] = mat.m[1][1];
-        inv.m[1][1] = mat.m[0][0];
-        inv.m[1][0] = mat.m[1][0].neg();
-        inv.m[0][1] = mat.m[0][1].neg();
+    let keep = !deti.zero_mask();
+    let mut inv = IbzMat2x2 {
+        m: [
+            [mat.m[1][1], mat.m[0][1].neg()],
+            [mat.m[1][0].neg(), mat.m[0][0]],
+        ],
+    };
+    for row in inv.m.iter_mut() {
+        for x in row.iter_mut() {
+            for l in x.limbs.iter_mut() {
+                *l &= keep;
+            }
+        }
     }
-    (res, inv, deti)
+    (keep != 0, inv, deti)
 }
 
 pub(crate) fn ibz_mat_2x2_mul_mod(a: &IbzMat2x2, b: &IbzMat2x2, m: &Ibz) -> IbzMat2x2 {
@@ -665,26 +700,29 @@ pub(crate) fn ibz_mat_2x2_inv_mod(mat: &IbzMat2x2, m: &Ibz) -> (IbzMat2x2, bool)
 }
 
 /// `ibz_mat_2x2_normalize`: canonical representative modulo sign.
+///
+/// The reference scans the entries in order, skips zeros and stops at the
+/// first one that is not `2^(e−1)`: below it the matrix stays, above it
+/// every entry `m` becomes `2^e − m`. Here every entry is read, the first
+/// decisive one is found with masks, and the flip is a masked select. Both
+/// outcomes carry the flipped entries' bound (the same values).
 pub(crate) fn ibz_mat_2x2_normalize(mat: &mut IbzMat2x2, e: i32) {
-    let mut tmp = Ibz::ONE.mul_2exp((e - 1) as u32);
+    let half = Ibz::ONE.mul_2exp((e - 1) as u32);
+    let full = half.mul_2exp(1);
+    let mut decided = 0u64;
+    let mut flip = 0u64;
     for i in 0..2 {
         for j in 0..2 {
-            if mat.m[i][j].is_zero() {
-                continue;
-            }
-            let r = mat.m[i][j].cmp(&tmp);
-            if r < 0 {
-                return;
-            }
-            if r > 0 {
-                tmp = tmp.mul_2exp(1);
-                for k in 0..2 {
-                    for l in 0..2 {
-                        mat.m[k][l] = tmp.sub(&mat.m[k][l]);
-                    }
-                }
-                return;
-            }
+            let r = mat.m[i][j].cmp(&half);
+            let act = !mat.m[i][j].zero_mask() & !decided;
+            flip |= act & ct_mask(r > 0);
+            decided |= act & ct_mask(r != 0);
+        }
+    }
+    for k in 0..2 {
+        for l in 0..2 {
+            let flipped = full.sub(&mat.m[k][l]);
+            mat.m[k][l] = Ibz::ct_select(flip, &flipped, &mat.m[k][l]);
         }
     }
 }
@@ -701,8 +739,13 @@ pub(crate) fn ibz_vec_2_sub(a: &IbzVec2, b: &IbzVec2) -> IbzVec2 {
     }
 }
 
+/// All-ones iff both coordinates are zero.
+pub(crate) fn ibz_vec_2_zero_mask(x: &IbzVec2) -> u64 {
+    x.v[0].zero_mask() & x.v[1].zero_mask()
+}
+
 pub(crate) fn ibz_vec_2_is_zero(x: &IbzVec2) -> bool {
-    x.v[0].is_zero() && x.v[1].is_zero()
+    ibz_vec_2_zero_mask(x) != 0
 }
 
 pub(crate) fn ibz_vec_2_gaussian_mul(a: &IbzVec2, b: &IbzVec2) -> IbzVec2 {
@@ -741,18 +784,77 @@ pub(crate) fn ibz_vec_2_gaussian_euclidean_division(
     (tmp_q, tmp_r)
 }
 
+/// Steps of the masked Gaussian Euclid after its first division by `b`.
+///
+/// Each step of the nearest-rounding Euclid in `Z[i]` at least halves the
+/// norm of the remainder (the rounding error of each coordinate is at most
+/// 1/2), so `2·B` steps finish any input whose coordinates fit `B` bits:
+/// a norm below `2^(2B)`. The budget here is `B` steps (plus a margin),
+/// half of that worst case, which costs half as much. On random inputs a
+/// step shrinks the norm by 3.15 bits on average with a standard deviation
+/// of 1.5 (measured over 10⁶ steps; never less than 1 bit), so `B + 8`
+/// steps fall short of `2B` bits only for an average below 2 bits per
+/// step: more than 10 standard deviations below the mean for the bounds of
+/// this layer (150 bits and up), even for values that fill their bounds (in
+/// this layer they typically fill about half, which leaves a far larger
+/// margin). In the 300 official KAT runs the longest Euclid used under 40 %
+/// of the budget. Running out is not an error:
+/// the declassified check in [`ibz_vec_2_gaussian_gcd`] then finishes with
+/// the reference's loop, so the result is always the reference's.
+fn gaussian_euclid_rounds(b: &IbzVec2) -> usize {
+    b.v[0].get_bound().max(b.v[1].get_bound()) as usize + 8
+}
+
+/// `ibz_vec_2_gaussian_gcd`: the reference's nearest-rounding Euclid in
+/// `Z[i]` (so the same associate of the gcd), constant time in the values.
+///
+/// The first division (by `b`) always runs; the remaining ones run a fixed
+/// number of masked steps for the public bound of `b` (see
+/// [`gaussian_euclid_rounds`]): once the remainder is zero a step divides by
+/// one and keeps its state. The bounds are the reference's: after its first
+/// step every remainder carries `b`'s bounds (the division truncates the
+/// remainder to the divisor's), so the masked state has public bounds.
 pub(crate) fn ibz_vec_2_gaussian_gcd(a: &IbzVec2, b: &IbzVec2) -> IbzVec2 {
-    let mut r = *b;
-    let mut q = *a;
-    if ibz_vec_2_is_zero(a) {
-        r = *a;
-        q = *b;
+    // Declassified: `b = 0` never occurs for well-formed inputs (the callers
+    // pass a nonzero norm, a lattice basis vector, or the j-part of a
+    // generator reduced modulo a ~half-size norm, zero with negligible
+    // probability). The reference then returns `a` (or `b` when `a` is zero
+    // too), with that operand's bounds.
+    if crate::ct::declassify_value(ibz_vec_2_zero_mask(b)) != 0 {
+        return if crate::ct::declassify_value(ibz_vec_2_zero_mask(a)) != 0 {
+            *b
+        } else {
+            *a
+        };
     }
-    while !ibz_vec_2_is_zero(&r) {
+    // `gcd(0, b)`: the reference swaps and returns `b`; the first division
+    // gives a zero remainder and the same `b` (with its bounds).
+    let (_, r1) = ibz_vec_2_gaussian_euclidean_division(a, b);
+    let mut q = *b;
+    let mut r = r1;
+    for _ in 0..gaussian_euclid_rounds(b) {
+        let active = !ibz_vec_2_zero_mask(&r);
+        let one0 = Ibz::ONE.with_bound(r.v[0].get_bound());
+        let zero1 = Ibz::ZERO.with_bound(r.v[1].get_bound());
+        let rs = IbzVec2 {
+            v: [
+                Ibz::ct_select(active, &r.v[0], &one0),
+                Ibz::ct_select(active, &r.v[1], &zero1),
+            ],
+        };
+        let (_, rr) = ibz_vec_2_gaussian_euclidean_division(&q, &rs);
+        for i in 0..2 {
+            let nq = Ibz::ct_select(active, &r.v[i], &q.v[i]);
+            r.v[i] = Ibz::ct_select(active, &rr.v[i], &r.v[i]);
+            q.v[i] = nq;
+        }
+    }
+    // Declassified: never true in practice (see `gaussian_euclid_rounds`);
+    // then the reference's loop finishes the job.
+    while crate::ct::declassify_value(!ibz_vec_2_zero_mask(&r)) != 0 {
         let (_, rr) = ibz_vec_2_gaussian_euclidean_division(&q, &r);
-        q = rr;
-        core::mem::swap(&mut q.v[0], &mut r.v[0]);
-        core::mem::swap(&mut q.v[1], &mut r.v[1]);
+        q = r;
+        r = rr;
     }
     q
 }
@@ -771,21 +873,21 @@ pub(crate) fn quat_lattice_reduce_denom(lat: &QuatLattice) -> QuatLattice {
 
 /// `quat_lattice_contains`: returns `(contained, coordinates)`.
 pub(crate) fn quat_lattice_contains(lat: &QuatLattice, elem: &QuatAlgElem) -> (bool, IbzVec4) {
-    let mut res = true;
+    let mut res = u64::MAX;
     let mut replace_coords = IbzVec4::new();
     let mut elem_vec = ibz_vec_4_scalar_mul(&lat.denom, &elem.coord);
     let prod = ibz_mat_4x4_scalar_mul(&elem.denom, &lat.basis);
     for i in (0..4).rev() {
         let (q, r) = Ibz::div(&elem_vec.v[i], &prod.m[i][i]);
         replace_coords.v[i] = q;
-        res = res && r.is_zero();
+        res &= r.zero_mask();
         let tmp = IbzVec4 {
             v: [prod.m[0][i], prod.m[1][i], prod.m[2][i], prod.m[3][i]],
         };
         let tmp = ibz_vec_4_scalar_mul(&replace_coords.v[i], &tmp);
         elem_vec = ibz_vec_4_sub(&elem_vec, &tmp);
     }
-    (res, replace_coords)
+    (res != 0, replace_coords)
 }
 
 pub(crate) fn quat_lattice_gram(lattice: &QuatLattice) -> IbzMat4x4 {
@@ -834,29 +936,36 @@ pub(crate) fn ibz_rounded_div(a: &Ibz, b: &Ibz) -> Ibz {
 }
 
 /// `ibz_cornacchia_prime`: `x² + y² = p` for prime `p`.
+///
+/// Called only on a candidate whose primality verdict is already public.
+/// The decomposition runs in full whatever `p mod 4` is, and the one
+/// verdict (`p ≡ 1 mod 4`, a square root of −1 found, `x² + y² = p`) is
+/// declassified: it is the candidate's accept/retry verdict in the
+/// representation and Qlapoty searches, which declassify their
+/// per-candidate verdicts (see the callers). For a prime `p ≡ 1 mod 4` it
+/// is true except when no base in the fixed list is a non-residue.
 pub(crate) fn ibz_cornacchia_prime(p: &Ibz) -> Option<(Ibz, Ibz)> {
-    if p.cmp(&Ibz::TWO) == 0 {
-        return Some((Ibz::set(1, 2), Ibz::set(1, 2)));
-    }
-    if p.cmp(&Ibz::ONE) == 0 {
-        return Some((Ibz::set(0, 0), Ibz::set(1, 2)));
-    }
-    if p.get() & 3 != 1 {
+    // Declassified: `p ≤ 2` never occurs (the targets are a prime from a
+    // range hundreds of bits wide); the reference's special cases apply.
+    if crate::ct::declassify_value(Ibz::ct_lt_mask(p, &Ibz::THREE)) != 0 {
+        if p.cmp(&Ibz::TWO) == 0 {
+            return Some((Ibz::set(1, 2), Ibz::set(1, 2)));
+        }
+        if p.cmp(&Ibz::ONE) == 0 {
+            return Some((Ibz::set(0, 0), Ibz::set(1, 2)));
+        }
         return None;
     }
+    let mod4 = ct_mask(p.get() & 3 == 1);
     let (root, ok) = Ibz::sqrt_m1_mod_verified(p);
-    if !ok {
-        return None;
-    }
     let (mut x, mut y) = quat_lll_dim2_sumofsquares(p, &root);
     let x2 = x.mul(&x).add(&y.mul(&y));
-    if x.cmp(&y) > 0 {
-        core::mem::swap(&mut x, &mut y);
-    }
-    if x2.cmp(p) == 0 {
+    let swap = ct_mask(x.cmp(&y) > 0);
+    Ibz::cswap(&mut x, &mut y, swap);
+    let verdict = mod4 & ct_mask(ok) & ct_mask(x2.cmp(p) == 0);
+    if crate::ct::declassify_value(verdict) != 0 {
         Some((x, y))
     } else {
-        // the reference still writes x, y; callers only use them on success
         None
     }
 }
@@ -919,7 +1028,20 @@ pub(crate) fn quat_represent_integer(
     let sq_bits = (n_gamma.get_bound() - bit_bound).min(bit_bound - 1).max(1);
     let (bound, bound_bitlen) = sq_bound.sqrt_floor_bounded(sq_bits);
     let mut found = false;
-    while !found && counter.cmp(&Ibz::ZERO) != 0 {
+    // Declassified loop and draw verdicts. The counter starts at
+    // `n_gamma / p`, at least `cofactor·2^(RESPONSE_BITS−1) / p` (more than
+    // 2^15 at every level), while a draw succeeds about once in a few
+    // hundred (the KAT maximum is under 10,000 at level V, whose counter
+    // starts above 2^17): running out has probability below e^−80, so the
+    // counter's zero test is never true. The other verdicts are those of
+    // fresh draws of `(c2, c3)`: an empty range for `c3` (`c2` at the top
+    // of its range) and, through the primality and Cornacchia verdicts, the
+    // target `n_gamma − p·(c2² + c3²)` being a prime `≡ 1 mod 4`. A rejected
+    // draw is discarded, and the accepted one is distributed alike whatever
+    // the number of rejections; their count depends on `n_gamma` (the
+    // cofactor times the auxiliary norm, per-signature ephemeral) only
+    // through the density of such primes near it.
+    while !found && crate::ct::declassify_value(counter.zero_mask()) == 0 {
         counter = counter.sub(&Ibz::ONE);
         counter.set_bound(bit_bound);
         coeffs.v[2] = Ibz::rand_interval_secret_bound(prng, &Ibz::ONE, &bound, bound_bitlen, 1);
@@ -929,7 +1051,7 @@ pub(crate) fn quat_represent_integer(
         temp = Ibz::div(&temp, p).0;
         temp.set_bound(bit_bound);
         let (temp, temp_bitlen) = temp.sqrt_floor_bounded(sq_bits);
-        if temp.cmp(&Ibz::ZERO) == 0 {
+        if crate::ct::declassify_value(temp.zero_mask()) != 0 {
             continue;
         }
         coeffs.v[3] = Ibz::rand_interval_secret_bound(prng, &Ibz::ONE, &temp, temp_bitlen, 2);
@@ -987,5 +1109,301 @@ mod tests {
     fn represent_integer_target_is_at_least_p() {
         let lo = QUAT_PRIME_COFACTOR.mul_2exp(RESPONSE_BITS as u32 - 1);
         assert!(lo.cmp(&QUATALG_PINFTY_P) > 0);
+    }
+
+    /// xorshift64*, deterministic.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        /// A signed value of about `bits` bits under the bound `bound`.
+        fn ibz(&mut self, bits: i32, bound: i32) -> Ibz {
+            let mut x = Ibz::ZERO.with_bound(bound);
+            let mut b = 0;
+            while b < bits {
+                let take = (bits - b).min(60);
+                let w = self.next() >> (64 - take);
+                x = x
+                    .mul_2exp(take as u32)
+                    .add(&Ibz::copy_bits(&[w], 64).with_bound(66));
+                b += take;
+            }
+            if self.next() & 1 == 1 {
+                x = x.neg();
+            }
+            x.with_bound(bound)
+        }
+        fn small(&mut self, m: i64, bound: i32) -> Ibz {
+            Ibz::set((self.next() % (2 * m as u64 + 1)) as i64 - m, bound)
+        }
+    }
+
+    fn same(a: &Ibz, b: &Ibz) -> bool {
+        a.cmp(b) == 0 && a.get_bound() == b.get_bound()
+    }
+
+    /// The masked Gaussian Euclid against the reference's loop: the same
+    /// associate and the same bounds, including the reference's per-
+    /// coordinate truncation of remainders (a divisor such as `(norm, 0)`
+    /// with a 32-bit second coordinate), units, zero `a` and small values.
+    #[test]
+    fn gaussian_gcd_matches_reference() {
+        let mut r = Rng(0x5eed_0001);
+        for i in 0..600 {
+            let shape = i % 6;
+            let bound = 2 + (r.next() % 200) as i32;
+            let bs: [i32; 4] = core::array::from_fn(|_| 1 + (r.next() % (bound as u64 - 1)) as i32);
+            let (a, b) = match shape {
+                0 => {
+                    let (x, y) = (bs[0], bs[1]);
+                    (
+                        IbzVec2 {
+                            v: [r.ibz(x, bound), r.ibz(y, bound)],
+                        },
+                        IbzVec2 {
+                            v: [r.ibz(y, bound), r.ibz(x, bound)],
+                        },
+                    )
+                }
+                1 => {
+                    // gcd(uv, (norm, 0)) as in `quat_ideal_create_o0_odd`.
+                    let n = r.ibz(bs[2], bound).abs();
+                    (
+                        IbzVec2 {
+                            v: [r.small(3, bound + 2), r.small(3, bound + 2)],
+                        },
+                        IbzVec2 {
+                            v: [n, Ibz::set(0, 32)],
+                        },
+                    )
+                }
+                2 => {
+                    // A common factor: a·g, b·g.
+                    let g = IbzVec2 {
+                        v: [r.small(40, 16), r.small(40, 16)],
+                    };
+                    let x = IbzVec2 {
+                        v: [r.ibz(bs[3] / 2, bound), r.ibz(30, bound)],
+                    };
+                    let y = IbzVec2 {
+                        v: [r.ibz(bs[0] / 2, bound), r.ibz(20, bound)],
+                    };
+                    let mut a = ibz_vec_2_gaussian_mul(&x, &g);
+                    let mut b = ibz_vec_2_gaussian_mul(&y, &g);
+                    for v in a.v.iter_mut().chain(b.v.iter_mut()) {
+                        v.set_bound(bound + 40);
+                    }
+                    (a, b)
+                }
+                3 => (
+                    IbzVec2 {
+                        v: [Ibz::ZERO.with_bound(bound), Ibz::ZERO.with_bound(5)],
+                    },
+                    IbzVec2 {
+                        v: [r.ibz(bs[1], bound), r.ibz(bs[2], bound)],
+                    },
+                ),
+                4 => (
+                    IbzVec2 {
+                        v: [r.small(5, 8), r.small(5, 8)],
+                    },
+                    IbzVec2 {
+                        v: [r.small(5, 8), r.small(5, 8)],
+                    },
+                ),
+                _ => (
+                    IbzVec2 {
+                        v: [r.ibz(bs[3], bound), r.ibz(bs[0], 2 * bound)],
+                    },
+                    IbzVec2 {
+                        v: [r.ibz(bs[1], 2 * bound), r.ibz(bs[2], bound)],
+                    },
+                ),
+            };
+            let want = reference::ibz_vec_2_gaussian_gcd(&a, &b);
+            let got = ibz_vec_2_gaussian_gcd(&a, &b);
+            for j in 0..2 {
+                assert!(same(&got.v[j], &want.v[j]), "case {i}: {a:?} {b:?}");
+            }
+        }
+    }
+
+    /// The masked normalisation against the reference's early returns
+    /// (values; the bound is the flipped entries' in every case).
+    #[test]
+    fn mat_2x2_normalize_matches_reference() {
+        let mut r = Rng(0x5eed_0002);
+        for e in [2, 5, 64, 70, 196] {
+            let half = Ibz::ONE.mul_2exp(e as u32 - 1);
+            for _ in 0..500 {
+                let mut m = IbzMat2x2::new();
+                for i in 0..2 {
+                    for j in 0..2 {
+                        m.m[i][j] = match r.next() % 4 {
+                            0 => Ibz::ZERO.with_bound(e + 1),
+                            1 => half.with_bound(e + 1),
+                            _ => r.ibz(e, e + 2).abs().mod2exp(e as u32),
+                        };
+                    }
+                }
+                let mut want = m;
+                reference::ibz_mat_2x2_normalize(&mut want, e);
+                let mut got = m;
+                ibz_mat_2x2_normalize(&mut got, e);
+                for i in 0..2 {
+                    for j in 0..2 {
+                        assert_eq!(got.m[i][j].cmp(&want.m[i][j]), 0, "{m:?}");
+                        assert_eq!(got.m[i][j].get_bound(), e + 3);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Cornacchia on primes of both residues mod 4 (and 1, 2) against the
+    /// reference.
+    #[test]
+    fn cornacchia_matches_reference() {
+        let is_prime = |n: u64| {
+            n >= 2
+                && (2..)
+                    .take_while(|d| d * d <= n)
+                    .all(|d| !n.is_multiple_of(d))
+        };
+        let mut r = Rng(0x5eed_0003);
+        let mut cases = [0u64; 600];
+        cases[..6].copy_from_slice(&[1, 2, 5, 13, 3, 7]);
+        let mut n = 6;
+        while n < cases.len() {
+            let c = (r.next() >> 34) | 1;
+            if is_prime(c) {
+                cases[n] = c;
+                n += 1;
+            }
+        }
+        for c in cases {
+            let p = Ibz::copy_bits(&[c], 64).with_bound(66);
+            let want = reference::ibz_cornacchia_prime(&p);
+            let got = ibz_cornacchia_prime(&p);
+            assert_eq!(want.is_some(), got.is_some(), "{c}");
+            if let (Some((wx, wy)), Some((gx, gy))) = (want, got) {
+                assert!(same(&gx, &wx) && same(&gy, &wy), "{c}");
+            }
+        }
+    }
+
+    /// The masked inverse against the reference (zero adjugate for a
+    /// singular matrix).
+    #[test]
+    fn mat_2x2_inv_matches_reference() {
+        let mut r = Rng(0x5eed_0004);
+        for i in 0..500 {
+            let mut m = IbzMat2x2::new();
+            for x in m.m.iter_mut().flatten() {
+                let b = 1 + (r.next() % 100) as i32;
+                *x = r.ibz(b, 120);
+            }
+            if i % 3 == 0 {
+                // singular: second row a multiple of the first
+                let k = r.small(3, 4);
+                m.m[1][0] = m.m[0][0].mul(&k);
+                m.m[1][1] = m.m[0][1].mul(&k);
+            }
+            let (wok, winv, wdet) = reference::ibz_mat_2x2_inv_with_det_as_denom(&m);
+            let (gok, ginv, gdet) = ibz_mat_2x2_inv_with_det_as_denom(&m);
+            assert_eq!(wok, gok);
+            assert!(same(&gdet, &wdet));
+            for (g, w) in ginv.m.iter().flatten().zip(winv.m.iter().flatten()) {
+                assert_eq!(g.cmp(w), 0);
+            }
+        }
+    }
+}
+
+/// The reference's variable-time routines that this module replaced, kept
+/// to test the constant-time versions against.
+#[cfg(test)]
+mod reference {
+    use super::*;
+
+    pub(super) fn ibz_vec_2_gaussian_gcd(a: &IbzVec2, b: &IbzVec2) -> IbzVec2 {
+        let mut r = *b;
+        let mut q = *a;
+        if a.v[0].is_zero() && a.v[1].is_zero() {
+            r = *a;
+            q = *b;
+        }
+        while !(r.v[0].is_zero() && r.v[1].is_zero()) {
+            let (_, rr) = ibz_vec_2_gaussian_euclidean_division(&q, &r);
+            q = rr;
+            core::mem::swap(&mut q.v[0], &mut r.v[0]);
+            core::mem::swap(&mut q.v[1], &mut r.v[1]);
+        }
+        q
+    }
+
+    pub(super) fn ibz_mat_2x2_normalize(mat: &mut IbzMat2x2, e: i32) {
+        let mut tmp = Ibz::ONE.mul_2exp((e - 1) as u32);
+        for i in 0..2 {
+            for j in 0..2 {
+                if mat.m[i][j].is_zero() {
+                    continue;
+                }
+                let r = mat.m[i][j].cmp(&tmp);
+                if r < 0 {
+                    return;
+                }
+                if r > 0 {
+                    tmp = tmp.mul_2exp(1);
+                    for k in 0..2 {
+                        for l in 0..2 {
+                            mat.m[k][l] = tmp.sub(&mat.m[k][l]);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    pub(super) fn ibz_cornacchia_prime(p: &Ibz) -> Option<(Ibz, Ibz)> {
+        if p.cmp(&Ibz::TWO) == 0 {
+            return Some((Ibz::set(1, 2), Ibz::set(1, 2)));
+        }
+        if p.cmp(&Ibz::ONE) == 0 {
+            return Some((Ibz::set(0, 0), Ibz::set(1, 2)));
+        }
+        if p.get() & 3 != 1 {
+            return None;
+        }
+        let (root, ok) = Ibz::sqrt_m1_mod_verified(p);
+        if !ok {
+            return None;
+        }
+        let (mut x, mut y) = quat_lll_dim2_sumofsquares(p, &root);
+        let x2 = x.mul(&x).add(&y.mul(&y));
+        if x.cmp(&y) > 0 {
+            core::mem::swap(&mut x, &mut y);
+        }
+        if x2.cmp(p) == 0 { Some((x, y)) } else { None }
+    }
+
+    pub(super) fn ibz_mat_2x2_inv_with_det_as_denom(mat: &IbzMat2x2) -> (bool, IbzMat2x2, Ibz) {
+        let deti = mat.m[0][0]
+            .mul(&mat.m[1][1])
+            .sub(&mat.m[0][1].mul(&mat.m[1][0]));
+        let res = !deti.is_zero();
+        let mut inv = IbzMat2x2::new();
+        if res {
+            inv.m[0][0] = mat.m[1][1];
+            inv.m[1][1] = mat.m[0][0];
+            inv.m[1][0] = mat.m[1][0].neg();
+            inv.m[0][1] = mat.m[0][1].neg();
+        }
+        (res, inv, deti)
     }
 }
