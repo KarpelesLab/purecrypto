@@ -1876,10 +1876,10 @@ impl Ibz {
     /// and the bound the reference gives it (`(b + 1) / 2 + 1` for a
     /// `b`-bit input, `1` for zero), which is secret when `self` is.
     ///
-    /// The bit size is found by a masked scan and the Newton start
-    /// `2^⌈b/2⌉` by a constant-time shift, so every bound here is public;
-    /// the Newton iteration itself (a division per step and a
-    /// value-dependent step count) is still variable time.
+    /// The bit size is found by a masked scan, the Newton start `2^⌈b/2⌉`
+    /// by a constant-time shift, and the Newton iteration runs a fixed
+    /// number of constant-time steps for the public `cap`, so this is
+    /// constant time in the value.
     pub(crate) fn sqrt_floor_bounded(&self, cap: i32) -> (Ibz, i32) {
         let n = nlimbs(self.bitlen);
         let mut b_eff = 0i32;
@@ -1898,14 +1898,24 @@ impl Ibz {
         let half_cap = (cap + 1) / 2;
         let x_bitlen = a.bitlen.max(half_cap + 2);
         let mut x = Ibz::ONE.ct_shl((b + 1) / 2, half_cap, x_bitlen);
-        loop {
+        // The reference iterates until the step stops decreasing. From
+        // `2^⌈b/2⌉ ≤ 2·√a` the relative error ε obeys ε' ≤ ε²/2, so after
+        // `k` steps it is below `2^(1 − 2^k)`, under `1/√a` once
+        // `2^k > b/2 + 1`; then at most one step reaches `⌊√a⌋` and one
+        // more sees no decrease. `bits(cap) + 4` steps cover that for every
+        // `b ≤ cap`; the later ones keep `x` through a mask.
+        let iters = (32 - (cap.max(1) as u32).leading_zeros()) as i32 + 4;
+        let mut done = 0u64;
+        for _ in 0..iters {
             let (q, _) = Ibz::div(&a, &x);
             let y = x.add(&q).div_2exp(1);
-            if y.cmp(&x) >= 0 {
-                break;
+            done |= !((y.cmp(&x) >> 31) as i64 as u64);
+            let keep = core::hint::black_box(done);
+            for i in 0..nlimbs(x.bitlen) {
+                x.limbs[i] = ct_sel(keep, x.limbs[i], y.limbs[i]);
             }
-            x = y;
         }
+        debug_assert!(done != 0, "sqrt_floor: Newton did not converge");
         x.set_bound(half_cap + 1);
         for l in x.limbs.iter_mut() {
             *l &= !zero;
@@ -1921,7 +1931,24 @@ impl Ibz {
         ctx.to_ibz(&r, p.bitlen)
     }
 
-    /// `ibz_sqrt_mod_p`: returns `(root, is_square)`.
+    /// `ibz_sqrt_mod_p`: returns `(root, is_square)`, constant time in `a`
+    /// for a public prime `p` (the protocol calls it with the fixed prime
+    /// norms of the commitment and key ideals, so the case split on
+    /// `p mod 4` and the 2-adic valuation `s` of `p − 1` are public).
+    ///
+    /// For `p ≡ 1 mod 4` the reference draws non-residues `z` from the
+    /// default domain until one has `(z / p) = −1`. Each draw is fresh and
+    /// uniform and is a non-residue with probability exactly 1/2 whatever
+    /// `a` is, so the per-draw verdict is declassified (the Jacobi symbol
+    /// itself is constant time). Its Tonelli–Shanks loop returns
+    /// `a^((q+1)/2)·c^k` with `c = z^q` and the unique `k` in
+    /// `[0, 2^(s−1))` for which that squares to `a` (each pass multiplies
+    /// in a distinct `c^(2^j)`, `j ≤ s − 2`). Here `k` is found bit by bit
+    /// from the bottom with a fixed `O(s²)` schedule of squarings and
+    /// masked multiplications, which gives the same root. For a
+    /// non-residue the result is `0` under `p`'s bound with `false` (the
+    /// reference returns an uninitialised zero; the only caller passes
+    /// residues).
     pub(crate) fn sqrt_mod_p(prng_default: &mut PrngDomain, a: &Ibz, p: &Ibz) -> (Ibz, bool) {
         if p.get() & 3 == 3 {
             let e = p.add(&Ibz::ONE).div_2exp(2);
@@ -1931,7 +1958,6 @@ impl Ibz {
             let ok = ctx.eq(&ctx.mul(&ss, &ss), &aa);
             (ctx.to_ibz(&ss, p.bitlen), ok)
         } else if p.get() & 3 == 1 {
-            // Tonelli-Shanks with a random non-residue from the default domain.
             let pm1 = p.sub(&Ibz::ONE);
             let s = pm1.two_adic();
             let q = pm1.div_2exp(s as u32);
@@ -1939,38 +1965,42 @@ impl Ibz {
             let mut z;
             loop {
                 z = Ibz::rand_interval(prng_default, &Ibz::ONE, &pm1);
-                if Ibz::legendre(&z, p) == -1 {
+                if crate::ct::declassify_value(Ibz::legendre(&z, p)) == -1 {
                     break;
                 }
             }
             let ctx = MontCtx::new(p);
             let aa = ctx.to_mont(a);
             let zz = ctx.to_mont(&z);
-            let mut cc = ctx.pow(&zz, &q);
-            let mut tt = ctx.pow(&aa, &q);
-            let mut rr = ctx.pow(&aa, &qp1o2);
-            let mut m = s;
-            while !ctx.eq(&tt, &ctx.one) {
-                let mut tmp = tt;
-                let mut i = 0;
-                while !ctx.eq(&tmp, &ctx.one) {
-                    tmp = ctx.mul(&tmp, &tmp);
-                    i += 1;
-                    if i >= m {
-                        return (Ibz::INIT0, false);
-                    }
+            let c = ctx.pow(&zz, &q);
+            let mut t = ctx.pow(&aa, &q);
+            let mut r = ctx.pow(&aa, &qp1o2);
+            // Invariant: r² = a·t. Bit j of k: t·c^(2·(k mod 2^j)) has order
+            // dividing 2^(s−1−j); its 2^(s−2−j)-th power is −1 iff bit j is
+            // set, and setting it multiplies r by c^(2^j), t by c^(2^(j+1)).
+            let mut cj = c;
+            let mut cj2 = ctx.mul(&c, &c);
+            for j in 0..(s - 1).max(0) {
+                let mut e = t;
+                for _ in 0..(s - 2 - j) {
+                    e = ctx.mul(&e, &e);
                 }
-                let mut bb = cc;
-                for _ in 0..(m - i - 1) {
-                    bb = ctx.mul(&bb, &bb);
+                let flip = !ctx.eq_mask(&e, &ctx.one);
+                let nr = ctx.mul(&r, &cj);
+                let nt = ctx.mul(&t, &cj2);
+                for i in 0..ctx.nl {
+                    r[i] = ct_sel(flip, nr[i], r[i]);
+                    t[i] = ct_sel(flip, nt[i], t[i]);
                 }
-                rr = ctx.mul(&rr, &bb);
-                let bsq = ctx.mul(&bb, &bb);
-                tt = ctx.mul(&tt, &bsq);
-                cc = bsq;
-                m = i;
+                cj = ctx.mul(&cj, &cj);
+                cj2 = ctx.mul(&cj2, &cj2);
             }
-            (ctx.to_ibz(&rr, p.bitlen), true)
+            let ok = ctx.eq_mask(&t, &ctx.one);
+            let zero = ctx.zero();
+            for i in 0..ctx.nl {
+                r[i] = ct_sel(ok, r[i], zero[i]);
+            }
+            (ctx.to_ibz(&r, p.bitlen), ok != 0)
         } else {
             (Ibz::INIT0, false)
         }
@@ -3099,6 +3129,96 @@ mod tests {
         }
     }
 
+    /// A prime `p ≡ 1 mod 2^s`, `p ≢ 1 mod 2^(s+1)`, of about `bits` bits.
+    fn prime_with_two_adicity(r: &mut Rng, bits: i32, s: u32) -> Ibz {
+        use crate::sqisign::prng::{DS_DEFAULT_DOMAIN, PRNG_SEED_BYTES};
+        let mut d = PrngDomain::new(&[7u8; PRNG_SEED_BYTES], DS_DEFAULT_DOMAIN);
+        loop {
+            let mut m = positive(r, bits - s as i32, bits + 2);
+            m.limbs[0] |= 1;
+            let p = m.mul_2exp(s).add(&Ibz::ONE).with_bound(bits + 2);
+            if ref_bpsw(&mut d, &p, p.bitlen, 24) {
+                return p;
+            }
+        }
+    }
+
+    #[test]
+    fn ct_sqrt_mod_p_matches_reference() {
+        use crate::sqisign::prng::{DS_DEFAULT_DOMAIN, PRNG_SEED_BYTES};
+        let mut r = Rng(0x7055_e11e_5a17_0001);
+        for (i, (bits, s)) in [
+            (64, 1),
+            (64, 2),
+            (80, 3),
+            (100, 5),
+            (130, 9),
+            (200, 2),
+            (250, 17),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let p = if s == 1 {
+                // p ≡ 3 mod 4
+                loop {
+                    let mut m = positive(&mut r, bits, bits + 2);
+                    m.limbs[0] |= 3;
+                    let mut d = PrngDomain::new(&[8u8; PRNG_SEED_BYTES], DS_DEFAULT_DOMAIN);
+                    if ref_bpsw(&mut d, &m, m.bitlen, 24) {
+                        break m;
+                    }
+                }
+            } else {
+                prime_with_two_adicity(&mut r, bits, s)
+            };
+            let seed = [i as u8; PRNG_SEED_BYTES];
+            let mut da = PrngDomain::new(&seed, DS_DEFAULT_DOMAIN);
+            let mut db = PrngDomain::new(&seed, DS_DEFAULT_DOMAIN);
+            for k in 0..60 {
+                let x = Ibz::modulo(&positive(&mut r, bits + 8, bits + 9), &p);
+                // Squares, plus some arbitrary values (non-residues half the time).
+                let a = if k % 3 == 0 {
+                    x
+                } else {
+                    Ibz::modulo(&x.mul(&x), &p)
+                };
+                let (got, ok) = Ibz::sqrt_mod_p(&mut da, &a, &p);
+                let (want, wok) = ref_sqrt_mod_p(&mut db, &a, &p);
+                assert_eq!(ok, wok, "{a:?} mod {p:?}");
+                if wok {
+                    assert!(same(&got, &want), "{a:?} mod {p:?}: {got:?} vs {want:?}");
+                }
+            }
+            let mut x = [0u8; 32];
+            let mut y = [0u8; 32];
+            da.fill(&mut x);
+            db.fill(&mut y);
+            assert_eq!(x, y);
+        }
+    }
+
+    #[test]
+    fn ct_sqrt_floor_near_squares() {
+        let mut r = Rng(0x5a2e_0f5a_2e0f_0001);
+        for _ in 0..400 {
+            let bits = 1 + (r.next() % 900) as i32;
+            let root = positive(&mut r, bits, bits + 1);
+            let sq = root.mul(&root);
+            for delta in [-1i64, 0, 1] {
+                let x = sq.add(&Ibz::set(delta, 3));
+                if !x.is_positive() {
+                    continue;
+                }
+                let slack = (r.next() % 100) as i32;
+                let x = x.with_bound(2 * bits + 3 + slack);
+                let want = ref_sqrt_floor(&x);
+                let got = x.sqrt_floor();
+                assert!(got.cmp(&want) == 0 && got.bitlen == want.bitlen, "{x:?}");
+            }
+        }
+    }
+
     #[test]
     fn ct_small_mods_match() {
         let mut r = Rng(0x5a5a_a5a5_1234_4321);
@@ -4012,5 +4132,59 @@ mod reference {
             }
         }
         true
+    }
+    /// `ibz_sqrt_mod_p`: returns `(root, is_square)`.
+    pub(super) fn ref_sqrt_mod_p(prng_default: &mut PrngDomain, a: &Ibz, p: &Ibz) -> (Ibz, bool) {
+        if p.get() & 3 == 3 {
+            let e = p.add(&Ibz::ONE).div_2exp(2);
+            let ctx = MontCtx::new(p);
+            let aa = ctx.to_mont(a);
+            let ss = ctx.pow(&aa, &e);
+            let ok = ctx.eq(&ctx.mul(&ss, &ss), &aa);
+            (ctx.to_ibz(&ss, p.bitlen), ok)
+        } else if p.get() & 3 == 1 {
+            // Tonelli-Shanks with a random non-residue from the default domain.
+            let pm1 = p.sub(&Ibz::ONE);
+            let s = pm1.two_adic();
+            let q = pm1.div_2exp(s as u32);
+            let qp1o2 = q.add(&Ibz::ONE).div_2exp(1);
+            let mut z;
+            loop {
+                z = Ibz::rand_interval(prng_default, &Ibz::ONE, &pm1);
+                if ref_legendre(&z, p) == -1 {
+                    break;
+                }
+            }
+            let ctx = MontCtx::new(p);
+            let aa = ctx.to_mont(a);
+            let zz = ctx.to_mont(&z);
+            let mut cc = ctx.pow(&zz, &q);
+            let mut tt = ctx.pow(&aa, &q);
+            let mut rr = ctx.pow(&aa, &qp1o2);
+            let mut m = s;
+            while !ctx.eq(&tt, &ctx.one) {
+                let mut tmp = tt;
+                let mut i = 0;
+                while !ctx.eq(&tmp, &ctx.one) {
+                    tmp = ctx.mul(&tmp, &tmp);
+                    i += 1;
+                    if i >= m {
+                        return (Ibz::INIT0, false);
+                    }
+                }
+                let mut bb = cc;
+                for _ in 0..(m - i - 1) {
+                    bb = ctx.mul(&bb, &bb);
+                }
+                rr = ctx.mul(&rr, &bb);
+                let bsq = ctx.mul(&bb, &bb);
+                tt = ctx.mul(&tt, &bsq);
+                cc = bsq;
+                m = i;
+            }
+            (ctx.to_ibz(&rr, p.bitlen), true)
+        } else {
+            (Ibz::INIT0, false)
+        }
     }
 }
