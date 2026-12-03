@@ -145,9 +145,30 @@ pub(crate) const fn bits_to_represent(x: u32) -> u32 {
     if x == 0 { 1 } else { 32 - x.leading_zeros() }
 }
 
+/// An element type of a sampled vector: a plain truncating conversion of an
+/// accepted (secret) draw, with no range check to branch on.
+pub(crate) trait Sample: Copy {
+    /// `v` as `Self`; the caller guarantees `v` fits.
+    fn from_draw(v: u32) -> Self;
+}
+
+impl Sample for u8 {
+    #[inline(always)]
+    fn from_draw(v: u32) -> Self {
+        v as u8
+    }
+}
+
+impl Sample for u16 {
+    #[inline(always)]
+    fn from_draw(v: u32) -> Self {
+        v as u16
+    }
+}
+
 /// Uniform rejection sampling of `out.len()` values in `[0, bound)` with
 /// `nbits` bits per candidate, from a `total_bits` budget.
-pub(crate) fn sample_uniform<T: Copy + TryFrom<u32>>(
+pub(crate) fn sample_uniform<T: Sample>(
     xof: &mut KeccakReader,
     out: &mut [T],
     bound: u32,
@@ -158,11 +179,13 @@ pub(crate) fn sample_uniform<T: Copy + TryFrom<u32>>(
     let mut placed = 0;
     while placed < out.len() {
         let v = bs.next(nbits);
-        if v < bound {
-            // `v < bound <= 509` always fits the element type.
-            if let Ok(x) = T::try_from(v) {
-                out[placed] = x;
-            }
+        // Whether a draw is rejected is public: it reveals nothing about
+        // the accepted values (the stream is fresh pseudo-randomness).
+        if crate::ct::declassify_value(v < bound) {
+            // `v < bound` always fits the element type (every `u8` vector
+            // has `bound <= 256`). A checked conversion would branch on the
+            // secret `v`, as LLVM's i686 output did.
+            out[placed] = T::from_draw(v);
             placed += 1;
         }
     }

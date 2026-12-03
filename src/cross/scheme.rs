@@ -71,6 +71,9 @@ fn expand_sk<V: Variant>(
     csprng(p, &[seed_sk], CSPRNG_DSC + 3 * t + 1).read(&mut seeds[..2 * hl]);
     let mut seed_pk = [0u8; MAX_HASH];
     seed_pk[..hl].copy_from_slice(&seeds[hl..2 * hl]);
+    // Public: `seed_pk` is the first half of the public key, and the public
+    // matrices expanded from it are rejection-sampled.
+    crate::ct::declassify(&seed_pk[..hl]);
     let mats = expand_pk::<V>(p, &seed_pk[..hl]);
 
     let mut sv = SecretVectors {
@@ -235,6 +238,9 @@ pub(crate) fn sign<V: Variant>(
     sig.fill(0);
     let (_seed_pk, mats, sv) = expand_sk::<V>(p, seed_sk);
     sig[..hl].copy_from_slice(salt);
+    // Public: the salt is the first field of the signature.
+    crate::ct::declassify(salt);
+    crate::ct::declassify(&sig[..hl]);
 
     let mut round_seeds = Zeroizing::new(vec![0u8; t * sl]);
     let mut seed_tree = Zeroizing::new(vec![
@@ -304,6 +310,9 @@ pub(crate) fn sign<V: Variant>(
     trees::merkle_root(p, &mut d01[..hl], &mut merkle, &cmt_0);
     hash(p, &mut d01[hl..2 * hl], &[&cmt_1], HASH_DSC);
     hash(p, &mut sig[hl..2 * hl], &[&d01[..2 * hl]], HASH_DSC);
+    // Public: `digest_cmt` is published, and the first challenge (sampled
+    // by rejection from its hash) drives the responses.
+    crate::ct::declassify(&sig[hl..2 * hl]);
 
     // First challenge.
     let mut d_chall_1 = [0u8; MAX_HASH];
@@ -322,6 +331,9 @@ pub(crate) fn sign<V: Variant>(
     }
     h2.update(&d_chall_1[..hl]);
     h2.digest(HASH_DSC, &mut sig[2 * hl..3 * hl]);
+    // Public: `digest_chall_2` is published; the second challenge expanded
+    // from it selects which rounds are opened.
+    crate::ct::declassify(&sig[2 * hl..3 * hl]);
     drop(round);
 
     // Second challenge and responses.
