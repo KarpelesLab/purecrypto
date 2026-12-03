@@ -74,7 +74,41 @@ fn digit_bitlen(x: u64) -> i32 {
 
 #[inline]
 fn ct_limb_bit_length(x: u64) -> i32 {
-    (64 - (x | 1).leading_zeros() as i32) & ((x != 0) as i32).wrapping_neg()
+    (64 - (x | 1).leading_zeros() as i32) & (ct_nz(x) as i32)
+}
+
+/// All-ones iff `x != 0`, without a branch (`black_box` keeps LLVM from
+/// turning the mask back into a compare-and-jump).
+#[inline]
+fn ct_nz(x: u64) -> u64 {
+    core::hint::black_box(((x | x.wrapping_neg()) >> 63).wrapping_neg())
+}
+
+/// `if m { a } else { b }` for an all-ones/all-zeros mask `m`.
+#[inline]
+fn ct_sel(m: u64, a: u64, b: u64) -> u64 {
+    b ^ (m & (a ^ b))
+}
+
+/// [`ct_sel`] on `i32`.
+#[inline]
+fn ct_sel_i32(m: u64, a: i32, b: i32) -> i32 {
+    b ^ ((m as i32) & (a ^ b))
+}
+
+/// Trailing-zero count of a nonzero limb, branch-free (the result is
+/// meaningless for `x == 0`).
+#[inline]
+fn ct_trailing_zeros(x: u64) -> i32 {
+    ct_limb_bit_length(x & x.wrapping_neg()) - 1
+}
+
+/// Folds a full-width difference into the `+1 / 0 / −1` of a comparison:
+/// `nz` is the OR of every difference word, `lt` the sign (or borrow) bit.
+#[inline]
+fn ct_cmp_result(nz: u64, lt: u64) -> i32 {
+    let nz_bit = (ct_nz(nz) & 1) as i32;
+    nz_bit - 2 * ((lt & 1) as i32)
 }
 
 // ---------------------------------------------------------------------------
@@ -203,19 +237,20 @@ fn mp_divmod(q: &mut [u64], r: &mut [u64], u: &[u64], ulen: usize, v: &[u64], vl
     }
 }
 
+/// Unsigned comparison, `+1 / 0 / −1`: a full borrow chain over both
+/// lengths (public), no early exit on the first differing limb.
 fn mp_compare(a: &[u64], b: &[u64]) -> i32 {
     let n = a.len().max(b.len());
-    for i in (0..n).rev() {
+    let mut borrow = 0u64;
+    let mut nz = 0u64;
+    for i in 0..n {
         let x = if i < a.len() { a[i] } else { 0 };
         let y = if i < b.len() { b[i] } else { 0 };
-        if x > y {
-            return 1;
-        }
-        if x < y {
-            return -1;
-        }
+        let d = (x as u128).wrapping_sub(y as u128 + borrow as u128);
+        nz |= d as u64;
+        borrow = ((d >> 64) as u64) & 1;
     }
-    0
+    ct_cmp_result(nz, borrow)
 }
 
 fn mp_add_raw(r: &mut [u64], rlen: usize, a: &[u64], alen: usize, b: &[u64], blen: usize) -> u64 {
@@ -887,16 +922,18 @@ impl Ibz {
         p
     }
 
-    /// `ibz_two_adic`.
+    /// `ibz_two_adic` (`0` for zero), scanning every limb of the bound.
     pub(crate) fn two_adic(&self) -> i32 {
         let nwords = nlimbs(self.bitlen);
+        let mut found = 0u64;
+        let mut res = 0i32;
         for i in 0..nwords {
             let w = self.limbs[i];
-            if w != 0 {
-                return i as i32 * 64 + w.trailing_zeros() as i32;
-            }
+            let take = ct_nz(w) & !found;
+            res = ct_sel_i32(take, i as i32 * 64 + ct_trailing_zeros(w), res);
+            found |= take;
         }
-        0
+        res
     }
 
     /// `ibz_mod`: non-negative remainder (`|b|` ignored sign).
@@ -962,42 +999,51 @@ impl Ibz {
         r0
     }
 
-    /// `ibz_cmp`: `+1`, `0`, `−1`.
+    /// `ibz_cmp`: `+1`, `0`, `−1`. The signed difference over the wider
+    /// bound plus one sign word, with no early exit.
     pub(crate) fn cmp(&self, b: &Ibz) -> i32 {
         let a = self;
         let la = nlimbs(a.bitlen);
         let lb = nlimbs(b.bitlen);
         let a_hi = (a.limbs[la - 1] >> 63).wrapping_neg();
         let b_hi = (b.limbs[lb - 1] >> 63).wrapping_neg();
-        if a_hi == 0 && b_hi != 0 {
-            return 1;
-        }
-        if a_hi != 0 && b_hi == 0 {
-            return -1;
-        }
-        for i in (0..la.max(lb)).rev() {
+        let mut borrow = 0u64;
+        let mut nz = 0u64;
+        for i in 0..la.max(lb) {
             let x = if i < la { a.limbs[i] } else { a_hi };
             let y = if i < lb { b.limbs[i] } else { b_hi };
-            if x > y {
-                return 1;
-            }
-            if x < y {
-                return -1;
-            }
+            let d = (x as u128).wrapping_sub(y as u128 + borrow as u128);
+            nz |= d as u64;
+            borrow = ((d >> 64) as u64) & 1;
         }
-        0
+        let top = a_hi.wrapping_sub(b_hi).wrapping_sub(borrow);
+        ct_cmp_result(nz | top, top >> 63)
     }
 
     pub(crate) fn cmp_int32(&self, y: i32) -> i32 {
         self.cmp(&Ibz::set(y as i64, 32))
     }
 
+    /// All-ones iff the value is zero (every limb of the bound is read).
+    #[inline]
+    pub(crate) fn zero_mask(&self) -> u64 {
+        let mut acc = 0u64;
+        for &x in &self.limbs[..nlimbs(self.bitlen)] {
+            acc |= x;
+        }
+        !ct_nz(acc)
+    }
+
     pub(crate) fn is_zero(&self) -> bool {
-        self.limbs[..nlimbs(self.bitlen)].iter().all(|&x| x == 0)
+        self.zero_mask() != 0
     }
 
     pub(crate) fn is_one(&self) -> bool {
-        self.limbs[0] == 1 && self.limbs[1..nlimbs(self.bitlen)].iter().all(|&x| x == 0)
+        let mut acc = self.limbs[0] ^ 1;
+        for &x in &self.limbs[1..nlimbs(self.bitlen)] {
+            acc |= x;
+        }
+        ct_nz(acc) == 0
     }
 
     /// `ibz_is_positive` (zero counts as positive).
@@ -1053,37 +1099,33 @@ impl Ibz {
         r
     }
 
-    /// `ibz_bitsize` (reference semantics, including its sign handling).
+    /// `ibz_bitsize` (reference semantics, including its sign handling):
+    /// the highest limb that differs from the sign word decides, and for a
+    /// negative value a carry comes in when every limb below it is zero.
+    /// Every limb of the bound is scanned; the top limb is selected with
+    /// masks.
     pub(crate) fn bitsize(&self) -> i32 {
         let n = nlimbs(self.bitlen);
         let sign = (self.limbs[n - 1] >> 63).wrapping_neg();
-        let mut i = n as isize - 1;
-        while i >= 0 {
-            if self.limbs[i as usize] != sign {
-                break;
-            }
-            i -= 1;
+        let mut found = 0u64;
+        let mut top_i = 0i32;
+        let mut top_d = 0u64;
+        let mut top_carry = 0u64;
+        // All-ones while every limb below the current one is zero.
+        let mut lower_zero = u64::MAX;
+        for i in 0..n {
+            let w = self.limbs[i];
+            let ne = ct_nz(w ^ sign);
+            top_i = ct_sel_i32(ne, i as i32, top_i);
+            top_d = ct_sel(ne, w ^ sign, top_d);
+            top_carry = ct_sel(ne, lower_zero, top_carry);
+            found |= ne;
+            lower_zero &= !ct_nz(w);
         }
-        if i < 0 {
-            return (sign.wrapping_neg()) as i32;
-        }
-        let i = i as usize;
-        let l = i as i32 * NB;
-        let mut d = self.limbs[i] ^ sign;
-        if sign != 0 {
-            let mut carry = 1u64;
-            for j in (0..i).rev() {
-                if self.limbs[j] != 0 {
-                    carry = 0;
-                    break;
-                }
-            }
-            d = d.wrapping_add(carry);
-        }
-        if d == 0 {
-            return l + NB + 1;
-        }
-        l + digit_bitlen(d)
+        let d = top_d.wrapping_add(top_carry & sign & 1);
+        let l = top_i * NB;
+        let res = ct_sel_i32(ct_nz(d), l + ct_limb_bit_length(d), l + NB + 1);
+        ct_sel_i32(found, res, (sign & 1) as i32)
     }
 
     /// `ibz_bitsize_ct`.
@@ -2190,5 +2232,132 @@ impl Ibz {
             i = i.neg();
         }
         i
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The constant-time rewrites against the reference's early-exit loops.
+    use super::*;
+
+    /// xorshift64*, deterministic.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+    }
+
+    /// A random valid value under a random bound, biased towards the edge
+    /// cases of the scans (zero limbs, all-ones limbs, ±1, ±2^k).
+    fn sample(r: &mut Rng) -> Ibz {
+        let bitlen = 1 + (r.next() % (MAXB as u64)) as i32;
+        let mut x = Ibz::INIT0;
+        x.bitlen = bitlen;
+        let n = nlimbs(bitlen);
+        let shape = r.next() % 6;
+        let pos = r.next() as usize % n;
+        for i in 0..n {
+            x.limbs[i] = match shape {
+                0 => r.next(),
+                1 => [0, u64::MAX, 1, 1 << 63][(r.next() % 4) as usize],
+                2 => 0,
+                3 => u64::MAX,
+                4 if i == 0 => r.next() % 3,
+                5 if i == pos => 1 << (r.next() % 64),
+                _ => [0, u64::MAX][(r.next() % 2) as usize],
+            };
+        }
+        x.normalise();
+        x
+    }
+
+    fn ref_bitsize(a: &Ibz) -> i32 {
+        let n = nlimbs(a.bitlen);
+        let sign = (a.limbs[n - 1] >> 63).wrapping_neg();
+        let mut i = n as isize - 1;
+        while i >= 0 && a.limbs[i as usize] == sign {
+            i -= 1;
+        }
+        if i < 0 {
+            return sign.wrapping_neg() as i32;
+        }
+        let i = i as usize;
+        let l = i as i32 * NB;
+        let mut d = a.limbs[i] ^ sign;
+        if sign != 0 && a.limbs[..i].iter().all(|&w| w == 0) {
+            d = d.wrapping_add(1);
+        }
+        if d == 0 {
+            return l + NB + 1;
+        }
+        l + digit_bitlen(d)
+    }
+
+    fn ref_cmp(a: &Ibz, b: &Ibz) -> i32 {
+        let la = nlimbs(a.bitlen);
+        let lb = nlimbs(b.bitlen);
+        let a_hi = (a.limbs[la - 1] >> 63).wrapping_neg();
+        let b_hi = (b.limbs[lb - 1] >> 63).wrapping_neg();
+        if a_hi == 0 && b_hi != 0 {
+            return 1;
+        }
+        if a_hi != 0 && b_hi == 0 {
+            return -1;
+        }
+        for i in (0..la.max(lb)).rev() {
+            let x = if i < la { a.limbs[i] } else { a_hi };
+            let y = if i < lb { b.limbs[i] } else { b_hi };
+            if x != y {
+                return if x > y { 1 } else { -1 };
+            }
+        }
+        0
+    }
+
+    fn ref_two_adic(a: &Ibz) -> i32 {
+        for i in 0..nlimbs(a.bitlen) {
+            if a.limbs[i] != 0 {
+                return i as i32 * 64 + a.limbs[i].trailing_zeros() as i32;
+            }
+        }
+        0
+    }
+
+    fn ref_mp_compare(a: &[u64], b: &[u64]) -> i32 {
+        for i in (0..a.len().max(b.len())).rev() {
+            let x = if i < a.len() { a[i] } else { 0 };
+            let y = if i < b.len() { b[i] } else { 0 };
+            if x != y {
+                return if x > y { 1 } else { -1 };
+            }
+        }
+        0
+    }
+
+    #[test]
+    fn ct_scans_match_reference() {
+        let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..20000 {
+            let a = sample(&mut r);
+            let b = if r.next().is_multiple_of(4) { a } else { sample(&mut r) };
+            assert_eq!(a.bitsize(), ref_bitsize(&a), "{a:?}");
+            assert_eq!(a.two_adic(), ref_two_adic(&a), "{a:?}");
+            assert_eq!(a.cmp(&b), ref_cmp(&a, &b), "{a:?} {b:?}");
+            let n = nlimbs(a.bitlen);
+            let m = nlimbs(b.bitlen);
+            assert_eq!(a.is_zero(), a.limbs[..n].iter().all(|&w| w == 0));
+            assert_eq!(
+                a.is_one(),
+                a.limbs[0] == 1 && a.limbs[1..n].iter().all(|&w| w == 0)
+            );
+            assert_eq!(
+                mp_compare(&a.limbs[..n], &b.limbs[..m]),
+                ref_mp_compare(&a.limbs[..n], &b.limbs[..m])
+            );
+        }
     }
 }
