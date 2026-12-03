@@ -2708,6 +2708,11 @@ impl<R: RngCore> ServerConnection<R> {
         if !is_retry
             && !psk_ke
             && let Some(preferred_pub) = self.config.preferred_key_exchange_group
+            // The preference is a hint inside `ServerConfig::groups`, not a
+            // way around it: a group the deployment did not enable (or that
+            // this engine cannot complete) is ignored.
+            && self.config.groups.contains(&preferred_pub.to_wire())
+            && Self::implements_group(preferred_pub.to_wire())
         {
             let preferred = preferred_pub.to_wire();
             let supported = match ext::find(&ch.extensions, ExtensionType::SUPPORTED_GROUPS) {
@@ -2853,6 +2858,11 @@ impl<R: RngCore> ServerConnection<R> {
             let want = self.hrr_selected_group.ok_or(Error::HandshakeFailure)?;
             if shares.len() != 1 || shares[0].0 != want {
                 return Err(Error::IllegalParameter);
+            }
+            // Defence in depth: the HRR only ever names an enabled group,
+            // but never complete a key exchange outside the configured set.
+            if !self.config.groups.contains(&want) || !Self::implements_group(want) {
+                return Err(Error::HandshakeFailure);
             }
             Some((&shares[0].0, shares[0].1.as_slice()))
         } else {
@@ -6371,6 +6381,40 @@ mod tests {
         assert!(super::decrypt_ticket(&seal, &t, TEST_TICKET_NOW, lifetime).is_none());
         let t = synth_authenticated_ticket(&seal, TEST_TICKET_NOW, &leaf, 0);
         assert!(super::decrypt_ticket(&seal, &t, TEST_TICKET_NOW, lifetime).is_none());
+    }
+
+    /// `with_preferred_key_exchange_group` cannot widen
+    /// `ServerConfig::groups`: a preferred group outside the configured set
+    /// must not trigger a HelloRetryRequest for it.
+    #[test]
+    fn preferred_group_outside_configured_groups_is_ignored() {
+        use crate::rng::HmacDrbg;
+        let cfg = test_server_config()
+            .with_groups(alloc::vec![NamedGroup::X25519])
+            .with_preferred_key_exchange_group(crate::tls::NamedGroup::Ffdhe2048);
+        let mut server =
+            ServerConnection::new(cfg, HmacDrbg::<Sha256>::new(b"pref-s", b"nonce", &[]));
+        let mut crng = HmacDrbg::<Sha256>::new(b"pref-c", b"nonce", &[]);
+        let x25519_share = X25519PrivateKey::generate(&mut crng).public_key().to_vec();
+        let ch1 = ClientHello {
+            legacy_version: 0x0303,
+            random: [0x44; 32],
+            session_id: Vec::new(),
+            cipher_suites: alloc::vec![CipherSuite::AES_128_GCM_SHA256],
+            extensions: alloc::vec![
+                ext::client_supported_versions(),
+                ext::supported_groups_list(&[NamedGroup::X25519, NamedGroup::FFDHE2048]),
+                ext::signature_algorithms(),
+                ext::client_key_shares(&[(NamedGroup::X25519, x25519_share)]),
+            ],
+        }
+        .encode();
+        server
+            .on_client_hello(hs_type::CLIENT_HELLO, &ch1[4..], &ch1)
+            .expect("CH1 should be served without a retry");
+        assert!(server.state != State::WaitClientHelloRetry);
+        assert_eq!(server.hrr_selected_group, None);
+        assert_eq!(server.negotiated_group, Some(NamedGroup::X25519));
     }
 
     /// Builds a QUIC-mode server that prefers X25519 and a CH1 offering
