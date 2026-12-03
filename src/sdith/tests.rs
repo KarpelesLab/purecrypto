@@ -279,3 +279,42 @@ fn signing_is_hedged_against_rng_repeats() {
     sk.sign_with_entropy(b"message one", &alloc::vec![0x5a; 2 * lb], &mut raw);
     assert_ne!(raw, s1);
 }
+
+/// A private key whose syndrome is not `H·x`, or whose witness is not a
+/// canonical regular-weight encoding, is rejected.
+#[test]
+fn rejects_inconsistent_private_keys() {
+    use crate::hash::Sha256;
+    use crate::rng::HmacDrbg;
+    for set in ParamSet::ALL {
+        let p = set.params();
+        let mut rng = HmacDrbg::<Sha256>::new(b"sdith sk check", set.name().as_bytes(), &[]);
+        let (sk, _) = PrivateKey::generate(set, &mut rng);
+        let sk_bytes = sk.to_bytes();
+        assert!(PrivateKey::from_bytes(set, sk_bytes).is_ok());
+        let (lb, cb) = (p.lb(), p.codim_bytes());
+        // seed_pk and syndrome bytes.
+        for at in [0, lb - 1, lb, lb + cb - 1] {
+            for flip in [1u8, 2, 0x80] {
+                let mut bad = sk_bytes.to_vec();
+                bad[at] ^= flip;
+                assert!(
+                    PrivateKey::from_bytes(set, &bad).is_err(),
+                    "{} byte {at} flip {flip:#x}",
+                    set.name()
+                );
+            }
+        }
+        // Every witness bit flip (a second bit in a level, a cleared bit,
+        // or an out-of-range position) is caught.
+        for pos in 0..p.n_inputs {
+            let mut bad = sk_bytes.to_vec();
+            bad[lb + cb + pos / 8] ^= 1 << (pos % 8);
+            assert!(
+                PrivateKey::from_bytes(set, &bad).is_err(),
+                "{} witness bit {pos}",
+                set.name()
+            );
+        }
+    }
+}

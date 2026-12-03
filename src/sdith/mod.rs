@@ -271,13 +271,23 @@ impl PrivateKey {
 
     /// Parses an encoded private key (exactly
     /// [`ParamSet::private_key_size`] bytes). The witness's unused padding
-    /// bits must be zero.
+    /// bits must be zero, the witness must be the canonical encoding of a
+    /// regular-weight error, and the embedded syndrome must equal `H·x` for
+    /// the matrix expanded from the embedded `seed_pk` (recomputed in
+    /// constant time, about the cost of key generation); otherwise
+    /// [`Error::InvalidKey`].
     pub fn from_bytes(set: ParamSet, bytes: &[u8]) -> Result<Self, Error> {
         let p = set.params();
         if bytes.len() != p.sk_bytes {
             return Err(Error::InvalidKey);
         }
         if !p.n_inputs.is_multiple_of(8) && bytes[p.sk_bytes - 1] >> (p.n_inputs % 8) != 0 {
+            return Err(Error::InvalidKey);
+        }
+        let (lb, cb) = (p.lb(), p.codim_bytes());
+        let (seed_pk, rest) = bytes.split_at(lb);
+        let (y, wit) = rest.split_at(cb);
+        if !rsd::check_private_key(p, seed_pk, wit, y) {
             return Err(Error::InvalidKey);
         }
         let mut b = [0u8; MAX_SK];

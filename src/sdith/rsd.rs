@@ -66,13 +66,21 @@ pub(crate) fn keygen(p: &Params, seed_sk: &[u8], seed_pk: &[u8], wit: &mut [u8],
         }
     }
 
+    syndrome_and_encoding(p, &sol[..p.w], seed_pk, wit, y);
+    crate::zeroize::Zeroize::zeroize(&mut sol);
+}
+
+/// Writes the syndrome `y = H x` and the encoded witness `wit` of the
+/// solution positions `sol` (one per block, each `< n/w`).
+fn syndrome_and_encoding(p: &Params, sol: &[u32], seed_pk: &[u8], wit: &mut [u8], y: &mut [u8]) {
+    let lb = p.lb();
     // y = H x: scan every position of every block under an equality mask.
     let cb = p.codim_bytes();
     y[..cb].fill(0);
     let mut hprg = Stream::new(lb, seed_pk);
     let stride = row_stride(p, hprg.block());
     let mut row = [0u8; 128];
-    for (b, &s) in sol[..p.w].iter().enumerate() {
+    for (b, &s) in sol.iter().enumerate() {
         for j in 0..p.npw {
             let pos = b * p.npw + j;
             let m = eq_mask(j as u32, s);
@@ -91,7 +99,7 @@ pub(crate) fn keygen(p: &Params, seed_sk: &[u8], seed_pk: &[u8], wit: &mut [u8],
     // level of arity `a` setting bit `t − 1` of that level's `a − 1` bits.
     wit[..p.wit_bytes()].fill(0);
     let mut bit = 0;
-    for &s in &sol[..p.w] {
+    for &s in sol {
         let mut rem = s;
         for &a in &p.arities {
             let (q, digit) = ct_divmod(rem, a as u32);
@@ -104,7 +112,53 @@ pub(crate) fn keygen(p: &Params, seed_sk: &[u8], seed_pk: &[u8], wit: &mut [u8],
             bit += a - 1;
         }
     }
+}
+
+/// Checks that the private-key fields `wit` (encoded witness, including its
+/// zero padding) and `y` are consistent with `seed_pk`: `wit` must be the
+/// canonical MUX encoding of one in-range position per block, and `y` its
+/// syndrome `H x`. Constant time in the secret inputs; only the verdict is
+/// declassified.
+pub(crate) fn check_private_key(p: &Params, seed_pk: &[u8], wit: &[u8], y: &[u8]) -> bool {
+    let npw = p.npw as u32;
+    let mut sol = [0u32; 104];
+    // In-range mask over all positions: all-ones while valid.
+    let mut ok = u64::MAX;
+    let mut bit = 0;
+    for s in sol[..p.w].iter_mut() {
+        let mut digits = [0u32; 4];
+        for (d, &a) in digits.iter_mut().zip(p.arities.iter()) {
+            for t in 1..a {
+                let pos = bit + t - 1;
+                let b = ((wit[pos / 8] >> (pos % 8)) & 1) as u32;
+                // A malformed (not one-hot) level decodes to some digit
+                // whose canonical re-encoding differs from `wit`.
+                *d = d.wrapping_add(b.wrapping_mul(t as u32));
+            }
+            bit += a - 1;
+        }
+        let mut v = 0u32;
+        for (&d, &a) in digits.iter().zip(p.arities.iter()).rev() {
+            v = v.wrapping_mul(a as u32).wrapping_add(d);
+        }
+        // `v < npw`, as a mask (both below 2^31).
+        ok &= core::hint::black_box(((v as u64).wrapping_sub(npw as u64) >> 63).wrapping_neg());
+        // Keep the scan in range for out-of-range positions; the verdict
+        // above already rejects them.
+        *s = v;
+        crate::zeroize::Zeroize::zeroize(&mut digits);
+    }
+    let cb = p.codim_bytes();
+    let wb = p.wit_bytes();
+    let mut y2 = [0u8; 128];
+    let mut wit2 = [0u8; 300];
+    syndrome_and_encoding(p, &sol[..p.w], seed_pk, &mut wit2, &mut y2);
+    let same_y = crate::ct::ConstantTimeEq::ct_eq(&y2[..cb], &y[..cb]);
+    let same_w = crate::ct::ConstantTimeEq::ct_eq(&wit2[..wb], &wit[..wb]);
     crate::zeroize::Zeroize::zeroize(&mut sol);
+    crate::zeroize::Zeroize::zeroize(&mut wit2);
+    let verdict = ((ok & 1) == 1) & bool::from(same_y & same_w);
+    crate::ct::declassify_value(verdict)
 }
 
 /// Streams `γᵀ Φ(h_j)` for the columns `h_j` of `H`, one RSD block at a
