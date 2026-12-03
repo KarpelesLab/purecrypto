@@ -254,6 +254,19 @@ fn base64url_decoded_len(s: &str) -> usize {
     s.trim_end_matches('=').len() * 3 / 4
 }
 
+/// Whether `bytes` is a minimal `Base64urlUInt` octet sequence (RFC 7518
+/// §2, §6.3.1.1): non-empty, and no leading zero octet unless the value is
+/// zero itself (a single `0x00`). One integer then has exactly one
+/// encoding, which keeps RFC 7638 thumbprints (hashed over the stored
+/// octets) unique per key.
+fn is_minimal_uint(bytes: &[u8]) -> bool {
+    match bytes {
+        [] => false,
+        [_] => true,
+        [first, ..] => *first != 0,
+    }
+}
+
 fn uint(bytes: &[u8]) -> BoxedUint {
     BoxedUint::from_be_bytes(bytes)
 }
@@ -346,6 +359,10 @@ impl Jwk {
     fn parse_rsa(obj: &Object) -> Result<JwkKey, Error> {
         let n = require_b64(obj, "n")?;
         let e = require_b64(obj, "e")?;
+        // Non-minimal `n` / `e` would give one key many thumbprints.
+        if !is_minimal_uint(&n) || !is_minimal_uint(&e) {
+            return Err(Error::InvalidKey);
+        }
         let n_int = uint(&n);
         let e_int = uint(&e);
         if n_int.bit_len() < MIN_RSA_BITS {
@@ -386,6 +403,9 @@ impl Jwk {
                 None
             }
             Some(d) => {
+                if !is_minimal_uint(&d) {
+                    return Err(Error::InvalidKey);
+                }
                 let d_int = uint(&d);
                 if d_int.is_zero() || !d_int.lt(&n_int) {
                     return Err(Error::InvalidKey);
@@ -395,7 +415,11 @@ impl Jwk {
                     5 => {
                         let mut parts: Vec<Zeroizing<Vec<u8>>> = Vec::with_capacity(5);
                         for name in crt_names {
-                            parts.push(Zeroizing::new(require_b64(obj, name)?));
+                            let part = Zeroizing::new(require_b64(obj, name)?);
+                            if !is_minimal_uint(&part) {
+                                return Err(Error::InvalidKey);
+                            }
+                            parts.push(part);
                         }
                         let p = uint(&parts[0]);
                         let q = uint(&parts[1]);
@@ -1522,5 +1546,56 @@ mod tests {
         }
         let r = Jwk::from_object(&rsa_with_members(&["p", "q"], 128 * 1024));
         assert!(matches!(r, Err(Error::InvalidKey)));
+    }
+
+    /// The RFC 7517 A.2 RSA private key with member `name` re-encoded with
+    /// `prefix` zero octets in front of its value.
+    fn rsa_with_zero_prefix(name: &str, prefix: usize) -> Object {
+        let set = JwkSet::parse(RFC7517_A2).unwrap();
+        let mut out = Object::new();
+        for (k, v) in set.keys()[1].to_object().iter() {
+            let v = if k == name {
+                let raw = base64url::decode(v.as_str().unwrap()).unwrap();
+                let mut padded = alloc::vec![0u8; prefix];
+                padded.extend_from_slice(&raw);
+                crate::jose::json::Value::String(base64url::encode(&padded))
+            } else {
+                v.clone()
+            };
+            out.insert(k, v).unwrap();
+        }
+        out
+    }
+
+    /// JH-1: RFC 7518 §2 / §6.3.1.1 `Base64urlUInt` values must be minimal.
+    /// A leading zero octet on `n` or `e` used to be accepted and hashed
+    /// verbatim by `thumbprint_sha256`, giving one key many thumbprints.
+    #[test]
+    fn rsa_non_minimal_integers_rejected() {
+        let ok = Jwk::from_object(&rsa_with_zero_prefix("n", 0)).unwrap();
+        for name in ["n", "e", "d", "p", "q", "dp", "dq", "qi"] {
+            let r = Jwk::from_object(&rsa_with_zero_prefix(name, 1));
+            assert!(matches!(r, Err(Error::InvalidKey)), "{name}");
+        }
+        // The public half too, so a padded `n` cannot mint a new thumbprint.
+        let public = ok.to_public().unwrap().to_object();
+        let n = base64url::decode(public.get_str("n").unwrap().unwrap()).unwrap();
+        let mut padded = alloc::vec![0u8];
+        padded.extend_from_slice(&n);
+        let mut forged = Object::new();
+        for (k, v) in public.iter() {
+            let v = if k == "n" {
+                crate::jose::json::Value::String(base64url::encode(&padded))
+            } else {
+                v.clone()
+            };
+            forged.insert(k, v).unwrap();
+        }
+        assert!(matches!(Jwk::from_object(&forged), Err(Error::InvalidKey)));
+        assert!(Jwk::from_object(&public).is_ok());
+        // An empty value is not a valid `Base64urlUInt` either.
+        assert!(!is_minimal_uint(&[]));
+        assert!(is_minimal_uint(&[0]));
+        assert!(!is_minimal_uint(&[0, 1]));
     }
 }
