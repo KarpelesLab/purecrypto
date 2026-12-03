@@ -28,8 +28,11 @@
 #![cfg_attr(not(feature = "std"), doc = "", doc = "[`OsRng`]: crate#no_std")]
 
 mod hmac_drbg;
+// NIST PQCgenKAT AES-256 CTR_DRBG, for reproducing official PQC `.rsp` KATs.
 #[cfg(all(feature = "linux-getrandom", target_os = "linux"))]
 mod linux_getrandom;
+#[cfg(all(test, feature = "cipher"))]
+pub(crate) mod nist_kat;
 
 // WebAssembly entropy backends. `wasm32` has no ambient OS CSPRNG, so `OsRng`
 // routes to the host: an imported function on `wasm32-unknown-unknown`, or
