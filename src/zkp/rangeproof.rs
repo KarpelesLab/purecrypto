@@ -83,7 +83,7 @@
 //! byte 0      flags | exp
 //!             bit 6 (0x40): a mantissa/exponent byte follows (exp >= 0)
 //!             bit 5 (0x20): an 8-byte big-endian min_value follows
-//!             bits 4..0   : exp, 0..=18   (absent => exp = -1)
+//!             bits 4..0   : exp, 0..=18   (bit 6 clear => exp = -1, bits 0)
 //! byte 1      mantissa - 1, 0..=63              (only when bit 6 is set)
 //! [8 bytes]   min_value, big-endian             (only when bit 5 is set)
 //! ceil((n-1)/8) bytes  one bit per transmitted digit commitment, LSB-first:
@@ -567,6 +567,11 @@ fn read_header(proof: &[u8]) -> Result<(Params, usize), Error> {
         }
         (exp, u32::from(byte) + 1)
     } else {
+        // No exponent byte: the exponent bits must be clear too, for the same
+        // single-encoding reason (the writer never sets them here).
+        if flags & 0x1f != 0 {
+            return Err(Error::Malformed);
+        }
         (-1, 0)
     };
     let min_value = if flags & 0x20 != 0 {
@@ -2584,6 +2589,25 @@ mod tests {
             let mut bad = proof.clone();
             bad[0] = (bad[0] & 0xe0) | exp;
             assert!(info(&bad).is_err(), "exp {exp} parsed");
+            assert!(verify(&commit, &bad, &[], &h()).is_err());
+        }
+    }
+
+    /// Without the exponent flag (`0x40`) there is no exponent, so the
+    /// exponent bits of the flags byte must be clear: the header of an
+    /// exact-value proof has exactly one encoding.
+    #[test]
+    fn exponent_bits_without_exponent_flag_are_rejected() {
+        let blind = blind_of(64);
+        let nonce = nonce_of(64);
+        let commit = Commitment::new(12345, &blind).unwrap();
+        let proof = sign(&commit, &blind, &nonce, 12345, 12345, -1, 0, &[], &[], &h()).unwrap();
+        assert_eq!(proof[0] & 0x5f, 0, "expected an exact-value header");
+        assert!(verify(&commit, &proof, &[], &h()).is_ok());
+        for bit in [0x01u8, 0x02, 0x04, 0x08, 0x10] {
+            let mut bad = proof.clone();
+            bad[0] |= bit;
+            assert!(info(&bad).is_err(), "flags | {bit:#x} parsed");
             assert!(verify(&commit, &bad, &[], &h()).is_err());
         }
     }
