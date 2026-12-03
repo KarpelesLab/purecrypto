@@ -71,19 +71,29 @@ fn rotr(p: &Params, ext: &[u64; EXT_QW], k: u32, tmp: &mut [u64; EXT_QW], out: &
     let bits = k & 63;
     // Largest word shift is (r − 1) / 64 = qw − 1.
     let stages = usize::BITS - (qw - 1).leading_zeros();
-    let len = qw + (1 << stages) + 1;
+    // The six bit stages below consume one word each past `qw`.
+    let len = qw + (1 << stages) + 6;
     tmp[..len].copy_from_slice(&ext[..len]);
     for b in (0..stages).rev() {
         let s = 1usize << b;
         let mask = core::hint::black_box(((qn >> b) & 1) as u64).wrapping_neg();
-        // Later (smaller) stages still need qw + 1 + (s − 1) words.
-        for i in 0..qw + s {
+        // Later (smaller) stages still need qw + 6 + (s − 1) words.
+        for i in 0..qw + s + 5 {
             tmp[i] ^= mask & (tmp[i] ^ tmp[i + s]);
         }
     }
-    for i in 0..qw {
-        out[i] = (tmp[i] >> bits) | ((tmp[i + 1] << 1) << (63 - bits));
+    // The sub-word part, as six more masked stages of fixed shifts rather
+    // than one shift by the secret `bits`: a secret shift count (which
+    // LLVM vectorizes into a SIMD shift by a register count) is avoided.
+    for b in (0..6u32).rev() {
+        let s = 1u32 << b;
+        let mask = core::hint::black_box(((bits >> b) & 1) as u64).wrapping_neg();
+        for i in 0..qw + b as usize {
+            let shifted = (tmp[i] >> s) | (tmp[i + 1] << (64 - s));
+            tmp[i] ^= mask & (tmp[i] ^ shifted);
+        }
     }
+    out[..qw].copy_from_slice(&tmp[..qw]);
 }
 
 /// Number of bits of `x`.
