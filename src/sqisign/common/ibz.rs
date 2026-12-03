@@ -750,13 +750,10 @@ impl Ibz {
         for i in 0..n1 {
             let mut carry: u64 = 0;
             let n3 = n2.min(IBZ_NLIMBS - i);
+            // No shortcut for a zero limb (the reference's `x == 0` skip
+            // gives the same result but branches on the operand's value,
+            // which is secret in the lattice reduction and elsewhere).
             let x = m1.limbs[i] as u128;
-            if x == 0 {
-                if i + n2 < IBZ_NLIMBS {
-                    res.limbs[i + n2] = 0;
-                }
-                continue;
-            }
             for j in 0..n3 {
                 let s = x * m2.limbs[j] as u128 + res.limbs[i + j] as u128 + carry as u128;
                 res.limbs[i + j] = s as u64;
