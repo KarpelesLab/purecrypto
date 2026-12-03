@@ -251,6 +251,9 @@ zkp = ["zkp-sign-to-contract", "zkp-adaptor", "zkp-pedersen", "zkp-rangeproof", 
 # ML-KEM-768 (FIPS 203). no_std + no-alloc core: only hashing (SHA-3/SHAKE) and
 # the RNG trait are required.
 mlkem = ["hash", "rng"]
+# NTRU (NIST PQC round-3 finalist KEM): ntruhps2048509/2048677/4096821 and
+# ntruhrss701. no_std + no-alloc; SHA3-256 and the RNG trait only.
+ntru = ["hash", "rng"]
 # Falcon / FN-DSA (FIPS 206 draft) — Falcon-512 and Falcon-1024: key
 # generation, signing, and verification. Signing uses an emulated constant-time
 # IEEE-754 double (FPEMU) for the FFT, LDL tree, and Gaussian sampler, so no

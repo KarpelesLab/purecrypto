@@ -100,6 +100,9 @@ pub mod mldsa;
 #[cfg(feature = "mlkem")]
 pub mod mlkem;
 
+#[cfg(feature = "ntru")]
+pub mod ntru;
+
 #[cfg(feature = "quic")]
 pub mod quic;
 

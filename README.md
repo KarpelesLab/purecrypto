@@ -164,6 +164,7 @@ known limitations for each row live in [docs/validation.md](docs/validation.md).
 | `ristretto255` | The RFC 9496 prime-order group (stable API) |
 | `hazmat-*` | Low-level secp256k1, edwards25519 and ML-DSA arithmetic for threshold / FROST work (no semver guarantee) |
 | `mlkem` | ML-KEM-512/768/1024 (FIPS 203), no allocator needed |
+| `ntru` | NTRU KEM (NIST round-3 finalist): ntruhps2048509/2048677/4096821, ntruhrss701, no allocator needed (opt-in) |
 | `mldsa` | ML-DSA-44/65/87 (FIPS 204), hedged and deterministic |
 | `slhdsa` | SLH-DSA, all 12 parameter sets (FIPS 205) |
 | `falcon` | Falcon-512/1024 (FN-DSA, FIPS 206 draft) with a constant-time emulated-float sampler |
