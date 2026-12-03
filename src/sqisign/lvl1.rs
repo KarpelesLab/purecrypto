@@ -32,6 +32,8 @@ pub(crate) mod params {
     pub(crate) const QUAT_SQRT_P_BITS: i32 = 163;
 }
 
+#[path = "common/biext.rs"]
+pub(crate) mod biext;
 #[path = "common/ec.rs"]
 pub(crate) mod ec;
 #[path = "common/fp.rs"]
@@ -42,8 +44,18 @@ pub(crate) mod fp2;
 pub(crate) mod hd;
 #[path = "common/ibz.rs"]
 pub(crate) mod ibz;
+#[path = "common/id2iso.rs"]
+pub(crate) mod id2iso;
+#[path = "common/ideal.rs"]
+pub(crate) mod ideal;
+#[path = "common/lll.rs"]
+pub(crate) mod lll;
+#[path = "common/qlapoty.rs"]
+pub(crate) mod qlapoty;
 #[path = "common/quat.rs"]
 pub(crate) mod quat;
+#[path = "common/sign.rs"]
+pub(crate) mod sign;
 #[path = "common/verify.rs"]
 pub(crate) mod verify;
 

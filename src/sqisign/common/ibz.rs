@@ -688,7 +688,7 @@ impl Ibz {
     }
 
     #[inline]
-    fn sign_mask(&self) -> u64 {
+    pub(crate) fn sign_mask(&self) -> u64 {
         // ~(digit_t)ibz_is_positive
         let n = nlimbs(self.bitlen);
         (self.limbs[n - 1] >> 63).wrapping_neg()
@@ -1169,14 +1169,15 @@ impl Ibz {
     pub(crate) fn extract_u64(&self, offset: i32) -> u64 {
         let abs_a = self.cneg(self.sign_mask());
         let n = nlimbs(abs_a.bitlen);
-        let word_off = (offset >> 6) as usize;
+        let word_off = (offset >> 6) as isize;
         let bit_off = (offset & 63) as u32;
         let mut w = [0u64; 2];
         for (j, wj) in w.iter_mut().enumerate() {
             let mut acc = 0u64;
             for idx in 0..n {
-                let hit =
-                    core::hint::black_box((((idx ^ (word_off + j)) == 0) as u64).wrapping_neg());
+                let hit = core::hint::black_box(
+                    (((idx as isize ^ (word_off + j as isize)) == 0) as u64).wrapping_neg(),
+                );
                 acc |= abs_a.limbs[idx] & hit;
             }
             *wj = acc;
@@ -1886,4 +1887,311 @@ fn bpsw(prng_default: &mut PrngDomain, n: &Ibz, reps: i32) -> bool {
         }
     }
     true
+}
+
+// ---------------------------------------------------------------------------
+// Constant-time fixed-point and wide-arithmetic layer (reference `ibz_ct_*`).
+// Constant time in the limb values; bit lengths, shift bounds and loop counts
+// are public.
+// ---------------------------------------------------------------------------
+
+/// Width of the double-length scratch buffers.
+const WIDE: usize = 2 * IBZ_NLIMBS + 1;
+
+/// Number of word-ladder stages covering any `|shift| <= max_shift`.
+fn mp_shift_word_stages(max_shift: i32) -> u32 {
+    let max_ws = max_shift >> 6;
+    let mut nw = 0;
+    while (max_ws >> nw) != 0 {
+        nw += 1;
+    }
+    nw
+}
+
+/// `t <<= shift` (secret, `>= 0`) truncated to `nwords` limbs.
+fn mp_shl_ct(t: &mut [u64], nwords: usize, shift: i32, max_shift: i32) {
+    let nw = mp_shift_word_stages(max_shift);
+    let ws = shift >> 6;
+    let bs = (shift & 63) as u32;
+    for b in 0..nw {
+        let off = 1usize << b;
+        let m = (((ws >> b) & 1) as u64).wrapping_neg();
+        for i in (0..nwords).rev() {
+            let cand = if i >= off { t[i - off] } else { 0 };
+            t[i] ^= (t[i] ^ cand) & m;
+        }
+    }
+    for i in (0..nwords).rev() {
+        let lo = t[i];
+        let hi = if i >= 1 { t[i - 1] } else { 0 };
+        t[i] = (lo << bs) | ((hi >> 1) >> (63 - bs));
+    }
+}
+
+/// `t = shift >= 0 ? t << shift : t >> -shift` (arithmetic), secret shift.
+fn mp_shift_ct(t: &mut [u64], nwords: usize, shift: i32, max_shift: i32) {
+    let nw = mp_shift_word_stages(max_shift);
+    let sgn = shift >> 31;
+    let mag = (shift ^ sgn).wrapping_sub(sgn);
+    let dir = sgn as i64 as u64;
+    let ws = mag >> 6;
+    let bs = (mag & 63) as u32;
+    let mut cur = [0u64; WIDE];
+    let mut nxt = [0u64; WIDE];
+    cur[..nwords].copy_from_slice(&t[..nwords]);
+    let sign = (t[nwords - 1] >> 63).wrapping_neg();
+    for b in 0..nw {
+        let off = 1usize << b;
+        let m = (((ws >> b) & 1) as u64).wrapping_neg();
+        for i in 0..nwords {
+            let cl = if i >= off { cur[i - off] } else { 0 };
+            let cr = if i + off < nwords { cur[i + off] } else { sign };
+            let cand = cl ^ ((cl ^ cr) & dir);
+            nxt[i] = cur[i] ^ ((cur[i] ^ cand) & m);
+        }
+        core::mem::swap(&mut cur, &mut nxt);
+    }
+    for i in 0..nwords {
+        let lo = cur[i];
+        let hl = if i >= 1 { cur[i - 1] } else { 0 };
+        let hr = if i + 1 < nwords { cur[i + 1] } else { sign };
+        let vl = (lo << bs) | ((hl >> 1) >> (63 - bs));
+        let vr = (lo >> bs) | ((hr << 1) << (63 - bs));
+        nxt[i] = vl ^ ((vl ^ vr) & dir);
+    }
+    t[..nwords].copy_from_slice(&nxt[..nwords]);
+}
+
+/// Arithmetic right shift of an `nwords`-limb two's complement buffer by a
+/// public `k`.
+fn mp_ashr_bits(out: &mut [u64], x: &[u64], nwords: usize, k: i32) {
+    let sign = if nwords > 0 {
+        (x[nwords - 1] >> 63).wrapping_neg()
+    } else {
+        0
+    };
+    let word_shift = (k / 64) as usize;
+    let bit_shift = (k % 64) as u32;
+    for i in 0..nwords {
+        let src = i + word_shift;
+        let lo = if src < nwords { x[src] } else { sign };
+        let hi = if src + 1 < nwords { x[src + 1] } else { sign };
+        out[i] = if bit_shift == 0 {
+            lo
+        } else {
+            (lo >> bit_shift) | (hi << (64 - bit_shift))
+        };
+    }
+}
+
+/// `|a|·|b|` with the product's sign, into a wide buffer; returns `nwords`.
+fn mp_wide_signed_mul(out: &mut [u64; WIDE], a: &Ibz, b: &Ibz) -> usize {
+    let sign_a = a.sign_mask();
+    let sign_b = b.sign_mask();
+    let sign_prod = (sign_a ^ sign_b) & a.ct_nonzero_mask() & b.ct_nonzero_mask();
+    let abs_a = a.cneg(sign_a);
+    let abs_b = b.cneg(sign_b);
+    let na = nlimbs(a.bitlen);
+    let nb = nlimbs(b.bitlen);
+    let nwords = na + nb + 1;
+    let mut prod = [0u64; WIDE];
+    for i in 0..na {
+        let mut carry: u128 = 0;
+        for j in 0..nb {
+            let s = prod[i + j] as u128 + abs_a.limbs[i] as u128 * abs_b.limbs[j] as u128 + carry;
+            prod[i + j] = s as u64;
+            carry = s >> 64;
+        }
+        prod[i + nb] = carry as u64;
+    }
+    let mut neg = [0u64; WIDE];
+    let mut carry = 1u128;
+    for i in 0..nwords {
+        let s = (!prod[i]) as u128 + carry;
+        neg[i] = s as u64;
+        carry = s >> 64;
+    }
+    for i in 0..nwords {
+        out[i] = ((prod[i] ^ neg[i]) & sign_prod) ^ prod[i];
+    }
+    nwords
+}
+
+fn mp_wide_to_ibz_bound(buf: &[u64], out_bitlen: i32) -> Ibz {
+    let nout = nlimbs(out_bitlen);
+    let mut out = Ibz::INIT0;
+    out.limbs[..nout].copy_from_slice(&buf[..nout]);
+    out.bitlen = nout as i32 * NB;
+    out.set_bound_ct(out_bitlen);
+    out
+}
+
+/// `floor((xhi:xlo) / y)`, `xhi < y`, constant-time restoring division.
+fn ct_div128_by64(xhi: u64, xlo: u64, y: u64) -> u64 {
+    let mut rlo = xhi;
+    let mut q = 0u64;
+    for i in (0..64).rev() {
+        let rhi = rlo >> 63;
+        rlo = (rlo << 1) | ((xlo >> i) & 1);
+        let lt = ((rlo ^ ((rlo ^ y) | (rlo.wrapping_sub(y) ^ y))) >> 63) & 1;
+        let ge = core::hint::black_box(rhi | (1 - lt));
+        let mask = ge.wrapping_neg();
+        rlo = rlo.wrapping_sub(y & mask);
+        q = (q << 1) | ge;
+    }
+    q
+}
+
+impl Ibz {
+    /// `ibz_ct_nonzero_mask`: all-ones iff `a != 0`.
+    pub(crate) fn ct_nonzero_mask(&self) -> u64 {
+        let mut acc = 0u64;
+        for i in 0..nlimbs(self.bitlen) {
+            acc |= self.limbs[i];
+        }
+        core::hint::black_box(((acc | acc.wrapping_neg()) >> 63).wrapping_neg())
+    }
+
+    /// `ibz_ct_lt_mask`: all-ones iff `a < b`.
+    pub(crate) fn ct_lt_mask(a: &Ibz, b: &Ibz) -> u64 {
+        let la = nlimbs(a.bitlen);
+        let lb = nlimbs(b.bitlen);
+        let n = la.max(lb);
+        let sa = if la > 0 {
+            (a.limbs[la - 1] >> 63).wrapping_neg()
+        } else {
+            0
+        };
+        let sb = if lb > 0 {
+            (b.limbs[lb - 1] >> 63).wrapping_neg()
+        } else {
+            0
+        };
+        let mut borrow = 0u64;
+        let mut top = 0u64;
+        for i in 0..=n {
+            let x = if i < la { a.limbs[i] } else { sa };
+            let y = if i < lb { b.limbs[i] } else { sb };
+            let d = (x as u128).wrapping_sub(y as u128 + borrow as u128);
+            top = d as u64;
+            borrow = ((d >> 64) as u64) & 1;
+        }
+        (top >> 63).wrapping_neg()
+    }
+
+    /// `ibz_ct_shift`: `trunc_{out_bitlen}(a·2^shift)`, arithmetic (floor)
+    /// right shift for negative `shift`.
+    pub(crate) fn ct_shift(&self, shift: i32, max_shift: i32, out_bitlen: i32) -> Ibz {
+        let work_bitlen = self.bitlen.max(out_bitlen);
+        let nwords = nlimbs(work_bitlen);
+        let mut t = *self;
+        t.set_bound_ct(work_bitlen);
+        mp_shift_ct(&mut t.limbs, nwords, shift, max_shift);
+        t.bitlen = nlimbs(out_bitlen) as i32 * NB;
+        t.set_bound_ct(out_bitlen);
+        t
+    }
+
+    /// `ibz_ct_shl`: `trunc_{out_bitlen}(a << shift)`, secret `shift >= 0`.
+    pub(crate) fn ct_shl(&self, shift: i32, max_shift: i32, out_bitlen: i32) -> Ibz {
+        let work_bitlen = self.bitlen.max(out_bitlen);
+        let nwords = nlimbs(work_bitlen);
+        let mut res = *self;
+        res.set_bound_ct(work_bitlen);
+        mp_shl_ct(&mut res.limbs, nwords, shift, max_shift);
+        res.bitlen = nlimbs(out_bitlen) as i32 * NB;
+        res.set_bound_ct(out_bitlen);
+        res
+    }
+
+    /// `ibz_ct_highmul_p`: `floor(a·b / 2^P)` for a public `P`.
+    pub(crate) fn ct_highmul_p(a: &Ibz, b: &Ibz, p: i32, out_bitlen: i32) -> Ibz {
+        let mut buf = [0u64; WIDE];
+        let nwords = mp_wide_signed_mul(&mut buf, a, b);
+        let mut shifted = [0u64; WIDE];
+        mp_ashr_bits(&mut shifted, &buf, nwords, p);
+        mp_wide_to_ibz_bound(&shifted, out_bitlen)
+    }
+
+    /// `ibz_ct_highmul_s`: `trunc_{out_bitlen}(a·b·2^shift)`, secret shift.
+    pub(crate) fn ct_highmul_s(
+        a: &Ibz,
+        b: &Ibz,
+        shift: i32,
+        max_shift: i32,
+        out_bitlen: i32,
+    ) -> Ibz {
+        let mut buf = [0u64; WIDE];
+        let nwords = mp_wide_signed_mul(&mut buf, a, b);
+        mp_shift_ct(&mut buf, nwords, shift, max_shift);
+        mp_wide_to_ibz_bound(&buf, out_bitlen)
+    }
+
+    /// `ibz_ct_fp_recip`: `W ≈ 2^(P+s)/D` with `s = bitsize(D)`; returns
+    /// `(W, s)`.
+    pub(crate) fn ct_fp_recip(d: &Ibz, p: i32, nrounds: i32) -> (Ibz, i32) {
+        let s = d.bitsize_ct();
+        let shift = p - s;
+        let max_shift = p.max(d.get_bound());
+        let wbits = p + 4;
+        let dn = d.ct_shift(shift, max_shift, wbits);
+        let top64 = dn.extract_u64(p - 64);
+        let q64 = ct_div128_by64(0x7FFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF, top64);
+        let w = Ibz::copy_digits(&[q64], 1);
+        let mut w = w.ct_shl(p - 63, p - 63, wbits);
+        let mut two_scaled = Ibz::set(1, 2).mul_2exp((p + 1) as u32);
+        two_scaled.set_bound_ct(wbits + 2);
+        for _ in 0..nrounds {
+            let mut t = Ibz::ct_highmul_p(&dn, &w, p, wbits);
+            t.set_bound_ct(wbits + 2);
+            let u = two_scaled.sub(&t);
+            w = Ibz::ct_highmul_p(&w, &u, p, wbits);
+        }
+        w.set_bound_ct(wbits);
+        (w, s)
+    }
+
+    /// `ibz_ct_round_shift_limb`: `round(x / 2^P)`, ties up, `P` a multiple
+    /// of 64.
+    pub(crate) fn ct_round_shift_limb(&self, p: i32, out_bitlen: i32) -> Ibz {
+        let p_limb = (p / NB) as usize;
+        let nq = (out_bitlen / NB) as usize;
+        let mut xw = *self;
+        xw.set_bound_ct(((p_limb + nq) as i32) * NB);
+        let round_bit = if p_limb > 0 {
+            (xw.limbs[p_limb - 1] >> 63) & 1
+        } else {
+            0
+        };
+        let mut res = Ibz::INIT0;
+        let mut carry = round_bit as u128;
+        for i in 0..nq {
+            let s = xw.limbs[p_limb + i] as u128 + carry;
+            res.limbs[i] = s as u64;
+            carry = s >> 64;
+        }
+        res.bitlen = out_bitlen;
+        res
+    }
+
+    /// `ibz_set_from_str(_, _, 16)` for a non-empty hexadecimal string.
+    pub(crate) fn set_from_hex(s: &str) -> Ibz {
+        let mut i = Ibz::INIT0;
+        i.bitlen = 1;
+        let (neg, digits) = match s.strip_prefix('-') {
+            Some(r) => (true, r),
+            None => (false, s),
+        };
+        let base = Ibz::set(16, 6);
+        for c in digits.chars() {
+            let d = c.to_digit(16).unwrap_or(0) as i64;
+            i = i.mul(&base);
+            i = i.add(&Ibz::set(d, 6));
+        }
+        i.bitlen = i.bitsize() + 1;
+        if neg {
+            i = i.neg();
+        }
+        i
+    }
 }

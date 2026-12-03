@@ -1,7 +1,77 @@
 //! SQIsign — isogeny-based post-quantum signatures (NIST additional
-//! signatures, round 3).
+//! signatures, round 3): key generation, signing and verification for the
+//! three parameter sets.
 //!
-//! Work in progress: verification for all three parameter sets.
+//! Implements the SQIsign specification **version 3.0 (2026-09-01)**, the
+//! round-3 submission, as a port of its reference implementation
+//! (`the-sqisign`, tag `nist-v3`, commit `6d01770`, 2026-09-01). Keys and
+//! signatures are byte-identical to the reference: the tests reproduce all
+//! 3 × 100 official `PQCgenKAT_sign` vectors (key generation, signing and
+//! verification) from the NIST KAT DRBG.
+//!
+//! | Type | NIST level | prime `p` | public key | secret key | signature |
+//! |---|---|---|---|---|---|
+//! | [`SqisignL1PrivateKey`] / [`SqisignL1PublicKey`] | I | `3·2^324 − 1` | 83 | 270 | 200 |
+//! | [`SqisignL3PrivateKey`] / [`SqisignL3PublicKey`] | III | `27·2^500 − 1` | 129 | 417 | 306 |
+//! | [`SqisignL5PrivateKey`] / [`SqisignL5PublicKey`] | V | `17·2^664 − 1` | 169 | 549 | 406 |
+//!
+//! Verification computes a `2^n`-isogeny from the public curve (the
+//! challenge) and a `(2^n, 2^n)`-isogeny between elliptic products in the
+//! theta model, recovering the commitment curve and re-hashing it. Signing
+//! additionally needs the quaternion side: random ideals of given norm,
+//! small equivalent ideals via constant-time lattice reduction, the Qlapoty
+//! norm-equation solver, and the ideal-to-isogeny translation through
+//! dimension-2 isogenies.
+//!
+//! # Example
+//!
+//! ```ignore
+//! use purecrypto::sqisign::SqisignL1PrivateKey;
+//! let (sk, pk) = SqisignL1PrivateKey::generate(&mut rng);
+//! let sig = sk.sign(&mut rng, b"message")?;
+//! assert!(pk.verify(b"message", &sig));
+//! ```
+//!
+//! # Randomness
+//!
+//! Exactly like the reference, key generation and every signature draw one
+//! 48-byte seed from the RNG (`prng_seed()`), from which domain-separated
+//! SHAKE-256 streams are derived. [`SqisignL1PrivateKey::from_seed`] exposes
+//! the key-generation derivation; there is deliberately no deterministic
+//! signing API, since reusing signing randomness reuses the commitment.
+//!
+//! # Side channels
+//!
+//! This follows the reference implementation's posture, which is *not* fully
+//! constant time:
+//!
+//! * `GF(p²)` arithmetic (Montgomery, fully reduced, mask-based selects),
+//!   the curve ladders and bi-ladders, torsion-basis hints, pairings and
+//!   the theta-model isogeny chains are constant time in secret data, as in
+//!   the reference's `gf`, `ec` and `hd` modules.
+//! * The lattice-reduction package is the reference's constant-time one.
+//! * The quaternion layer (ideal arithmetic, big-integer gcd/division,
+//!   primality tests, rejection-sampling loops) and parts of the
+//!   ideal-to-isogeny translation are **variable time** in secret data, as in
+//!   the reference (whose constant-time test suite explicitly exempts them).
+//!   Key generation and signing may therefore leak timing information about
+//!   the secret key; avoid exposing signing timings to attackers.
+//! * Verification handles only public data.
+//!
+//! Private-key bytes and the drawn seeds are zeroized; intermediate values
+//! on the stack of the (large, fixed-size) big-integer computations are not.
+//!
+//! # Deviations from the reference
+//!
+//! Non-canonical field-element encodings in public keys and signatures
+//! (values `≥ p`) are rejected; the reference silently maps them to zero,
+//! which makes signatures malleable. Every honestly generated key and
+//! signature is unaffected.
+//!
+//! No allocator is needed. Key generation and signing work on large
+//! fixed-width integers on the stack (as the reference does); they run
+//! within Rust's default 2 MiB thread stack but are not suited to small
+//! embedded stacks.
 
 // The per-level modules include the same level-generic sources (`common/`)
 // once per parameter set, mirroring the reference's `lvlx` build; the ported
@@ -12,6 +82,8 @@
     clippy::too_many_arguments,
     clippy::wrong_self_convention
 )]
+
+use crate::rng::{CryptoRng, RngCore};
 
 #[path = "common/params_util.rs"]
 mod params_util;
@@ -33,10 +105,110 @@ pub enum Error {
     /// An encoding was structurally invalid (e.g. a non-canonical field
     /// element).
     Malformed,
+    /// Signing failed. The reference implementation treats this as an
+    /// internal error that "should never happen" (a negligible-probability
+    /// event for a valid key); retrying with fresh randomness is safe.
+    SigningFailed,
 }
 
+/// Size of the randomness drawn per key generation and per signature (the
+/// reference's single `randombytes(48)` call in `prng_seed()`).
+pub const SEED_SIZE: usize = prng::PRNG_SEED_BYTES;
+
 macro_rules! sqisign_level {
-    ($lvl:ident, $pk:ident, $name:literal) => {
+    ($lvl:ident, $sk:ident, $pk:ident, $name:literal) => {
+        #[doc = concat!("A ", $name, " private (signing) key.")]
+        ///
+        /// Holds the reference encoding (the public key followed by the
+        /// secret ideal and basis-change matrix); it is wiped on drop.
+        #[derive(Clone)]
+        pub struct $sk([u8; $lvl::params::SECRETKEY_BYTES]);
+
+        impl Drop for $sk {
+            fn drop(&mut self) {
+                crate::zeroize::Zeroize::zeroize(&mut self.0);
+            }
+        }
+
+        impl core::fmt::Debug for $sk {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str(concat!(stringify!($sk), "(..)"))
+            }
+        }
+
+        impl $sk {
+            /// Encoded private-key length in bytes.
+            pub const LEN: usize = $lvl::params::SECRETKEY_BYTES;
+
+            /// Deterministically derives a key pair from the 48 bytes the
+            /// reference draws in `prng_seed()` (this reproduces the official
+            /// KATs). Use [`Self::generate`] unless you need that.
+            pub fn from_seed(seed: &[u8; SEED_SIZE]) -> ($sk, $pk) {
+                let mut sk = [0u8; $lvl::params::SECRETKEY_BYTES];
+                let mut pk = [0u8; $lvl::params::PUBLICKEY_BYTES];
+                $lvl::sign::keygen(seed, &mut pk, &mut sk);
+                ($sk(sk), $pk(pk))
+            }
+
+            /// Generates a fresh key pair. The RNG must be a cryptographically
+            /// secure CSPRNG.
+            pub fn generate<R: RngCore + CryptoRng>(rng: &mut R) -> ($sk, $pk) {
+                let mut seed = [0u8; SEED_SIZE];
+                rng.fill_bytes(&mut seed);
+                let pair = Self::from_seed(&seed);
+                crate::zeroize::Zeroize::zeroize(&mut seed);
+                pair
+            }
+
+            /// Signs `msg`, drawing 48 bytes of fresh randomness from `rng`.
+            ///
+            /// SQIsign signing is randomised and its randomness must never
+            /// repeat for a key (a reused commitment answers two challenges),
+            /// so there is deliberately no deterministic signing entry point.
+            pub fn sign<R: RngCore + CryptoRng>(
+                &self,
+                rng: &mut R,
+                msg: &[u8],
+            ) -> Result<[u8; $lvl::params::SIGNATURE_BYTES], Error> {
+                let mut seed = [0u8; SEED_SIZE];
+                rng.fill_bytes(&mut seed);
+                let mut sig = [0u8; $lvl::params::SIGNATURE_BYTES];
+                let ok = $lvl::sign::sign(&seed, &self.0, msg, &mut sig);
+                crate::zeroize::Zeroize::zeroize(&mut seed);
+                if ok {
+                    Ok(sig)
+                } else {
+                    Err(Error::SigningFailed)
+                }
+            }
+
+            /// The public key embedded in this private key.
+            pub fn public_key(&self) -> $pk {
+                let mut pk = [0u8; $lvl::params::PUBLICKEY_BYTES];
+                pk.copy_from_slice(&self.0[..$lvl::params::PUBLICKEY_BYTES]);
+                $pk(pk)
+            }
+
+            /// The encoded private key.
+            pub fn to_bytes(&self) -> &[u8] {
+                &self.0
+            }
+
+            /// Parses an encoded private key. The length and the embedded
+            /// public key's canonicity are checked; like the reference, the
+            /// secret part is not otherwise validated.
+            pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+                if bytes.len() != Self::LEN {
+                    return Err(Error::InvalidLength);
+                }
+                $lvl::verify::public_key_from_bytes(&bytes[..$lvl::params::PUBLICKEY_BYTES])
+                    .ok_or(Error::Malformed)?;
+                let mut b = [0u8; $lvl::params::SECRETKEY_BYTES];
+                b.copy_from_slice(bytes);
+                Ok($sk(b))
+            }
+        }
+
         #[doc = concat!("A ", $name, " public (verification) key.")]
         #[derive(Clone, PartialEq, Eq)]
         pub struct $pk([u8; $lvl::params::PUBLICKEY_BYTES]);
@@ -89,6 +261,21 @@ macro_rules! sqisign_level {
     };
 }
 
-sqisign_level!(lvl1, SqisignL1PublicKey, "SQIsign NIST level I");
-sqisign_level!(lvl3, SqisignL3PublicKey, "SQIsign NIST level III");
-sqisign_level!(lvl5, SqisignL5PublicKey, "SQIsign NIST level V");
+sqisign_level!(
+    lvl1,
+    SqisignL1PrivateKey,
+    SqisignL1PublicKey,
+    "SQIsign NIST level I"
+);
+sqisign_level!(
+    lvl3,
+    SqisignL3PrivateKey,
+    SqisignL3PublicKey,
+    "SQIsign NIST level III"
+);
+sqisign_level!(
+    lvl5,
+    SqisignL5PrivateKey,
+    SqisignL5PublicKey,
+    "SQIsign NIST level V"
+);

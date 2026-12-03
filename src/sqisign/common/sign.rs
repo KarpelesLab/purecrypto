@@ -1,0 +1,398 @@
+//! Key generation, signing and the secret-key encoding (reference
+//! `signature/ref/lvlx/{keygen,sign,encode_secret}.c`).
+
+#![allow(dead_code)]
+
+use super::consts::{COM_DEGREE, SEC_DEGREE};
+use super::ec::{
+    EcBasis, EcCurve, EcPoint, ec_curve_to_basis_2f_to_hint, ec_dbl_iter_basis, ec_mul,
+    ec_normalize_curve,
+};
+use super::hd::{
+    ThetaCoupleCurve, ThetaCouplePoint, theta_chain_compute_and_eval, theta_copy_bases_to_kernel,
+};
+use super::ibz::Ibz;
+use super::id2iso::{
+    dim2id2iso_arbitrary_isogeny_evaluation, dim2id2iso_ideal_to_isogeny_qlapoty,
+    id2iso_change_of_basis_matrix_tate, id2iso_change_of_basis_matrix_tate_invert,
+    id2iso_endomorphism_application_even_basis, id2iso_kernel_dlogs_to_ideal_even,
+    id2iso_matrix_application_even_basis,
+};
+use super::ideal::{
+    quat_ideal_intersect_o0, quat_ideal_small_equivalent_coprime,
+    quat_random_ideal_o0_given_arbitrary_odd_norm, quat_random_ideal_o0_given_prime_norm,
+    quat_response_element,
+};
+use super::params::{
+    CHALLENGE_BITS, CHALLENGE_BYTES, EC_EXTRA_TORSION, FP_ENCODED_BYTES, FP2_ENCODED_BYTES,
+    HD_EXTRA_TORSION, NWORDS_ORDER, PUBLICKEY_BYTES, RESPONSE_BITS, SECRETKEY_BYTES,
+    SIGNATURE_BYTES, TORSION_EVEN_POWER,
+};
+use super::quat::*;
+use super::verify::{
+    PublicKey, Signature, hash_to_challenge, public_key_from_bytes, public_key_to_bytes,
+    signature_to_bytes,
+};
+use crate::sqisign::prng::{
+    DS_COMMITMENT_DOMAIN, DS_KEYGEN_DOMAIN, DS_RESPONSE_DOMAIN, PRNG_SEED_BYTES, Prng,
+};
+
+/// Decoded secret key (reference `secret_key_t`).
+pub(crate) struct SecretKey {
+    pub(crate) curve: EcCurve,
+    pub(crate) secret_ideal: QuatIdeal,
+    pub(crate) mat_bacan_to_ba0_two: IbzMat2x2,
+}
+
+fn sig_ibz_to_bytes(enc: &mut [u8], x: &Ibz, nbytes: usize) {
+    let mut d = [0u64; 16];
+    x.to_digits(&mut d);
+    for i in 0..nbytes {
+        enc[i] = (d[i / 8] >> ((i % 8) * 8)) as u8;
+    }
+}
+
+fn sig_ibz_from_bytes(enc: &[u8], nbytes: usize) -> Ibz {
+    let ndigits = nbytes.div_ceil(8);
+    let mut d = [0u64; 16];
+    for i in 0..nbytes {
+        d[i / 8] |= (enc[i] as u64) << ((i % 8) * 8);
+    }
+    Ibz::copy_digits(&d, ndigits)
+}
+
+/// `secret_key_to_bytes`.
+pub(crate) fn secret_key_to_bytes(enc: &mut [u8], sk: &SecretKey, pk: &PublicKey) {
+    public_key_to_bytes(&mut enc[..PUBLICKEY_BYTES], pk);
+    let mut off = PUBLICKEY_BYTES;
+    for x in [
+        &sk.secret_ideal.norm,
+        &sk.secret_ideal.x,
+        &sk.secret_ideal.y,
+    ] {
+        sig_ibz_to_bytes(&mut enc[off..], x, FP_ENCODED_BYTES);
+        off += FP_ENCODED_BYTES;
+    }
+    let m = &sk.mat_bacan_to_ba0_two.m;
+    for x in [&m[0][0], &m[0][1], &m[1][0], &m[1][1]] {
+        sig_ibz_to_bytes(&mut enc[off..], x, CHALLENGE_BYTES);
+        off += CHALLENGE_BYTES;
+    }
+    debug_assert_eq!(off, SECRETKEY_BYTES);
+}
+
+/// `secret_key_from_bytes`; `None` if the embedded public key is malformed.
+pub(crate) fn secret_key_from_bytes(enc: &[u8]) -> Option<(SecretKey, PublicKey)> {
+    let pk = public_key_from_bytes(&enc[..PUBLICKEY_BYTES])?;
+    let mut off = PUBLICKEY_BYTES;
+    let mut v = [Ibz::new(); 3];
+    for x in v.iter_mut() {
+        *x = sig_ibz_from_bytes(&enc[off..], FP_ENCODED_BYTES);
+        off += FP_ENCODED_BYTES;
+    }
+    let mut m = [Ibz::new(); 4];
+    for x in m.iter_mut() {
+        *x = sig_ibz_from_bytes(&enc[off..], CHALLENGE_BYTES);
+        off += CHALLENGE_BYTES;
+    }
+    let sk = SecretKey {
+        curve: pk.curve,
+        secret_ideal: QuatIdeal {
+            norm: v[0],
+            x: v[1],
+            y: v[2],
+        },
+        mat_bacan_to_ba0_two: IbzMat2x2 {
+            m: [[m[0], m[1]], [m[2], m[3]]],
+        },
+    };
+    Some((sk, pk))
+}
+
+/// `protocols_keygen` from the 48-byte `prng_seed()` draw; writes the
+/// encoded public and secret keys.
+pub(crate) fn keygen(seed: &[u8; PRNG_SEED_BYTES], pk_out: &mut [u8], sk_out: &mut [u8]) -> bool {
+    let mut prng = Prng::new(seed);
+    let mut keygen_domain = prng.domain(DS_KEYGEN_DOMAIN);
+    let (mut secret_ideal, b_0_two, mut curve);
+    loop {
+        let ideal = quat_random_ideal_o0_given_prime_norm(
+            &mut prng.default,
+            &SEC_DEGREE,
+            &mut keygen_domain,
+        );
+        let (found, _, ideal) = quat_ideal_small_equivalent_coprime(
+            &mut prng.default,
+            false,
+            &ideal,
+            &Ibz::ZERO,
+            Some(&mut keygen_domain),
+        );
+        if !found {
+            continue;
+        }
+        if let Some((b, c)) = dim2id2iso_arbitrary_isogeny_evaluation(&mut prng.default, &ideal) {
+            secret_ideal = ideal;
+            b_0_two = b;
+            curve = c;
+            break;
+        }
+    }
+    let (canonical_basis, hint_pk) =
+        ec_curve_to_basis_2f_to_hint(&mut curve, CHALLENGE_BITS + EC_EXTRA_TORSION, 0);
+    let mut mat = id2iso_change_of_basis_matrix_tate(
+        &canonical_basis,
+        &b_0_two,
+        &mut curve,
+        CHALLENGE_BITS + EC_EXTRA_TORSION,
+    );
+    for i in 0..2 {
+        for j in 0..2 {
+            mat.m[i][j] = mat.m[i][j].mod2exp(CHALLENGE_BITS as u32);
+        }
+    }
+    ibz_mat_2x2_normalize(&mut mat, CHALLENGE_BITS as i32);
+    let mut pk_curve = curve;
+    pk_curve.is_a24_computed_and_normalized = false;
+    let pk = PublicKey {
+        curve: pk_curve,
+        hint_pk,
+    };
+    secret_ideal.norm.set_bound(8 * FP_ENCODED_BYTES as i32 + 1);
+    secret_ideal.x.set_bound(8 * FP_ENCODED_BYTES as i32 + 1);
+    secret_ideal.y.set_bound(8 * FP_ENCODED_BYTES as i32 + 1);
+    let sk = SecretKey {
+        curve,
+        secret_ideal,
+        mat_bacan_to_ba0_two: mat,
+    };
+    secret_key_to_bytes(sk_out, &sk, &pk);
+    public_key_to_bytes(pk_out, &pk);
+    true
+}
+
+fn commit(
+    prng_default: &mut crate::sqisign::prng::PrngDomain,
+    commit_domain: &mut crate::sqisign::prng::PrngDomain,
+) -> Option<(EcCurve, EcBasis, QuatIdeal)> {
+    let ideal = quat_random_ideal_o0_given_prime_norm(prng_default, &COM_DEGREE, commit_domain);
+    let (found, _, ideal) = quat_ideal_small_equivalent_coprime(
+        prng_default,
+        false,
+        &ideal,
+        &Ibz::TWO,
+        Some(commit_domain),
+    );
+    if !found {
+        return None;
+    }
+    let (basis, curve) = dim2id2iso_arbitrary_isogeny_evaluation(prng_default, &ideal)?;
+    Some((curve, basis, ideal))
+}
+
+fn compute_dim2_isogeny_challenge(
+    domain: &ThetaCoupleCurveWithBasis,
+    degree_resp_inv: &Ibz,
+) -> Option<ThetaCoupleCurveWithBasis> {
+    let reduced_order = RESPONSE_BITS + HD_EXTRA_TORSION;
+    let mut ecom_x_eaux = ThetaCoupleCurve {
+        e1: domain.e1,
+        e2: domain.e2,
+    };
+    let mut ker = theta_copy_bases_to_kernel(&domain.b1, &domain.b2);
+    let mut scalar = [0u64; NWORDS_ORDER];
+    degree_resp_inv.to_digit_array(&mut scalar);
+    ker.t1.p2 = ec_mul(&ker.t1.p2, &scalar, reduced_order, &mut ecom_x_eaux.e2);
+    ker.t2.p2 = ec_mul(&ker.t2.p2, &scalar, reduced_order, &mut ecom_x_eaux.e2);
+    let mut pushed = [
+        ThetaCouplePoint {
+            p1: domain.b1.p,
+            p2: EcPoint::INF,
+        },
+        ThetaCouplePoint {
+            p1: domain.b1.q,
+            p2: EcPoint::INF,
+        },
+        ThetaCouplePoint {
+            p1: domain.b1.pmq,
+            p2: EcPoint::INF,
+        },
+    ];
+    let codomain_product =
+        theta_chain_compute_and_eval(RESPONSE_BITS as u16, &mut ecom_x_eaux, &ker, &mut pushed)?;
+    Some(ThetaCoupleCurveWithBasis {
+        e1: codomain_product.e2,
+        e2: codomain_product.e1,
+        b1: EcBasis {
+            p: pushed[0].p2,
+            q: pushed[1].p2,
+            pmq: pushed[2].p2,
+        },
+        b2: EcBasis {
+            p: pushed[0].p1,
+            q: pushed[1].p1,
+            pmq: pushed[2].p1,
+        },
+    })
+}
+
+#[derive(Clone, Copy)]
+struct ThetaCoupleCurveWithBasis {
+    e1: EcCurve,
+    e2: EcCurve,
+    b1: EcBasis,
+    b2: EcBasis,
+}
+
+fn compute_and_set_basis_change_matrix(
+    sig: &mut Signature,
+    b_aux_2: &EcBasis,
+    b_chall_2: &mut EcBasis,
+    e_aux_2: &mut EcCurve,
+    e_chall: &mut EcCurve,
+    f: usize,
+) {
+    let (b_can_chall, hint_chall) = ec_curve_to_basis_2f_to_hint(e_chall, TORSION_EVEN_POWER, f);
+    sig.hint_chall = hint_chall;
+    let (b_aux_2_can, hint_aux) = ec_curve_to_basis_2f_to_hint(e_aux_2, TORSION_EVEN_POWER, f);
+    sig.hint_aux = hint_aux;
+    let mut mat_aux = id2iso_change_of_basis_matrix_tate_invert(&b_aux_2_can, b_aux_2, e_aux_2, f);
+    id2iso_matrix_application_even_basis(b_chall_2, e_chall, &mut mat_aux, f, true);
+    let mut mat = id2iso_change_of_basis_matrix_tate(b_chall_2, &b_can_chall, e_chall, f);
+    ibz_mat_2x2_normalize(&mut mat, f as i32);
+    for i in 0..2 {
+        for j in 0..2 {
+            mat.m[i][j].to_digit_array(&mut sig.mat_bchall_can_to_b_chall[i][j]);
+        }
+    }
+}
+
+/// `protocols_sign` from the 48-byte `prng_seed()` draw.
+pub(crate) fn sign(
+    seed: &[u8; PRNG_SEED_BYTES],
+    sk_bytes: &[u8],
+    m: &[u8],
+    sig_out: &mut [u8],
+) -> bool {
+    let (sk, pk) = match secret_key_from_bytes(sk_bytes) {
+        Some(x) => x,
+        None => return false,
+    };
+    let mut prng = Prng::new(seed);
+    let reduced_order = RESPONSE_BITS + HD_EXTRA_TORSION;
+    let mut sig = Signature {
+        e_aux_a: super::fp2::Fp2::ZERO,
+        mat_bchall_can_to_b_chall: [[[0u64; NWORDS_ORDER]; 2]; 2],
+        chall_coeff: [0u64; NWORDS_ORDER],
+        hint_aux: 0,
+        hint_chall: 0,
+    };
+    let mut commit_domain = prng.domain(DS_COMMITMENT_DOMAIN);
+    let (e_com, b_com, ideal_commit) = match commit(&mut prng.default, &mut commit_domain) {
+        Some(x) => x,
+        None => return false,
+    };
+    drop(commit_domain);
+    let mut ecom_eaux = ThetaCoupleCurveWithBasis {
+        e1: e_com,
+        e2: EcCurve::INIT,
+        b1: b_com,
+        b2: EcBasis::ZERO,
+    };
+    sig.chall_coeff = hash_to_challenge(&pk, &ecom_eaux.e1, m);
+
+    // challenge ideal
+    let mut vec = IbzVec2 {
+        v: [
+            Ibz::set(1, 2),
+            Ibz::copy_digits(&sig.chall_coeff, NWORDS_ORDER),
+        ],
+    };
+    vec = ibz_mat_2x2_eval(&sk.mat_bacan_to_ba0_two, &vec);
+    let (ideal_chall_two, chall_split) = id2iso_kernel_dlogs_to_ideal_even(&vec, CHALLENGE_BITS);
+
+    let mut resp_domain = prng.domain(DS_RESPONSE_DOMAIN);
+    let (ideal_skchall, resp_quat, deg_odd, sk_chall_quat) = quat_response_element(
+        &mut prng.default,
+        &sk.secret_ideal,
+        &ideal_chall_two,
+        &chall_split,
+        &ideal_commit,
+        &mut resp_domain,
+        RESPONSE_BITS as i32 - 1,
+    );
+    if !Ibz::gcd(&ideal_skchall.norm, &ideal_commit.norm).is_one() {
+        return false;
+    }
+    let mut remain = Ibz::ONE.mul_2exp(RESPONSE_BITS as u32);
+    let mut random_aux_norm = remain.sub(&deg_odd);
+    random_aux_norm.set_bound(RESPONSE_BITS as i32 + 1);
+    remain = remain.mul_2exp(HD_EXTRA_TORSION as u32);
+    let (aux_ideal, mut aux_split) = match quat_random_ideal_o0_given_arbitrary_odd_norm(
+        &mut prng.default,
+        &random_aux_norm,
+        &sk_chall_quat,
+        &mut resp_domain,
+    ) {
+        Some(x) => x,
+        None => return false,
+    };
+    drop(resp_domain);
+    if !Ibz::gcd(&aux_ideal.norm, &ideal_skchall.norm).is_one()
+        || !Ibz::gcd(&aux_ideal.norm, &sk.secret_ideal.norm).is_one()
+    {
+        return false;
+    }
+    let ideal_skchall_aux = quat_ideal_intersect_o0(&aux_ideal, &ideal_skchall, Some(&aux_split));
+
+    let (_b1, _d1, e2, b2) =
+        match dim2id2iso_ideal_to_isogeny_qlapoty(&mut prng.default, &ideal_skchall_aux) {
+            Some(x) => x,
+            None => return false,
+        };
+    ecom_eaux.e2 = e2;
+    ecom_eaux.b2 = b2;
+    let (degree_resp_inv, _) = Ibz::invmod(&ideal_skchall.norm, &remain);
+    aux_split.coord.v[0] = Ibz::modulo(&aux_split.coord.v[0].mul(&degree_resp_inv), &remain);
+    aux_split.coord.v[1] = Ibz::modulo(&aux_split.coord.v[1].mul(&degree_resp_inv), &remain);
+    aux_split.coord.v[2].set_bound(remain.get_bound());
+    aux_split.coord.v[3].set_bound(remain.get_bound());
+    let resp_aux_quat = quat_alg_mul(&aux_split, &resp_quat);
+    id2iso_endomorphism_application_even_basis(
+        &mut ecom_eaux.b2,
+        &ecom_eaux.e2,
+        &resp_aux_quat,
+        TORSION_EVEN_POWER,
+        false,
+    );
+    ecom_eaux.b1 = ec_dbl_iter_basis(
+        &ecom_eaux.b1,
+        TORSION_EVEN_POWER - reduced_order,
+        &mut ecom_eaux.e1,
+    );
+    ecom_eaux.b2 = ec_dbl_iter_basis(
+        &ecom_eaux.b2,
+        TORSION_EVEN_POWER - reduced_order,
+        &mut ecom_eaux.e2,
+    );
+    let (degree_resp_inv, _) = Ibz::invmod(&deg_odd, &remain);
+    let mut eaux2_echall2 = match compute_dim2_isogeny_challenge(&ecom_eaux, &degree_resp_inv) {
+        Some(x) => x,
+        None => return false,
+    };
+    // set_aux_curve_signature
+    ec_normalize_curve(&mut eaux2_echall2.e1);
+    sig.e_aux_a = eaux2_echall2.e1.a;
+    let b_aux_2 = eaux2_echall2.b1;
+    compute_and_set_basis_change_matrix(
+        &mut sig,
+        &b_aux_2,
+        &mut eaux2_echall2.b2,
+        &mut eaux2_echall2.e1,
+        &mut eaux2_echall2.e2,
+        reduced_order,
+    );
+    signature_to_bytes(&mut sig_out[..SIGNATURE_BYTES], &sig);
+    let _ = FP2_ENCODED_BYTES;
+    true
+}

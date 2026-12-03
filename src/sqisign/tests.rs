@@ -1,21 +1,39 @@
 //! SQIsign tests against the official round-3 KATs (`KAT/*.rsp` of the
 //! reference implementation, tag `nist-v3`).
+//!
+//! `testdata/sqisign/lvlN.kat` keeps, per `count`, the secret key (which
+//! starts with the public key) and the detached signature; the `seed` and
+//! `msg` fields are regenerated from the `PQCgenKAT_sign.c` DRBG stream, and
+//! the full-KAT tests rebuild the whole `.rsp` text and compare its SHA-256
+//! with the digest of the official file recorded in the `.kat` header.
 
 use super::*;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 struct KatRecord {
-    sk: alloc::vec::Vec<u8>,
-    sig: alloc::vec::Vec<u8>,
+    sk: Vec<u8>,
+    sig: Vec<u8>,
 }
 
-fn unhex(s: &str) -> alloc::vec::Vec<u8> {
+fn unhex(s: &str) -> Vec<u8> {
     (0..s.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
         .collect()
 }
 
-fn parse_kat(text: &str) -> alloc::vec::Vec<KatRecord> {
+#[cfg(feature = "cipher")]
+fn hex_upper(b: &[u8]) -> String {
+    use core::fmt::Write;
+    let mut s = String::with_capacity(2 * b.len());
+    for x in b {
+        write!(s, "{x:02X}").unwrap();
+    }
+    s
+}
+
+fn parse_kat(text: &str) -> Vec<KatRecord> {
     text.lines()
         .filter(|l| !l.starts_with('#') && !l.is_empty())
         .map(|l| {
@@ -27,9 +45,18 @@ fn parse_kat(text: &str) -> alloc::vec::Vec<KatRecord> {
         .collect()
 }
 
+#[cfg(feature = "cipher")]
+fn rsp_digest(text: &str) -> Vec<u8> {
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("# rsp-sha256 "))
+        .unwrap();
+    unhex(line.trim_start_matches("# rsp-sha256 "))
+}
+
 /// The `(seed, msg)` stream of `PQCgenKAT_sign.c`.
 #[cfg(feature = "cipher")]
-fn kat_inputs(n: usize) -> alloc::vec::Vec<([u8; 48], alloc::vec::Vec<u8>)> {
+fn kat_inputs(n: usize) -> Vec<([u8; 48], Vec<u8>)> {
     use crate::rng::RngCore;
     use crate::rng::nist_kat::NistKatDrbg;
     let mut entropy = [0u8; 48];
@@ -37,7 +64,7 @@ fn kat_inputs(n: usize) -> alloc::vec::Vec<([u8; 48], alloc::vec::Vec<u8>)> {
         *b = i as u8;
     }
     let mut drbg = NistKatDrbg::new(&entropy);
-    let mut out = alloc::vec::Vec::new();
+    let mut out = Vec::new();
     for i in 0..n {
         let mut seed = [0u8; 48];
         drbg.fill_bytes(&mut seed);
@@ -53,30 +80,175 @@ const KAT3: &str = include_str!("../../testdata/sqisign/lvl3.kat");
 const KAT5: &str = include_str!("../../testdata/sqisign/lvl5.kat");
 
 macro_rules! verify_kat_test {
-    ($name:ident, $kat:expr, $pk:ident, $count:expr) => {
-        verify_kat_test!($name, $kat, $pk, $count,);
-    };
-    ($name:ident, $kat:expr, $pk:ident, $count:expr, $(#[$attr:meta])*) => {
+    ($name:ident, $kat:expr, $pk:ident) => {
+        /// All 100 official vectors, plus tampered-message and
+        /// tampered-signature rejections for each.
         #[cfg(feature = "cipher")]
         #[test]
-        $(#[$attr])*
         fn $name() {
             let recs = parse_kat($kat);
             assert_eq!(recs.len(), 100);
-            let inputs = kat_inputs($count);
+            let inputs = kat_inputs(100);
             for (i, (rec, (_seed, msg))) in recs.iter().zip(inputs.iter()).enumerate() {
                 let pk = $pk::from_bytes(&rec.sk[..$pk::LEN]).unwrap();
                 assert!(pk.verify(msg, &rec.sig), "count {i}");
-                // A flipped message bit must not verify.
                 let mut bad = msg.clone();
                 bad[0] ^= 1;
-                assert!(!pk.verify(&bad, &rec.sig), "count {i} (tampered)");
+                assert!(!pk.verify(&bad, &rec.sig), "count {i} (tampered msg)");
+                let mut bad_sig = rec.sig.clone();
+                bad_sig[$pk::SIGNATURE_LEN - 3] ^= 1;
+                assert!(!pk.verify(msg, &bad_sig), "count {i} (tampered sig)");
             }
         }
     };
 }
 
-// All 100 official vectors per level, plus a tampered-message rejection each.
-verify_kat_test!(verify_kat_lvl1, KAT1, SqisignL1PublicKey, 100);
-verify_kat_test!(verify_kat_lvl3, KAT3, SqisignL3PublicKey, 100);
-verify_kat_test!(verify_kat_lvl5, KAT5, SqisignL5PublicKey, 100);
+verify_kat_test!(verify_kat_lvl1, KAT1, SqisignL1PublicKey);
+verify_kat_test!(verify_kat_lvl3, KAT3, SqisignL3PublicKey);
+verify_kat_test!(verify_kat_lvl5, KAT5, SqisignL5PublicKey);
+
+/// Runs `PQCgenKAT_sign.c` for the first `n` counts: key generation and
+/// signing from the per-count DRBG, compared with the stored vectors; when
+/// `n == 100` also rebuilds the `.rsp` text and checks its digest.
+#[cfg(feature = "cipher")]
+macro_rules! sign_kat {
+    ($kat:expr, $sk:ident, $pk:ident, $name:literal, $n:expr) => {{
+        use crate::rng::nist_kat::NistKatDrbg;
+        use core::fmt::Write;
+        let recs = parse_kat($kat);
+        let inputs = kat_inputs($n);
+        let mut rsp = String::new();
+        rsp.push_str(concat!("# ", $name, "\n\n"));
+        for (i, (rec, (seed, msg))) in recs.iter().zip(inputs.iter()).enumerate() {
+            let mut drbg = NistKatDrbg::new(seed);
+            let (sk, pk) = $sk::generate(&mut drbg);
+            assert_eq!(hex_upper(sk.to_bytes()), hex_upper(&rec.sk), "sk, count {i}");
+            assert_eq!(pk.to_bytes(), &rec.sk[..$pk::LEN], "pk, count {i}");
+            let sig = sk.sign(&mut drbg, msg).unwrap();
+            assert_eq!(hex_upper(&sig), hex_upper(&rec.sig), "sig, count {i}");
+            assert!(pk.verify(msg, &sig), "verify, count {i}");
+            write!(
+                rsp,
+                "count = {i}\nseed = {}\nmlen = {}\nmsg = {}\npk = {}\nsk = {}\nsmlen = {}\nsm = {}{}\n\n",
+                hex_upper(seed),
+                msg.len(),
+                hex_upper(msg),
+                hex_upper(pk.to_bytes()),
+                hex_upper(sk.to_bytes()),
+                sig.len() + msg.len(),
+                hex_upper(&sig),
+                hex_upper(msg)
+            )
+            .unwrap();
+        }
+        if $n == 100 {
+            assert_eq!(crate::hash::sha256(rsp.as_bytes()).to_vec(), rsp_digest($kat), "rsp digest");
+        }
+    }};
+}
+
+// Debug-profile smoke tests: the first official vector of each level
+// (key generation + signing + verification).
+#[cfg(feature = "cipher")]
+#[test]
+fn sign_kat_lvl1_first() {
+    sign_kat!(
+        KAT1,
+        SqisignL1PrivateKey,
+        SqisignL1PublicKey,
+        "SQIsign_p324_3",
+        1
+    );
+}
+
+#[cfg(feature = "cipher")]
+#[test]
+fn sign_kat_lvl3_first() {
+    sign_kat!(
+        KAT3,
+        SqisignL3PrivateKey,
+        SqisignL3PublicKey,
+        "SQIsign_p500_27",
+        1
+    );
+}
+
+#[cfg(feature = "cipher")]
+#[test]
+fn sign_kat_lvl5_first() {
+    sign_kat!(
+        KAT5,
+        SqisignL5PrivateKey,
+        SqisignL5PublicKey,
+        "SQIsign_p664_17",
+        1
+    );
+}
+
+// The complete official KAT files, byte for byte (run with `--release
+// --ignored`).
+#[cfg(feature = "cipher")]
+#[test]
+#[ignore = "slow: 100 key generations and signatures; run with --release --ignored"]
+fn sign_kat_lvl1_full() {
+    sign_kat!(
+        KAT1,
+        SqisignL1PrivateKey,
+        SqisignL1PublicKey,
+        "SQIsign_p324_3",
+        100
+    );
+}
+
+#[cfg(feature = "cipher")]
+#[test]
+#[ignore = "slow: 100 key generations and signatures; run with --release --ignored"]
+fn sign_kat_lvl3_full() {
+    sign_kat!(
+        KAT3,
+        SqisignL3PrivateKey,
+        SqisignL3PublicKey,
+        "SQIsign_p500_27",
+        100
+    );
+}
+
+#[cfg(feature = "cipher")]
+#[test]
+#[ignore = "slow: 100 key generations and signatures; run with --release --ignored"]
+fn sign_kat_lvl5_full() {
+    sign_kat!(
+        KAT5,
+        SqisignL5PrivateKey,
+        SqisignL5PublicKey,
+        "SQIsign_p664_17",
+        100
+    );
+}
+
+#[test]
+fn rejects_bad_lengths_and_noncanonical() {
+    let recs = parse_kat(KAT1);
+    let pkb = &recs[0].sk[..SqisignL1PublicKey::LEN];
+    assert_eq!(
+        SqisignL1PublicKey::from_bytes(&pkb[1..]).unwrap_err(),
+        Error::InvalidLength
+    );
+    let mut bad = pkb.to_vec();
+    // p = 3·2^324 − 1: an all-ones real part is ≥ p.
+    for b in bad[..lvl1::params::FP_ENCODED_BYTES].iter_mut() {
+        *b = 0xff;
+    }
+    assert_eq!(
+        SqisignL1PublicKey::from_bytes(&bad).unwrap_err(),
+        Error::Malformed
+    );
+    let pk = SqisignL1PublicKey::from_bytes(pkb).unwrap();
+    assert!(!pk.verify(b"m", &recs[0].sig[1..]));
+    assert_eq!(
+        SqisignL1PrivateKey::from_bytes(&recs[0].sk[1..]).unwrap_err(),
+        Error::InvalidLength
+    );
+    let sk = SqisignL1PrivateKey::from_bytes(&recs[0].sk).unwrap();
+    assert_eq!(sk.public_key(), pk);
+}
