@@ -791,10 +791,22 @@ fn ct_mul_i32c(a: I32c, b: I32c) -> I32c {
     }
 }
 
+/// `x << k` for a secret `k < 64`, the amount behind its own optimisation
+/// barrier. Two such shifts by one shared amount (the parts of a complex
+/// number) were SLP-vectorised on i686 into one SSE2 `psllq` with the
+/// amount in an XMM register. That instruction takes the same time for
+/// every amount, but Valgrind's memcheck requires the count of a vector
+/// shift to be defined and reports it; with a barrier per lane the two
+/// amounts are no longer provably equal and the shifts stay scalar.
+#[inline]
+fn shl64_secret(x: u64, k: u32) -> u64 {
+    x.wrapping_shl(black_box(k))
+}
+
 fn ct_shift_i64c(a: I64c, k: u32) -> I64c {
     I64c {
-        re: (a.re as u64).wrapping_shl(k) as i64,
-        im: (a.im as u64).wrapping_shl(k) as i64,
+        re: shl64_secret(a.re as u64, k) as i64,
+        im: shl64_secret(a.im as u64, k) as i64,
     }
 }
 
@@ -922,8 +934,8 @@ fn lg_gaussian_inner(
         let shift_left_x = (shift_diff & !(shift_diff >> 31)) as u32;
         let nsd = shift_diff.wrapping_neg();
         let shift_left_nb = (nsd & !(nsd >> 31)) as u32;
-        let x_adj = (x as u64).wrapping_shl(shift_left_x) as i64;
-        let y_adj = (y as u64).wrapping_shl(shift_left_x) as i64;
+        let x_adj = shl64_secret(x as u64, shift_left_x) as i64;
+        let y_adj = shl64_secret(y as u64, shift_left_x) as i64;
         let nb_adj = nb.wrapping_shl(shift_left_nb);
 
         let xr = round_ratio_62bit_ct(x_adj, nb_adj);

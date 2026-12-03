@@ -904,7 +904,10 @@ impl MontCtx {
         let nl = self.nl;
         let mut r = [0u64; IBZ_NLIMBS];
         let borrow = mp_sub_raw(&mut r, nl, a, nl, b, nl);
-        let m = borrow.wrapping_neg();
+        // Through `ct_nz`'s optimisation barrier: with a bare
+        // `borrow.wrapping_neg()` LLVM split the level-V instance into two
+        // paths on `borrow` (adding `n` or not), a branch on the operands.
+        let m = ct_nz(borrow);
         let mut nm = [0u64; IBZ_NLIMBS];
         for i in 0..nl {
             nm[i] = self.n[i] & m;
@@ -2355,7 +2358,7 @@ fn mp_shl_ct(t: &mut [u64], nwords: usize, shift: i32, max_shift: i32) {
     let bs = (shift & 63) as u32;
     for b in 0..nw {
         let off = 1usize << b;
-        let m = (((ws >> b) & 1) as u64).wrapping_neg();
+        let m = core::hint::black_box((((ws >> b) & 1) as u64).wrapping_neg());
         for i in (0..nwords).rev() {
             let cand = if i >= off { t[i - off] } else { 0 };
             t[i] ^= (t[i] ^ cand) & m;
@@ -2382,7 +2385,7 @@ fn mp_shift_ct(t: &mut [u64], nwords: usize, shift: i32, max_shift: i32) {
     let sign = (t[nwords - 1] >> 63).wrapping_neg();
     for b in 0..nw {
         let off = 1usize << b;
-        let m = (((ws >> b) & 1) as u64).wrapping_neg();
+        let m = core::hint::black_box((((ws >> b) & 1) as u64).wrapping_neg());
         for i in 0..nwords {
             let cl = if i >= off { cur[i - off] } else { 0 };
             let cr = if i + off < nwords { cur[i + off] } else { sign };
