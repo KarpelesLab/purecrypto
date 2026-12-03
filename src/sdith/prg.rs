@@ -424,7 +424,12 @@ mod hw {
 
     /// See [`super::encrypt_multi`]; requires [`available`].
     pub(super) fn multi(lb: usize, keys: &[u8], n: usize, buf: &mut [u8], nblk: usize) {
-        // SAFETY: only reached when `available()` returned true.
+        // `multi_inner` reads the keys through raw pointers: these checks
+        // keep this safe wrapper sound for any input.
+        assert!(matches!(lb, 16 | 24 | 32) && n <= MULTI);
+        assert!(keys.len() >= n * lb);
+        // SAFETY: only reached when `available()` returned true; `keys`
+        // holds `n ≤ MULTI` keys of a supported length (checked above).
         unsafe { multi_inner(lb, keys, n, buf, nblk) }
     }
 }
@@ -434,7 +439,7 @@ mod hw {
 /// category's cipher keyed with that seed (the multi-key batch of the seed
 /// tree and the leaf expansion; the hardware path interleaves the keys).
 pub(crate) fn encrypt_multi(lb: usize, keys: &[u8], n: usize, buf: &mut [u8], nblk: usize) {
-    debug_assert!(n <= MULTI);
+    assert!(n <= MULTI && keys.len() >= n * lb);
     #[cfg(target_arch = "x86_64")]
     if hw::available() {
         hw::multi(lb, keys, n, buf, nblk);
@@ -766,5 +771,23 @@ mod tests {
                 assert_eq!(buf, expect, "lb {lb} n {n}");
             }
         }
+    }
+
+    /// Too few key bytes for `n` keys is a panic, never an out-of-bounds
+    /// read (on any backend).
+    #[test]
+    #[should_panic]
+    fn encrypt_multi_rejects_short_keys() {
+        let keys = [7u8; 32 * 3 - 1];
+        let mut buf = [0u8; 3 * 32];
+        encrypt_multi(32, &keys, 3, &mut buf, 1);
+    }
+
+    #[test]
+    #[should_panic]
+    fn encrypt_multi_rejects_too_many_keys() {
+        let keys = [7u8; 16 * (MULTI + 1)];
+        let mut buf = [0u8; 16 * (MULTI + 1)];
+        encrypt_multi(16, &keys, MULTI + 1, &mut buf, 1);
     }
 }
