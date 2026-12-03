@@ -1105,6 +1105,16 @@ impl DtlsClientConnection12 {
                 }
             };
             let consumed = frag.len;
+            // A Finished is only ever valid under the new epoch's keys
+            // (RFC 6347 §4.1 / RFC 5246 §7.4.9: the first message after
+            // ChangeCipherSpec). On the unauthenticated epoch-0 path — which
+            // stays open after the CCS while the server's flight is collected
+            // — a plaintext Finished is therefore never genuine: drop it
+            // silently before it reaches the reassembler or the handshake.
+            if !authenticated && frag.msg_type == hs_type::FINISHED {
+                off += consumed;
+                continue;
+            }
             // Special-case HelloVerifyRequest: it has the unusual property
             // of NOT incrementing the client's reassembler message_seq
             // counter consistently across implementations. RFC 6347 §4.2.2

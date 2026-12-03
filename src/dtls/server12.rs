@@ -1321,6 +1321,16 @@ impl<R: RngCore> DtlsServerConnection12<R> {
                 }
             };
             let consumed = frag.len;
+            // A Finished is only ever valid under the new epoch's keys
+            // (RFC 6347 §4.1 / RFC 5246 §7.4.9: the first message after
+            // ChangeCipherSpec). On the unauthenticated epoch-0 path — which
+            // stays open after the CCS while the client's flight is collected
+            // — a plaintext Finished is therefore never genuine: drop it
+            // silently before it reaches the reassembler or the handshake.
+            if !authenticated && frag.msg_type == hs_type::FINISHED {
+                off += consumed;
+                continue;
+            }
             // Pre-state-allocation cookie path: when we're still
             // awaiting the first or second CH and the reassembler hasn't
             // been built, the fragment can only be (part of) a ClientHello.
@@ -2175,6 +2185,31 @@ impl<R: RngCore> DtlsServerConnection12<R> {
             .as_ref()
             .map_or(0, |r| r.expected_msg_seq());
         self.dispatch_one(msg_type, seq, body)
+    }
+
+    /// Test-only: the client's genuine Finished (the `verify_data` the
+    /// server expects over its current transcript, at the next expected
+    /// `message_seq`) framed as a *plaintext* epoch-0 record — what an
+    /// attacker would have to inject to complete the handshake without the
+    /// client's record keys, were epoch-0 Finished messages honoured.
+    #[cfg(test)]
+    pub(crate) fn plaintext_client_finished_for_test(&self) -> Vec<u8> {
+        let master = self.master.expect("master derived");
+        let suite = self.suite.expect("suite negotiated");
+        let th = self.transcript.current_hash();
+        let vd = finished_verify_data(suite.hash, &master, b"client finished", th.as_slice());
+        let seq = self
+            .reassembler
+            .as_ref()
+            .map_or(0, |r| r.expected_msg_seq());
+        let mut hs = alloc::vec![hs_type::FINISHED, 0, 0, 12];
+        hs.extend_from_slice(&seq.to_be_bytes());
+        hs.extend_from_slice(&[0, 0, 0, 0, 0, 12]);
+        hs.extend_from_slice(vd.as_slice());
+        let mut rec = alloc::vec![22u8, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0x70];
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+        rec
     }
 
     /// Test-only: queues a raw 2-byte alert (`level ‖ description`) under

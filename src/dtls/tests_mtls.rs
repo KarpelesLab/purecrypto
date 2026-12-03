@@ -718,6 +718,30 @@ fn spoofed_ccs_between_key_exchange_and_certificate_verify_12() {
     assert_mutual_handshake_done_12(&mut client, &mut server);
 }
 
+/// DTLS-A1: epoch-0 handshake records stay readable after the client's CCS
+/// (see above), but a Finished is only ever valid under the new epoch's
+/// keys. A *plaintext* Finished carrying the correct `verify_data` — as if
+/// an attacker had learned it — must be dropped silently, not complete the
+/// handshake; the genuine encrypted Finished then does.
+#[test]
+fn plaintext_finished_after_ccs_is_ignored_12() {
+    let (mut client, mut server) = Setup::mutual(true).pair12();
+    let flight = client_final_flight_12(&mut client, &mut server);
+    assert_eq!(flight.len(), 5);
+    // Certificate, ClientKeyExchange, CCS, CertificateVerify.
+    for dg in &flight[..4] {
+        server.feed_datagram(dg).unwrap();
+    }
+    let forged = server.plaintext_client_finished_for_test();
+    server.feed_datagram(&forged).unwrap();
+    assert!(
+        !server.is_handshake_complete(),
+        "a plaintext Finished must not complete the handshake"
+    );
+    server.feed_datagram(&flight[4]).unwrap();
+    assert_mutual_handshake_done_12(&mut client, &mut server);
+}
+
 /// A server that requested no certificate refuses an unsolicited one, and
 /// a client that was not asked sends none.
 #[test]
