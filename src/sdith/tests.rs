@@ -1,0 +1,240 @@
+//! SDitH tests: the official round-3 KATs (full count-0 entries plus a
+//! SHA3-256 digest of every count's pk / sk / sm), sizes, and round-trip /
+//! tamper tests.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use super::{ParamSet, PrivateKey, PublicKey};
+use crate::hash::{Digest, Sha3_256};
+
+fn hex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+        .collect()
+}
+
+fn to_hex(b: &[u8]) -> String {
+    use core::fmt::Write;
+    let mut s = String::new();
+    for x in b {
+        write!(s, "{x:02x}").expect("write");
+    }
+    s
+}
+
+/// The digest-file name of a set.
+fn kat_name(set: ParamSet) -> &'static str {
+    match set {
+        ParamSet::L1Short => "l1_short",
+        ParamSet::L1Fast => "l1_fast",
+        ParamSet::L3Short => "l3_short",
+        ParamSet::L3Fast => "l3_fast",
+        ParamSet::L5Short => "l5_short",
+        ParamSet::L5Fast => "l5_fast",
+        ParamSet::L1ShortCipherPow => "l1_short_cipherpow",
+        ParamSet::L1FastCipherPow => "l1_fast_cipherpow",
+        ParamSet::L3ShortCipherPow => "l3_short_cipherpow",
+        ParamSet::L3FastCipherPow => "l3_fast_cipherpow",
+        ParamSet::L5ShortCipherPow => "l5_short_cipherpow",
+        ParamSet::L5FastCipherPow => "l5_fast_cipherpow",
+    }
+}
+
+#[test]
+fn sizes_match_specification() {
+    // Spec §4.3 Tables 4 and 5 (pk, sk, signature bytes).
+    let expect = [
+        (70, 147, 3721),
+        (70, 147, 4914),
+        (98, 208, 8484),
+        (98, 208, 10852),
+        (132, 275, 15147),
+        (132, 275, 19144),
+        (70, 147, 3721),
+        (70, 147, 4643),
+        (98, 208, 8484),
+        (98, 208, 10452),
+        (132, 275, 15147),
+        (132, 275, 19144),
+    ];
+    for (set, (pk, sk, sig)) in ParamSet::ALL.iter().zip(expect) {
+        assert_eq!(set.public_key_size(), pk, "{}", set.name());
+        assert_eq!(set.private_key_size(), sk, "{}", set.name());
+        assert_eq!(set.signature_size(), sig, "{}", set.name());
+    }
+}
+
+#[cfg(feature = "cipher")]
+mod kat {
+    use super::*;
+
+    const DIGESTS: &str = include_str!("../../testdata/sdith/sdith_kat_digests.txt");
+
+    /// The `(seed, msg)` of every count of a `PQCgenKAT_sign` run.
+    fn kat_inputs(count: usize) -> Vec<([u8; 48], Vec<u8>)> {
+        use crate::rng::RngCore;
+        use crate::rng::nist_kat::NistKatDrbg;
+        let entropy: [u8; 48] = core::array::from_fn(|i| i as u8);
+        let mut master = NistKatDrbg::new(&entropy);
+        (0..count)
+            .map(|i| {
+                let mut seed = [0u8; 48];
+                master.fill_bytes(&mut seed);
+                let mut msg = alloc::vec![0u8; 33 * (i + 1)];
+                master.fill_bytes(&mut msg);
+                (seed, msg)
+            })
+            .collect()
+    }
+
+    /// `crypto_sign_keypair` + `crypto_sign` + `crypto_sign_open` of the
+    /// reference harness for one count: `(pk, sk, sm)`. The reference draws
+    /// the key-generation entropy and the signing entropy with one
+    /// `randombytes` call each, as `generate` / `sign` do.
+    fn run_kat(set: ParamSet, seed: &[u8; 48], msg: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        use crate::rng::nist_kat::NistKatDrbg;
+        let mut drbg = NistKatDrbg::new(seed);
+        let (sk, pk) = PrivateKey::generate(set, &mut drbg);
+        let sig = sk.sign(&mut drbg, msg);
+        assert!(
+            pk.verify(&sig, msg),
+            "{}: own signature rejected",
+            set.name()
+        );
+        let mut sm = msg.to_vec();
+        sm.extend_from_slice(&sig);
+        (pk.to_bytes().to_vec(), sk.to_bytes().to_vec(), sm)
+    }
+
+    /// Checks counts `counts` of `set` against the digest file.
+    pub(super) fn check_digests(set: ParamSet, counts: core::ops::Range<usize>) {
+        let name = kat_name(set);
+        let inputs = kat_inputs(counts.end);
+        let mut checked = 0;
+        for line in DIGESTS.lines().filter(|l| !l.starts_with('#')) {
+            let f: Vec<&str> = line.split(' ').collect();
+            if f[0] != name {
+                continue;
+            }
+            let count: usize = f[1].parse().expect("count");
+            if !counts.contains(&count) {
+                continue;
+            }
+            let (seed, msg) = &inputs[count];
+            let (pk, sk, sm) = run_kat(set, seed, msg);
+            let h = |b: &[u8]| to_hex(&Sha3_256::digest(b));
+            assert_eq!(h(&pk), f[2], "{name} count {count}: pk");
+            assert_eq!(h(&sk), f[3], "{name} count {count}: sk");
+            assert_eq!(h(&sm), f[4], "{name} count {count}: sm");
+            checked += 1;
+        }
+        assert_eq!(checked, counts.len(), "{name}: digest lines missing");
+    }
+
+    /// The first entry of the official `.rsp` file, compared in full.
+    fn check_full_entry(set: ParamSet, rsp: &str) {
+        let mut fields = alloc::collections::BTreeMap::new();
+        for line in rsp.lines().filter(|l| !l.starts_with('#')) {
+            if let Some((k, v)) = line.split_once(" = ") {
+                fields.insert(k, v);
+            }
+        }
+        let seed: [u8; 48] = hex(fields["seed"]).try_into().expect("48-byte seed");
+        let msg = hex(fields["msg"]);
+        let (inputs_seed, inputs_msg) = kat_inputs(1).remove(0);
+        assert_eq!(seed, inputs_seed);
+        assert_eq!(msg, inputs_msg);
+        let (pk, sk, sm) = run_kat(set, &seed, &msg);
+        assert_eq!(to_hex(&pk), fields["pk"].to_ascii_lowercase());
+        assert_eq!(to_hex(&sk), fields["sk"].to_ascii_lowercase());
+        assert_eq!(sm.len(), fields["smlen"].parse::<usize>().expect("smlen"));
+        assert_eq!(to_hex(&sm), fields["sm"].to_ascii_lowercase());
+
+        let pk2 = PublicKey::from_bytes(set, &pk).expect("pk");
+        assert!(pk2.verify(&sm[msg.len()..], &msg));
+        let sk2 = PrivateKey::from_bytes(set, &sk).expect("sk");
+        assert_eq!(sk2.public_key(), pk2);
+    }
+
+    #[test]
+    fn kat_l1_short_count0_full() {
+        check_full_entry(
+            ParamSet::L1Short,
+            include_str!("../../testdata/sdith/sdith_l1_short_count0.rsp"),
+        );
+    }
+
+    #[test]
+    fn kat_l3_fast_cipherpow_count0_full() {
+        check_full_entry(
+            ParamSet::L3FastCipherPow,
+            include_str!("../../testdata/sdith/sdith_l3_fast_cipherpow_count0.rsp"),
+        );
+    }
+
+    /// Two counts of every set (debug-friendly).
+    #[test]
+    fn kat_all_sets_first_counts() {
+        for set in ParamSet::ALL {
+            check_digests(set, 0..2);
+        }
+    }
+
+    /// All 100 counts of all twelve sets (release: `cargo test --release
+    /// --features sdith sdith::tests::kat::kat_all_counts -- --ignored`).
+    #[test]
+    #[ignore = "slow: 1200 key generations and signatures"]
+    fn kat_all_counts() {
+        for set in ParamSet::ALL {
+            check_digests(set, 0..100);
+        }
+    }
+}
+
+#[test]
+fn round_trip_and_tamper() {
+    use crate::hash::Sha256;
+    use crate::rng::HmacDrbg;
+    for set in [
+        ParamSet::L1Fast,
+        ParamSet::L1FastCipherPow,
+        ParamSet::L5Fast,
+    ] {
+        let mut rng = HmacDrbg::<Sha256>::new(b"sdith tests", set.name().as_bytes(), &[]);
+        let (sk, pk) = PrivateKey::generate(set, &mut rng);
+        let msg = b"SDitH round trip";
+        let sig = sk.sign(&mut rng, msg);
+        assert!(pk.verify(&sig, msg));
+        assert!(!pk.verify(&sig, b"other message"));
+        assert!(!pk.verify(&sig[..sig.len() - 1], msg));
+        let mut long = sig.clone();
+        long.push(0);
+        assert!(!pk.verify(&long, msg));
+        // Flip one bit in each field-ish region.
+        for pos in [
+            0,
+            40,
+            sig.len() / 3,
+            sig.len() / 2,
+            sig.len() - 70,
+            sig.len() - 5,
+            sig.len() - 1,
+        ] {
+            let mut bad = sig.clone();
+            bad[pos] ^= 0x10;
+            assert!(!pk.verify(&bad, msg), "{} pos {pos}", set.name());
+        }
+        // Another key's signature.
+        let (_, pk2) = PrivateKey::generate(set, &mut rng);
+        assert!(!pk2.verify(&sig, msg));
+        // Round trips of the encodings.
+        let sk2 = PrivateKey::from_bytes(set, sk.to_bytes()).unwrap();
+        assert_eq!(sk2.public_key(), pk);
+        assert!(PrivateKey::from_bytes(set, &sk.to_bytes()[1..]).is_err());
+        assert!(PublicKey::from_bytes(set, &pk.to_bytes()[1..]).is_err());
+        let mut out = alloc::vec![0u8; sig.len() + 1];
+        assert!(sk.sign_into(&mut rng, msg, &mut out).is_err());
+    }
+}

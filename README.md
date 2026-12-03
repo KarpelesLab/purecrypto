@@ -182,6 +182,7 @@ known limitations for each row live in [docs/validation.md](docs/validation.md).
 | `csidh` | CSIDH-512 / CSIDH-1024 isogeny key exchange with a constant-time group action, matching the authors' reference. **Not standardized; CSIDH-512's quantum security is estimated below NIST level 1** (Peikert; Bonnetain–Schrottenloher) — research / hybrid use only (opt-in) |
 | `qruov` | QR-UOV (NIST additional signatures, round 3, spec v3.0): quotient-ring UOV over GF(7)/GF(31)/GF(127), all 15 parameter sets with the AES and SHAKE PRGs, KAT-exact (opt-in) |
 | `snova` | SNOVA multivariate signatures (NIST additional signatures, round 3, spec v3.1): all 18 recommended sets (SHAKE / AES), KAT-exact, allocation-free (opt-in) |
+| `sdith` | SDitH v3 (NIST additional signatures, round 3): syndrome-decoding-in-the-head (VOLEitH over GF(2)) signatures, all 12 parameter sets, byte-exact with the official KATs (opt-in) |
 | `lms`, `xmss` | LMS/HSS and XMSS/XMSS^MT stateful hash-based signatures (SP 800-208) |
 | `ascon` | Ascon-AEAD128, Ascon-Hash256, XOF128, CXOF128 (SP 800-232) |
 | `aez` | AEZ v5 robust authenticated encryption |
@@ -208,6 +209,7 @@ features are `quic`, `hpke`, `ech`, `falcon`, `ristretto255`, `bip340`, the
 `zkp-*` set, the `hazmat-*` set, the additional post-quantum schemes (`ntru`,
 `ntruprime`, `frodokem`, `hqc`, `bike`, `mceliece`, `mayo`, `uov`, `cross`,
 `faest`, `sqisign`, `qruov`, `snova`), `dsa`, `bls`, `bn254`, `bls12-377`, `fpe`, `chunked`,
+`faest`, `sqisign`, `qruov`, `sdith`), `dsa`, `bls`, `bn254`, `bls12-377`, `fpe`, `chunked`,
 `legacy-ec`, `ec-custom`, `gost`, `csidh`, `legacy-ciphers`, `legacy-hashes`, `vmac`,
 `tls-legacy`, `wasi-getrandom`, `ffi`, `tokio` and `mio`. Disable the defaults
 for a `no_std` build and re-enable only what you need:

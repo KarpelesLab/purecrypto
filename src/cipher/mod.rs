@@ -80,7 +80,7 @@
 #![cfg_attr(not(feature = "alloc"), doc = "", doc = "[`AesSiv`]: crate#no_std")]
 
 mod aegis;
-mod aes;
+pub(crate) mod aes;
 #[cfg(feature = "aez")]
 mod aez;
 mod aria;

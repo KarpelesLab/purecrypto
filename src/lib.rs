@@ -133,6 +133,8 @@ pub mod snova;
 pub mod cross;
 #[cfg(feature = "csidh")]
 pub mod csidh;
+#[cfg(feature = "sdith")]
+pub mod sdith;
 #[cfg(feature = "sqisign")]
 pub mod sqisign;
 #[cfg(feature = "uov")]

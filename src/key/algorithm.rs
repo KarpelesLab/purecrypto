@@ -144,6 +144,8 @@ pub enum Algorithm {
     QrUov,
     /// SNOVA (round 3, specification v3.1), any of its 18 parameter sets.
     Snova,
+    /// SDitH (specification v3.0), any of its 12 parameter sets.
+    Sdith,
 }
 
 /// The asymmetric operation a key was asked to perform.

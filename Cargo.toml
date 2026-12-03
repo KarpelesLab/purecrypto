@@ -328,6 +328,12 @@ qruov = ["hash", "cipher", "rng", "alloc"]
 # signatures over a noncommutative matrix ring, all 18 recommended parameter
 # sets (SHAKE and AES public-key expansion). Opt-in; allocation-free.
 snova = ["hash", "cipher", "rng"]
+# SDitH v3 (NIST additional signatures, round 3): Syndrome-Decoding-in-the-
+# Head signatures over GF(2) in the VOLEitH framework, all twelve parameter
+# sets (categories I/III/V, short/fast, SHAKE or cipher proof of work). Needs
+# `alloc` (GGM forest and VOLE matrices, up to ~4 MB) and `cipher` for the
+# constant-time AES / Rijndael-256 PRGs.
+sdith = ["hash", "cipher", "rng", "alloc"]
 # Ascon (NIST SP 800-232 lightweight cryptography): Ascon-AEAD128 plus
 # Ascon-Hash256 / Ascon-XOF128 / Ascon-CXOF128, all from one 320-bit
 # permutation.
@@ -559,7 +565,7 @@ required-features = ["std", "cipher", "hash", "ec", "rsa", "mlkem", "mldsa", "sl
 [[test]]
 name = "ct_valgrind"
 harness = false
-required-features = ["__ct-check", "std", "hash", "cipher", "kdf", "rng", "rsa", "ec", "mlkem", "mldsa", "slhdsa", "der", "dh", "ascon", "alloc", "mac", "hpke", "bls", "bn254", "bls12-377", "lms", "xmss", "falcon", "tls", "dtls", "quic", "bip340", "zkp", "ristretto255", "dsa", "chunked", "jose", "aez", "legacy-ciphers", "vmac", "qruov", "csidh", "ntru", "ntruprime", "frodokem", "hqc", "bike", "mceliece", "mayo", "cross", "faest", "gost", "sqisign", "snova", "uov"]
+required-features = ["__ct-check", "std", "hash", "cipher", "kdf", "rng", "rsa", "ec", "mlkem", "mldsa", "slhdsa", "der", "dh", "ascon", "alloc", "mac", "hpke", "bls", "bn254", "bls12-377", "lms", "xmss", "falcon", "tls", "dtls", "quic", "bip340", "zkp", "ristretto255", "dsa", "chunked", "jose", "aez", "legacy-ciphers", "vmac", "qruov", "csidh", "ntru", "ntruprime", "frodokem", "hqc", "bike", "mceliece", "mayo", "cross", "faest", "gost", "sqisign", "snova", "uov", "sdith"]
 
 [lints.rust]
 # `fullrust` is a custom, out-of-tree `target_os` (a libc-free Linux
