@@ -411,8 +411,17 @@ fn mp_lehmer_combine(
 }
 
 // ---------------------------------------------------------------------------
-// Variable-size Montgomery arithmetic for odd moduli (modexp helpers).
+// Montgomery arithmetic for odd moduli (modexp helpers).
+//
+// Constant time in the operand and modulus values: the width `nl` comes
+// from the modulus's (public) bound, not its bit size; `R mod n` and
+// `R² mod n` come from modular doublings instead of a division; the final
+// subtractions are masked; the exponentiation is a fixed 4-bit window over
+// the exponent's public bound with a masked table scan.
 // ---------------------------------------------------------------------------
+
+/// Window width of [`MontCtx::pow`].
+const MONT_WINDOW: usize = 4;
 
 struct MontCtx {
     n: [u64; IBZ_NLIMBS],
@@ -423,36 +432,51 @@ struct MontCtx {
 }
 
 impl MontCtx {
-    /// `m` odd, positive.
+    /// `m` odd, positive. The Montgomery radix is `R = 2^(64·nl)` with
+    /// `nl` the limb count of `m`'s bound; results converted back with
+    /// [`MontCtx::to_ibz`] do not depend on it.
     fn new(m: &Ibz) -> MontCtx {
-        let bits = m.bitsize();
-        let nl = nlimbs(bits).max(1);
+        let nl = nlimbs(m.bitlen).clamp(1, IBZ_NLIMBS);
         let mut n = [0u64; IBZ_NLIMBS];
         n[..nl].copy_from_slice(&m.limbs[..nl]);
         let mut x: u64 = 1;
         for _ in 0..7 {
             x = x.wrapping_mul(2u64.wrapping_sub(n[0].wrapping_mul(x)));
         }
-        // R mod n and R^2 mod n via division
-        let mut big = [0u64; WS];
-        big[nl] = 1;
-        let mut q = [0u64; WS];
-        let mut r = [0u64; WS];
-        mp_divmod(&mut q, &mut r, &big, nl + 1, &n, nl);
-        let mut one = [0u64; IBZ_NLIMBS];
-        one[..nl].copy_from_slice(&r[..nl]);
-        let mut big2 = [0u64; WS];
-        big2[2 * nl] = 1;
-        mp_divmod(&mut q, &mut r, &big2, 2 * nl + 1, &n, nl);
-        let mut r2 = [0u64; IBZ_NLIMBS];
-        r2[..nl].copy_from_slice(&r[..nl]);
-        MontCtx {
+        let mut ctx = MontCtx {
             n,
             nl,
             ninv: x.wrapping_neg(),
-            r2,
-            one,
+            r2: [0u64; IBZ_NLIMBS],
+            one: [0u64; IBZ_NLIMBS],
+        };
+        // 1 mod n (n = 1 gives 0), then R = 2^(64·nl) and R² by doubling.
+        let mut acc = [0u64; IBZ_NLIMBS];
+        acc[0] = 1;
+        acc = ctx.reduce_once(&acc, 0);
+        for _ in 0..64 * nl {
+            acc = ctx.add(&acc, &acc);
         }
+        ctx.one = acc;
+        for _ in 0..64 * nl {
+            acc = ctx.add(&acc, &acc);
+        }
+        ctx.r2 = acc;
+        ctx
+    }
+
+    /// `x − n` if `hi:x ≥ n`, else `x`, for `hi:x < 2n` (`hi` the bit
+    /// above the `nl` limbs). Masked, no branch.
+    fn reduce_once(&self, x: &[u64; IBZ_NLIMBS], hi: u64) -> [u64; IBZ_NLIMBS] {
+        let nl = self.nl;
+        let mut d = [0u64; IBZ_NLIMBS];
+        let borrow = mp_sub_raw(&mut d, nl, x, nl, &self.n, nl);
+        let take = ct_nz(hi | (borrow ^ 1));
+        let mut r = [0u64; IBZ_NLIMBS];
+        for i in 0..nl {
+            r[i] = ct_sel(take, d[i], x[i]);
+        }
+        r
     }
 
     fn mul(&self, a: &[u64; IBZ_NLIMBS], b: &[u64; IBZ_NLIMBS]) -> [u64; IBZ_NLIMBS] {
@@ -482,18 +506,15 @@ impl MontCtx {
         }
         let mut r = [0u64; IBZ_NLIMBS];
         r[..nl].copy_from_slice(&t[..nl]);
-        if t[nl] != 0 || mp_compare(&r[..nl], &self.n[..nl]) >= 0 {
-            let mut d = [0u64; IBZ_NLIMBS];
-            mp_sub_raw(&mut d, nl, &r, nl, &self.n, nl);
-            r = d;
-        }
-        r
+        self.reduce_once(&r, t[nl])
     }
 
+    /// `x` (reduced, `0 ≤ x < n`) in Montgomery form. Only the limbs of
+    /// `x`'s own bound are read; the rest are zero for a reduced value.
     fn to_mont(&self, x: &Ibz) -> [u64; IBZ_NLIMBS] {
-        // x is reduced in [0, n)
         let mut a = [0u64; IBZ_NLIMBS];
-        a[..self.nl].copy_from_slice(&x.limbs[..self.nl]);
+        let k = nlimbs(x.bitlen).min(self.nl);
+        a[..k].copy_from_slice(&x.limbs[..k]);
         self.mul(&a, &self.r2)
     }
 
@@ -503,44 +524,71 @@ impl MontCtx {
         self.mul(a, &one)
     }
 
+    /// `a^e` for `e ≥ 0`: a fixed 4-bit window over the public bound of
+    /// `e` (leading zero windows multiply by one), with the table entry
+    /// selected by a full masked scan.
     fn pow(&self, a: &[u64; IBZ_NLIMBS], e: &Ibz) -> [u64; IBZ_NLIMBS] {
-        let nb = e.bitsize();
+        let nl = self.nl;
+        let mut table = [[0u64; IBZ_NLIMBS]; 1 << MONT_WINDOW];
+        table[0] = self.one;
+        table[1] = *a;
+        for i in 2..(1 << MONT_WINDOW) {
+            table[i] = self.mul(&table[i - 1], a);
+        }
+        let elimbs = nlimbs(e.bitlen);
+        let nwin = (e.bitlen.max(1) as usize).div_ceil(MONT_WINDOW);
         let mut acc = self.one;
-        for i in (0..nb).rev() {
-            acc = self.mul(&acc, &acc);
-            if (e.limbs[(i / 64) as usize] >> (i % 64)) & 1 == 1 {
-                acc = self.mul(&acc, a);
+        for w in (0..nwin).rev() {
+            if w + 1 != nwin {
+                for _ in 0..MONT_WINDOW {
+                    acc = self.mul(&acc, &acc);
+                }
             }
+            let bit = w * MONT_WINDOW;
+            let (li, bi) = (bit / 64, bit % 64);
+            let mut idx = if li < elimbs { e.limbs[li] >> bi } else { 0 };
+            if bi + MONT_WINDOW > 64 && li + 1 < elimbs {
+                idx |= e.limbs[li + 1] << (64 - bi);
+            }
+            let idx = idx & ((1 << MONT_WINDOW) - 1);
+            let mut sel = [0u64; IBZ_NLIMBS];
+            for (k, entry) in table.iter().enumerate() {
+                let hit = !ct_nz(idx ^ k as u64);
+                for i in 0..nl {
+                    sel[i] |= entry[i] & hit;
+                }
+            }
+            acc = self.mul(&acc, &sel);
         }
         acc
     }
 
     fn eq(&self, a: &[u64; IBZ_NLIMBS], b: &[u64; IBZ_NLIMBS]) -> bool {
-        a[..self.nl] == b[..self.nl]
+        let mut acc = 0u64;
+        for i in 0..self.nl {
+            acc |= a[i] ^ b[i];
+        }
+        ct_nz(acc) == 0
     }
 
     fn sub(&self, a: &[u64; IBZ_NLIMBS], b: &[u64; IBZ_NLIMBS]) -> [u64; IBZ_NLIMBS] {
+        let nl = self.nl;
         let mut r = [0u64; IBZ_NLIMBS];
-        let borrow = mp_sub_raw(&mut r, self.nl, a, self.nl, b, self.nl);
-        if borrow != 0 {
-            let mut s = [0u64; IBZ_NLIMBS];
-            mp_add_raw(&mut s, self.nl, &r, self.nl, &self.n, self.nl);
-            r = s;
+        let borrow = mp_sub_raw(&mut r, nl, a, nl, b, nl);
+        let m = borrow.wrapping_neg();
+        let mut nm = [0u64; IBZ_NLIMBS];
+        for i in 0..nl {
+            nm[i] = self.n[i] & m;
         }
-        r
+        let mut s = [0u64; IBZ_NLIMBS];
+        mp_add_raw(&mut s, nl, &r, nl, &nm, nl);
+        s
     }
 
     fn add(&self, a: &[u64; IBZ_NLIMBS], b: &[u64; IBZ_NLIMBS]) -> [u64; IBZ_NLIMBS] {
-        let mut r = [0u64; IBZ_NLIMBS + 1];
+        let mut r = [0u64; IBZ_NLIMBS];
         let c = mp_add_raw(&mut r, self.nl, a, self.nl, b, self.nl);
-        let mut out = [0u64; IBZ_NLIMBS];
-        out[..self.nl].copy_from_slice(&r[..self.nl]);
-        if c != 0 || mp_compare(&out[..self.nl], &self.n[..self.nl]) >= 0 {
-            let mut d = [0u64; IBZ_NLIMBS];
-            mp_sub_raw(&mut d, self.nl, &out, self.nl, &self.n, self.nl);
-            out = d;
-        }
-        out
+        self.reduce_once(&r, c)
     }
 
     fn zero(&self) -> [u64; IBZ_NLIMBS] {
@@ -550,7 +598,8 @@ impl MontCtx {
     fn to_ibz(&self, a: &[u64; IBZ_NLIMBS], bitlen: i32) -> Ibz {
         let v = self.from_mont(a);
         let mut r = Ibz::INIT0;
-        r.limbs[..self.nl].copy_from_slice(&v[..self.nl]);
+        let k = self.nl.min(nlimbs(bitlen));
+        r.limbs[..k].copy_from_slice(&v[..k]);
         r.bitlen = bitlen;
         r
     }
@@ -2338,12 +2387,56 @@ mod tests {
         0
     }
 
+    /// A positive value of `bits` random bits under the bound `bound`.
+    fn positive(r: &mut Rng, bits: i32, bound: i32) -> Ibz {
+        let mut x = Ibz::INIT0;
+        for i in 0..nlimbs(bits) {
+            x.limbs[i] = r.next();
+        }
+        x.bitlen = bits + 1;
+        let mut x = Ibz::copy_bits(&x.limbs, bits);
+        x.set_bound(bound);
+        x
+    }
+
+    #[test]
+    fn montgomery_pow_matches_schoolbook() {
+        let mut r = Rng(0x0123_4567_89ab_cdef);
+        for round in 0..300 {
+            let mbits = 2 + (r.next() % 700) as i32;
+            let slack = (r.next() % 300) as i32;
+            let mut m = positive(&mut r, mbits, mbits + 1 + slack);
+            m.limbs[0] |= 1;
+            let x = Ibz::modulo(&positive(&mut r, mbits + 8, mbits + 9), &m);
+            let ebits = 1 + (r.next() % 260) as i32;
+            let eslack = (r.next() % 70) as i32;
+            let e = if round % 17 == 0 {
+                Ibz::ZERO
+            } else {
+                positive(&mut r, ebits, ebits + 1 + eslack)
+            };
+            let got = Ibz::pow_mod(&x, &e, &m);
+            let mut want = Ibz::modulo(&Ibz::ONE, &m);
+            for i in (0..e.bitsize()).rev() {
+                want = Ibz::modulo(&want.mul(&want), &m);
+                if (e.limbs[(i / 64) as usize] >> (i % 64)) & 1 == 1 {
+                    want = Ibz::modulo(&want.mul(&x), &m);
+                }
+            }
+            assert_eq!(got.cmp(&want), 0, "{x:?}^{e:?} mod {m:?}");
+        }
+    }
+
     #[test]
     fn ct_scans_match_reference() {
         let mut r = Rng(0x9e37_79b9_7f4a_7c15);
         for _ in 0..20000 {
             let a = sample(&mut r);
-            let b = if r.next().is_multiple_of(4) { a } else { sample(&mut r) };
+            let b = if r.next().is_multiple_of(4) {
+                a
+            } else {
+                sample(&mut r)
+            };
             assert_eq!(a.bitsize(), ref_bitsize(&a), "{a:?}");
             assert_eq!(a.two_adic(), ref_two_adic(&a), "{a:?}");
             assert_eq!(a.cmp(&b), ref_cmp(&a, &b), "{a:?} {b:?}");
