@@ -700,6 +700,14 @@ pub fn bike_l1_classify_decaps_key(key: &crate::bike::BikeL1DecapsKey) {
     key.ct_classify_secrets();
 }
 
+/// Marks the secret parts of a BIKE v5.1 L1 decapsulation key (`h0`, `h1`,
+/// `σ` and their cached supports) secret; see
+/// [`bike_l1_classify_decaps_key`].
+#[cfg(feature = "bike")]
+pub fn bike_v51_l1_classify_decaps_key(key: &crate::bike::v51::BikeL1DecapsKey) {
+    key.ct_classify_secrets();
+}
+
 /// SQIsign level I: the `GF(p²)` arithmetic and the curve ladders the
 /// module documents as constant time, on a secret input of two 48-byte
 /// scalars and an 82-byte field element (see `sqisign::ct_check_lvl1`).

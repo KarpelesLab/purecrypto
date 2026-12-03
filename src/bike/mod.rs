@@ -24,12 +24,31 @@
 //!
 //! The shared secret is 32 bytes for every set.
 //!
-//! Version 5.2 is **not wire-compatible with v5.1** (2022-10-10), which
-//! seeded `H` with `m` alone and recommended the BGF decoder; the awslabs
-//! `bike-kem` additional implementation implemented v5.1 at the time of
-//! writing. The decoder choice does not affect interoperability (any
-//! decoder that succeeds returns the same error vector); it affects only
-//! the decoding failure rate.
+//! The earlier **v5.1** (2022-10-10, the round-4 submission) is available
+//! in the [`v51`] submodule, with the same type names.
+//!
+//! # v5.1 and v5.2
+//!
+//! The two revisions share the parameters `(r, w, t)`, the ring encoding,
+//! the hashes `L` and `K`, the shape of the ciphertext and the public key,
+//! but are **not interoperable**. Comparing the reference implementations
+//! of the round-4 package (`Reference_Implementation.2022.10.04.1`) and of
+//! v5.2 (`Reference_Implementation.2024.10.10.1`), they differ in exactly:
+//!
+//! | | v5.1 | v5.2 |
+//! |-|------|------|
+//! | `H` (encaps error) | FY-CWW seeded by `m` | FY-CWW seeded by `m ‖ μ`, `μ` = first 32 bytes of `h` |
+//! | `h0`, `h1` sampler | fixed-time `randint` (spec Algorithm 3) | uniform `randint` (rejection) |
+//! | secret key | `h0 ‖ h1 ‖ σ` (3 114 / 6 198 / 10 276 B) | `h0 ‖ h1 ‖ μ ‖ σ` (3 146 / 6 230 / 10 308 B) |
+//! | recommended decoder | BGF, `NbIter = 5`, `τ = 3` | BIKE-Flip, `NbIter = 7` |
+//!
+//! The decoder is not part of the wire format (v5.1 §4.2.1: "the choice of
+//! a different decoder ... does not affect interoperability"; any decoder
+//! that succeeds returns the unique error vector of weight `t`), so both
+//! revisions here run the same constant-time BIKE-Flip decoder with the
+//! v5.2 thresholds, which depend only on `(r, w, t)`. That decoder's DFR is
+//! the one v5.2 analyses, lower than BGF's; the v5.1 KATs (whose honest
+//! ciphertexts all decode) are reproduced with it.
 //!
 //! # Constant time
 //!
@@ -40,8 +59,9 @@
 //! construction, a fixed number of decoder iterations with bit-sliced
 //! counters, barrel-shift rotations and masked threshold arithmetic, and
 //! the implicit-rejection select in decapsulation. The one variable-time
-//! step is the rejection loop of the *key* sampler, which the specification
-//! permits (its input is fresh randomness, §2.4).
+//! step is the rejection loop of the v5.2 *key* sampler, which the
+//! specification permits (its input is fresh randomness, §2.4); the v5.1
+//! key sampler has no rejection.
 //!
 //! A decoding failure — rare for honest ciphertexts (DFR ≈ 2^−λ),
 //! deliberate for malformed ones — is not an error: decapsulation then
@@ -57,10 +77,12 @@
 //!
 //! # Test vectors
 //!
-//! The unit tests reproduce the official KATs (`PQCkemKAT_BIKE_{3146,6230,
-//! 10308}.rsp`, 100 entries per set) through the NIST `PQCgenKAT` DRBG: a
-//! few entries are compared in full and every entry through SHA3-256
-//! digests of its `pk`, `sk`, `ct` and `ss` (`testdata/bike/`).
+//! The unit tests reproduce the official KATs (v5.2:
+//! `PQCkemKAT_BIKE_{3146,6230,10308}.rsp` of `KAT.2024.10.10.1.zip`; v5.1:
+//! `PQCkemKAT_BIKE_{3114,6198,10276}.rsp` of the NIST round-4 package; 100
+//! entries per set) through the NIST `PQCgenKAT` DRBG: a few entries are
+//! compared in full and every entry through SHA3-256 digests of its `pk`,
+//! `sk`, `ct` and `ss` (`testdata/bike/`).
 
 pub(crate) mod decode;
 pub(crate) mod gf2x;
@@ -87,8 +109,19 @@ pub(crate) const MAX_SLICES: usize = 9;
 /// Size in bytes of a BIKE shared secret (all sets).
 pub const SHARED_SECRET_BYTES: usize = 32;
 
+/// The revision of the specification a parameter set follows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Version {
+    /// v5.1 (2022-10-10): `H(m)`, fixed-time key sampler, `sk = h0 ‖ h1 ‖ σ`.
+    V51,
+    /// v5.2 (2024-10-10): `H(m, μ)`, uniform key sampler, `sk = h0 ‖ h1 ‖ μ ‖ σ`.
+    V52,
+}
+
 /// The public constants of one parameter set.
 pub(crate) struct Params {
+    /// Specification revision (hashing of `H`, key sampler, key layout).
+    pub(crate) version: Version,
     /// Block length `r`.
     pub(crate) r: usize,
     /// Column weight `d = w/2`.
@@ -110,7 +143,15 @@ pub(crate) struct Params {
 }
 
 impl Params {
-    const fn new(r: usize, d: usize, t: usize, delta: u32, a: f64, b: f64) -> Params {
+    const fn new(
+        version: Version,
+        r: usize,
+        d: usize,
+        t: usize,
+        delta: u32,
+        a: f64,
+        b: f64,
+    ) -> Params {
         // The doubles of the specification times 2^64 are exact integers
         // (their ulps are at least 2^−64), so the casts lose nothing.
         const SCALE: f64 = 18_446_744_073_709_551_616.0;
@@ -120,6 +161,7 @@ impl Params {
         let slices = (usize::BITS - d.leading_zeros()) as usize + 1;
         assert!(slices <= MAX_SLICES && t <= MAX_T && r.div_ceil(64) <= MAX_QW);
         Params {
+            version,
             r,
             d,
             t,
@@ -132,6 +174,16 @@ impl Params {
         }
     }
 
+    /// Length of `μ` in the secret key and in the seed of `H`: 32 bytes
+    /// under v5.2, absent (0) under v5.1.
+    #[inline]
+    pub(crate) const fn mu_len(&self) -> usize {
+        match self.version {
+            Version::V51 => 0,
+            Version::V52 => 32,
+        }
+    }
+
     /// Mask of the bits below `r` in the last word.
     #[inline]
     pub(crate) const fn last_mask(&self) -> u64 {
@@ -140,20 +192,54 @@ impl Params {
 }
 
 /// Level 1: `r = 12 323`, `d = 71`, `t = 134`, `δ = 3`.
-pub(crate) const L1: Params =
-    Params::new(12323, 71, 134, 3, 0.006254868353074983, 11.101432337243956);
+const fn level1(version: Version) -> Params {
+    Params::new(
+        version,
+        12323,
+        71,
+        134,
+        3,
+        0.006254868353074983,
+        11.101432337243956,
+    )
+}
 /// Level 3: `r = 24 659`, `d = 103`, `t = 199`, `δ = 5`.
-pub(crate) const L3: Params =
-    Params::new(24659, 103, 199, 5, 0.004533882596007288, 13.282669604666431);
+const fn level3(version: Version) -> Params {
+    Params::new(
+        version,
+        24659,
+        103,
+        199,
+        5,
+        0.004533882596007288,
+        13.282669604666431,
+    )
+}
 /// Level 5: `r = 40 973`, `d = 137`, `t = 264`, `δ = 6`.
-pub(crate) const L5: Params = Params::new(
-    40973,
-    137,
-    264,
-    6,
-    0.0036083738659016262,
-    15.430866686308178,
-);
+const fn level5(version: Version) -> Params {
+    Params::new(
+        version,
+        40973,
+        137,
+        264,
+        6,
+        0.0036083738659016262,
+        15.430866686308178,
+    )
+}
+
+/// Level 1 under v5.2.
+pub(crate) const L1: Params = level1(Version::V52);
+/// Level 3 under v5.2.
+pub(crate) const L3: Params = level3(Version::V52);
+/// Level 5 under v5.2.
+pub(crate) const L5: Params = level5(Version::V52);
+/// Level 1 under v5.1 (same code and decoder constants as v5.2).
+pub(crate) const L1_V51: Params = level1(Version::V51);
+/// Level 3 under v5.1.
+pub(crate) const L3_V51: Params = level3(Version::V51);
+/// Level 5 under v5.1.
+pub(crate) const L5_V51: Params = level5(Version::V51);
 
 /// Errors from decoding BIKE keys and ciphertexts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,7 +267,8 @@ macro_rules! bike_set {
     (
         $set_doc:literal, $marker:ident,
         $dk_name:ident, $ek_name:ident, $ct_name:ident,
-        $params:ident, $d:expr, $pk_size:expr, $sk_size:expr, $ct_size:expr
+        $params:ident, $d:expr, $pk_size:expr, $sk_size:expr, $ct_size:expr,
+        $sk_layout:literal, $mu_doc:literal
     ) => {
         #[doc = concat!("Marker for ", $set_doc, "; carries no data.")]
         pub struct $marker;
@@ -190,11 +277,14 @@ macro_rules! bike_set {
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
         pub struct $ek_name([u8; $pk_size]);
 
-        #[doc = concat!("A ", $set_doc, " decapsulation (secret) key `(h0, h1, μ, σ)`.")]
+        #[doc = concat!("A ", $set_doc, " decapsulation (secret) key `", $sk_layout, "`.")]
         #[derive(Clone)]
         // Field 1 holds the supports of h0 and h1 (the decoder's rotation
         // amounts), derived from field 0 when the key is created or loaded.
-        pub struct $dk_name([u8; $sk_size], [[u32; $d]; 2]);
+        pub struct $dk_name(
+            pub(in crate::bike) [u8; $sk_size],
+            pub(in crate::bike) [[u32; $d]; 2],
+        );
 
         #[doc = concat!("A ", $set_doc, " ciphertext `(c0, c1)`.")]
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -257,11 +347,9 @@ macro_rules! bike_set {
                 kem::decaps(&$params, &self.0, [&self.1[0], &self.1[1]], &ct.0)
             }
 
-            /// Restores a decapsulation key from its encoding
-            /// `h0 ‖ h1 ‖ μ ‖ σ`, checking that `h0` and `h1` are canonical
-            /// and of weight `d`. `μ` is not checked against the public key
-            /// (that would cost an inversion); a wrong `μ` only makes every
-            /// decapsulation take the rejection path.
+            #[doc = concat!("Restores a decapsulation key from its encoding `", $sk_layout, "`,")]
+            /// checking that `h0` and `h1` are canonical and of weight `d`.
+            #[doc = $mu_doc]
             pub fn from_bytes(bytes: [u8; $sk_size]) -> Result<Self, Error> {
                 let p = &$params;
                 let rb = p.rb;
@@ -287,14 +375,14 @@ macro_rules! bike_set {
                 }
             }
 
-            /// The byte encoding `h0 ‖ h1 ‖ μ ‖ σ`.
+            #[doc = concat!("The byte encoding `", $sk_layout, "`.")]
             pub fn to_bytes(&self) -> [u8; $sk_size] {
                 self.0
             }
 
             /// Marks `h0`, `h1`, `σ` and the cached supports of `h0`, `h1`
-            /// secret for the Valgrind harness; `μ` (a prefix of the public
-            /// key) stays public.
+            /// secret for the Valgrind harness; `μ` (v5.2 only, a prefix of
+            /// the public key) stays public.
             #[cfg(feature = "__ct-check")]
             #[allow(dead_code)]
             pub(crate) fn ct_classify_secrets(&self) {
@@ -388,7 +476,9 @@ bike_set!(
     71,
     1541,
     3146,
-    1573
+    1573,
+    "h0 ‖ h1 ‖ μ ‖ σ",
+    "`μ` is not checked against the public key (that would cost an inversion); a wrong `μ` only makes every decapsulation take the rejection path."
 );
 bike_set!(
     "BIKE Level 3",
@@ -400,7 +490,9 @@ bike_set!(
     103,
     3083,
     6230,
-    3115
+    3115,
+    "h0 ‖ h1 ‖ μ ‖ σ",
+    "`μ` is not checked against the public key (that would cost an inversion); a wrong `μ` only makes every decapsulation take the rejection path."
 );
 bike_set!(
     "BIKE Level 5",
@@ -412,12 +504,21 @@ bike_set!(
     137,
     5122,
     10308,
-    5154
+    5154,
+    "h0 ‖ h1 ‖ μ ‖ σ",
+    "`μ` is not checked against the public key (that would cost an inversion); a wrong `μ` only makes every decapsulation take the rejection path."
 );
+
+// The specification v5.1 sets; declared after `bike_set!` (textual macro
+// scope).
+pub mod v51;
 
 // The literal sizes in the invocations above must agree with the parameters.
 const _: () = {
     assert!(L1.rb == 1541 && L3.rb == 3083 && L5.rb == 5122 && L5.rb == MAX_RB);
     assert!(L1.d == 71 && L3.d == 103 && L5.d == 137);
     assert!(L5.qw == MAX_QW && L5.slices == MAX_SLICES && L5.t == MAX_T);
+    assert!(2 * L1.rb + L1.mu_len() + 32 == 3146);
+    assert!(2 * L3.rb + L3.mu_len() + 32 == 6230);
+    assert!(2 * L5.rb + L5.mu_len() + 32 == 10308);
 };

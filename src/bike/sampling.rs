@@ -1,14 +1,16 @@
-//! Constant-weight word sampling (BIKE v5.2 §2.4, Algorithm 2 "FY-CWW").
+//! Constant-weight word sampling (BIKE v5.2 §2.4, Algorithm 2 "FY-CWW";
+//! its fixed-time form is v5.1's Algorithm 3 "WSHAKE256-PRF").
 //!
 //! A Fisher–Yates variant over a SHAKE256 stream: for `i = wt − 1` down to
 //! `0`, `pos ← i + randint(len − i)`, and `pos` is replaced by `i` if it
 //! was already chosen. `randint` is either
 //!
-//! - *uniform* (key generation): 32-bit rejection sampling. Its running
+//! - *uniform* (v5.2 key generation): 32-bit rejection sampling. Its running
 //!   time varies, which the specification accepts because the seed is
 //!   fresh randomness unrelated to anything else; the reduction itself is
 //!   still computed without a division instruction; or
-//! - *fixed-time* (the error pattern of `H`): `⌊n·x / 2^32⌋`, no rejection.
+//! - *fixed-time* (the error pattern of `H`, and v5.1 key generation):
+//!   `⌊n·x / 2^32⌋`, no rejection.
 //!
 //! The membership test scans the whole list built so far with constant-time
 //! comparisons, and the list is turned into a bit vector without indexing
@@ -111,7 +113,8 @@ pub(crate) fn positions_to_poly(p: &Params, pos: &[u32]) -> Poly {
 }
 
 /// The error pattern `H(m, μ) = (e0, e1)`: FY-CWW over `n = 2r` positions
-/// with weight `t` and the fixed-time `randint`, seeded by `m ‖ μ`; a
+/// with weight `t` and the fixed-time `randint`, seeded by `m ‖ μ` (`μ`
+/// empty under v5.1, whose `H` takes `m` alone); a
 /// position `j < r` is bit `j` of `e0`, a position `j ≥ r` bit `j − r` of
 /// `e1`.
 pub(crate) fn function_h(p: &Params, m: &[u8; 32], mu: &[u8]) -> (Poly, Poly) {

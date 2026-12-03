@@ -2985,6 +2985,28 @@ fn bike_l1() -> String {
     format!("pk={pk} {enc} {dec}")
 }
 
+/// BIKE v5.1 L1: as [`bike_l1`], but the v5.1 key sampler has no rejection
+/// loop, so key generation runs without any declassification.
+fn bike_v51_l1() -> String {
+    use purecrypto::bike::v51::{BikeL1Ciphertext, BikeL1DecapsKey};
+    let (_dk, ek) =
+        BikeL1DecapsKey::from_seeds(&secret_bytes::<32>(9130), &secret_bytes::<32>(9131));
+    let pk = hex8(public(&ek.to_bytes()[..]));
+    let (dk, ek) = BikeL1DecapsKey::from_seeds(&fixed_bytes::<32>(9132), &fixed_bytes::<32>(9133));
+    let (ct, ss) = ek.encapsulate(&mut TaintRng::new(9134));
+    let enc = format!(
+        "ct={} ss={}",
+        hex8(public(&ct.to_bytes()[..])),
+        hex8(public(&ss))
+    );
+    hooks::bike_v51_l1_classify_decaps_key(&dk);
+    let (ct, ss) = ek.encapsulate(&mut public_rng(9135));
+    let dec = kem_decaps_pair(&ct.to_bytes(), &ss, |c| {
+        dk.decapsulate(&BikeL1Ciphertext::from_bytes(c.try_into().unwrap()).unwrap())
+    });
+    format!("pk={pk} {enc} {dec}")
+}
+
 /// Classic McEliece 348864 encapsulation and decapsulation. The key comes
 /// from a public seed (key generation is `mceliece348864_keygen`); its
 /// secret part `δ ‖ c ‖ g ‖ α ‖ s` is classified in place, all but the
@@ -3426,6 +3448,7 @@ const CASES: &[Case] = &[
     ("frodokem640_shake", frodokem640_shake),
     ("hqc1", hqc1),
     ("bike_l1", bike_l1),
+    ("bike_v51_l1", bike_v51_l1),
     ("mceliece348864_kem", mceliece348864_kem),
     ("mceliece348864_keygen", mceliece348864_keygen),
     ("mayo1", mayo1),

@@ -1050,8 +1050,8 @@ Every entry runs the positive control, then the full case list.
   (SHA2_10_256) and XMSS^MT (SHA2_20/2_256) keygen + sign; the other
   post-quantum KEMs — NTRU (HPS-2048-677 keygen, encapsulation and
   decapsulation; HRSS-701 decapsulation), sntrup761 and ntrulpr761,
-  FrodoKEM-640-AES and -SHAKE, HQC-1, BIKE-L1 (with the decoder) and
-  Classic McEliece 348864 — each with keygen on a secret seed,
+  FrodoKEM-640-AES and -SHAKE, HQC-1, BIKE-L1 v5.2 and v5.1 (with the
+  decoder) and Classic McEliece 348864 — each with keygen on a secret seed,
   encapsulation with secret randomness, and decapsulation of an honest and
   of a tampered ciphertext (the implicit-rejection path) with the secret
   parts of the key classified (in place, through `ct::hooks`, where key
@@ -1161,8 +1161,8 @@ on a secret is a bug:
   rejected with probability 2⁻⁵⁶, whatever the key), and the range-proof
   exponent search (the accepted parameters are the proof header); among the
   post-quantum KEMs and signatures, HQC's `SampleSupport1` (keygen
-  sampler, re-run by decapsulation from the seed), BIKE's key sampler, the
-  NTRU Prime keygen retry on a non-invertible `g`, Classic McEliece's key
+  sampler, re-run by decapsulation from the seed), BIKE's v5.2 key sampler
+  (v5.1's has no rejection), the NTRU Prime keygen retry on a non-invertible `g`, Classic McEliece's key
   rejections (non-systematic matrix, repeated support element, reducible
   Goppa polynomial) and its encapsulation's error-vector resampling,
   CROSS's uniform samplers, MAYO's retry on a rank-deficient system, the

@@ -1,4 +1,4 @@
-//! BIKE tests: the official v5.2 KATs (through the NIST `PQCgenKAT` DRBG),
+//! BIKE tests: the official v5.2 and v5.1 KATs (through the NIST `PQCgenKAT` DRBG),
 //! round trips, implicit rejection and encoding checks.
 
 use super::*;
@@ -50,10 +50,11 @@ fn k_of(m: &[u8], ct: &[u8]) -> [u8; 32] {
 }
 
 macro_rules! set_tests {
-    ($modname:ident, $dk:ident, $ek:ident, $ct:ident, $params:ident,
+    ($modname:ident, $types:path, $dk:ident, $ek:ident, $ct:ident, $params:ident,
      $full:literal, $digests:literal, $debug_counts:expr) => {
         mod $modname {
             use super::*;
+            use $types::{$ct, $dk, $ek};
 
             const PK: usize = $dk::ENCAPS_KEY_BYTES;
             const SK: usize = $dk::DECAPS_KEY_BYTES;
@@ -236,6 +237,7 @@ mod heapless_fields {
 
 set_tests!(
     l1,
+    crate::bike,
     BikeL1DecapsKey,
     BikeL1EncapsKey,
     BikeL1Ciphertext,
@@ -246,6 +248,7 @@ set_tests!(
 );
 set_tests!(
     l3,
+    crate::bike,
     BikeL3DecapsKey,
     BikeL3EncapsKey,
     BikeL3Ciphertext,
@@ -256,6 +259,7 @@ set_tests!(
 );
 set_tests!(
     l5,
+    crate::bike,
     BikeL5DecapsKey,
     BikeL5EncapsKey,
     BikeL5Ciphertext,
@@ -264,3 +268,69 @@ set_tests!(
     "../../testdata/bike/bike_l5_kat_digests.txt",
     &[77]
 );
+set_tests!(
+    v51_l1,
+    crate::bike::v51,
+    BikeL1DecapsKey,
+    BikeL1EncapsKey,
+    BikeL1Ciphertext,
+    L1_V51,
+    "../../testdata/bike/bike_v51_l1_kat_full.rsp",
+    "../../testdata/bike/bike_v51_l1_kat_digests.txt",
+    &[3, 64]
+);
+set_tests!(
+    v51_l3,
+    crate::bike::v51,
+    BikeL3DecapsKey,
+    BikeL3EncapsKey,
+    BikeL3Ciphertext,
+    L3_V51,
+    "../../testdata/bike/bike_v51_l3_kat_full.rsp",
+    "../../testdata/bike/bike_v51_l3_kat_digests.txt",
+    &[51]
+);
+set_tests!(
+    v51_l5,
+    crate::bike::v51,
+    BikeL5DecapsKey,
+    BikeL5EncapsKey,
+    BikeL5Ciphertext,
+    L5_V51,
+    "../../testdata/bike/bike_v51_l5_kat_full.rsp",
+    "../../testdata/bike/bike_v51_l5_kat_digests.txt",
+    &[88]
+);
+
+/// A v5.1 ciphertext does not decapsulate under the v5.2 key with the same
+/// seeds (different `H`), and the two key encodings differ only by `μ`.
+#[test]
+fn v51_and_v52_are_distinct() {
+    let (seed, sigma) = ([7u8; 32], [9u8; 32]);
+    let (dk52, ek52) = BikeL1DecapsKey::from_seeds(&seed, &sigma);
+    let (dk51, ek51) = v51::BikeL1DecapsKey::from_seeds(&seed, &sigma);
+    // Different key samplers: different keys from the same seed.
+    assert_ne!(ek51.to_bytes(), ek52.to_bytes());
+    let sk51 = dk51.to_bytes();
+    assert_eq!(&sk51[2 * L1.rb..], &sigma);
+
+    // Same key material, both layouts: v5.1 encapsulation under h fails the
+    // v5.2 re-encryption check (H(m) ≠ H(m, μ)), and vice versa.
+    let mut sk52 = [0u8; BikeL1DecapsKey::DECAPS_KEY_BYTES];
+    sk52[..2 * L1.rb].copy_from_slice(&sk51[..2 * L1.rb]);
+    sk52[2 * L1.rb..2 * L1.rb + 32].copy_from_slice(&ek51.to_bytes()[..32]);
+    sk52[2 * L1.rb + 32..].copy_from_slice(&sigma);
+    let as52 = BikeL1DecapsKey::from_bytes(sk52).unwrap();
+    let ek_as52 = BikeL1EncapsKey::from_bytes(ek51.to_bytes()).unwrap();
+    let m = [0x5au8; 32];
+    let (ct51, ss51) = ek51.encapsulate_deterministic(&m);
+    let (ct52, ss52) = ek_as52.encapsulate_deterministic(&m);
+    assert_ne!(ct51.to_bytes(), ct52.to_bytes());
+    assert_eq!(dk51.decapsulate(&ct51), ss51);
+    assert_eq!(as52.decapsulate(&ct52), ss52);
+    let cross = BikeL1Ciphertext::from_bytes(ct51.to_bytes()).unwrap();
+    assert_eq!(as52.decapsulate(&cross), k_of(&sigma, &ct51.to_bytes()));
+    let cross = v51::BikeL1Ciphertext::from_bytes(ct52.to_bytes()).unwrap();
+    assert_eq!(dk51.decapsulate(&cross), k_of(&sigma, &ct52.to_bytes()));
+    drop(dk52);
+}

@@ -1,19 +1,22 @@
-//! The BIKE KEM (v5.2 §2.2, Table 3) over byte encodings, shared by the
-//! three parameter sets.
+//! The BIKE KEM (v5.2 §2.2, Table 3; v5.1 §2.2) over byte encodings,
+//! shared by the three parameter sets of both revisions.
 //!
-//! Encodings (identical to the reference implementation and the KAT files):
-//! a ring element is `⌈r/8⌉` bytes, little-endian bit order with the
-//! padding bits of the last byte zero; `pk = h`, `ct = c0 ‖ c1`,
-//! `sk = h0 ‖ h1 ‖ μ ‖ σ` with `μ` the first 32 bytes of `h`.
+//! Encodings (identical to the reference implementations and the KAT
+//! files): a ring element is `⌈r/8⌉` bytes, little-endian bit order with
+//! the padding bits of the last byte zero; `pk = h`, `ct = c0 ‖ c1`,
+//! `sk = h0 ‖ h1 ‖ μ ‖ σ` (v5.2, `μ` the first 32 bytes of `h`) or
+//! `sk = h0 ‖ h1 ‖ σ` (v5.1).
 //!
-//! `H` is Algorithm 2 seeded by `m ‖ μ` (SHAKE256); `L(e0, e1)` and
-//! `K(m, c0, c1)` are the first 32 bytes of SHA3-384 over the
-//! concatenated encodings.
+//! `H` is FY-CWW seeded by `m ‖ μ` (v5.2) or `m` (v5.1) (SHAKE256);
+//! `L(e0, e1)` and `K(m, c0, c1)` are the first 32 bytes of SHA3-384 over
+//! the concatenated encodings. Key generation samples `h0`, `h1` with the
+//! uniform (rejection) `randint` under v5.2 and the fixed-time one under
+//! v5.1, as the respective reference implementations do.
 
 use super::decode::decode;
 use super::gf2x::{self, Poly};
 use super::sampling::{Prng, function_h, fy_cww, positions_to_poly};
-use super::{MAX_QW, MAX_RB, Params};
+use super::{MAX_QW, MAX_RB, Params, Version};
 use crate::hash::{Digest, Sha3_384};
 use crate::zeroize::Zeroize;
 
@@ -77,8 +80,9 @@ pub(crate) fn keygen(
     let rb = p.rb;
     let mut prng = Prng::new(&[seed]);
     let [pos0, pos1] = pos;
-    fy_cww(&mut prng, p.r as u32, p.d, true, pos0);
-    fy_cww(&mut prng, p.r as u32, p.d, true, pos1);
+    let uniform = p.version == Version::V52;
+    fy_cww(&mut prng, p.r as u32, p.d, uniform, pos0);
+    fy_cww(&mut prng, p.r as u32, p.d, uniform, pos1);
     drop(prng);
     let mut h0 = positions_to_poly(p, pos0);
     let mut h1 = positions_to_poly(p, pos1);
@@ -87,8 +91,9 @@ pub(crate) fn keygen(
     gf2x::to_bytes(p, &h, pk);
     gf2x::to_bytes(p, &h0, &mut sk[..rb]);
     gf2x::to_bytes(p, &h1, &mut sk[rb..2 * rb]);
-    sk[2 * rb..2 * rb + 32].copy_from_slice(&pk[..32]);
-    sk[2 * rb + 32..2 * rb + 64].copy_from_slice(sigma);
+    let mu = p.mu_len();
+    sk[2 * rb..2 * rb + mu].copy_from_slice(&pk[..mu]);
+    sk[2 * rb + mu..2 * rb + mu + 32].copy_from_slice(sigma);
     h0.zeroize();
     h1.zeroize();
     h0inv.zeroize();
@@ -110,7 +115,7 @@ pub(crate) fn public_from_secret(p: &Params, sk: &[u8], pk: &mut [u8]) {
 /// Encaps with the message `m`: writes `ct`, returns the shared secret.
 pub(crate) fn encaps(p: &Params, pk: &[u8], m: &[u8; 32], ct: &mut [u8]) -> [u8; 32] {
     let rb = p.rb;
-    let (mut e0, mut e1) = function_h(p, m, &pk[..32]);
+    let (mut e0, mut e1) = function_h(p, m, &pk[..p.mu_len()]);
     let h = gf2x::from_bytes(p, pk);
     let mut c0 = gf2x::mul(p, &e1, &h);
     for i in 0..p.qw {
@@ -135,8 +140,8 @@ pub(crate) fn decaps(p: &Params, sk: &[u8], pos: [&[u32]; 2], ct: &[u8]) -> [u8;
     let rb = p.rb;
     let mut h0 = gf2x::from_bytes(p, &sk[..rb]);
     let mut h1 = gf2x::from_bytes(p, &sk[rb..2 * rb]);
-    let mu = &sk[2 * rb..2 * rb + 32];
-    let sigma = &sk[2 * rb + 32..2 * rb + 64];
+    let mu = &sk[2 * rb..2 * rb + p.mu_len()];
+    let sigma = &sk[2 * rb + p.mu_len()..2 * rb + p.mu_len() + 32];
     let c0 = gf2x::from_bytes(p, &ct[..rb]);
     let c1 = &ct[rb..rb + 32];
 
@@ -154,7 +159,7 @@ pub(crate) fn decaps(p: &Params, sk: &[u8], pos: [&[u32]; 2], ct: &[u8]) -> [u8;
     for i in 0..MAX_QW {
         diff |= (e0[i] ^ f0[i]) | (e1[i] ^ f1[i]);
     }
-    // ok = all-ones iff e' = H(m', μ).
+    // ok = all-ones iff e' = H(m', μ) (H(m') under v5.1).
     let ok = core::hint::black_box((((diff | diff.wrapping_neg()) >> 63) ^ 1) as u8).wrapping_neg();
     for (o, &s) in m.iter_mut().zip(sigma) {
         *o = (*o & ok) | (s & !ok);

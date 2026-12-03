@@ -266,7 +266,7 @@ ntruprime = ["hash", "cipher", "rng"]
 # are 261 KB - 1.36 MB, so keys and the key-generation work buffers live on
 # the heap; encapsulation and decapsulation use stack scratch only.
 mceliece = ["hash", "rng", "alloc"]
-# BIKE Level 1/3/5 (round-4 code-based KEM, spec v5.2). no_std + no-alloc:
+# BIKE Level 1/3/5 (round-4 code-based KEM, spec v5.2 and v5.1). no_std + no-alloc:
 # SHA3-384 / SHAKE256 and the RNG trait only. Opt-in.
 bike = ["hash", "rng"]
 # HQC (HQC-1/3/5, specification v5.1), the code-based KEM NIST selected in
