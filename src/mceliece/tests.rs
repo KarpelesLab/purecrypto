@@ -1,14 +1,15 @@
 //! Official round-4 KATs and API tests.
 
 use alloc::vec;
-use alloc::vec::Vec;
 
 use super::params::*;
 use super::*;
 
+#[cfg(feature = "cipher")]
 const KAT: &str = include_str!("../../testdata/mceliece_kat.txt");
 
-fn unhex(s: &str) -> Vec<u8> {
+#[cfg(feature = "cipher")]
+fn unhex(s: &str) -> alloc::vec::Vec<u8> {
     (0..s.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
@@ -24,7 +25,7 @@ fn run_kat<P: Params>(set: &str, counts: usize) {
     use crate::rng::nist_kat::NistKatDrbg;
     let mut seen = 0;
     for line in KAT.lines().filter(|l| !l.starts_with('#')) {
-        let f: Vec<&str> = line.split(' ').collect();
+        let f: alloc::vec::Vec<&str> = line.split(' ').collect();
         if f[0] != set {
             continue;
         }
@@ -179,4 +180,46 @@ fn round_trip_348864() {
         pk.encapsulate_deterministic(&e).unwrap_err(),
         Error::InvalidErrorVector
     );
+}
+
+/// The FFT decoder agrees with the reference (Horner) decoder on valid,
+/// lightly and heavily corrupted ciphertexts, success flag and error vector
+/// alike.
+fn decoders_agree<P: Params>() {
+    let mut pk = vec![0u8; P::PK_BYTES];
+    let mut sk = vec![0u8; P::SK_BYTES];
+    keygen::keypair::<P>(&mut pk, &mut sk, &[0x5a; 32]);
+    let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::new(b"decoders", b"", b"");
+    for round in 0..12 {
+        let mut ct = vec![0u8; P::CT_BYTES];
+        let mut e0 = vec![0u8; P::N / 8];
+        encrypt::gen_e::<P, _>(&mut rng, &mut e0);
+        encrypt::syndrome::<P>(&mut ct, &pk, &e0);
+        match round % 3 {
+            0 => {}
+            1 => ct[round] ^= 0x10,
+            _ => rng.fill_bytes(&mut ct),
+        }
+        if P::PK_NROWS % 8 != 0 {
+            ct[P::CT_BYTES - 1] &= (1u8 << (P::PK_NROWS % 8)) - 1;
+        }
+        let mut e1 = vec![0u8; P::N / 8];
+        let mut e2 = vec![0u8; P::N / 8];
+        let r1 = decrypt::decrypt::<P>(&mut e1, &sk[40..], &ct);
+        let r2 = decrypt::decrypt_ref::<P>(&mut e2, &sk[40..], &ct);
+        assert_eq!((r1, &e1), (r2, &e2), "round {round}");
+        if round % 3 == 0 {
+            assert_eq!((r1, &e1), (0, &e0));
+        } else {
+            assert_eq!(r1, 1);
+        }
+    }
+}
+
+#[test]
+fn fft_decoder_matches_reference() {
+    decoders_agree::<P348864>();
+    decoders_agree::<P460896f>();
+    decoders_agree::<P6960119>();
+    decoders_agree::<P8192128>();
 }

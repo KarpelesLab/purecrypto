@@ -243,3 +243,18 @@ pub(crate) fn controlbits_from_permutation(out: &mut [u8], pi: &[i16], w: usize)
     crate::zeroize::Zeroize::zeroize(&mut test);
     crate::ct::ConstantTimeEq::ct_eq(&diff, &0).declassify()
 }
+
+/// The inverse network (the layers in reverse order): afterwards
+/// `p[pi[i]]` holds the old `p[i]`.
+pub(crate) fn apply_network_inverse(p: &mut [u16], cb: &[u8], w: usize) {
+    let layer_bytes = p.len() >> 4;
+    let mut off = (2 * w - 1) * layer_bytes;
+    for s in 0..w - 1 {
+        off -= layer_bytes;
+        layer(p, &cb[off..], s);
+    }
+    for s in (0..w).rev() {
+        off -= layer_bytes;
+        layer(p, &cb[off..], s);
+    }
+}

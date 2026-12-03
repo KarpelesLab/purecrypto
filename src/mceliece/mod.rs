@@ -51,11 +51,16 @@
 //! ordering uses a sorting network; the Gaussian elimination uses masked
 //! row operations (only the public "this seed gives no systematic form,
 //! retry" outcome is branched on); the error vector is spread without
-//! secret indexing; decoding uses a branch-free Berlekamp–Massey and
-//! evaluates the locator at every support element; the support is
-//! recovered from the secret key's Beneš-network control bits by masked
-//! swaps; and the implicit-rejection key is selected with masks. Secrets
-//! are wiped after use.
+//! secret indexing; decoding computes syndromes with a transposed additive
+//! FFT, runs a branch-free Berlekamp–Massey and finds the locator's roots
+//! with an additive FFT over the whole field, moving between field order
+//! and support order through the secret key's Beneš network (masked swaps);
+//! and the implicit-rejection key is selected with masks. Secrets are wiped
+//! after use.
+//!
+//! Rough single-core timings (x86-64, release): key generation 25–75 ms
+//! for `348864`/`f` up to 120–340 ms for `8192128`/`f` (the `f` variants
+//! are faster), encapsulation 35–190 µs, decapsulation 0.35–1 ms.
 //!
 //! Public keys are large (up to 1.36 MB) and live on the heap, as do the
 //! key-generation work buffers; encapsulation and decapsulation keep their
@@ -75,6 +80,7 @@
 mod controlbits;
 mod decrypt;
 mod encrypt;
+mod fft;
 mod gf;
 mod kem;
 mod keygen;
@@ -160,7 +166,7 @@ macro_rules! mceliece_set {
             /// Generates a fresh key pair, drawing the 32-byte seed `δ` from
             /// `rng` (one `fill_bytes` call), which should be a
             /// cryptographically secure generator such as
-            /// [`OsRng`](crate::rng::OsRng).
+            /// `OsRng`.
             pub fn generate<R: RngCore + ?Sized>(rng: &mut R) -> ($sk, $pk) {
                 let mut seed = [0u8; 32];
                 rng.fill_bytes(&mut seed);
