@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.7](https://github.com/KarpelesLab/purecrypto/compare/v0.10.6...v0.10.7) - 2026-12-03
+
+### Added
+
+- *(ntru)* add the NTRU round-3 KEM (HPS-2048-509/677, HPS-4096-821, HRSS-701)
+
+### Other
+
+- clean up for Rust 1.100 rustfmt and clippy
+- *(rng)* add the NIST PQCgenKAT AES-256 CTR_DRBG for reproducing PQC .rsp KATs
+
 ## [0.10.6](https://github.com/KarpelesLab/purecrypto/compare/v0.10.5...v0.10.6) - 2026-11-11
 
 ### Other
