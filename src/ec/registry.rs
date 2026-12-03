@@ -59,6 +59,8 @@ fn ecdsa_spki_curve(spki: &[u8]) -> Result<(CurveId, &[u8]), Error> {
     algid.finish()?;
     let key_bits = outer.read_bit_string()?;
     outer.finish()?;
+    // Nothing may follow the SubjectPublicKeyInfo SEQUENCE itself.
+    reader.finish()?;
     Ok((curve, key_bits))
 }
 
@@ -216,6 +218,8 @@ fn parse_ed25519_spki(spki: &[u8]) -> Result<Ed25519PublicKey, Error> {
     algid.finish()?;
     let key_bits = outer.read_bit_string()?;
     outer.finish()?;
+    // Nothing may follow the SubjectPublicKeyInfo SEQUENCE itself.
+    reader.finish()?;
     let bytes: [u8; 32] = key_bits.try_into().map_err(|_| Error::Malformed)?;
     Ok(Ed25519PublicKey::from_bytes(bytes))
 }
@@ -233,6 +237,8 @@ fn parse_ed448_spki(spki: &[u8]) -> Result<Ed448PublicKey, Error> {
     algid.finish()?;
     let key_bits = outer.read_bit_string()?;
     outer.finish()?;
+    // Nothing may follow the SubjectPublicKeyInfo SEQUENCE itself.
+    reader.finish()?;
     let bytes: [u8; 57] = key_bits.try_into().map_err(|_| Error::Malformed)?;
     Ok(Ed448PublicKey::from_bytes(bytes))
 }
@@ -573,6 +579,8 @@ fn parse_sm2_spki(spki: &[u8]) -> Result<Sm2PublicKey, Error> {
     algid.finish()?;
     let key_bits = outer.read_bit_string()?;
     outer.finish()?;
+    // Nothing may follow the SubjectPublicKeyInfo SEQUENCE itself.
+    reader.finish()?;
     Sm2PublicKey::from_sec1(key_bits).map_err(|_| Error::Malformed)
 }
 
@@ -1080,6 +1088,42 @@ mod tests {
             algo.verify(&spki_with_junk(&spki, &null, false), b"hi", &sig)
                 .is_err()
         );
+    }
+
+    /// Bytes after the SubjectPublicKeyInfo SEQUENCE itself are rejected by
+    /// every registry SPKI parser (ECDSA, SM2, Ed25519, Ed448).
+    #[test]
+    fn spki_trailing_bytes_after_sequence_rejected() {
+        let mut rng = HmacDrbg::<Sha256>::new(b"reg-spki-trail", b"n", &[]);
+        let check = |id: &str, spki: &[u8], sig: &[u8]| {
+            let algo = find_by_id(id).unwrap();
+            algo.verify(spki, b"hi", sig).unwrap();
+            let mut trailing = spki.to_vec();
+            trailing.extend_from_slice(&[0x05, 0x00]);
+            assert!(algo.verify(&trailing, b"hi", sig).is_err(), "{id}");
+        };
+
+        let sk = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let spki = AnyPublicKey::Ecdsa(sk.public_key()).to_spki_der();
+        let sig = sk.sign::<Sha256>(b"hi").unwrap().to_der(CurveId::P256);
+        check("ecdsa-secp256r1-sha256", &spki, &sig);
+        check("ecdsa-with-sha256", &spki, &sig);
+
+        let sk = crate::ec::Sm2PrivateKey::generate(&mut rng);
+        let spki = sk.public_key().to_spki_der();
+        let sig = sk
+            .sign(b"hi", crate::ec::sm2::DEFAULT_ID, &mut rng)
+            .unwrap()
+            .to_der();
+        check("sm2-with-sm3", &spki, &sig);
+
+        let sk = crate::ec::Ed25519PrivateKey::generate(&mut rng);
+        let spki = AnyPublicKey::Ed25519(sk.public_key()).to_spki_der();
+        check("ed25519", &spki, &sk.sign(b"hi").to_bytes());
+
+        let sk = crate::ec::Ed448PrivateKey::generate(&mut rng);
+        let spki = AnyPublicKey::Ed448(sk.public_key()).to_spki_der();
+        check("ed448", &spki, &sk.sign(b"hi").to_bytes());
     }
 
     /// secp256k1 entries are registered but not on the modern() whitelist;
