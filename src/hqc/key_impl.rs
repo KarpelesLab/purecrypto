@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 
 use crate::key::{Decapsulator, Encapsulator, Error, Secret};
 use crate::rng::CryptoRngCore;
+use crate::zeroize::Zeroize;
 
 use super::{
     Hqc1Ciphertext, Hqc1DecapsKey, Hqc1EncapsKey, Hqc3Ciphertext, Hqc3DecapsKey, Hqc3EncapsKey,
@@ -20,15 +21,20 @@ macro_rules! hqc_key_impls {
         impl Decapsulator for $dk {
             fn decapsulate(&self, ct: &[u8]) -> Result<Secret, Error> {
                 let ct = <$ct>::from_slice(ct).map_err(|_| Error::Decapsulation)?;
-                Ok(Secret::from_bytes(self.decapsulate(&ct).to_vec()))
+                let mut ss = self.decapsulate(&ct);
+                let secret = Secret::from_bytes(ss.to_vec());
+                ss.zeroize();
+                Ok(secret)
             }
         }
 
         impl Encapsulator for $ek {
             fn encapsulate(&self, rng: &mut dyn CryptoRngCore) -> Result<(Vec<u8>, Secret), Error> {
                 let mut rng = rng;
-                let (ct, ss) = self.encapsulate(&mut rng);
-                Ok((ct.as_bytes().to_vec(), Secret::from_bytes(ss.to_vec())))
+                let (ct, mut ss) = self.encapsulate(&mut rng);
+                let secret = Secret::from_bytes(ss.to_vec());
+                ss.zeroize();
+                Ok((ct.as_bytes().to_vec(), secret))
             }
         }
     };

@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 
 use crate::key::{Decapsulator, Encapsulator, Error, Secret};
 use crate::rng::CryptoRngCore;
+use crate::zeroize::Zeroize;
 
 use super::{
     MlKem512Ciphertext, MlKem512DecapsKey, MlKem512EncapsKey, MlKem768Ciphertext,
@@ -28,16 +29,20 @@ macro_rules! ml_kem_key_impls {
                 // ciphertext).
                 let bytes: [u8; <$ct>::BYTES] = ct.try_into().map_err(|_| Error::Decapsulation)?;
                 let ct = <$ct>::from_bytes(bytes);
-                let ss = self.decapsulate(&ct);
-                Ok(Secret::from_bytes(ss.to_vec()))
+                let mut ss = self.decapsulate(&ct);
+                let secret = Secret::from_bytes(ss.to_vec());
+                ss.zeroize();
+                Ok(secret)
             }
         }
 
         impl Encapsulator for $ek {
             fn encapsulate(&self, rng: &mut dyn CryptoRngCore) -> Result<(Vec<u8>, Secret), Error> {
                 let mut rng = rng;
-                let (ct, ss) = self.encapsulate(&mut rng);
-                Ok((ct.to_bytes().to_vec(), Secret::from_bytes(ss.to_vec())))
+                let (ct, mut ss) = self.encapsulate(&mut rng);
+                let secret = Secret::from_bytes(ss.to_vec());
+                ss.zeroize();
+                Ok((ct.to_bytes().to_vec(), secret))
             }
         }
     };

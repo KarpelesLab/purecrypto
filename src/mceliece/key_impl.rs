@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 
 use crate::key::{Decapsulator, Encapsulator, Error, Secret};
 use crate::rng::CryptoRngCore;
+use crate::zeroize::Zeroize;
 
 use super::*;
 
@@ -19,14 +20,19 @@ macro_rules! mceliece_key_impls {
                 // A ciphertext of the wrong length or with non-zero padding
                 // bits is a decapsulation failure.
                 let ct = <$ct>::from_bytes(ct).map_err(|_| Error::Decapsulation)?;
-                Ok(Secret::from_bytes(self.decapsulate(&ct).to_vec()))
+                let mut ss = self.decapsulate(&ct);
+                let secret = Secret::from_bytes(ss.to_vec());
+                ss.zeroize();
+                Ok(secret)
             }
         }
 
         impl Encapsulator for $pk {
             fn encapsulate(&self, rng: &mut dyn CryptoRngCore) -> Result<(Vec<u8>, Secret), Error> {
-                let (ct, ss) = self.encapsulate(rng);
-                Ok((ct.as_bytes().to_vec(), Secret::from_bytes(ss.to_vec())))
+                let (ct, mut ss) = self.encapsulate(rng);
+                let secret = Secret::from_bytes(ss.to_vec());
+                ss.zeroize();
+                Ok((ct.as_bytes().to_vec(), secret))
             }
         }
     )*};

@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 
 use crate::key::{Decapsulator, Encapsulator, Error, Secret};
 use crate::rng::CryptoRngCore;
+use crate::zeroize::Zeroize;
 
 use super::*;
 
@@ -17,15 +18,19 @@ macro_rules! ntruprime_key_impls {
                 // A wrong length is a decapsulation failure; any
                 // right-length ciphertext goes through implicit rejection.
                 let ct = $ct::from_bytes(ct).map_err(|_| Error::Decapsulation)?;
-                let ss = self.decapsulate(&ct);
-                Ok(Secret::from_bytes(ss.to_vec()))
+                let mut ss = self.decapsulate(&ct);
+                let secret = Secret::from_bytes(ss.to_vec());
+                ss.zeroize();
+                Ok(secret)
             }
         }
 
         impl Encapsulator for $ek {
             fn encapsulate(&self, rng: &mut dyn CryptoRngCore) -> Result<(Vec<u8>, Secret), Error> {
-                let (ct, ss) = self.encapsulate(rng);
-                Ok((ct.to_bytes().to_vec(), Secret::from_bytes(ss.to_vec())))
+                let (ct, mut ss) = self.encapsulate(rng);
+                let secret = Secret::from_bytes(ss.to_vec());
+                ss.zeroize();
+                Ok((ct.to_bytes().to_vec(), secret))
             }
         }
     )*};

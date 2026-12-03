@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 
 use crate::key::{Decapsulator, Encapsulator, Error, Secret};
 use crate::rng::CryptoRngCore;
+use crate::zeroize::Zeroize;
 
 use super::{
     NtruHps2048509Ciphertext, NtruHps2048509DecapsKey, NtruHps2048509EncapsKey,
@@ -22,16 +23,20 @@ macro_rules! ntru_key_impls {
         impl Decapsulator for $dk {
             fn decapsulate(&self, ct: &[u8]) -> Result<Secret, Error> {
                 let ct = <$ct>::from_slice(ct).map_err(|_| Error::Decapsulation)?;
-                let ss = self.decapsulate(&ct);
-                Ok(Secret::from_bytes(ss.to_vec()))
+                let mut ss = self.decapsulate(&ct);
+                let secret = Secret::from_bytes(ss.to_vec());
+                ss.zeroize();
+                Ok(secret)
             }
         }
 
         impl Encapsulator for $ek {
             fn encapsulate(&self, rng: &mut dyn CryptoRngCore) -> Result<(Vec<u8>, Secret), Error> {
                 let mut rng = rng;
-                let (ct, ss) = self.encapsulate(&mut rng);
-                Ok((ct.to_bytes().to_vec(), Secret::from_bytes(ss.to_vec())))
+                let (ct, mut ss) = self.encapsulate(&mut rng);
+                let secret = Secret::from_bytes(ss.to_vec());
+                ss.zeroize();
+                Ok((ct.to_bytes().to_vec(), secret))
             }
         }
     };

@@ -14,6 +14,7 @@ use crate::key::{
     downcast_peer,
 };
 use crate::rng::CryptoRngCore;
+use crate::zeroize::Zeroize;
 
 use super::ecdh::EcdhPrivateKey;
 use super::ecdsa::{EcdsaPrivateKey, EcdsaPublicKey, Signature};
@@ -267,8 +268,10 @@ impl PrivateKey for EcdhPrivateKey {
     }
     fn agree(&self, peer: &dyn PublicKey) -> Result<Secret, Error> {
         let peer = downcast_peer::<EcdsaPublicKey>(peer, Algorithm::P256)?;
-        let shared = self.diffie_hellman(peer).map_err(|_| Error::KeyAgreement)?;
-        Ok(Secret::from_bytes(shared.to_vec()))
+        let mut shared = self.diffie_hellman(peer).map_err(|_| Error::KeyAgreement)?;
+        let secret = Secret::from_bytes(shared.to_vec());
+        shared.zeroize();
+        Ok(secret)
     }
 }
 
@@ -285,10 +288,12 @@ impl PrivateKey for X25519PrivateKey {
     }
     fn agree(&self, peer: &dyn PublicKey) -> Result<Secret, Error> {
         let peer = downcast_peer::<X25519PublicKey>(peer, Algorithm::X25519)?;
-        let shared = self
+        let mut shared = self
             .diffie_hellman(peer.as_bytes())
             .map_err(|_| Error::KeyAgreement)?;
-        Ok(Secret::from_bytes(shared.to_vec()))
+        let secret = Secret::from_bytes(shared.to_vec());
+        shared.zeroize();
+        Ok(secret)
     }
 }
 
@@ -314,10 +319,12 @@ impl PrivateKey for X448PrivateKey {
     }
     fn agree(&self, peer: &dyn PublicKey) -> Result<Secret, Error> {
         let peer = downcast_peer::<X448PublicKey>(peer, Algorithm::X448)?;
-        let shared = self
+        let mut shared = self
             .diffie_hellman(peer.as_bytes())
             .map_err(|_| Error::KeyAgreement)?;
-        Ok(Secret::from_bytes(shared.to_vec()))
+        let secret = Secret::from_bytes(shared.to_vec());
+        shared.zeroize();
+        Ok(secret)
     }
 }
 
