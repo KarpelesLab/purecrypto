@@ -3200,6 +3200,40 @@ fn symmetric_fast_paths_2026_10() -> String {
     )
 }
 
+/// MQOM key generation (secret witness from a tainted RNG), private-key
+/// import (classified witness) and signing (secret master seed; the salt is
+/// declassified by the library because it is published). One set per
+/// code path: AES-128 / GF(256) / correlated trees, GF(2) / GF(2^16) / one
+/// tree, truncated Rijndael-256 / one tree, Rijndael-256 / GF(16) lifted
+/// into GF(2^16).
+fn mqom_sign() -> String {
+    use purecrypto::mqom::{ParamSet as MqomSet, PrivateKey as MqomPrivateKey};
+    let mut out = Vec::new();
+    for (i, set) in [
+        MqomSet::L1Gf16FastCt,
+        MqomSet::L1Gf2ShorterOt,
+        MqomSet::L3Gf16FastOt,
+        MqomSet::L5Gf16ShortCt,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tag = 3100 + 10 * i as u64;
+        let (sk, pk) = MqomPrivateKey::generate(set, &mut TaintRng::new(tag));
+        declassify(pk.to_bytes());
+        // Re-import: `pk ‖ x` with the witness classified.
+        let bytes = sk.to_bytes().to_vec();
+        declassify(&bytes);
+        classify(&bytes[set.public_key_size()..]);
+        let sk = MqomPrivateKey::from_bytes(set, &bytes).expect("own key");
+        let sig = sk.sign(&mut TaintRng::new(tag + 1), b"ct_valgrind message");
+        declassify(&sig);
+        assert!(pk.verify(b"ct_valgrind message", &sig));
+        out.push(format!("{}={}", set.name(), hex8(&sig)));
+    }
+    out.join(" ")
+}
+
 // ---------------------------------------------------------------------------
 // CSIDH
 // ---------------------------------------------------------------------------
@@ -3406,6 +3440,7 @@ const CASES: &[Case] = &[
     ("csidh512", csidh512),
     ("snova_i_s", snova_i_s),
     ("snova_v_b_aes", snova_v_b_aes),
+    ("mqom_sign", mqom_sign),
 ];
 
 fn main() {

@@ -209,8 +209,8 @@ The default feature set is `std` plus most modules and the CLI. Opt-in
 features are `quic`, `hpke`, `ech`, `falcon`, `ristretto255`, `bip340`, the
 `zkp-*` set, the `hazmat-*` set, the additional post-quantum schemes (`ntru`,
 `ntruprime`, `frodokem`, `hqc`, `bike`, `mceliece`, `mayo`, `uov`, `cross`,
-`faest`, `sqisign`, `qruov`, `snova`), `dsa`, `bls`, `bn254`, `bls12-377`, `fpe`, `chunked`,
-`faest`, `sqisign`, `qruov`, `sdith`), `dsa`, `bls`, `bn254`, `bls12-377`, `fpe`, `chunked`,
+`faest`, `sqisign`, `qruov`, `snova`, `sdith`, `mqom`), `dsa`, `bls`, `bn254`,
+`bls12-377`, `fpe`, `chunked`,
 `legacy-ec`, `ec-custom`, `gost`, `csidh`, `legacy-ciphers`, `legacy-hashes`, `vmac`,
 `tls-legacy`, `wasi-getrandom`, `ffi`, `tokio` and `mio`. Disable the defaults
 for a `no_std` build and re-enable only what you need:

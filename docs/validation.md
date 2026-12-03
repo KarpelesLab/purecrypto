@@ -1062,9 +1062,8 @@ Every entry runs the positive control, then the full case list.
   claims constant time — `GF(p²)` arithmetic and the Montgomery ladder /
   bi-ladder on secret scalars (level I, through `ct::hooks`); SNOVA_I_S and
   SNOVA_V_B_AES keygen on a secret seed and signing with the private key
-  classified and a secret salt.
-  bi-ladder on secret scalars (level I, through `ct::hooks`); SDitH v3 (L1-fast and
-  L3-fast-cipherpow) keygen + sign.
+  classified and a secret salt; SDitH v3 (L1-fast and L3-fast-cipherpow)
+  keygen + sign.
 - **Not covered**: everything not in that list (notably the TLS/DTLS/QUIC
   handshake state machines above the record layer, the `halfagg` module,
   which has no secret input, the hazmat surfaces, SQIsign key generation
@@ -1169,10 +1168,9 @@ on a secret is a bug:
   CROSS's uniform samplers, MAYO's retry on a rank-deficient system, the
   GOST nonce retry on `s = 0`, the FAEST keygen retry on `k₀·k₁ ≠ 0`, and
   the CSIDH exponent sampler's per-nibble accept bit (as the reference
-  `csidh_private`), and SNOVA's retry on a singular system. Only the count
+  `csidh_private`), SNOVA's retry on a singular system, and the SDitH RSD
+  position sampler (a discarded out-of-range 32-bit draw). Only the count
   is observable.
-  `csidh_private`), and the SDitH RSD position sampler (a discarded
-  out-of-range 32-bit draw). Only the count is observable.
 - **Random-point events**: in the CSIDH constant-time group action, whether
   a visit's kernel point is the point at infinity (the round's Elligator
   point had no `ℓi`-component, probability `≈ 1/ℓi` whatever the private
@@ -1206,7 +1204,11 @@ on a secret is a bug:
   removal (RFC 9001 hides them from on-path observers only; the receiver
   needs them to parse the packet and pick its keys and nonce); the SDitH
   `h_aux` (it fixes the public consistency-check matrix) and `h_piop` (the
-  proof-of-work input, published in the signature).
+  proof-of-work input, published in the signature); MQOM: the
+  salt and the signature identifier `sig_id` (both published in the
+  signature; the grinding search and the opened GGM nodes derive from
+  `sig_id`), a generated key's `mseed_eq` and `ŷ` (the public key), and
+  the verdict of the private-key import check `ŷ = F̂(x)`.
 - **Structural facts about a secret modulus**: whether it is zero or even
   (a panic), its limb width (`significant_limbs`, as in BoringSSL: an RSA
   prime's size is fixed by the modulus size), whether an imported key's
