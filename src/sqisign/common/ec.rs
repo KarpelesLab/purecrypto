@@ -394,7 +394,11 @@ fn xdblmul(
     let invalid = invalid_input | ec_has_zero_coordinate(&rr[2]);
     let mut diff2a = rr[2];
     let mut diff2b = *pq;
-    let a_is_zero = curve.a.is_zero() != 0;
+    // The reference picks the `A = 0` doubling formula with a branch on the
+    // curve. The curve is secret here (the auxiliary curve of signing before
+    // the dimension-2 isogeny), so both doublings are computed and the
+    // result selected; each gives the same projective point as the branch.
+    let a_is_zero = curve.a.is_zero() as i32 as i64 as u64;
 
     for i in (0..kbits).rev() {
         let h = r[2 * i] + r[2 * i + 1];
@@ -402,11 +406,9 @@ fn xdblmul(
         let mut t0 = select_point(&rr[0], &rr[1], maskk);
         let maskk = (h >> 1).wrapping_neg();
         t0 = select_point(&t0, &rr[2], maskk);
-        if a_is_zero {
-            t0 = ec_xdbl_e0(&t0);
-        } else {
-            t0 = ec_xdbl_a24(&t0, &curve.a24, true);
-        }
+        let t0_e0 = ec_xdbl_e0(&t0);
+        let t0_a24 = ec_xdbl_a24(&t0, &curve.a24, true);
+        t0 = select_point(&t0_a24, &t0_e0, a_is_zero);
         let maskk = r[2 * i + 1].wrapping_neg();
         let t1 = select_point(&rr[0], &rr[1], maskk);
         let t2 = select_point(&rr[1], &rr[2], maskk);
@@ -549,12 +551,12 @@ pub(crate) fn ec_biscalar_mul(
         // `P − Q` at infinity is rejected by `xdblmul` (which checks every
         // input coordinate), so the reference's separate early check on
         // `PQ.z` is not repeated here.
+        // `A24` is normalised whatever `A` (the reference skips it for
+        // `A = 0`, a branch on the curve); `xdblmul` ignores it when `A = 0`.
         let mut e = *curve;
         let sp = Ibz::copy_bits(scalar_p, kbits as i32);
         let sq = Ibz::copy_bits(scalar_q, kbits as i32);
-        if curve.a.is_zero() == 0 {
-            ec_curve_normalize_a24(&mut e);
-        }
+        ec_curve_normalize_a24(&mut e);
         xdblmul(&pq.p, &sp, &pq.q, &sq, &pq.pmq, kbits, &e)
     }
 }
