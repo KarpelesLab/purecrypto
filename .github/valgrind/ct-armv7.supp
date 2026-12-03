@@ -1,0 +1,20 @@
+# Valgrind suppressions for the armv7 constant-time job (ct-valgrind.yml).
+#
+# Each entry is a false positive of Valgrind's AArch32 front end, not a
+# finding about the code; keep them narrow (one function, one error kind)
+# and explain why each one is not a real error.
+
+# `Gf<2>::mul` (SDitH GF(2^128)) ends with `str rX, [sp], #64`: LLVM folded
+# a dead store to the local product buffer at [sp] into the frame
+# deallocation (store at the old sp, then sp += 64). The store is inside the
+# live frame, but Valgrind applies the base-register writeback before the
+# store and reports "Invalid write of size 4 ... 64 bytes below stack
+# pointer". It is the only post-indexed store through sp in the armv7
+# binary; the value is correct and the job's results match the other
+# targets. Patterns match both the mangled (v0) and demangled name.
+{
+   armv7-sdith-gf2-mul-postindexed-sp-store
+   Memcheck:Addr4
+   ...
+   fun:*sdith*field*Gf*mul*
+}

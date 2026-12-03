@@ -85,6 +85,9 @@ jobs:
           - name: armv7
             os: ubuntu-24.04-arm
             target: armv7-unknown-linux-gnueabihf
+            # Narrow, documented false positives of Valgrind's AArch32
+            # front end (see the file).
+            suppressions: .github/valgrind/ct-armv7.supp
     env:
       # Debug info, so memcheck's stack traces name source lines and inlined
       # frames. It changes no optimization setting: the binary under test is
@@ -202,10 +205,14 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           set +e -uo pipefail
+          supp=()
+          if [ -n "${{ matrix.suppressions }}" ]; then
+            supp=(--suppressions="${{ matrix.suppressions }}")
+          fi
           CT_REQUIRE_VALGRIND=1 valgrind --tool=memcheck --error-exitcode=1 \
             --track-origins=yes --leak-check=no --errors-for-leak-kinds=none \
             --num-callers=40 --error-limit=no --expensive-definedness-checks=yes \
-            "$CT_BIN" 2>&1 | tee memcheck.log
+            "${supp[@]}" "$CT_BIN" 2>&1 | tee memcheck.log
           exit "${PIPESTATUS[0]}"
 
       # On failure, disassemble around every reported instruction so a
