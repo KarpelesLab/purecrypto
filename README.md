@@ -159,6 +159,7 @@ known limitations for each row live in [docs/validation.md](docs/validation.md).
 | `*-table` | Precomputed lookup tables, all on by default, each trading flash for speed: `ed25519-table` (~68 KB; Ed25519 sign 3x, verify 1.2x, ristretto255 / edwards25519 `mul_base`), `p256-table` (~52 KB; P-256 sign / keygen 3x), `secp256k1-table` (~61 KB; secp256k1 ECDSA / BIP340 sign / keygen 2x), `streebog-table` (16 KB; Streebog ~30x), `whirlpool-table` (16 KB; Whirlpool ~4x). Without one, the code recomputes what the table held: same outputs, same constant-time guarantees, slower. Signature verification speed is unaffected |
 | `legacy-ec` | Curves below the 112-bit level or deprecated by SP 800-186: secp160k1/r1/r2, secp192k1, P-192, secp224k1 and the 40 binary-field curves of OpenSSL (`ec::binary`: ECDSA, ECDH, SEC 1 / PKCS#8 / SPKI, X.509); interop with old certificates only (opt-in) |
 | `ec-custom` | ECDSA/ECDH on curves built from explicit parameters (`ec::BoxedCurve::from_params`, prime field up to 576 bits, any cofactor), and SEC1/PKCS#8 keys with explicit `specifiedCurve` parameters: secp112/128, prime192v2/v3, prime239v1–3, WTLS, Brainpool t1, ... (opt-in) |
+| `gost` | GOST R 34.10-2012 signatures (256/512-bit, Streebog; every TC26 / CryptoPro parameter set plus the standard's test curves) and VKO GOST R 34.10-2012 key agreement (RFC 7836), at `ec::gost`; no `alloc` needed (opt-in) |
 | `bip340` | BIP340 Schnorr signatures over secp256k1 |
 | `zkp-*` | Experimental secp256k1 extensions mirroring `secp256k1-zkp`: sign-to-contract, ECDSA adaptor signatures, Pedersen commitments, Borromean range proofs, asset surjection proofs, half-aggregation, ring-signature whitelisting (`zkp` enables all; no semver guarantee) |
 | `ristretto255` | The RFC 9496 prime-order group (stable API) |
@@ -200,7 +201,7 @@ features are `quic`, `hpke`, `ech`, `falcon`, `ristretto255`, `bip340`, the
 `zkp-*` set, the `hazmat-*` set, `ntruprime`, `dsa`, `bls`, `bn254`, `bls12-377`, `fpe`, `chunked`,
 features are `quic`, `hpke`, `ech`, `falcon`, `mceliece`, `ristretto255`, `bip340`, the
 `zkp-*` set, the `hazmat-*` set, `dsa`, `bls`, `bn254`, `bls12-377`, `fpe`, `chunked`,
-`legacy-ec`, `ec-custom`, `legacy-ciphers`, `legacy-hashes`, `vmac`, `tls-legacy`, `wasi-getrandom`,
+`legacy-ec`, `ec-custom`, `gost`, `legacy-ciphers`, `legacy-hashes`, `vmac`, `tls-legacy`, `wasi-getrandom`,
 `ffi`, `tokio` and `mio`. Disable the defaults for a `no_std` build and re-enable
 only what you need:
 

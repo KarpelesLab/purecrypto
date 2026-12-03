@@ -19,7 +19,9 @@
 //! `a = 0`), correct for all inputs including the identity and equal points,
 //! so the constant-time ladder has one fixed operation sequence.
 
-use crate::bignum::{BoxedUint, Limb, MontModulus, Uint};
+#[cfg(feature = "alloc")]
+use crate::bignum::BoxedUint;
+use crate::bignum::{Limb, MontModulus, Uint};
 use crate::ct::{Choice, ConstantTimeEq};
 use crate::zeroize::Zeroize;
 
@@ -275,6 +277,7 @@ fn ct_lt<const L: usize>(a: &Uint<L>, b: &Uint<L>) -> Choice {
 /// Every value crossing into the engine is bounded by `p` or `n` (validated
 /// at import, reduced by the scalar arithmetic), so nothing above limb `L`
 /// is ever set; a wider *allocation* with zero high limbs is still exact.
+#[cfg(feature = "alloc")]
 fn narrow<const L: usize>(v: &BoxedUint) -> Uint<L> {
     let mut limbs = [0 as Limb; L];
     for (dst, src) in limbs.iter_mut().zip(v.as_limbs()) {
@@ -287,6 +290,7 @@ fn narrow<const L: usize>(v: &BoxedUint) -> Uint<L> {
 
 /// [`narrow`] for a **public** value whose width is not guaranteed: `None`
 /// if any limb at or above `L` is set (so the value cannot be `< p`).
+#[cfg(feature = "alloc")]
 fn narrow_checked<const L: usize>(v: &BoxedUint) -> Option<Uint<L>> {
     let limbs = v.as_limbs();
     if limbs.len() > L && limbs[L..].iter().any(|&l| l != 0) {
@@ -297,6 +301,7 @@ fn narrow_checked<const L: usize>(v: &BoxedUint) -> Option<Uint<L>> {
 
 /// `v` as an `L`-limb `BoxedUint` — the width the heap arithmetic produced
 /// for this curve, so byte encoders and widths downstream see no change.
+#[cfg(feature = "alloc")]
 fn widen<const L: usize>(v: &Uint<L>) -> BoxedUint {
     BoxedUint::from_limbs(v.as_limbs().to_vec())
 }
@@ -588,6 +593,18 @@ impl<const L: usize> Engine<L> {
 
     // --- scalar (mod n) arithmetic, plain residues --------------------------
 
+    /// The field prime `p`.
+    #[inline]
+    pub(crate) fn field_prime(&self) -> &Uint<L> {
+        &self.p
+    }
+
+    /// The subgroup order `n`.
+    #[inline]
+    pub(crate) fn subgroup_order(&self) -> &Uint<L> {
+        &self.n
+    }
+
     /// Montgomery multiplication modulo the order (the modulus from memory:
     /// the scalar ring is a few operations per signature).
     #[inline]
@@ -596,13 +613,13 @@ impl<const L: usize> Engine<L> {
     }
 
     /// `a·b mod n` for plain residues `a, b < n`.
-    fn mul_mod_n(&self, a: &Uint<L>, b: &Uint<L>) -> Uint<L> {
+    pub(crate) fn mul_mod_n(&self, a: &Uint<L>, b: &Uint<L>) -> Uint<L> {
         // mont_mul(a, b) = ab·R⁻¹; a second multiply by R² restores ab.
         self.mul_n(&self.mul_n(a, b), &self.r2_n)
     }
 
     /// `a⁻¹ mod n` (Fermat, `n` prime), constant time in `a`.
-    fn invert_mod_n(&self, a: &Uint<L>) -> Uint<L> {
+    pub(crate) fn invert_mod_n(&self, a: &Uint<L>) -> Uint<L> {
         let a_m = self.mul_n(a, &self.r2_n);
         let inv_m = Self::pow_mont(
             &a_m,
@@ -628,7 +645,7 @@ impl<const L: usize> Engine<L> {
 
     /// Lifts affine `(x, y)` (plain residues) to projective form.
     #[inline]
-    fn lift_affine(&self, x: &Uint<L>, y: &Uint<L>) -> Point<L> {
+    pub(crate) fn lift_affine(&self, x: &Uint<L>, y: &Uint<L>) -> Point<L> {
         Point {
             x: self.to_mont(x),
             y: self.to_mont(y),
@@ -1131,7 +1148,7 @@ impl<const L: usize> Engine<L> {
     /// coordinates of both inputs). So the result is the true identity
     /// `(0 : Y : 0)`, `Y ≠ 0`, exactly when no exceptional case arose and
     /// `[n]P = O`. Public inputs only (key import on a cofactor curve).
-    #[cfg(feature = "ec-custom")]
+    #[cfg(any(feature = "ec-custom", feature = "gost"))]
     pub(crate) fn in_subgroup(&self, x: &Uint<L>, y: &Uint<L>) -> bool {
         let q = self.scalar_mul(&self.n, &self.lift_affine(x, y));
         bool::from(q.z.is_zero()) && !bool::from(q.y.is_zero())
@@ -1256,6 +1273,7 @@ impl<const L: usize> Engine<L> {
     /// is validated `< n` or reduced) is reduced first so its high limbs are
     /// not silently dropped; that branch is on the public allocation width,
     /// not the value.
+    #[cfg(feature = "alloc")]
     fn narrow_scalar(&self, scalar: &BoxedUint) -> Uint<L> {
         if scalar.limbs() > L {
             narrow::<L>(&scalar.reduce(&widen(&self.n)))
@@ -1264,6 +1282,7 @@ impl<const L: usize> Engine<L> {
         }
     }
 
+    #[cfg(feature = "alloc")]
     #[inline]
     fn from_any(p: &AnyPoint) -> Point<L> {
         let take = |v: &[Limb; MAX_LIMBS]| {
@@ -1278,6 +1297,7 @@ impl<const L: usize> Engine<L> {
         }
     }
 
+    #[cfg(feature = "alloc")]
     #[inline]
     fn to_any(p: &Point<L>) -> AnyPoint {
         let put = |v: &Uint<L>| {
@@ -1324,6 +1344,7 @@ fn wnaf5<const L: usize>(k: &Uint<L>) -> ([i8; MAX_NAF], usize) {
 /// `BoxedUint` API boundary: the coordinates (in the curve's Montgomery
 /// form) padded to the widest field. Opaque to callers; only the [`Curve`]
 /// that produced it can interpret it.
+#[cfg(feature = "alloc")]
 #[derive(Clone)]
 pub(crate) struct AnyPoint {
     x: [Limb; MAX_LIMBS],
@@ -1331,6 +1352,7 @@ pub(crate) struct AnyPoint {
     z: [Limb; MAX_LIMBS],
 }
 
+#[cfg(feature = "alloc")]
 impl Zeroize for AnyPoint {
     fn zeroize(&mut self) {
         self.x.zeroize();
@@ -1342,6 +1364,7 @@ impl Zeroize for AnyPoint {
 /// A prime-order short-Weierstrass curve, as the runtime-curve layers see
 /// it: `BoxedUint` in and out, the arithmetic dispatched to the curve's
 /// [`Engine`]. Plain residues everywhere; points are opaque [`AnyPoint`]s.
+#[cfg(feature = "alloc")]
 pub(crate) trait Curve: Sync {
     /// The group order `n`.
     fn order(&self) -> BoxedUint;
@@ -1416,6 +1439,7 @@ pub(crate) trait Curve: Sync {
     fn a_kind(&self) -> ACoeff;
 }
 
+#[cfg(feature = "alloc")]
 impl<const L: usize> Curve for Engine<L> {
     fn order(&self) -> BoxedUint {
         widen(&self.n)
@@ -1602,7 +1626,7 @@ impl<const L: usize> Curve for Engine<L> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "alloc"))]
 mod tests {
     use super::*;
     use crate::ec::curves::CurveId;

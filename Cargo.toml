@@ -318,6 +318,11 @@ legacy-ec = ["ec", "alloc", "der"]
 # secp128r1, the X9.62 prime192v2/v3 and prime239v1–v3, WTLS, the brainpool
 # t1 twists, ...).
 ec-custom = ["ec", "alloc"]
+# GOST R 34.10-2012 signatures (Streebog-256/512; every TC26 / CryptoPro
+# parameter set of RFC 4357, RFC 7836 and RFC 9215, plus the standard's test
+# curves) and VKO_GOSTR3410_2012_256/512 key agreement (RFC 7836 §4.3), at
+# `ec::gost`. Stack-only: needs no `alloc`.
+gost = ["ec", "hash"]
 # Ciphers kept for interop and test-vector coverage rather than recommended
 # use: SEED (RFC 4269), TEA/XTEA/XXTEA, Blowfish, CAST5 (RFC 2144), IDEA,
 # RC2 (RFC 2268), MORUS-640/1280, AEGIS-128 (superseded by AEGIS-128L) and

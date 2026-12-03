@@ -60,6 +60,13 @@
 //! [`CurveId`] still works), and SEC1 / PKCS#8 private keys with explicit
 //! `specifiedCurve` parameters load through it. Explicit parameters that
 //! match a named curve map to its [`CurveId`] even without the feature.
+//!
+//! # With `gost`
+//!
+//! The opt-in `gost` feature adds [`gost`]: GOST R 34.10-2012 signatures
+//! (256- and 512-bit, every TC26 / CryptoPro parameter set) and VKO
+//! GOST R 34.10-2012 key agreement (RFC 7836), on the same stack-only
+//! engine as the runtime curves — no `alloc` needed.
 #![cfg_attr(
     not(feature = "alloc"),
     doc = "",
@@ -68,6 +75,7 @@
     doc = "[`BoxedCurve`]: crate::ec#without-alloc",
     doc = "[`sm2`]: crate::ec#without-alloc"
 )]
+#![cfg_attr(not(feature = "gost"), doc = "", doc = "[`gost`]: crate::ec#with-gost")]
 #![cfg_attr(
     not(feature = "legacy-ec"),
     doc = "",
@@ -89,6 +97,8 @@ pub mod ecdsa;
 pub mod ed25519;
 pub mod ed448;
 pub mod edwards25519;
+#[cfg(feature = "gost")]
+pub mod gost;
 mod p256;
 mod p256_field;
 #[cfg(feature = "p256-table")]
@@ -110,7 +120,10 @@ pub mod secp256k1;
 pub(crate) mod secp256k1;
 #[cfg(feature = "alloc")]
 pub mod sm2;
-#[cfg(feature = "alloc")]
+// The stack-only engine is all `gost` needs; without `alloc` only its
+// `BoxedUint` boundary is compiled out, leaving engine methods no caller uses.
+#[cfg(any(feature = "alloc", feature = "gost"))]
+#[cfg_attr(not(feature = "alloc"), allow(dead_code))]
 mod weierstrass;
 pub mod x25519;
 pub mod x448;
