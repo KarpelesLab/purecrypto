@@ -2279,6 +2279,57 @@ mod loopback_tests {
         assert_eq!(record_count(&client.write_tls()), 1);
     }
 
+    /// The exporter refuses until the handshake has completed: the server
+    /// derives `exporter_master_secret` when it sends its flight, before
+    /// the client's Finished is verified, and must not export then.
+    #[test]
+    fn tls_exporter_refused_before_handshake_complete() {
+        let (server_config, cert_der) = rsa_server();
+        let mut roots = RootCertStore::new();
+        roots.add_der(cert_der).unwrap();
+        let mut crng = HmacDrbg::<Sha256>::new(b"exp-early-c", b"nonce", &[]);
+        let srng = HmacDrbg::<Sha256>::new(b"exp-early-s", b"nonce", &[]);
+        let mut client =
+            ClientConnection::new(client_config(roots), "loopback.example", &mut crng).unwrap();
+        let mut server = ServerConnection::new(server_config, srng);
+        let mut out = [0u8; 32];
+        assert_eq!(
+            client.tls_exporter(b"EXPORTER-test", b"", &mut out),
+            Err(crate::tls::Error::InappropriateState)
+        );
+
+        server.read_tls(&client.write_tls());
+        server.process_new_packets().unwrap();
+        // Server flight sent: exporter secret exists, client Finished not
+        // yet seen.
+        assert!(server.exporter_master_secret().is_some());
+        assert!(!server.is_handshake_complete());
+        assert_eq!(
+            server.tls_exporter(b"EXPORTER-test", b"", &mut out),
+            Err(crate::tls::Error::InappropriateState)
+        );
+
+        client.read_tls(&server.write_tls());
+        client.process_new_packets().unwrap();
+        assert!(client.is_handshake_complete());
+        client
+            .tls_exporter(b"EXPORTER-test", b"", &mut out)
+            .unwrap();
+        // Still refused server-side until the client's Finished arrives.
+        assert_eq!(
+            server.tls_exporter(b"EXPORTER-test", b"", &mut out),
+            Err(crate::tls::Error::InappropriateState)
+        );
+        server.read_tls(&client.write_tls());
+        server.process_new_packets().unwrap();
+        assert!(server.is_handshake_complete());
+        let mut s_out = [0u8; 32];
+        server
+            .tls_exporter(b"EXPORTER-test", b"", &mut s_out)
+            .unwrap();
+        assert_eq!(out, s_out);
+    }
+
     /// After a successful handshake, both sides derive identical
     /// application-layer keying material for the same `(label, context)`.
     #[test]

@@ -1719,6 +1719,13 @@ impl<R: RngCore> ServerConnection<R> {
     /// symmetric to `ClientConnection::tls_exporter`.
     #[allow(dead_code)] // not yet surfaced by the public connection wrapper
     pub fn tls_exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
+        // The exporter secret is derived before the peer's Finished (and,
+        // on the server, the client's Certificate/CertificateVerify) has
+        // been verified; exporting then would hand out keying material
+        // bound to a handshake that may still fail.
+        if !self.handshake_completed {
+            return Err(Error::InappropriateState);
+        }
         let ems = self
             .exporter_secret
             .as_ref()
