@@ -2503,8 +2503,11 @@ impl<R: RngCore> DtlsServerConnection13<R> {
             self.client_cert_chain = s.client_leaf.iter().cloned().collect();
         }
 
-        // Initialise the reassembler at msg_seq+1.
-        let mut reasm = Reassembler::new();
+        // Initialise the reassembler at msg_seq+1. Past the cookie the
+        // client is address-validated but not yet authenticated: size the
+        // reassembler to its real flights rather than the generic 8 ×
+        // 256 KiB, while a maximal client certificate chain still fits.
+        let mut reasm = Reassembler::dtls13_server_post_cookie();
         for s in 0..=msg_seq {
             let mut buf = Vec::new();
             write_message(&mut buf, hs_type::CLIENT_HELLO, s, b"", 0);

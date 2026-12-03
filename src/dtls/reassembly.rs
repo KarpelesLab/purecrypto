@@ -318,6 +318,21 @@ pub(crate) const DTLS12_MAX_MESSAGE_LEN: u32 = crate::tls::conn::MAX_HANDSHAKE_R
 pub(crate) const DTLS13_PLAINTEXT_MAX_MESSAGE_LEN: u32 = 16 * 1024;
 pub(crate) const DTLS13_PLAINTEXT_MAX_IN_PROGRESS: usize = 4;
 
+/// `message_seq` lookahead for the DTLS 1.3 server once the cookie
+/// exchange is done ([`Reassembler::dtls13_server_post_cookie`]). The
+/// client's flights there are at most `[EndOfEarlyData] [Certificate
+/// CertificateVerify] Finished` — four messages — and later only
+/// `KeyUpdate`, so nothing legitimate is further ahead.
+pub(crate) const DTLS13_SERVER_MAX_SEQ_AHEAD: u16 = 4;
+/// Candidate cap for the same reassembler: one per message of that flight.
+pub(crate) const DTLS13_SERVER_MAX_IN_PROGRESS: usize = 4;
+/// Total bytes of reassembly buffers the same reassembler may hold at
+/// once: one maximal (`MAX_MESSAGE_LEN`) client `Certificate` chain plus
+/// room for the `CertificateVerify` (an SLH-DSA signature is ~50 KB) and
+/// `Finished` that follow it — instead of `MAX_IN_PROGRESS ×
+/// MAX_MESSAGE_LEN` (2 MiB) per address-validated connection.
+pub(crate) const DTLS13_SERVER_MAX_BUFFERED: usize = MAX_MESSAGE_LEN as usize + 64 * 1024;
+
 /// Handshake-message reassembler. Tracks one in-flight reassembly per
 /// `(message_seq, msg_type, total_length)` candidate and gates dispatch on
 /// the next-expected sequence number.
@@ -342,6 +357,13 @@ pub(crate) struct Reassembler {
     max_message_len: u32,
     /// Cap on concurrently in-progress reassembly candidates.
     max_in_progress: usize,
+    /// How far ahead of `expected_msg_seq` a fragment may be
+    /// ([`MAX_SEQ_AHEAD`] unless narrowed).
+    max_seq_ahead: u16,
+    /// Cap on the summed size of the dense reassembly buffers held at once
+    /// (`usize::MAX`, i.e. only `max_in_progress × max_message_len`, unless
+    /// narrowed).
+    max_buffered: usize,
     /// When `true`, a full map admits a new candidate by evicting the
     /// least-recently admitted one instead of applying the head-of-queue
     /// rule. See [`Self::with_fifo_eviction`].
@@ -367,6 +389,8 @@ const STALLED_FIRES_TO_CLEAR: u8 = 2;
 impl Reassembler {
     /// Creates a fresh reassembler waiting on `message_seq = 0`, with the
     /// default post-handshake limits (256 KiB per message, 8 in flight).
+    /// The engines all size theirs explicitly; tests use the defaults.
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self::with_limits(MAX_MESSAGE_LEN, MAX_IN_PROGRESS)
     }
@@ -382,11 +406,26 @@ impl Reassembler {
             in_progress: BTreeMap::new(),
             max_message_len,
             max_in_progress,
+            max_seq_ahead: MAX_SEQ_AHEAD,
+            max_buffered: usize::MAX,
             fifo_eviction: false,
             admit_counter: 0,
             progressed: false,
             stalled_fires: 0,
         }
+    }
+
+    /// The DTLS 1.3 server's reassembler after the cookie exchange: the
+    /// per-message cap stays [`MAX_MESSAGE_LEN`] (a large client
+    /// certificate chain must still fit), but the `message_seq` lookahead,
+    /// the candidate count and the total buffered bytes are sized to the
+    /// client's actual flights (see [`DTLS13_SERVER_MAX_SEQ_AHEAD`],
+    /// [`DTLS13_SERVER_MAX_BUFFERED`]) rather than the generic 8 × 256 KiB.
+    pub(crate) fn dtls13_server_post_cookie() -> Self {
+        let mut r = Self::with_limits(MAX_MESSAGE_LEN, DTLS13_SERVER_MAX_IN_PROGRESS);
+        r.max_seq_ahead = DTLS13_SERVER_MAX_SEQ_AHEAD;
+        r.max_buffered = DTLS13_SERVER_MAX_BUFFERED;
+        r
     }
 
     /// Replaces the memory caps in place, keeping `expected_msg_seq` and
@@ -463,7 +502,7 @@ impl Reassembler {
         // cannot belong to the flight in progress and would otherwise be
         // able to pin the whole `max_in_progress` budget (see
         // `MAX_SEQ_AHEAD`).
-        if frag.message_seq - self.expected_msg_seq >= MAX_SEQ_AHEAD {
+        if frag.message_seq - self.expected_msg_seq >= self.max_seq_ahead {
             return None;
         }
         // Reject implausibly large messages and out-of-budget concurrency
@@ -507,6 +546,28 @@ impl Reassembler {
                     .filter(|k| k.0 > self.expected_msg_seq)?
             };
             self.in_progress.remove(&victim);
+        }
+        // Byte budget: a new candidate whose buffer would push the total
+        // past `max_buffered` is only admitted at the head of the queue,
+        // and then by evicting higher-sequence candidates (never a
+        // competing claim at the head, as above) until it fits.
+        if !self.in_progress.contains_key(&key) && self.max_buffered != usize::MAX {
+            loop {
+                let held: usize = self.in_progress.values().map(|p| p.buf.len()).sum();
+                if held.saturating_add(total_length as usize) <= self.max_buffered {
+                    break;
+                }
+                if self.fifo_eviction || frag.message_seq != self.expected_msg_seq {
+                    return None;
+                }
+                let victim = self
+                    .in_progress
+                    .keys()
+                    .next_back()
+                    .copied()
+                    .filter(|k| k.0 > self.expected_msg_seq)?;
+                self.in_progress.remove(&victim);
+            }
         }
 
         let admit_counter = &mut self.admit_counter;
@@ -1117,6 +1178,84 @@ mod tests {
         assert_eq!(ty, 11);
         assert_eq!(got, body);
         assert_eq!(r.expected_msg_seq(), 1);
+    }
+
+    /// One-byte fragment at `offset` of a message claiming `total`.
+    fn claim(msg_type: u8, seq: u16, total: u32, offset: u32) -> Vec<u8> {
+        let mut f = Vec::new();
+        write_fragment_header(&mut f, msg_type, total, seq, offset, 1);
+        f.push(0x5a);
+        f
+    }
+
+    /// DTLS-A2: the DTLS 1.3 server's post-cookie reassembler holds at most
+    /// one maximal message plus change — not 8 × 256 KiB — and looks only
+    /// four messages ahead; the head of the queue can still always make
+    /// progress, and a maximal client Certificate chain still reassembles
+    /// with its CertificateVerify and Finished buffered behind it.
+    #[test]
+    fn dtls13_server_post_cookie_bounds_buffered_bytes() {
+        let max = MAX_MESSAGE_LEN;
+        let mut r = Reassembler::dtls13_server_post_cookie();
+
+        // Lookahead: seq 4 is refused, seq 3 admitted.
+        assert!(
+            r.feed(read_fragment(&claim(20, 4, 12, 0)).unwrap())
+                .is_none()
+        );
+        assert_eq!(r.buffered_bytes(), 0);
+        assert!(
+            r.feed(read_fragment(&claim(20, 3, 12, 0)).unwrap())
+                .is_none()
+        );
+        assert_eq!(r.buffered_bytes(), 12);
+
+        // A maximal future claim fits the budget; a second one does not.
+        assert!(
+            r.feed(read_fragment(&claim(11, 1, max, 0)).unwrap())
+                .is_none()
+        );
+        assert!(
+            r.feed(read_fragment(&claim(11, 2, max, 0)).unwrap())
+                .is_none()
+        );
+        assert!(r.buffered_bytes() <= DTLS13_SERVER_MAX_BUFFERED);
+        assert_eq!(r.buffered_bytes(), max as usize + 12);
+
+        // The head (seq 0) evicts the higher-sequence candidates to fit.
+        assert!(
+            r.feed(read_fragment(&claim(11, 0, max, 0)).unwrap())
+                .is_none()
+        );
+        assert!(r.buffered_bytes() <= DTLS13_SERVER_MAX_BUFFERED);
+
+        // A genuine flight: maximal Certificate, then CertificateVerify and
+        // Finished arriving ahead of the certificate's last fragment.
+        let mut r = Reassembler::dtls13_server_post_cookie();
+        let cert: Vec<u8> = (0..max).map(|i| i as u8).collect();
+        let mut frags = Vec::new();
+        write_message(&mut frags, 11, 0, &cert, 1200);
+        let mut rest = &frags[..];
+        let mut cert_frags = Vec::new();
+        while !rest.is_empty() {
+            let f = read_fragment(rest).unwrap();
+            cert_frags.push(rest[..f.len].to_vec());
+            rest = &rest[f.len..];
+        }
+        let last = cert_frags.pop().unwrap();
+        for f in &cert_frags {
+            assert!(r.feed(read_fragment(f).unwrap()).is_none());
+        }
+        let mut cv = Vec::new();
+        write_message(&mut cv, 15, 1, &[0x33; 50_000], 0);
+        assert!(r.feed(read_fragment(&cv).unwrap()).is_none());
+        let mut fin = Vec::new();
+        write_message(&mut fin, 20, 2, &[0x44; 48], 0);
+        assert!(r.feed(read_fragment(&fin).unwrap()).is_none());
+        let (ty, body) = r.feed(read_fragment(&last).unwrap()).unwrap();
+        assert_eq!((ty, body), (11, cert));
+        assert_eq!(r.pop_ready().unwrap().0, 15);
+        assert_eq!(r.pop_ready().unwrap().0, 20);
     }
 
     #[test]
