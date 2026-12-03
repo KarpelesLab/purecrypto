@@ -2084,10 +2084,10 @@ fn tls_cfg_set_groups_restricts_and_negotiated_group_reports() {
     // Before the handshake: 0 and an empty name. Unknown codepoints and
     // null pointers are refused.
     let cfg = tls::pc_tls_cfg_new(0, 0x0304);
-    let ffdhe2048 = [0x0100u16];
+    let x448 = [0x001eu16];
     unsafe {
         assert_eq!(
-            tls::pc_tls_cfg_set_groups(cfg, ffdhe2048.as_ptr(), 1),
+            tls::pc_tls_cfg_set_groups(cfg, x448.as_ptr(), 1),
             PcStatus::Unsupported
         );
         assert_eq!(
@@ -2095,7 +2095,7 @@ fn tls_cfg_set_groups_restricts_and_negotiated_group_reports() {
             PcStatus::NullPointer
         );
         assert_eq!(
-            tls::pc_tls_cfg_set_groups(core::ptr::null_mut(), ffdhe2048.as_ptr(), 1),
+            tls::pc_tls_cfg_set_groups(core::ptr::null_mut(), x448.as_ptr(), 1),
             PcStatus::NullPointer
         );
         assert_eq!(

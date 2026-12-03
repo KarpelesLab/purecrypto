@@ -83,8 +83,8 @@ int main(void) {
   const uint16_t groups[2] = { PC_GROUP_SECP256R1MLKEM768, PC_GROUP_X25519 };
   if (pc_tls_cfg_set_groups(ccfg, groups, 2) != PC_OK)
     return fail("pc_tls_cfg_set_groups");
-  const uint16_t ffdhe2048 = 0x0100;
-  if (pc_tls_cfg_set_groups(ccfg, &ffdhe2048, 1) != PC_UNSUPPORTED)
+  const uint16_t x448 = 0x001e;
+  if (pc_tls_cfg_set_groups(ccfg, &x448, 1) != PC_UNSUPPORTED)
     return fail("pc_tls_cfg_set_groups accepted an unimplemented group");
   /* The server selects in ITS preference order (RFC 8446 §4.2.8), and its
    * default order ranks X25519 above this hybrid: give it the same list so

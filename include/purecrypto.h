@@ -277,7 +277,14 @@ typedef enum {
   PC_GROUP_SECP384R1 = 0x0018,
   PC_GROUP_SECP256R1MLKEM768 = 0x11EB,  /* RFC 10024 hybrid, ECDH part first */
   PC_GROUP_SECP384R1MLKEM1024 = 0x11ED, /* RFC 10024 hybrid, ECDH part first */
-  PC_GROUP_SECP521R1 = 0x0019
+  PC_GROUP_SECP521R1 = 0x0019,
+  /* RFC 7919 finite-field groups: TLS 1.3 / DTLS 1.3 only, and only when
+   * listed in pc_tls_cfg_set_groups (never offered or accepted by default). */
+  PC_GROUP_FFDHE2048 = 0x0100,
+  PC_GROUP_FFDHE3072 = 0x0101,
+  PC_GROUP_FFDHE4096 = 0x0102,
+  PC_GROUP_FFDHE6144 = 0x0103,
+  PC_GROUP_FFDHE8192 = 0x0104
 } pc_tls_group;
 
 /* ---- Hashing ---- */
