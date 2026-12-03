@@ -907,22 +907,29 @@ pub(crate) fn quat_represent_integer(
     let mut sq_bound = Ibz::div(n_gamma, p).0;
     sq_bound = sq_bound.sub(&Ibz::ONE);
     sq_bound.set_bound(bit_bound);
-    let bound = sq_bound.sqrt_floor();
+    // The square roots below have secret reference bounds (from the bit
+    // sizes of secret values), which set how many bytes are drawn. They are
+    // computed with public bounds and the reference bounds kept aside for
+    // the draws. `n_gamma >= p` (the signer passes a norm above
+    // `2^(RESPONSE_BITS−1)` times the cofactor), so the radicands are
+    // non-negative and below `2^sq_bits`.
+    let sq_bits = (n_gamma.get_bound() - bit_bound).min(bit_bound - 1).max(1);
+    let (bound, bound_bitlen) = sq_bound.sqrt_floor_bounded(sq_bits);
     let mut found = false;
     while !found && counter.cmp(&Ibz::ZERO) != 0 {
         counter = counter.sub(&Ibz::ONE);
         counter.set_bound(bit_bound);
-        coeffs.v[2] = Ibz::rand_interval(prng, &Ibz::ONE, &bound);
+        coeffs.v[2] = Ibz::rand_interval_secret_bound(prng, &Ibz::ONE, &bound, bound_bitlen, 1);
         let mut cornacchia_target = coeffs.v[2].mul(&coeffs.v[2]);
         let mut temp = cornacchia_target.mul(p);
         temp = n_gamma.sub(&temp);
         temp = Ibz::div(&temp, p).0;
         temp.set_bound(bit_bound);
-        temp = temp.sqrt_floor();
+        let (temp, temp_bitlen) = temp.sqrt_floor_bounded(sq_bits);
         if temp.cmp(&Ibz::ZERO) == 0 {
             continue;
         }
-        coeffs.v[3] = Ibz::rand_interval(prng, &Ibz::ONE, &temp);
+        coeffs.v[3] = Ibz::rand_interval_secret_bound(prng, &Ibz::ONE, &temp, temp_bitlen, 2);
         let temp = coeffs.v[3].mul(&coeffs.v[3]);
         cornacchia_target = cornacchia_target.add(&temp);
         cornacchia_target = cornacchia_target.mul(p);
@@ -961,4 +968,21 @@ pub(crate) fn quat_change_to_o0_basis(el: &QuatAlgElem) -> IbzVec4 {
         vec.v[i] = Ibz::div(&vec.v[i], &el.denom).0;
     }
     vec
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::consts::QUAT_PRIME_COFACTOR;
+    use super::super::params::RESPONSE_BITS;
+    use super::*;
+
+    /// `quat_represent_integer` computes its square-root bounds for
+    /// radicands in `[0, n_gamma / p)`, which needs `n_gamma >= p`: the
+    /// signer's `n_gamma` is the cofactor times a norm above
+    /// `2^(RESPONSE_BITS−1)`.
+    #[test]
+    fn represent_integer_target_is_at_least_p() {
+        let lo = QUAT_PRIME_COFACTOR.mul_2exp(RESPONSE_BITS as u32 - 1);
+        assert!(lo.cmp(&QUATALG_PINFTY_P) > 0);
+    }
 }

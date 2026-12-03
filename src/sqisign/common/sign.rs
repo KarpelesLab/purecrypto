@@ -374,11 +374,14 @@ pub(crate) fn sign(
         return false;
     }
     let mut remain = Ibz::ONE.mul_2exp(RESPONSE_BITS as u32);
-    // The response norm is sampled below 2^(RESPONSE_BITS−1); anything else
-    // (only from a corrupted secret key) would make the auxiliary norm
-    // non-positive or huge and the representation search below run for
-    // practically ever.
-    if deg_odd.is_zero() || !deg_odd.is_positive() || deg_odd.cmp(&remain) >= 0 {
+    // The response norm is sampled below 2^(RESPONSE_BITS−1) (the ball
+    // sampler rejects anything larger); anything else (only from a
+    // corrupted secret key) would make the auxiliary norm non-positive or
+    // huge and the representation search below run for practically ever.
+    // The bound also keeps the auxiliary norm above 2^(RESPONSE_BITS−1),
+    // which the representation search relies on for its public bounds.
+    let half = Ibz::ONE.mul_2exp(RESPONSE_BITS as u32 - 1);
+    if deg_odd.is_zero() || !deg_odd.is_positive() || deg_odd.cmp(&half) >= 0 {
         return false;
     }
     let mut random_aux_norm = remain.sub(&deg_odd);

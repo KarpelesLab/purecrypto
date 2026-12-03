@@ -515,11 +515,17 @@ pub(crate) fn quat_ideal_reduce_basis(ideal: &QuatIdeal) -> QuatLattice {
     reduced
 }
 
-/// `quat_lattice_bound_parallelogram`: returns `(non_trivial, box, U)`.
+/// `quat_lattice_bound_parallelogram`: returns `(non_trivial, box, U,
+/// box_bitlen)`.
+///
+/// The reference tightens the bounds of `box` and `U` to their bit sizes
+/// plus one, which makes them secret. Here they keep public bounds (the
+/// values are the same); the reference's bounds of `box`, which decide how
+/// many bytes the sampler draws, are returned separately (secret).
 pub(crate) fn quat_lattice_bound_parallelogram(
     lat: &QuatLattice,
     radius: &Ibz,
-) -> (bool, IbzVec4, IbzMat4x4) {
+) -> (bool, IbzVec4, IbzMat4x4, [i32; 4]) {
     let (_reduced, gram_diag, ainv) = quat_lll_dual_reduce_ideal(lat);
     let mut u = IbzMat4x4::new();
     for i in 0..4 {
@@ -533,20 +539,11 @@ pub(crate) fn quat_lattice_bound_parallelogram(
     for i in 0..4 {
         let num = gram_diag[i].mul(radius);
         let num = Ibz::div(&num, &den).0;
-        bx.v[i] = num.sqrt_floor();
+        bx.v[i] = num.sqrt_floor_bounded(num.get_bound() - 1).0;
         trivial &= bx.v[i].is_zero();
     }
-    for i in 0..4 {
-        for j in 0..4 {
-            let b = u.m[i][j].bitsize() + 1;
-            u.m[i][j].set_bound(b);
-        }
-    }
-    for i in 0..4 {
-        let b = bx.v[i].bitsize() + 1;
-        bx.v[i].set_bound(b);
-    }
-    (!trivial, bx, u)
+    let bx_bitlen = core::array::from_fn(|i| bx.v[i].bitsize() + 1);
+    (!trivial, bx, u, bx_bitlen)
 }
 
 /// `quat_lattice_sample_from_ball`: returns `(element, norm / lattice norm)`.
@@ -558,7 +555,7 @@ pub(crate) fn quat_lattice_sample_from_ball(
     let lat = *lattice;
     let g = quat_ideal_product_gram_matrix(&lat);
     let rad = radius.mul_2exp(1);
-    let (ok, bx, u) = quat_lattice_bound_parallelogram(&lat, &rad);
+    let (ok, bx, u, bx_bitlen) = quat_lattice_bound_parallelogram(&lat, &rad);
     if !ok {
         return None;
     }
@@ -574,8 +571,9 @@ pub(crate) fn quat_lattice_sample_from_ball(
             if bx.v[i].is_zero() {
                 x.v[i] = Ibz::ZERO;
             } else {
+                // `2·box` has the reference bound `bx_bitlen + 1` (secret).
                 let t = bx.v[i].mul_2exp(1);
-                x.v[i] = Ibz::rand_interval(prng, &Ibz::ZERO, &t);
+                x.v[i] = Ibz::rand_interval_secret_bound(prng, &Ibz::ZERO, &t, bx_bitlen[i] + 1, 3);
                 x.v[i] = x.v[i].sub(&bx.v[i]);
                 x.v[i].set_bound(bx.v[i].get_bound());
             }
@@ -716,6 +714,13 @@ pub(crate) fn quat_ideal_small_equivalent_coprime_enumeration(
         elem.coord.v[3].set_bound((nb + bound * 2) / 2);
         let (n, _) = quat_alg_norm(&elem);
         let mut n = Ibz::div(&n, ideal_norm).0;
+        // The reference truncates a found norm to this bound right after
+        // the test below; applying it before the test changes nothing when
+        // the norm fits (the only case in which the reference itself works)
+        // and lets the primality test run at this public width instead of
+        // the much looser bound of the division (constant-time code pays
+        // for the bound, not for the value).
+        n.set_bound(bound * 2 + pbits + 2);
         let mut found = n.is_odd();
         if found && add_check {
             if prime {
@@ -726,7 +731,6 @@ pub(crate) fn quat_ideal_small_equivalent_coprime_enumeration(
             }
         }
         if found {
-            n.set_bound(bound * 2 + pbits + 2);
             let gen_copy = elem;
             elem = quat_alg_conj(&elem);
             let split = quat_ideal_create_o0_odd(equiv, &elem, &n);

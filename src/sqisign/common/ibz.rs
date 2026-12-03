@@ -16,7 +16,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use super::params::IBZ_NLIMBS;
-use crate::sqisign::prng::PrngDomain;
+use crate::sqisign::prng::{MAX_SECRET_READ, PrngDomain};
 
 const NB: i32 = 64;
 const MAXB: i32 = IBZ_NLIMBS as i32 * NB;
@@ -1137,6 +1137,56 @@ impl Ibz {
         r
     }
 
+    /// [`Ibz::rand_interval`] for an upper end `b` whose reference bit
+    /// bound `b_bitlen` is secret (it was derived from a secret value's bit
+    /// size), `b.bitlen` being a public upper bound on it and `min_bitlen`
+    /// a public lower bound.
+    ///
+    /// The reference draws `⌈(b_bitlen + 64) / 8⌉` bytes, so the stream
+    /// position afterwards is secret. This draws exactly the same bytes and
+    /// advances the stream by exactly the same amount, in constant time: the
+    /// longest possible draw is read with [`PrngDomain::fill_secret_len`]
+    /// and masked to `b_bitlen + 64` bits. The result (the same value) has
+    /// the public bound `b.bitlen`.
+    pub(crate) fn rand_interval_secret_bound(
+        prng: &mut PrngDomain,
+        a: &Ibz,
+        b: &Ibz,
+        b_bitlen: i32,
+        min_bitlen: i32,
+    ) -> Ibz {
+        let bma = b.sub(a).add(&Ibz::ONE);
+        let numbits = b_bitlen + 64;
+        let max_bits = b.bitlen + 64;
+        let max_bytes = ((max_bits + 7) / 8) as usize;
+        let min_bytes = ((min_bitlen + 64 + 7) / 8) as usize;
+        let numwords = (max_bits / NB + 1) as usize;
+        debug_assert!(numwords <= IBZ_NLIMBS && max_bytes <= MAX_SECRET_READ);
+        let mut bytes = [0u8; (IBZ_NLIMBS + 1) * 8];
+        prng.fill_secret_len(
+            &mut bytes[..max_bytes],
+            ((numbits + 7) / 8) as usize,
+            min_bytes,
+        );
+        let mut t = Ibz::INIT0;
+        for i in 0..numwords {
+            let mut w = [0u8; 8];
+            w.copy_from_slice(&bytes[8 * i..8 * i + 8]);
+            // Keep the bits below `numbits`: all of the word when
+            // `d >= 64`, none when `d <= 0`, the low `d` bits otherwise.
+            let d = numbits - i as i32 * NB;
+            let full = ((63 - d) >> 31) as i64 as u64;
+            let pos = ((-d) >> 31) as i64 as u64;
+            let part = (1u64 << (d & 63)).wrapping_sub(1);
+            t.limbs[i] = u64::from_le_bytes(w) & (full | (part & pos));
+        }
+        t.bitlen = max_bits + 1;
+        let t = Ibz::modulo(&t.add(&bma), &bma);
+        let mut r = a.add(&t);
+        r.set_bound(b.bitlen);
+        r
+    }
+
     /// `ibz_rand_interval_minm_m_with_domain`: uniform in `[−m, m]`.
     pub(crate) fn rand_interval_minm_m(prng: &mut PrngDomain, m: i32) -> Ibz {
         let mut mm = Ibz::set(m as i64, 32);
@@ -1593,25 +1643,41 @@ impl Ibz {
         exists
     }
 
-    /// `ibz_sqrt_floor`.
+    /// `ibz_sqrt_floor`, with the reference's bound on the result
+    /// (`(b + 1) / 2 + 1` for a `b`-bit input; secret when the input is).
     pub(crate) fn sqrt_floor(&self) -> Ibz {
+        let (mut r, bitlen) = self.sqrt_floor_bounded(64 * nlimbs(self.bitlen) as i32);
+        r.bitlen = bitlen;
+        r
+    }
+
+    /// `ibz_sqrt_floor` of `self >= 0` whose bit size is at most the public
+    /// `cap`: returns the root with the public bound `(cap + 1) / 2 + 1`,
+    /// and the bound the reference gives it (`(b + 1) / 2 + 1` for a
+    /// `b`-bit input, `1` for zero), which is secret when `self` is.
+    ///
+    /// The bit size is found by a masked scan and the Newton start
+    /// `2^⌈b/2⌉` by a constant-time shift, so every bound here is public;
+    /// the Newton iteration itself (a division per step and a
+    /// value-dependent step count) is still variable time.
+    pub(crate) fn sqrt_floor_bounded(&self, cap: i32) -> (Ibz, i32) {
         let n = nlimbs(self.bitlen);
-        let mut b_eff = 0;
-        for i in (0..n).rev() {
-            if self.limbs[i] != 0 {
-                b_eff = i as i32 * 64 + digit_bitlen(self.limbs[i]);
-                break;
-            }
+        let mut b_eff = 0i32;
+        for i in 0..n {
+            let w = self.limbs[i];
+            b_eff = ct_sel_i32(ct_nz(w), i as i32 * NB + ct_limb_bit_length(w), b_eff);
         }
-        if b_eff == 0 {
-            return Ibz::set(0, 1);
-        }
-        // Newton iteration on non-negative magnitudes.
+        let zero = !ct_nz(b_eff as u64);
+        // Newton on the unsigned magnitude; a zero input runs on 1 and is
+        // masked back to 0 (the reference returns early).
         let mut a = Ibz::INIT0;
         a.limbs[..n].copy_from_slice(&self.limbs[..n]);
-        a.bitlen = b_eff + 1;
-        // x0 = 2^ceil(b_eff/2) >= sqrt(a)
-        let mut x = Ibz::ONE.mul_2exp(((b_eff + 1) / 2) as u32);
+        a.limbs[0] |= zero & 1;
+        a.bitlen = (cap + 1).min(MAXB);
+        let b = b_eff | (zero & 1) as i32;
+        let half_cap = (cap + 1) / 2;
+        let x_bitlen = a.bitlen.max(half_cap + 2);
+        let mut x = Ibz::ONE.ct_shl((b + 1) / 2, half_cap, x_bitlen);
         loop {
             let (q, _) = Ibz::div(&a, &x);
             let y = x.add(&q).div_2exp(1);
@@ -1620,10 +1686,11 @@ impl Ibz {
             }
             x = y;
         }
-        let mut digits = [0u64; IBZ_NLIMBS];
-        let xn = nlimbs(x.bitlen);
-        digits[..xn].copy_from_slice(&x.limbs[..xn]);
-        Ibz::copy_bits(&digits, (b_eff + 1) / 2)
+        x.set_bound(half_cap + 1);
+        for l in x.limbs.iter_mut() {
+            *l &= !zero;
+        }
+        (x, ct_sel_i32(zero, 1, (b_eff + 1) / 2 + 1))
     }
 
     /// `ibz_pow_mod`: `x^e mod p` (`p` odd, `0 ≤ x, e < p`).
@@ -1711,16 +1778,20 @@ impl Ibz {
 
     /// `ibz_probab_prime` (BPSW plus `reps − 24` random Miller-Rabin rounds
     /// drawn from the default domain, as in the reference).
+    ///
+    /// The reference first tightens a positive `n`'s bound to its bit size
+    /// plus one. That bound is secret, and the value is the same either
+    /// way; it is observable only through the number of bytes the extra
+    /// Miller-Rabin rounds draw. So `n` keeps its public bound and the
+    /// tightened bound (computed with masks) is passed on for those draws
+    /// alone.
     pub(crate) fn probab_prime(prng_default: &mut PrngDomain, n: &Ibz, reps: i32) -> bool {
-        let mut arg = *n;
-        if n.is_positive() {
-            let actual_bits = n.bitsize();
-            let tight_bound = actual_bits + 1;
-            if tight_bound < n.bitlen {
-                arg = Ibz::copy_bits(&n.limbs, actual_bits);
-            }
-        }
-        bpsw(prng_default, &arg, reps)
+        let tight = n.bitsize() + 1;
+        let tighten = (n.sign_mask() == 0) as u64;
+        let tighten = core::hint::black_box(tighten.wrapping_neg())
+            & ((tight - n.bitlen) >> 31) as i64 as u64;
+        let arg_bitlen = ct_sel_i32(tighten, tight, n.bitlen);
+        bpsw(prng_default, n, arg_bitlen, reps)
     }
 }
 
@@ -1812,8 +1883,9 @@ fn mr_round(
     false
 }
 
+/// `n > 0`.
 fn is_perfect_square(n: &Ibz) -> bool {
-    let r = n.sqrt_floor();
+    let (r, _) = n.sqrt_floor_bounded(n.bitlen - 1);
     r.mul(&r).cmp(n) == 0
 }
 
@@ -1848,7 +1920,7 @@ fn strong_lucas(n: &Ibz, ctx: &MontCtx) -> bool {
     // n + 1 = d * 2^s
     let np1 = n.add(&Ibz::ONE);
     let s = np1.two_adic();
-    let d = np1.div_2exp(s as u32);
+    let d = np1.ct_shift(-s, np1.bitlen, np1.bitlen);
     let to_m = |v: i64| -> [u64; IBZ_NLIMBS] {
         let x = Ibz::modulo(&Ibz::set(v, 33), n);
         ctx.to_mont(&x)
@@ -1924,7 +1996,9 @@ fn jacobi_small(a: i64, n: &Ibz) -> i32 {
     if nn.is_one() { t } else { 0 }
 }
 
-fn bpsw(prng_default: &mut PrngDomain, n: &Ibz, reps: i32) -> bool {
+/// BPSW on `n` (public bound); `arg_bitlen` is the reference's (secret)
+/// bound for `n`, which decides only how many bytes the extra rounds draw.
+fn bpsw(prng_default: &mut PrngDomain, n: &Ibz, arg_bitlen: i32, reps: i32) -> bool {
     if n.cmp(&Ibz::TWO) < 0 {
         return false;
     }
@@ -1953,7 +2027,7 @@ fn bpsw(prng_default: &mut PrngDomain, n: &Ibz, reps: i32) -> bool {
     let ctx = MontCtx::new(n);
     let nm1 = n.sub(&Ibz::ONE);
     let s = nm1.two_adic();
-    let d = nm1.div_2exp(s as u32);
+    let d = nm1.ct_shift(-s, nm1.bitlen, nm1.bitlen);
     let minus_one = ctx.sub(&ctx.zero(), &ctx.one);
     let two = ctx.add(&ctx.one, &ctx.one);
     if !mr_round(&ctx, &two, &d, s, &minus_one) {
@@ -1967,8 +2041,20 @@ fn bpsw(prng_default: &mut PrngDomain, n: &Ibz, reps: i32) -> bool {
         return true;
     }
     let n_m2 = n.sub(&Ibz::TWO);
+    // The reference's bound for `n − 2` (`ibz_sub`: the larger bound + 1).
+    // Masked max/min: `arg_bitlen` is secret.
+    let below = ((arg_bitlen - Ibz::TWO.bitlen) >> 31) as i64 as u64;
+    let n_m2_bitlen = ct_sel_i32(below, Ibz::TWO.bitlen, arg_bitlen) + 1;
+    let over = ((MAXB - n_m2_bitlen) >> 31) as i64 as u64;
+    let n_m2_bitlen = ct_sel_i32(over, MAXB, n_m2_bitlen);
     for _ in 0..extra {
-        let a = Ibz::rand_interval(prng_default, &Ibz::TWO, &n_m2);
+        let a = Ibz::rand_interval_secret_bound(
+            prng_default,
+            &Ibz::TWO,
+            &n_m2,
+            n_m2_bitlen,
+            Ibz::TWO.bitlen + 1,
+        );
         let w = ctx.to_mont(&a);
         if !mr_round(&ctx, &w, &d, s, &minus_one) {
             return false;
@@ -2425,6 +2511,86 @@ mod tests {
             }
             assert_eq!(got.cmp(&want), 0, "{x:?}^{e:?} mod {m:?}");
         }
+    }
+
+    /// The reference `ibz_sqrt_floor`: value and bound.
+    fn ref_sqrt_floor(x: &Ibz) -> Ibz {
+        let n = nlimbs(x.bitlen);
+        let mut b_eff = 0;
+        for i in (0..n).rev() {
+            if x.limbs[i] != 0 {
+                b_eff = i as i32 * 64 + digit_bitlen(x.limbs[i]);
+                break;
+            }
+        }
+        if b_eff == 0 {
+            return Ibz::set(0, 1);
+        }
+        let mut a = Ibz::INIT0;
+        a.limbs[..n].copy_from_slice(&x.limbs[..n]);
+        a.bitlen = b_eff + 1;
+        let mut r = Ibz::ONE.mul_2exp(((b_eff + 1) / 2) as u32);
+        loop {
+            let (q, _) = Ibz::div(&a, &r);
+            let y = r.add(&q).div_2exp(1);
+            if y.cmp(&r) >= 0 {
+                break;
+            }
+            r = y;
+        }
+        let mut digits = [0u64; IBZ_NLIMBS];
+        let rn = nlimbs(r.bitlen);
+        digits[..rn].copy_from_slice(&r.limbs[..rn]);
+        Ibz::copy_bits(&digits, (b_eff + 1) / 2)
+    }
+
+    #[test]
+    fn sqrt_floor_matches_reference() {
+        let mut r = Rng(0x5eed_5eed_5eed_5eed);
+        for round in 0..400 {
+            let bits = (r.next() % 900) as i32;
+            let slack = (r.next() % 200) as i32;
+            let x = if round % 13 == 0 || bits == 0 {
+                Ibz::set(0, 1 + slack)
+            } else {
+                positive(&mut r, bits, bits + 1 + slack)
+            };
+            let want = ref_sqrt_floor(&x);
+            let got = x.sqrt_floor();
+            assert_eq!((got.cmp(&want), got.bitlen), (0, want.bitlen), "{x:?}");
+            let (v, bl) = x.sqrt_floor_bounded(x.bitlen - 1);
+            assert_eq!((v.cmp(&want), bl), (0, want.bitlen), "{x:?}");
+            assert_eq!(v.bitlen, x.bitlen / 2 + 1);
+        }
+    }
+
+    #[test]
+    fn rand_interval_secret_bound_matches_reference() {
+        use crate::sqisign::prng::{DS_DEFAULT_DOMAIN, PRNG_SEED_BYTES};
+        let mut r = Rng(0xfeed_f00d_dead_beef);
+        let seed = [3u8; PRNG_SEED_BYTES];
+        let mut plain = PrngDomain::new(&seed, DS_DEFAULT_DOMAIN);
+        let mut ct = PrngDomain::new(&seed, DS_DEFAULT_DOMAIN);
+        for _ in 0..300 {
+            let bits = 1 + (r.next() % 600) as i32;
+            let b = positive(&mut r, bits, bits + 1);
+            let tight = b.bitsize() + 1;
+            let b_tight = b.with_bound(tight);
+            let b_loose = b_tight.with_bound(tight + (r.next() % 300) as i32);
+            let a = Ibz::set((r.next() % 3) as i64, 4);
+            if a.cmp(&b_tight) > 0 {
+                continue;
+            }
+            let want = Ibz::rand_interval(&mut plain, &a, &b_tight);
+            let got = Ibz::rand_interval_secret_bound(&mut ct, &a, &b_loose, tight, 2);
+            assert_eq!(got.cmp(&want), 0);
+            assert_eq!(got.bitlen, b_loose.bitlen);
+        }
+        let mut x = [0u8; 64];
+        let mut y = [0u8; 64];
+        plain.fill(&mut x);
+        ct.fill(&mut y);
+        assert_eq!(x, y);
     }
 
     #[test]
