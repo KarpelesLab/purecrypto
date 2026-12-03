@@ -292,6 +292,11 @@ mayo = ["hash", "cipher", "rng"]
 # parameter sets. Needs `alloc` (the GGM forest and VOLE matrices run to
 # megabytes) and `cipher` for the constant-time AES behind the PRG/OWF.
 faest = ["hash", "cipher", "rng", "alloc"]
+# MQOM v3 (NIST additional signatures, round 3): MQ-based MPC-in-the-head
+# signatures, all eighteen parameter sets (GF(2)/GF(16), L1/L3/L5, -ct/-ot).
+# Needs `alloc` (the GGM trees run to megabytes) and `cipher` for the
+# constant-time AES / Rijndael-256 seed derivation.
+mqom = ["hash", "cipher", "rng", "alloc"]
 # ML-DSA (FIPS 204) signatures. Needs alloc for the variable-width signature
 # encoding; the polynomial arithmetic itself is on the stack.
 mldsa = ["hash", "rng"]
@@ -565,7 +570,7 @@ required-features = ["std", "cipher", "hash", "ec", "rsa", "mlkem", "mldsa", "sl
 [[test]]
 name = "ct_valgrind"
 harness = false
-required-features = ["__ct-check", "std", "hash", "cipher", "kdf", "rng", "rsa", "ec", "mlkem", "mldsa", "slhdsa", "der", "dh", "ascon", "alloc", "mac", "hpke", "bls", "bn254", "bls12-377", "lms", "xmss", "falcon", "tls", "dtls", "quic", "bip340", "zkp", "ristretto255", "dsa", "chunked", "jose", "aez", "legacy-ciphers", "vmac", "qruov", "csidh", "ntru", "ntruprime", "frodokem", "hqc", "bike", "mceliece", "mayo", "cross", "faest", "gost", "sqisign", "snova", "uov", "sdith"]
+required-features = ["__ct-check", "std", "hash", "cipher", "kdf", "rng", "rsa", "ec", "mlkem", "mldsa", "slhdsa", "der", "dh", "ascon", "alloc", "mac", "hpke", "bls", "bn254", "bls12-377", "lms", "xmss", "falcon", "tls", "dtls", "quic", "bip340", "zkp", "ristretto255", "dsa", "chunked", "jose", "aez", "legacy-ciphers", "vmac", "mqom", "qruov", "csidh", "ntru", "ntruprime", "frodokem", "hqc", "bike", "mceliece", "mayo", "cross", "faest", "gost", "sqisign", "snova", "uov", "sdith"]
 
 [lints.rust]
 # `fullrust` is a custom, out-of-tree `target_os` (a libc-free Linux

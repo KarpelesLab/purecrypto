@@ -136,6 +136,9 @@ mod xts;
 pub use aegis::Aegis128;
 pub use aegis::{Aegis128L, Aegis256};
 pub use aes::{Aes128, Aes192, Aes256};
+// MQOM builds Rijndael-256 out of the bare AES round.
+#[cfg(feature = "mqom")]
+pub(crate) use aes::AesRounds;
 #[cfg(feature = "aez")]
 pub use aez::Aez;
 pub use aria::{Aria128, Aria192, Aria256};

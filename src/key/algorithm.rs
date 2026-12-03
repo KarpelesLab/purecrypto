@@ -146,6 +146,8 @@ pub enum Algorithm {
     Snova,
     /// SDitH (specification v3.0), any of its 12 parameter sets.
     Sdith,
+    /// MQOM (round 3, version 3.0), any of its 18 parameter sets.
+    Mqom,
 }
 
 /// The asymmetric operation a key was asked to perform.

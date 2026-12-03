@@ -102,6 +102,8 @@ pub mod frodokem;
 pub mod mayo;
 #[cfg(feature = "mceliece")]
 pub mod mceliece;
+#[cfg(feature = "mqom")]
+pub mod mqom;
 
 #[cfg(feature = "mldsa")]
 pub mod mldsa;
