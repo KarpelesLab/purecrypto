@@ -162,89 +162,6 @@ fn multiple_mp_shiftl(x: &mut [u64], shift: u32, nwords: usize) {
     }
 }
 
-/// Unsigned `u / v` (Knuth D). `u` has `ulen` limbs, `v` has `vlen` limbs
-/// with `v[vlen−1] != 0`. Writes `q` (`ulen − vlen + 1` limbs, rest zero up to
-/// `q.len()`) and `r` (`vlen` limbs).
-fn mp_divmod(q: &mut [u64], r: &mut [u64], u: &[u64], ulen: usize, v: &[u64], vlen: usize) {
-    for x in q.iter_mut() {
-        *x = 0;
-    }
-    for x in r.iter_mut().take(vlen) {
-        *x = 0;
-    }
-    // compare
-    if ulen < vlen || (ulen == vlen && mp_compare(&u[..ulen], &v[..vlen]) < 0) {
-        r[..ulen].copy_from_slice(&u[..ulen]);
-        return;
-    }
-    if vlen == 1 {
-        let d = v[0] as u128;
-        let mut rem: u128 = 0;
-        for i in (0..ulen).rev() {
-            let cur = (rem << 64) | u[i] as u128;
-            q[i] = (cur / d) as u64;
-            rem = cur % d;
-        }
-        r[0] = rem as u64;
-        return;
-    }
-    let s = v[vlen - 1].leading_zeros();
-    let mut vn = [0u64; WS];
-    let mut un = [0u64; WS];
-    for i in (1..vlen).rev() {
-        vn[i] = (v[i] << s) | if s > 0 { v[i - 1] >> (64 - s) } else { 0 };
-    }
-    vn[0] = v[0] << s;
-    un[ulen] = if s > 0 { u[ulen - 1] >> (64 - s) } else { 0 };
-    for i in (1..ulen).rev() {
-        un[i] = (u[i] << s) | if s > 0 { u[i - 1] >> (64 - s) } else { 0 };
-    }
-    un[0] = u[0] << s;
-    let b: u128 = 1 << 64;
-    for j in (0..=(ulen - vlen)).rev() {
-        let num = ((un[j + vlen] as u128) << 64) | un[j + vlen - 1] as u128;
-        let mut qhat = num / vn[vlen - 1] as u128;
-        let mut rhat = num % vn[vlen - 1] as u128;
-        while qhat >= b || qhat * vn[vlen - 2] as u128 > ((rhat << 64) | un[j + vlen - 2] as u128) {
-            qhat -= 1;
-            rhat += vn[vlen - 1] as u128;
-            if rhat >= b {
-                break;
-            }
-        }
-        // multiply and subtract
-        let mut borrow: i128 = 0;
-        let mut carry: u128 = 0;
-        for i in 0..vlen {
-            let p = qhat * vn[i] as u128 + carry;
-            carry = p >> 64;
-            let t = un[i + j] as i128 - borrow - (p as u64) as i128;
-            un[i + j] = t as u64;
-            borrow = if t < 0 { 1 } else { 0 };
-        }
-        let t = un[j + vlen] as i128 - borrow - carry as i128;
-        un[j + vlen] = t as u64;
-        if t < 0 {
-            qhat -= 1;
-            let mut c: u128 = 0;
-            for i in 0..vlen {
-                let s2 = un[i + j] as u128 + vn[i] as u128 + c;
-                un[i + j] = s2 as u64;
-                c = s2 >> 64;
-            }
-            un[j + vlen] = un[j + vlen].wrapping_add(c as u64);
-        }
-        q[j] = qhat as u64;
-    }
-    for i in 0..vlen {
-        r[i] = if s > 0 {
-            (un[i] >> s) | (un[i + 1] << (64 - s))
-        } else {
-            un[i]
-        };
-    }
-}
-
 /// Unsigned comparison, `+1 / 0 / −1`: a full borrow chain over both
 /// lengths (public), no early exit on the first differing limb.
 fn mp_compare(a: &[u64], b: &[u64]) -> i32 {
@@ -299,17 +216,6 @@ fn mp_mul_raw(prod: &mut [u64], a: &[u64], alen: usize, b: &[u64], blen: usize) 
         }
         prod[i + blen] = carry as u64;
     }
-}
-
-/// Reference `mp_div_qlen`.
-fn mp_div_qlen(ulen: usize, vlen: usize) -> usize {
-    let n = vlen;
-    let un_len = ulen + 1;
-    let mut t = un_len / n;
-    if !un_len.is_multiple_of(n) {
-        t += 1;
-    }
-    t * n + 1
 }
 
 // ---------------------------------------------------------------------------
@@ -422,109 +328,402 @@ fn ct_divmod_raw(q: &mut [u64], r: &mut [u64], u: &[u64], ul: usize, v: &[u64], 
 }
 
 // ---------------------------------------------------------------------------
-// Lehmer (Jebelean double-digit) helpers, ported verbatim.
+// Constant-time gcd and inversion: Bernstein–Yang divsteps over a public
+// width, in the signed-62 form of `crate::bignum::safegcd` (libsecp256k1's
+// `modinv64`), generalised to a runtime limb count and a secret modulus.
 // ---------------------------------------------------------------------------
 
-fn mp_lehmer_inner(x: u128, y: u128) -> (i32, i64, i64, i64, i64) {
-    let (mut a, mut b, mut c, mut d): (i128, i128, i128, i128) = (1, 0, 0, 1);
-    let mut xx = x;
-    let mut yy = y;
-    let bound: i128 = 1 << 62;
-    let q_bound: u128 = 1 << 64;
-    let q_small = 32;
-    let mut steps = 0;
-    loop {
-        if yy == 0 {
-            break;
-        }
-        let q;
-        let rem;
-        {
-            let mut r = xx;
-            let mut cnt = 0;
-            while cnt < q_small && r >= yy {
-                r -= yy;
-                cnt += 1;
-            }
-            if r < yy {
-                q = cnt as u128;
-                rem = r;
-            } else {
-                let extra_q = r / yy;
-                q = q_small as u128 + extra_q;
-                rem = r - extra_q * yy;
-            }
-        }
-        if q >= q_bound {
-            break;
-        }
-        let w = q as i128;
-        let nc = a - w * c;
-        let nd = b - w * d;
-        if nc > bound || nc < -bound || nd > bound || nd < -bound {
-            break;
-        }
-        let na = c;
-        let nb = d;
-        let nx = yy;
-        let ny = rem;
-        let mut v_diff = nd - d;
-        if v_diff < 0 {
-            v_diff = -v_diff;
-        }
-        let abs_nd = if nd < 0 { -nd } else { nd };
-        if !(ny >= abs_nd as u128 && nx - ny >= v_diff as u128) {
-            break;
-        }
-        a = na;
-        b = nb;
-        c = nc;
-        d = nd;
-        xx = nx;
-        yy = ny;
-        steps += 1;
-        if b == 0 {
-            break;
-        }
-    }
-    (steps, a as i64, b as i64, c as i64, d as i64)
+/// The low-62-bit mask.
+const M62: u64 = u64::MAX >> 2;
+
+/// Signed-62 limbs for the widest operand (`64·IBZ_NLIMBS` bits) plus
+/// headroom for the sign and the `(−2m, m)` range of the coefficients.
+const S62: usize = 64 * IBZ_NLIMBS / 62 + 3;
+
+/// Divsteps per round (the matrix is collected over 59 steps so that its
+/// entries fit `2⁶²`-scaled `i64`s).
+const DIVSTEPS_PER_ROUND: usize = 59;
+
+/// Signed-62 limbs for `n64` 64-bit limbs, with two limbs of headroom.
+const fn n62_for(n64: usize) -> usize {
+    64 * n64 / 62 + 2
 }
 
-/// `result[0..reslen] = A*u + B*v`.
-fn mp_lehmer_combine(
-    result: &mut [u64],
-    reslen: usize,
-    a: i64,
-    u: &[u64],
-    len1: usize,
-    b: i64,
-    v: &[u64],
-    len2: usize,
-) {
-    let neg1 = a < 0;
-    let neg2 = b < 0;
-    let abs1 = a.unsigned_abs();
-    let abs2 = b.unsigned_abs();
-    let mut term1 = [0u64; WS];
-    let mut term2 = [0u64; WS];
-    let mut tmp1 = [0u64; WS];
-    let mut tmp2 = [0u64; WS];
-    mp_mul_raw(&mut tmp1, u, len1, &[abs1], 1);
-    mp_mul_raw(&mut tmp2, v, len2, &[abs2], 1);
-    let c1 = (len1 + 1).min(reslen);
-    let c2 = (len2 + 1).min(reslen);
-    term1[..c1].copy_from_slice(&tmp1[..c1]);
-    term2[..c2].copy_from_slice(&tmp2[..c2]);
-    if neg1 == neg2 {
-        mp_add_raw(result, reslen, &term1, reslen, &term2, reslen);
+/// Rounds of 59 divsteps that bring `g` to zero for every odd `f` and
+/// every `g` with `|f|, |g| < 2^bits`: Bernstein–Yang, Theorem 11.2, for
+/// the original divstep (`δ` starting at 1): `f² + 4g² ≤ 5·2^(2d)` (here
+/// `d = bits`) needs at most `⌊(49d + 80)/17⌋` divsteps for `d < 46` and
+/// `⌊(49d + 57)/17⌋` otherwise. One round of margin on top.
+fn divstep_rounds(bits: i32) -> usize {
+    let d = bits.max(1) as usize;
+    let steps = if d < 46 {
+        (49 * d + 80) / 17
     } else {
-        let (p, n) = if neg1 {
-            (&term2, &term1)
-        } else {
-            (&term1, &term2)
-        };
-        mp_sub_raw(result, reslen, p, reslen, n, reslen);
+        (49 * d + 57) / 17
+    };
+    steps.div_ceil(DIVSTEPS_PER_ROUND) + 1
+}
+
+/// `a[..n64]` (non-negative) as `n62` signed-62 limbs.
+fn to_s62(a: &[u64], n64: usize, n62: usize) -> [i64; S62] {
+    let mut out = [0i64; S62];
+    for (i, o) in out.iter_mut().enumerate().take(n62) {
+        let bit = 62 * i;
+        let (w, sh) = (bit / 64, bit % 64);
+        let mut v = if w < n64 { a[w] >> sh } else { 0 };
+        if sh > 2 && w + 1 < n64 {
+            v |= a[w + 1] << (64 - sh);
+        }
+        *o = (v & M62) as i64;
     }
+    out
+}
+
+/// Normalised non-negative signed-62 limbs back to `out[..n64]`.
+fn from_s62(v: &[i64; S62], n62: usize, out: &mut [u64], n64: usize) {
+    for o in out[..n64].iter_mut() {
+        *o = 0;
+    }
+    for (i, &x) in v.iter().enumerate().take(n62) {
+        let x = x as u64;
+        let bit = 62 * i;
+        let (w, sh) = (bit / 64, bit % 64);
+        if w < n64 {
+            out[w] |= x << sh;
+        }
+        if sh > 2 && w + 1 < n64 {
+            out[w + 1] |= x >> (64 - sh);
+        }
+    }
+}
+
+/// Propagates carries so limbs `0..n−1` lie in `[0, 2⁶²)`.
+fn carry62(d: &mut [i64; S62], n: usize) {
+    for i in 0..n - 1 {
+        d[i + 1] += d[i] >> 62;
+        d[i] &= M62 as i64;
+    }
+}
+
+/// `−x` if `neg` (all-ones), else `x`, limb-wise (then [`carry62`]).
+fn cneg62(x: &mut [i64; S62], n: usize, neg: i64) {
+    for v in x.iter_mut().take(n) {
+        *v = (*v ^ neg).wrapping_sub(neg);
+    }
+    carry62(x, n);
+}
+
+/// A 2×2 divstep transition matrix `[[u, v], [q, r]]`, scaled by 2⁶².
+struct Trans62 {
+    u: i64,
+    v: i64,
+    q: i64,
+    r: i64,
+}
+
+/// 59 original divsteps (Bernstein–Yang, `δ` an integer) on the low 64
+/// bits of `f` (odd) and `g`, with `η = −2δ` (so `δ > 0` is the sign of
+/// `η`): returns the new `η` and the transition matrix scaled by 2⁶². The
+/// two conditions are masks behind `black_box`; no branch, no index.
+fn divsteps_59(mut eta: i64, f0: u64, g0: u64) -> (i64, Trans62) {
+    let (mut u, mut v, mut q, mut r) = (8u64, 0u64, 0u64, 8u64);
+    let (mut f, mut g) = (f0, g0);
+    for _ in 3..62 {
+        let c1 = core::hint::black_box((eta >> 63) as u64);
+        let c2 = core::hint::black_box((g & 1).wrapping_neg());
+        let x = (f ^ c1).wrapping_sub(c1);
+        let y = (u ^ c1).wrapping_sub(c1);
+        let z = (v ^ c1).wrapping_sub(c1);
+        g = g.wrapping_add(x & c2);
+        q = q.wrapping_add(y & c2);
+        r = r.wrapping_add(z & c2);
+        // Both: f ← g (old), δ ← 1 − δ (η ← −η − 2); else δ ← δ + 1
+        // (η ← η − 2).
+        let c = c1 & c2;
+        eta = (eta ^ c as i64).wrapping_sub(2 - (c & 1) as i64);
+        f = f.wrapping_add(g & c);
+        u = u.wrapping_add(q & c);
+        v = v.wrapping_add(r & c);
+        g >>= 1;
+        u <<= 1;
+        v <<= 1;
+    }
+    (
+        eta,
+        Trans62 {
+            u: u as i64,
+            v: v as i64,
+            q: q as i64,
+            r: r as i64,
+        },
+    )
+}
+
+/// `(f, g) ← t·(f, g) / 2⁶²` (exact), over `n` limbs.
+fn update_fg(f: &mut [i64; S62], g: &mut [i64; S62], t: &Trans62, n: usize) {
+    let (u, v, q, r) = (t.u as i128, t.v as i128, t.q as i128, t.r as i128);
+    let mut cf = u * f[0] as i128 + v * g[0] as i128;
+    let mut cg = q * f[0] as i128 + r * g[0] as i128;
+    cf >>= 62;
+    cg >>= 62;
+    for i in 1..n {
+        cf += u * f[i] as i128 + v * g[i] as i128;
+        cg += q * f[i] as i128 + r * g[i] as i128;
+        f[i - 1] = (cf as u64 & M62) as i64;
+        g[i - 1] = (cg as u64 & M62) as i64;
+        cf >>= 62;
+        cg >>= 62;
+    }
+    f[n - 1] = cf as i64;
+    g[n - 1] = cg as i64;
+}
+
+/// `(d, e) ← (t·(d, e) + m·(md, me)) / 2⁶²`, `md`, `me` chosen to make the
+/// division exact and to keep `d`, `e` in `(−2m, m)` (libsecp256k1's
+/// `update_de`, with the modulus `m` a value rather than a constant).
+fn update_de(
+    d: &mut [i64; S62],
+    e: &mut [i64; S62],
+    t: &Trans62,
+    m: &[i64; S62],
+    m_inv62: u64,
+    n: usize,
+) {
+    let (u, v, q, r) = (t.u as i128, t.v as i128, t.q as i128, t.r as i128);
+    let sd = core::hint::black_box((d[n - 1] >> 63) as u64) as i64;
+    let se = core::hint::black_box((e[n - 1] >> 63) as u64) as i64;
+    let mut md = (t.u & sd).wrapping_add(t.v & se);
+    let mut me = (t.q & sd).wrapping_add(t.r & se);
+    let mut cd = u * d[0] as i128 + v * e[0] as i128;
+    let mut ce = q * d[0] as i128 + r * e[0] as i128;
+    md = md.wrapping_sub((m_inv62.wrapping_mul(cd as u64).wrapping_add(md as u64) & M62) as i64);
+    me = me.wrapping_sub((m_inv62.wrapping_mul(ce as u64).wrapping_add(me as u64) & M62) as i64);
+    cd += m[0] as i128 * md as i128;
+    ce += m[0] as i128 * me as i128;
+    cd >>= 62;
+    ce >>= 62;
+    for i in 1..n {
+        cd += u * d[i] as i128 + v * e[i] as i128 + m[i] as i128 * md as i128;
+        ce += q * d[i] as i128 + r * e[i] as i128 + m[i] as i128 * me as i128;
+        d[i - 1] = (cd as u64 & M62) as i64;
+        e[i - 1] = (ce as u64 & M62) as i64;
+        cd >>= 62;
+        ce >>= 62;
+    }
+    d[n - 1] = cd as i64;
+    e[n - 1] = ce as i64;
+}
+
+/// `gcd(f, g)` for an odd `f` (or `f = g = 0`), both non-negative and
+/// below `2^bits`, over `n64` limbs: the divsteps run for the public bound
+/// of `bits` and `|f|` is the gcd once `g` reaches zero.
+fn ct_gcd_odd_raw(out: &mut [u64], f: &[u64], g: &[u64], n64: usize, bits: i32) {
+    let n = n62_for(n64);
+    let mut f = to_s62(f, n64, n);
+    let mut g = to_s62(g, n64, n);
+    let mut eta: i64 = -2;
+    for _ in 0..divstep_rounds(bits) {
+        let (e, t) = divsteps_59(eta, f[0] as u64, g[0] as u64);
+        eta = e;
+        update_fg(&mut f, &mut g, &t, n);
+    }
+    debug_assert!(g.iter().all(|&x| x == 0), "divsteps: g did not reach 0");
+    let neg = core::hint::black_box((f[n - 1] >> 63) as u64) as i64;
+    cneg62(&mut f, n, neg);
+    from_s62(&f, n, out, n64);
+}
+
+/// `x⁻¹ mod m` in `[0, m)` for an odd `m` and `0 ≤ x < m < 2^bits` with
+/// `gcd(x, m) = 1`, over `n64` limbs (the result is unspecified otherwise).
+fn ct_invmod_odd_raw(out: &mut [u64], x: &[u64], m: &[u64], n64: usize, bits: i32) {
+    let n = n62_for(n64);
+    let mm = to_s62(m, n64, n);
+    // m⁻¹ mod 2⁶² by Newton (x = m is right mod 8 for odd m).
+    let mut mi = m[0];
+    for _ in 0..5 {
+        mi = mi.wrapping_mul(2u64.wrapping_sub(m[0].wrapping_mul(mi)));
+    }
+    let m_inv62 = mi & M62;
+    let mut d = [0i64; S62];
+    let mut e = [0i64; S62];
+    e[0] = 1;
+    let mut f = mm;
+    let mut g = to_s62(x, n64, n);
+    let mut eta: i64 = -2;
+    for _ in 0..divstep_rounds(bits) {
+        let (z, t) = divsteps_59(eta, f[0] as u64, g[0] as u64);
+        eta = z;
+        update_de(&mut d, &mut e, &t, &mm, m_inv62, n);
+        update_fg(&mut f, &mut g, &t, n);
+    }
+    debug_assert!(g.iter().all(|&x| x == 0), "divsteps: g did not reach 0");
+    // d ∈ (−2m, m) and d ≡ ±x⁻¹ with the sign of f: bring it to [0, m).
+    let add = core::hint::black_box((d[n - 1] >> 63) as u64) as i64;
+    for i in 0..n {
+        d[i] += mm[i] & add;
+    }
+    let neg = core::hint::black_box((f[n - 1] >> 63) as u64) as i64;
+    cneg62(&mut d, n, neg);
+    let add = core::hint::black_box((d[n - 1] >> 63) as u64) as i64;
+    for i in 0..n {
+        d[i] += mm[i] & add;
+    }
+    carry62(&mut d, n);
+    from_s62(&d, n, out, n64);
+}
+
+/// All-ones iff `x[..n]` is zero.
+fn ct_is_zero_raw(x: &[u64], n: usize) -> u64 {
+    let mut acc = 0u64;
+    for &w in &x[..n] {
+        acc |= w;
+    }
+    !ct_nz(acc)
+}
+
+/// All-ones iff `a[..n] ≥ b[..n]` (unsigned).
+fn ct_ge_raw(a: &[u64], b: &[u64], n: usize) -> u64 {
+    let mut borrow = 0u64;
+    for i in 0..n {
+        let d = (a[i] as u128).wrapping_sub(b[i] as u128 + borrow as u128);
+        borrow = ((d >> 64) as u64) & 1;
+    }
+    core::hint::black_box(borrow ^ 1).wrapping_neg()
+}
+
+/// `out[..n] = m ? a : b`.
+fn ct_sel_raw(out: &mut [u64], m: u64, a: &[u64], b: &[u64], n: usize) {
+    for i in 0..n {
+        out[i] = ct_sel(m, a[i], b[i]);
+    }
+}
+
+/// `gcd(a, b)` of the non-negative `a[..n]`, `b[..n]`, both below
+/// `2^bits`: the common power of two `2^k` (`k` the 2-adic valuation of
+/// `a | b`) comes out by constant-time shifts, then divsteps run on the odd
+/// one of the two quotients and the other.
+fn ct_gcd_raw(out: &mut [u64], a: &[u64], b: &[u64], n: usize, bits: i32) {
+    let mut or = [0u64; IBZ_NLIMBS];
+    for i in 0..n {
+        or[i] = a[i] | b[i];
+    }
+    let mut k = 0i32;
+    let mut found = 0u64;
+    for (i, &w) in or[..n].iter().enumerate() {
+        let take = ct_nz(w) & !found;
+        k = ct_sel_i32(take, i as i32 * 64 + ct_trailing_zeros(w), k);
+        found |= take;
+    }
+    let max_shift = 64 * n as i32;
+    let mut x = [0u64; WIDE];
+    let mut y = [0u64; WIDE];
+    x[..n].copy_from_slice(&a[..n]);
+    y[..n].copy_from_slice(&b[..n]);
+    mp_shift_ct(&mut x, n + 1, -k, max_shift);
+    mp_shift_ct(&mut y, n + 1, -k, max_shift);
+    let xodd = (x[0] & 1).wrapping_neg();
+    let mut f = [0u64; IBZ_NLIMBS];
+    let mut g = [0u64; IBZ_NLIMBS];
+    ct_sel_raw(&mut f, xodd, &x, &y, n);
+    ct_sel_raw(&mut g, xodd, &y, &x, n);
+    let mut r = [0u64; IBZ_NLIMBS];
+    ct_gcd_odd_raw(&mut r, &f, &g, n, bits);
+    mp_shl_ct(&mut r, n, k, max_shift);
+    out[..n].copy_from_slice(&r[..n]);
+}
+
+/// The extended Euclidean algorithm's result on `X ≥ Y ≥ 0` (`n` limbs,
+/// below `2^bits`), in constant time: `(g, s, t)` with `s·X + t·Y = g`,
+/// `s` and `t` returned as magnitudes plus sign masks.
+///
+/// The reference runs Euclid (Lehmer-accelerated, with the same quotient
+/// sequence); its last nontrivial row is pinned down by: `Y = 0` gives
+/// `(X, 1, 0)`; otherwise, with `X' = X/g`, `Y' = Y/g` (coprime), `s` is
+/// the representative of `X'⁻¹ mod Y'` in `(−Y'/2, Y'/2]` and
+/// `t = (1 − s·X')/Y'` (so `Y | X` gives `(Y, 0, 1)`). Equivalently, with
+/// whichever of `Y'`, `X'` is odd as the modulus `M` (`Y'` when both are),
+/// the coefficient of the other one, `V`, is the symmetric representative
+/// of `V⁻¹ mod M` (for an even `Y'` the window of `s` maps to exactly that
+/// window for `t`), and the cofactor is `(1 − c·V)/M`. So one constant-time
+/// inversion modulo an odd number, one product and one exact division
+/// give the reference's coefficients; the unit tests compare them with the
+/// Lehmer implementation.
+fn ct_eea_raw(
+    g_out: &mut [u64],
+    s_out: &mut [u64],
+    t_out: &mut [u64],
+    x: &[u64],
+    y: &[u64],
+    n: usize,
+    bits: i32,
+) -> (u64, u64) {
+    let mut g = [0u64; IBZ_NLIMBS];
+    ct_gcd_raw(&mut g, x, y, n, bits);
+    g_out[..n].copy_from_slice(&g[..n]);
+    // g = 0 only for X = Y = 0; divide by 1 then (the result is masked).
+    let mut g1 = g;
+    g1[0] |= ct_is_zero_raw(&g, n) & 1;
+    let mut xp = [0u64; DS];
+    let mut yp = [0u64; DS];
+    let mut rem = [0u64; DS];
+    ct_divmod_raw(&mut xp, &mut rem, x, n, &g1, n);
+    ct_divmod_raw(&mut yp, &mut rem, y, n, &g1, n);
+    let yz = ct_is_zero_raw(&yp, n);
+    yp[0] |= yz & 1;
+    let yodd = (yp[0] & 1).wrapping_neg();
+    let mut m = [0u64; IBZ_NLIMBS];
+    let mut v = [0u64; IBZ_NLIMBS];
+    ct_sel_raw(&mut m, yodd, &yp, &xp, n);
+    ct_sel_raw(&mut v, yodd, &xp, &yp, n);
+    let mut q = [0u64; DS];
+    let mut vr = [0u64; DS];
+    ct_divmod_raw(&mut q, &mut vr, &v, n, &m, n);
+    let mut c0 = [0u64; IBZ_NLIMBS];
+    ct_invmod_odd_raw(&mut c0, &vr, &m, n, bits);
+    // c = c0 or c0 − M, whichever lies in (−M/2, M/2): negative iff 2·c0 > M.
+    let mut twice = [0u64; IBZ_NLIMBS + 1];
+    let mut carry = 0u64;
+    for i in 0..n {
+        twice[i] = (c0[i] << 1) | carry;
+        carry = c0[i] >> 63;
+    }
+    twice[n] = carry;
+    let mut mext = [0u64; IBZ_NLIMBS + 1];
+    mext[..n].copy_from_slice(&m[..n]);
+    let c_neg = !ct_ge_raw(&mext, &twice, n + 1);
+    let mut cmag = [0u64; IBZ_NLIMBS];
+    let mut mc = [0u64; IBZ_NLIMBS];
+    mp_sub_raw(&mut mc, n, &m, n, &c0, n);
+    ct_sel_raw(&mut cmag, c_neg, &mc, &c0, n);
+    // num = 1 − c·V = 1 ± |c|·V; its magnitude is |c|·V + 1 when c < 0 or
+    // c·V = 0, else |c|·V − 1 (then num ≤ 0).
+    let mut p = [0u64; DS];
+    mp_mul_raw(&mut p, &cmag, n, &v, n);
+    let pz = ct_is_zero_raw(&p, 2 * n);
+    let mut pp1 = [0u64; DS];
+    let mut pm1 = [0u64; DS];
+    mp_add_raw(&mut pp1, 2 * n, &p, 2 * n, &[1], 1);
+    mp_sub_raw(&mut pm1, 2 * n, &p, 2 * n, &[1], 1);
+    let plus = c_neg | pz;
+    let mut num = [0u64; DS];
+    ct_sel_raw(&mut num, plus, &pp1, &pm1, 2 * n);
+    let mut other = [0u64; DS];
+    ct_divmod_raw(&mut other, &mut rem, &num, 2 * n, &m, n);
+    let other_neg = !plus;
+    // s is the inverse-side coefficient when Y' is odd, the cofactor
+    // otherwise; Y = 0 forces (1, 0).
+    let mut one = [0u64; IBZ_NLIMBS];
+    one[0] = 1;
+    let zero = [0u64; IBZ_NLIMBS];
+    let mut s = [0u64; IBZ_NLIMBS];
+    let mut t = [0u64; IBZ_NLIMBS];
+    ct_sel_raw(&mut s, yodd, &cmag, &other, n);
+    ct_sel_raw(&mut t, yodd, &other, &cmag, n);
+    let s_neg = ct_sel(yodd, c_neg, other_neg) & !yz;
+    let t_neg = ct_sel(yodd, other_neg, c_neg) & !yz;
+    ct_sel_raw(s_out, yz, &one, &s, n);
+    ct_sel_raw(t_out, yz, &zero, &t, n);
+    (s_neg, t_neg)
 }
 
 // ---------------------------------------------------------------------------
@@ -1015,33 +1214,6 @@ impl Ibz {
         b.bitlen ^= t1;
     }
 
-    /// Strip and compare helpers for division-like routines.
-    fn abs_limbs(a: &Ibz, b: &Ibz) -> (Ibz, Ibz, usize, usize, usize, u64, u64) {
-        let n = a.bitlen.max(b.bitlen);
-        let l = nlimbs(n);
-        let a_neg = a.sign_mask();
-        let b_neg = b.sign_mask();
-        let mut abs_a = Ibz::INIT0;
-        let mut abs_b = Ibz::INIT0;
-        let ca = a.cneg(a_neg);
-        let cb = b.cneg(b_neg);
-        let na = nlimbs(a.bitlen);
-        let nb = nlimbs(b.bitlen);
-        abs_a.limbs[..na].copy_from_slice(&ca.limbs[..na]);
-        abs_b.limbs[..nb].copy_from_slice(&cb.limbs[..nb]);
-        abs_a.bitlen = a.bitlen;
-        abs_b.bitlen = b.bitlen;
-        let mut ulen = l;
-        while ulen > 1 && abs_a.limbs[ulen - 1] == 0 {
-            ulen -= 1;
-        }
-        let mut vlen = l;
-        while vlen > 1 && abs_b.limbs[vlen - 1] == 0 {
-            vlen -= 1;
-        }
-        (abs_a, abs_b, l, ulen, vlen, a_neg, b_neg)
-    }
-
     /// `|a|` over the public width of `a`'s bound (higher limbs zero),
     /// that width, and the sign mask.
     fn abs_raw(&self) -> ([u64; IBZ_NLIMBS], usize, u64) {
@@ -1477,153 +1649,59 @@ impl Ibz {
     // Number theory.
     // -----------------------------------------------------------------------
 
-    /// `ibz_gcd` (Lehmer, as in the reference).
+    /// `ibz_gcd`, constant time in the values: divsteps over the public
+    /// bound of the inputs (the reference runs Lehmer's algorithm). The
+    /// result has the larger input bound; for `gcd(0, 0) = 0` the
+    /// reference gives the bound 1 (a degenerate input every caller treats
+    /// as an error).
     pub(crate) fn gcd(a: &Ibz, b: &Ibz) -> Ibz {
-        if a.is_zero() && b.is_zero() {
-            return Ibz::set(0, 0);
-        }
-        let (abs_a, abs_b, l, _, _, _, _) = Ibz::abs_limbs(a, b);
         let n = a.bitlen.max(b.bitlen);
-        let mut u = [0u64; WS];
-        let mut v = [0u64; WS];
-        if mp_compare(&abs_a.limbs[..l], &abs_b.limbs[..l]) >= 0 {
-            u[..l].copy_from_slice(&abs_a.limbs[..l]);
-            v[..l].copy_from_slice(&abs_b.limbs[..l]);
-        } else {
-            u[..l].copy_from_slice(&abs_b.limbs[..l]);
-            v[..l].copy_from_slice(&abs_a.limbs[..l]);
-        }
-        let (mut ulen, mut vlen) = (strip(&u, l), strip(&v, l));
-        loop {
-            if v[vlen - 1] == 0 {
-                break;
-            }
-            let (steps, ca, cb, cc, cd) = lehmer_step(&u, &v, ulen, vlen);
-            if steps == 0 {
-                let mut qb = [0u64; WS];
-                let mut rb = [0u64; WS];
-                mp_divmod(&mut qb, &mut rb, &u, ulen, &v, vlen);
-                u[..vlen].copy_from_slice(&v[..vlen]);
-                for x in u[vlen..l].iter_mut() {
-                    *x = 0;
-                }
-                v[..vlen].copy_from_slice(&rb[..vlen]);
-                for x in v[vlen..l].iter_mut() {
-                    *x = 0;
-                }
-            } else {
-                let reslen = ulen.max(vlen) + 2;
-                let mut nu = [0u64; WS];
-                let mut nv = [0u64; WS];
-                mp_lehmer_combine(&mut nu, reslen, ca, &u, ulen, cb, &v, vlen);
-                mp_lehmer_combine(&mut nv, reslen, cc, &u, ulen, cd, &v, vlen);
-                for x in u[..l].iter_mut() {
-                    *x = 0;
-                }
-                for x in v[..l].iter_mut() {
-                    *x = 0;
-                }
-                let cc2 = reslen.min(l);
-                u[..cc2].copy_from_slice(&nu[..cc2]);
-                v[..cc2].copy_from_slice(&nv[..cc2]);
-            }
-            ulen = strip(&u, l);
-            vlen = strip(&v, l);
-        }
+        let l = nlimbs(n);
+        let (ua, _, _) = a.abs_raw();
+        let (ub, _, _) = b.abs_raw();
         let mut g = Ibz::INIT0;
+        ct_gcd_raw(&mut g.limbs, &ua, &ub, l, n);
         g.bitlen = n;
-        g.limbs[..l].copy_from_slice(&u[..l]);
         g
     }
 
-    /// `ibz_xgcd`: `(gcd, u, v)` with `gcd = u·a + v·b`.
-    pub(crate) fn xgcd(a: &Ibz, b: &Ibz) -> (Ibz, Ibz, Ibz) {
-        let (abs_a, abs_b, l, _, _, a_neg, b_neg) = Ibz::abs_limbs(a, b);
-        let n = a.bitlen.max(b.bitlen);
-        let mut ru = [0u64; WS];
-        let mut rv = [0u64; WS];
-        let (mut cu_a, mut cu_b, mut cv_a, mut cv_b);
-        if mp_compare(&abs_a.limbs[..l], &abs_b.limbs[..l]) >= 0 {
-            ru[..l].copy_from_slice(&abs_a.limbs[..l]);
-            rv[..l].copy_from_slice(&abs_b.limbs[..l]);
-            cu_a = Ibz::set(1, 2);
-            cu_b = Ibz::set(0, 2);
-            cv_a = Ibz::set(0, 2);
-            cv_b = Ibz::set(1, 2);
-        } else {
-            ru[..l].copy_from_slice(&abs_b.limbs[..l]);
-            rv[..l].copy_from_slice(&abs_a.limbs[..l]);
-            cu_a = Ibz::set(0, 2);
-            cu_b = Ibz::set(1, 2);
-            cv_a = Ibz::set(1, 2);
-            cv_b = Ibz::set(0, 2);
-        }
-        let (mut ulen, mut vlen) = (strip(&ru, l), strip(&rv, l));
-        loop {
-            if rv[vlen - 1] == 0 {
-                break;
-            }
-            let (steps, ca, cb, cc, cd) = lehmer_step(&ru, &rv, ulen, vlen);
-            if steps == 0 {
-                let qbuf_len = mp_div_qlen(ulen, vlen);
-                let mut qb = [0u64; WS];
-                let mut rb = [0u64; WS];
-                mp_divmod(&mut qb, &mut rb, &ru, ulen, &rv, vlen);
-                let mut qlen = qbuf_len.min(WS);
-                while qlen > 1 && qb[qlen - 1] == 0 {
-                    qlen -= 1;
-                }
-                let qz = Ibz::copy_digits(&qb, qlen);
-                let new_cv_a = cu_a.sub(&qz.mul(&cv_a));
-                let new_cv_b = cu_b.sub(&qz.mul(&cv_b));
-                cu_a = cv_a;
-                cu_b = cv_b;
-                cv_a = new_cv_a;
-                cv_b = new_cv_b;
-                ru[..vlen].copy_from_slice(&rv[..vlen]);
-                for x in ru[vlen..l].iter_mut() {
-                    *x = 0;
-                }
-                rv[..vlen].copy_from_slice(&rb[..vlen]);
-                for x in rv[vlen..l].iter_mut() {
-                    *x = 0;
-                }
-            } else {
-                let reslen = ulen.max(vlen) + 2;
-                let mut nu = [0u64; WS];
-                let mut nv = [0u64; WS];
-                mp_lehmer_combine(&mut nu, reslen, ca, &ru, ulen, cb, &rv, vlen);
-                mp_lehmer_combine(&mut nv, reslen, cc, &ru, ulen, cd, &rv, vlen);
-                let new_cu_a = mul_small_signed(ca, &cu_a).add(&mul_small_signed(cb, &cv_a));
-                let new_cv_a = mul_small_signed(cc, &cu_a).add(&mul_small_signed(cd, &cv_a));
-                let new_cu_b = mul_small_signed(ca, &cu_b).add(&mul_small_signed(cb, &cv_b));
-                let new_cv_b = mul_small_signed(cc, &cu_b).add(&mul_small_signed(cd, &cv_b));
-                cu_a = new_cu_a;
-                cv_a = new_cv_a;
-                cu_b = new_cu_b;
-                cv_b = new_cv_b;
-                for x in ru[..l].iter_mut() {
-                    *x = 0;
-                }
-                for x in rv[..l].iter_mut() {
-                    *x = 0;
-                }
-                let cc2 = reslen.min(l);
-                ru[..cc2].copy_from_slice(&nu[..cc2]);
-                rv[..cc2].copy_from_slice(&nv[..cc2]);
-            }
-            ulen = strip(&ru, l);
-            vlen = strip(&rv, l);
-        }
+    /// The extended Euclidean coefficients of `|x|` and `|y|` in the
+    /// reference's order (`|x| ≥ |y|` decides which one leads), as values
+    /// under the bound `n + 1`: `(g, cx, cy)` with `cx·|x| + cy·|y| = g`.
+    fn eea_abs(ux: &[u64], uy: &[u64], n: i32, bits: i32) -> (Ibz, Ibz, Ibz) {
+        let l = nlimbs(n);
+        let ge = ct_ge_raw(ux, uy, l);
+        let mut x = [0u64; IBZ_NLIMBS];
+        let mut y = [0u64; IBZ_NLIMBS];
+        ct_sel_raw(&mut x, ge, ux, uy, l);
+        ct_sel_raw(&mut y, ge, uy, ux, l);
         let mut g = Ibz::INIT0;
+        let mut s = Ibz::INIT0;
+        let mut t = Ibz::INIT0;
+        let (s_neg, t_neg) = ct_eea_raw(&mut g.limbs, &mut s.limbs, &mut t.limbs, &x, &y, l, bits);
         g.bitlen = n;
-        g.limbs[..l].copy_from_slice(&ru[..l]);
-        // The reference tightens the coefficients' bounds to their bit sizes,
-        // which are secret; the public bound of the inputs holds them too
-        // (|u| <= |b| / gcd, |v| <= |a| / gcd) and gives the same values.
-        cu_a.set_bound(n);
-        cu_b.set_bound(n);
-        (g, cu_a.cneg(a_neg), cu_b.cneg(b_neg))
+        let bl = (n + 1).min(MAXB);
+        s.bitlen = bl;
+        t.bitlen = bl;
+        let mut cx = s.cneg(s_neg);
+        let mut cy = t.cneg(t_neg);
+        Ibz::cswap(&mut cx, &mut cy, !ge);
+        (g, cx, cy)
+    }
+
+    /// `ibz_xgcd`: `(gcd, u, v)` with `gcd = u·a + v·b`, the coefficients
+    /// the reference's extended Euclid gives (see [`ct_eea_raw`]), under
+    /// the larger input bound; constant time in the values.
+    pub(crate) fn xgcd(a: &Ibz, b: &Ibz) -> (Ibz, Ibz, Ibz) {
+        let n = a.bitlen.max(b.bitlen);
+        let (ua, _, a_neg) = a.abs_raw();
+        let (ub, _, b_neg) = b.abs_raw();
+        let (g, mut ca, mut cb) = Ibz::eea_abs(&ua, &ub, n, n);
+        // The reference truncates the coefficients to the bound `n`; that
+        // changes nothing unless `n` is too small for them (`n = 1`).
+        ca.set_bound(n);
+        cb.set_bound(n);
+        (g, ca.cneg(a_neg), cb.cneg(b_neg))
     }
 
     /// `ibz_crt`.
@@ -1671,83 +1749,21 @@ impl Ibz {
         if sym { 1 } else { -1 }
     }
 
-    /// `ibz_invmod`: returns `(inverse in [0, mod), exists)`.
+    /// `ibz_invmod`: returns `(inverse in [0, mod), exists)`, constant
+    /// time in the values. Like the reference, the inverse is the extended
+    /// Euclidean coefficient of `|a|` (against `m`'s limbs read as
+    /// unsigned), signed like `a` and reduced mod `m`, also when it does
+    /// not exist.
     pub(crate) fn invmod(a: &Ibz, m: &Ibz) -> (Ibz, bool) {
         let n = a.bitlen.max(m.bitlen);
         let l = nlimbs(n);
-        let a_neg = a.sign_mask();
-        let mut abs_a = Ibz::INIT0;
-        let ca = a.cneg(a_neg);
-        abs_a.limbs[..nlimbs(a.bitlen)].copy_from_slice(&ca.limbs[..nlimbs(a.bitlen)]);
-        let mut abs_mod = Ibz::INIT0;
-        abs_mod.limbs[..nlimbs(m.bitlen)].copy_from_slice(&m.limbs[..nlimbs(m.bitlen)]);
-        let mut u = [0u64; WS];
-        let mut v = [0u64; WS];
-        let (mut cu, mut cv);
-        if mp_compare(&abs_a.limbs[..l], &abs_mod.limbs[..l]) >= 0 {
-            u[..l].copy_from_slice(&abs_a.limbs[..l]);
-            v[..l].copy_from_slice(&abs_mod.limbs[..l]);
-            cu = Ibz::set(1, 2);
-            cv = Ibz::set(0, 2);
-        } else {
-            u[..l].copy_from_slice(&abs_mod.limbs[..l]);
-            v[..l].copy_from_slice(&abs_a.limbs[..l]);
-            cu = Ibz::set(0, 2);
-            cv = Ibz::set(1, 2);
-        }
-        let (mut ulen, mut vlen) = (strip(&u, l), strip(&v, l));
-        loop {
-            if v[vlen - 1] == 0 {
-                break;
-            }
-            let (steps, ca, cb, cc, cd) = lehmer_step(&u, &v, ulen, vlen);
-            if steps == 0 {
-                let qbuf_len = mp_div_qlen(ulen, vlen);
-                let mut qb = [0u64; WS];
-                let mut rb = [0u64; WS];
-                mp_divmod(&mut qb, &mut rb, &u, ulen, &v, vlen);
-                let mut qlen = qbuf_len.min(WS);
-                while qlen > 1 && qb[qlen - 1] == 0 {
-                    qlen -= 1;
-                }
-                let qz = Ibz::copy_digits(&qb, qlen);
-                let new_cv = cu.sub(&qz.mul(&cv));
-                cu = cv;
-                cv = new_cv;
-                u[..vlen].copy_from_slice(&v[..vlen]);
-                for x in u[vlen..l].iter_mut() {
-                    *x = 0;
-                }
-                v[..vlen].copy_from_slice(&rb[..vlen]);
-                for x in v[vlen..l].iter_mut() {
-                    *x = 0;
-                }
-            } else {
-                let reslen = ulen.max(vlen) + 2;
-                let mut nu = [0u64; WS];
-                let mut nv = [0u64; WS];
-                mp_lehmer_combine(&mut nu, reslen, ca, &u, ulen, cb, &v, vlen);
-                mp_lehmer_combine(&mut nv, reslen, cc, &u, ulen, cd, &v, vlen);
-                let new_cu = mul_small_signed(ca, &cu).add(&mul_small_signed(cb, &cv));
-                let new_cv = mul_small_signed(cc, &cu).add(&mul_small_signed(cd, &cv));
-                cu = new_cu;
-                cv = new_cv;
-                for x in u[..l].iter_mut() {
-                    *x = 0;
-                }
-                for x in v[..l].iter_mut() {
-                    *x = 0;
-                }
-                let cc2 = reslen.min(l);
-                u[..cc2].copy_from_slice(&nu[..cc2]);
-                v[..cc2].copy_from_slice(&nv[..cc2]);
-            }
-            ulen = strip(&u, l);
-            vlen = strip(&v, l);
-        }
-        let coeff = cu.cneg(a_neg);
-        let inv = Ibz::modulo(&coeff, m);
-        (inv, ulen == 1 && u[0] == 1)
+        let (ua, _, a_neg) = a.abs_raw();
+        let mut um = [0u64; IBZ_NLIMBS];
+        let ml = nlimbs(m.bitlen);
+        um[..ml].copy_from_slice(&m.limbs[..ml]);
+        let (g, ca, _) = Ibz::eea_abs(&ua, &um, n, 64 * l as i32);
+        let inv = Ibz::modulo(&ca.cneg(a_neg), m);
+        (inv, g.is_one())
     }
 
     fn invmod_2e(a: &Ibz, e: i32) -> (Ibz, bool) {
@@ -1939,41 +1955,6 @@ impl Ibz {
         let arg_bitlen = ct_sel_i32(tighten, tight, n.bitlen);
         bpsw(prng_default, n, arg_bitlen, reps)
     }
-}
-
-fn strip(x: &[u64], l: usize) -> usize {
-    let mut n = l;
-    while n > 1 && x[n - 1] == 0 {
-        n -= 1;
-    }
-    n
-}
-
-fn lehmer_step(u: &[u64], v: &[u64], ulen: usize, vlen: usize) -> (i32, i64, i64, i64, i64) {
-    if ulen - vlen >= 2 {
-        return (0, 0, 0, 0, 0);
-    }
-    let has_lo = ulen >= 2;
-    let x = ((u[ulen - 1] as u128) << 64) | if has_lo { u[ulen - 2] as u128 } else { 0 };
-    let y = ((v[ulen - 1] as u128) << 64) | if has_lo { v[ulen - 2] as u128 } else { 0 };
-    mp_lehmer_inner(x, y)
-}
-
-/// Reference `mp_mul_small_signed`.
-fn mul_small_signed(coef: i64, x: &Ibz) -> Ibz {
-    if coef == 0 || x.is_zero() {
-        return Ibz::set(0, 1);
-    }
-    let x_neg = x.sign_mask();
-    let result_neg = ((coef < 0) as u64 ^ x_neg) & 1;
-    let abs_coef = coef.unsigned_abs();
-    let abs_x = x.cneg(x_neg);
-    let xlen = nlimbs(abs_x.bitlen);
-    let mut result = [0u64; WS];
-    mp_mul_raw(&mut result, &abs_x.limbs, xlen, &[abs_coef], 1);
-    let result_bitlen = (abs_x.bitlen + digit_bitlen(abs_coef) - 1).min(MAXB - 1);
-    let prod = Ibz::copy_bits(&result, result_bitlen);
-    if result_neg != 0 { prod.neg() } else { prod }
 }
 
 fn find_jacobi_minus_one(n: &Ibz) -> u32 {
@@ -2519,6 +2500,7 @@ impl Ibz {
 #[cfg(test)]
 mod tests {
     //! The constant-time rewrites against the reference's early-exit loops.
+    use super::reference::*;
     use super::*;
 
     /// xorshift64*, deterministic.
@@ -2742,7 +2724,7 @@ mod tests {
     /// The reference `ibz_div` (Knuth D on the stripped magnitudes, sign
     /// fix-ups by branches).
     fn ref_div(a: &Ibz, b: &Ibz) -> (Ibz, Ibz) {
-        let (abs_a, abs_b, _l, ulen, vlen, a_neg, b_neg) = Ibz::abs_limbs(a, b);
+        let (abs_a, abs_b, _l, ulen, vlen, a_neg, b_neg) = abs_limbs(a, b);
         let mut q = Ibz::INIT0;
         let mut r = Ibz::INIT0;
         let mut qb = [0u64; WS];
@@ -2763,8 +2745,8 @@ mod tests {
     }
 
     /// The reference `ibz_mod`.
-    fn ref_modulo(a: &Ibz, b: &Ibz) -> Ibz {
-        let (abs_a, abs_b, _l, ulen, vlen, a_neg, b_neg) = Ibz::abs_limbs(a, b);
+    pub(super) fn ref_modulo(a: &Ibz, b: &Ibz) -> Ibz {
+        let (abs_a, abs_b, _l, ulen, vlen, a_neg, b_neg) = abs_limbs(a, b);
         let mut r = Ibz::INIT0;
         let mut qb = [0u64; WS];
         let mut rb = [0u64; WS];
@@ -2781,7 +2763,7 @@ mod tests {
     }
 
     /// Value, bound and every limb inside the bound.
-    fn same(a: &Ibz, b: &Ibz) -> bool {
+    pub(super) fn same(a: &Ibz, b: &Ibz) -> bool {
         let n = nlimbs(a.bitlen);
         a.bitlen == b.bitlen && a.limbs[..n] == b.limbs[..n]
     }
@@ -2804,6 +2786,78 @@ mod tests {
             if !x.is_zero() {
                 return x;
             }
+        }
+    }
+
+    fn check_gcd_family(a: &Ibz, b: &Ibz) {
+        // The reference's quotient copies overflow at the full width.
+        if a.bitlen.max(b.bitlen) > MAXB - 130 {
+            return;
+        }
+        let g = Ibz::gcd(a, b);
+        let wg = ref_gcd(a, b);
+        assert_eq!(g.cmp(&wg), 0, "gcd {a:?} {b:?}");
+        if !(a.is_zero() && b.is_zero()) {
+            assert!(same(&g, &wg), "gcd {a:?} {b:?}");
+        }
+        let (g, u, v) = Ibz::xgcd(a, b);
+        let (wg, wu, wv) = ref_xgcd(a, b);
+        assert!(same(&g, &wg), "xgcd g {a:?} {b:?}");
+        assert!(same(&u, &wu), "xgcd u {a:?} {b:?}: {u:?} vs {wu:?}");
+        assert!(same(&v, &wv), "xgcd v {a:?} {b:?}: {v:?} vs {wv:?}");
+        if b.is_positive() && !b.is_zero() {
+            let (inv, ok) = Ibz::invmod(a, b);
+            let (winv, wok) = ref_invmod(a, b);
+            assert_eq!(ok, wok, "invmod {a:?} {b:?}");
+            assert_eq!(inv.cmp(&winv), 0, "invmod {a:?} {b:?}: {inv:?} vs {winv:?}");
+            assert_eq!(inv.bitlen, b.bitlen);
+            let n = nlimbs(inv.bitlen);
+            assert_eq!(inv.limbs[..n], winv.limbs[..n]);
+        }
+    }
+
+    #[test]
+    fn ct_gcd_family_small_exhaustive() {
+        for bound in [3, 5, 8, 9, 64, 65, 130] {
+            let lim = (1i64 << (bound - 1).min(6)) - 1;
+            for x in -lim..=lim {
+                for y in -lim..=lim {
+                    check_gcd_family(&Ibz::set(x, bound), &Ibz::set(y, bound.min(7) + 1));
+                    check_gcd_family(&Ibz::set(x, bound), &Ibz::set(y, bound));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ct_gcd_family_matches_reference() {
+        let mut r = Rng(0x6cd0_6cd0_1234_abcd);
+        for round in 0..6000 {
+            let a = sample(&mut r);
+            let b = match round % 6 {
+                0 => a,
+                1 => a.neg(),
+                2 => {
+                    let k = Ibz::set((r.next() % 2000) as i64 - 1000, 13);
+                    a.mul(&k).with_bound((a.bitlen + 12).min(MAXB))
+                }
+                3 => {
+                    // a common factor
+                    let cb = 1 + (r.next() % 200) as i32;
+                    let c = positive(&mut r, cb, 260);
+                    let xb = 1 + (r.next() % 300) as i32;
+                    let x = positive(&mut r, xb, 320);
+                    let y = sample_nonzero(&mut r).with_bound(320);
+                    let (a2, b2) = (x.mul(&c), y.mul(&c));
+                    check_gcd_family(&a2, &b2);
+                    check_gcd_family(&b2, &a2);
+                    sample(&mut r)
+                }
+                4 => sample_nonzero(&mut r),
+                _ => sample(&mut r),
+            };
+            check_gcd_family(&a, &b);
+            check_gcd_family(&b, &a);
         }
     }
 
@@ -2906,5 +2960,512 @@ mod tests {
                 ref_mp_compare(&a.limbs[..n], &b.limbs[..m])
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod reference {
+    //! The reference's variable-time Knuth division and Lehmer gcd, kept
+    //! as oracles for the constant-time rewrites.
+    #![allow(clippy::too_many_arguments)]
+    use super::*;
+
+    /// Unsigned `u / v` (Knuth D). `u` has `ulen` limbs, `v` has `vlen` limbs
+    /// with `v[vlen−1] != 0`. Writes `q` (`ulen − vlen + 1` limbs, rest zero up to
+    /// `q.len()`) and `r` (`vlen` limbs).
+    pub(super) fn mp_divmod(
+        q: &mut [u64],
+        r: &mut [u64],
+        u: &[u64],
+        ulen: usize,
+        v: &[u64],
+        vlen: usize,
+    ) {
+        for x in q.iter_mut() {
+            *x = 0;
+        }
+        for x in r.iter_mut().take(vlen) {
+            *x = 0;
+        }
+        // compare
+        if ulen < vlen || (ulen == vlen && mp_compare(&u[..ulen], &v[..vlen]) < 0) {
+            r[..ulen].copy_from_slice(&u[..ulen]);
+            return;
+        }
+        if vlen == 1 {
+            let d = v[0] as u128;
+            let mut rem: u128 = 0;
+            for i in (0..ulen).rev() {
+                let cur = (rem << 64) | u[i] as u128;
+                q[i] = (cur / d) as u64;
+                rem = cur % d;
+            }
+            r[0] = rem as u64;
+            return;
+        }
+        let s = v[vlen - 1].leading_zeros();
+        let mut vn = [0u64; WS];
+        let mut un = [0u64; WS];
+        for i in (1..vlen).rev() {
+            vn[i] = (v[i] << s) | if s > 0 { v[i - 1] >> (64 - s) } else { 0 };
+        }
+        vn[0] = v[0] << s;
+        un[ulen] = if s > 0 { u[ulen - 1] >> (64 - s) } else { 0 };
+        for i in (1..ulen).rev() {
+            un[i] = (u[i] << s) | if s > 0 { u[i - 1] >> (64 - s) } else { 0 };
+        }
+        un[0] = u[0] << s;
+        let b: u128 = 1 << 64;
+        for j in (0..=(ulen - vlen)).rev() {
+            let num = ((un[j + vlen] as u128) << 64) | un[j + vlen - 1] as u128;
+            let mut qhat = num / vn[vlen - 1] as u128;
+            let mut rhat = num % vn[vlen - 1] as u128;
+            while qhat >= b
+                || qhat * vn[vlen - 2] as u128 > ((rhat << 64) | un[j + vlen - 2] as u128)
+            {
+                qhat -= 1;
+                rhat += vn[vlen - 1] as u128;
+                if rhat >= b {
+                    break;
+                }
+            }
+            // multiply and subtract
+            let mut borrow: i128 = 0;
+            let mut carry: u128 = 0;
+            for i in 0..vlen {
+                let p = qhat * vn[i] as u128 + carry;
+                carry = p >> 64;
+                let t = un[i + j] as i128 - borrow - (p as u64) as i128;
+                un[i + j] = t as u64;
+                borrow = if t < 0 { 1 } else { 0 };
+            }
+            let t = un[j + vlen] as i128 - borrow - carry as i128;
+            un[j + vlen] = t as u64;
+            if t < 0 {
+                qhat -= 1;
+                let mut c: u128 = 0;
+                for i in 0..vlen {
+                    let s2 = un[i + j] as u128 + vn[i] as u128 + c;
+                    un[i + j] = s2 as u64;
+                    c = s2 >> 64;
+                }
+                un[j + vlen] = un[j + vlen].wrapping_add(c as u64);
+            }
+            q[j] = qhat as u64;
+        }
+        for i in 0..vlen {
+            r[i] = if s > 0 {
+                (un[i] >> s) | (un[i + 1] << (64 - s))
+            } else {
+                un[i]
+            };
+        }
+    }
+
+    /// Reference `mp_div_qlen`.
+    fn mp_div_qlen(ulen: usize, vlen: usize) -> usize {
+        let n = vlen;
+        let un_len = ulen + 1;
+        let mut t = un_len / n;
+        if !un_len.is_multiple_of(n) {
+            t += 1;
+        }
+        t * n + 1
+    }
+
+    // ---------------------------------------------------------------------------
+    // Lehmer (Jebelean double-digit) helpers, ported verbatim.
+    // ---------------------------------------------------------------------------
+
+    fn mp_lehmer_inner(x: u128, y: u128) -> (i32, i64, i64, i64, i64) {
+        let (mut a, mut b, mut c, mut d): (i128, i128, i128, i128) = (1, 0, 0, 1);
+        let mut xx = x;
+        let mut yy = y;
+        let bound: i128 = 1 << 62;
+        let q_bound: u128 = 1 << 64;
+        let q_small = 32;
+        let mut steps = 0;
+        loop {
+            if yy == 0 {
+                break;
+            }
+            let q;
+            let rem;
+            {
+                let mut r = xx;
+                let mut cnt = 0;
+                while cnt < q_small && r >= yy {
+                    r -= yy;
+                    cnt += 1;
+                }
+                if r < yy {
+                    q = cnt as u128;
+                    rem = r;
+                } else {
+                    let extra_q = r / yy;
+                    q = q_small as u128 + extra_q;
+                    rem = r - extra_q * yy;
+                }
+            }
+            if q >= q_bound {
+                break;
+            }
+            let w = q as i128;
+            let nc = a - w * c;
+            let nd = b - w * d;
+            if nc > bound || nc < -bound || nd > bound || nd < -bound {
+                break;
+            }
+            let na = c;
+            let nb = d;
+            let nx = yy;
+            let ny = rem;
+            let mut v_diff = nd - d;
+            if v_diff < 0 {
+                v_diff = -v_diff;
+            }
+            let abs_nd = if nd < 0 { -nd } else { nd };
+            if !(ny >= abs_nd as u128 && nx - ny >= v_diff as u128) {
+                break;
+            }
+            a = na;
+            b = nb;
+            c = nc;
+            d = nd;
+            xx = nx;
+            yy = ny;
+            steps += 1;
+            if b == 0 {
+                break;
+            }
+        }
+        (steps, a as i64, b as i64, c as i64, d as i64)
+    }
+
+    /// `result[0..reslen] = A*u + B*v`.
+    fn mp_lehmer_combine(
+        result: &mut [u64],
+        reslen: usize,
+        a: i64,
+        u: &[u64],
+        len1: usize,
+        b: i64,
+        v: &[u64],
+        len2: usize,
+    ) {
+        let neg1 = a < 0;
+        let neg2 = b < 0;
+        let abs1 = a.unsigned_abs();
+        let abs2 = b.unsigned_abs();
+        let mut term1 = [0u64; WS];
+        let mut term2 = [0u64; WS];
+        let mut tmp1 = [0u64; WS];
+        let mut tmp2 = [0u64; WS];
+        mp_mul_raw(&mut tmp1, u, len1, &[abs1], 1);
+        mp_mul_raw(&mut tmp2, v, len2, &[abs2], 1);
+        let c1 = (len1 + 1).min(reslen);
+        let c2 = (len2 + 1).min(reslen);
+        term1[..c1].copy_from_slice(&tmp1[..c1]);
+        term2[..c2].copy_from_slice(&tmp2[..c2]);
+        if neg1 == neg2 {
+            mp_add_raw(result, reslen, &term1, reslen, &term2, reslen);
+        } else {
+            let (p, n) = if neg1 {
+                (&term2, &term1)
+            } else {
+                (&term1, &term2)
+            };
+            mp_sub_raw(result, reslen, p, reslen, n, reslen);
+        }
+    }
+
+    /// Strip and compare helpers for division-like routines.
+    pub(super) fn abs_limbs(a: &Ibz, b: &Ibz) -> (Ibz, Ibz, usize, usize, usize, u64, u64) {
+        let n = a.bitlen.max(b.bitlen);
+        let l = nlimbs(n);
+        let a_neg = a.sign_mask();
+        let b_neg = b.sign_mask();
+        let mut abs_a = Ibz::INIT0;
+        let mut abs_b = Ibz::INIT0;
+        let ca = a.cneg(a_neg);
+        let cb = b.cneg(b_neg);
+        let na = nlimbs(a.bitlen);
+        let nb = nlimbs(b.bitlen);
+        abs_a.limbs[..na].copy_from_slice(&ca.limbs[..na]);
+        abs_b.limbs[..nb].copy_from_slice(&cb.limbs[..nb]);
+        abs_a.bitlen = a.bitlen;
+        abs_b.bitlen = b.bitlen;
+        let mut ulen = l;
+        while ulen > 1 && abs_a.limbs[ulen - 1] == 0 {
+            ulen -= 1;
+        }
+        let mut vlen = l;
+        while vlen > 1 && abs_b.limbs[vlen - 1] == 0 {
+            vlen -= 1;
+        }
+        (abs_a, abs_b, l, ulen, vlen, a_neg, b_neg)
+    }
+
+    /// `ibz_gcd` (Lehmer, as in the reference).
+    pub(super) fn ref_gcd(a: &Ibz, b: &Ibz) -> Ibz {
+        if a.is_zero() && b.is_zero() {
+            return Ibz::set(0, 0);
+        }
+        let (abs_a, abs_b, l, _, _, _, _) = abs_limbs(a, b);
+        let n = a.bitlen.max(b.bitlen);
+        let mut u = [0u64; WS];
+        let mut v = [0u64; WS];
+        if mp_compare(&abs_a.limbs[..l], &abs_b.limbs[..l]) >= 0 {
+            u[..l].copy_from_slice(&abs_a.limbs[..l]);
+            v[..l].copy_from_slice(&abs_b.limbs[..l]);
+        } else {
+            u[..l].copy_from_slice(&abs_b.limbs[..l]);
+            v[..l].copy_from_slice(&abs_a.limbs[..l]);
+        }
+        let (mut ulen, mut vlen) = (strip(&u, l), strip(&v, l));
+        loop {
+            if v[vlen - 1] == 0 {
+                break;
+            }
+            let (steps, ca, cb, cc, cd) = lehmer_step(&u, &v, ulen, vlen);
+            if steps == 0 {
+                let mut qb = [0u64; WS];
+                let mut rb = [0u64; WS];
+                mp_divmod(&mut qb, &mut rb, &u, ulen, &v, vlen);
+                u[..vlen].copy_from_slice(&v[..vlen]);
+                for x in u[vlen..l].iter_mut() {
+                    *x = 0;
+                }
+                v[..vlen].copy_from_slice(&rb[..vlen]);
+                for x in v[vlen..l].iter_mut() {
+                    *x = 0;
+                }
+            } else {
+                let reslen = ulen.max(vlen) + 2;
+                let mut nu = [0u64; WS];
+                let mut nv = [0u64; WS];
+                mp_lehmer_combine(&mut nu, reslen, ca, &u, ulen, cb, &v, vlen);
+                mp_lehmer_combine(&mut nv, reslen, cc, &u, ulen, cd, &v, vlen);
+                for x in u[..l].iter_mut() {
+                    *x = 0;
+                }
+                for x in v[..l].iter_mut() {
+                    *x = 0;
+                }
+                let cc2 = reslen.min(l);
+                u[..cc2].copy_from_slice(&nu[..cc2]);
+                v[..cc2].copy_from_slice(&nv[..cc2]);
+            }
+            ulen = strip(&u, l);
+            vlen = strip(&v, l);
+        }
+        let mut g = Ibz::INIT0;
+        g.bitlen = n;
+        g.limbs[..l].copy_from_slice(&u[..l]);
+        g
+    }
+
+    /// `ibz_xgcd`: `(gcd, u, v)` with `gcd = u·a + v·b`.
+    pub(super) fn ref_xgcd(a: &Ibz, b: &Ibz) -> (Ibz, Ibz, Ibz) {
+        let (abs_a, abs_b, l, _, _, a_neg, b_neg) = abs_limbs(a, b);
+        let n = a.bitlen.max(b.bitlen);
+        let mut ru = [0u64; WS];
+        let mut rv = [0u64; WS];
+        let (mut cu_a, mut cu_b, mut cv_a, mut cv_b);
+        if mp_compare(&abs_a.limbs[..l], &abs_b.limbs[..l]) >= 0 {
+            ru[..l].copy_from_slice(&abs_a.limbs[..l]);
+            rv[..l].copy_from_slice(&abs_b.limbs[..l]);
+            cu_a = Ibz::set(1, 2);
+            cu_b = Ibz::set(0, 2);
+            cv_a = Ibz::set(0, 2);
+            cv_b = Ibz::set(1, 2);
+        } else {
+            ru[..l].copy_from_slice(&abs_b.limbs[..l]);
+            rv[..l].copy_from_slice(&abs_a.limbs[..l]);
+            cu_a = Ibz::set(0, 2);
+            cu_b = Ibz::set(1, 2);
+            cv_a = Ibz::set(1, 2);
+            cv_b = Ibz::set(0, 2);
+        }
+        let (mut ulen, mut vlen) = (strip(&ru, l), strip(&rv, l));
+        loop {
+            if rv[vlen - 1] == 0 {
+                break;
+            }
+            let (steps, ca, cb, cc, cd) = lehmer_step(&ru, &rv, ulen, vlen);
+            if steps == 0 {
+                let qbuf_len = mp_div_qlen(ulen, vlen);
+                let mut qb = [0u64; WS];
+                let mut rb = [0u64; WS];
+                mp_divmod(&mut qb, &mut rb, &ru, ulen, &rv, vlen);
+                let mut qlen = qbuf_len.min(WS);
+                while qlen > 1 && qb[qlen - 1] == 0 {
+                    qlen -= 1;
+                }
+                let qz = Ibz::copy_digits(&qb, qlen);
+                let new_cv_a = cu_a.sub(&qz.mul(&cv_a));
+                let new_cv_b = cu_b.sub(&qz.mul(&cv_b));
+                cu_a = cv_a;
+                cu_b = cv_b;
+                cv_a = new_cv_a;
+                cv_b = new_cv_b;
+                ru[..vlen].copy_from_slice(&rv[..vlen]);
+                for x in ru[vlen..l].iter_mut() {
+                    *x = 0;
+                }
+                rv[..vlen].copy_from_slice(&rb[..vlen]);
+                for x in rv[vlen..l].iter_mut() {
+                    *x = 0;
+                }
+            } else {
+                let reslen = ulen.max(vlen) + 2;
+                let mut nu = [0u64; WS];
+                let mut nv = [0u64; WS];
+                mp_lehmer_combine(&mut nu, reslen, ca, &ru, ulen, cb, &rv, vlen);
+                mp_lehmer_combine(&mut nv, reslen, cc, &ru, ulen, cd, &rv, vlen);
+                let new_cu_a = mul_small_signed(ca, &cu_a).add(&mul_small_signed(cb, &cv_a));
+                let new_cv_a = mul_small_signed(cc, &cu_a).add(&mul_small_signed(cd, &cv_a));
+                let new_cu_b = mul_small_signed(ca, &cu_b).add(&mul_small_signed(cb, &cv_b));
+                let new_cv_b = mul_small_signed(cc, &cu_b).add(&mul_small_signed(cd, &cv_b));
+                cu_a = new_cu_a;
+                cv_a = new_cv_a;
+                cu_b = new_cu_b;
+                cv_b = new_cv_b;
+                for x in ru[..l].iter_mut() {
+                    *x = 0;
+                }
+                for x in rv[..l].iter_mut() {
+                    *x = 0;
+                }
+                let cc2 = reslen.min(l);
+                ru[..cc2].copy_from_slice(&nu[..cc2]);
+                rv[..cc2].copy_from_slice(&nv[..cc2]);
+            }
+            ulen = strip(&ru, l);
+            vlen = strip(&rv, l);
+        }
+        let mut g = Ibz::INIT0;
+        g.bitlen = n;
+        g.limbs[..l].copy_from_slice(&ru[..l]);
+        // The reference tightens the coefficients' bounds to their bit sizes,
+        // which are secret; the public bound of the inputs holds them too
+        // (|u| <= |b| / gcd, |v| <= |a| / gcd) and gives the same values.
+        cu_a.set_bound(n);
+        cu_b.set_bound(n);
+        (g, cu_a.cneg(a_neg), cu_b.cneg(b_neg))
+    }
+
+    /// `ibz_invmod`: returns `(inverse in [0, mod), exists)`.
+    pub(super) fn ref_invmod(a: &Ibz, m: &Ibz) -> (Ibz, bool) {
+        let n = a.bitlen.max(m.bitlen);
+        let l = nlimbs(n);
+        let a_neg = a.sign_mask();
+        let mut abs_a = Ibz::INIT0;
+        let ca = a.cneg(a_neg);
+        abs_a.limbs[..nlimbs(a.bitlen)].copy_from_slice(&ca.limbs[..nlimbs(a.bitlen)]);
+        let mut abs_mod = Ibz::INIT0;
+        abs_mod.limbs[..nlimbs(m.bitlen)].copy_from_slice(&m.limbs[..nlimbs(m.bitlen)]);
+        let mut u = [0u64; WS];
+        let mut v = [0u64; WS];
+        let (mut cu, mut cv);
+        if mp_compare(&abs_a.limbs[..l], &abs_mod.limbs[..l]) >= 0 {
+            u[..l].copy_from_slice(&abs_a.limbs[..l]);
+            v[..l].copy_from_slice(&abs_mod.limbs[..l]);
+            cu = Ibz::set(1, 2);
+            cv = Ibz::set(0, 2);
+        } else {
+            u[..l].copy_from_slice(&abs_mod.limbs[..l]);
+            v[..l].copy_from_slice(&abs_a.limbs[..l]);
+            cu = Ibz::set(0, 2);
+            cv = Ibz::set(1, 2);
+        }
+        let (mut ulen, mut vlen) = (strip(&u, l), strip(&v, l));
+        loop {
+            if v[vlen - 1] == 0 {
+                break;
+            }
+            let (steps, ca, cb, cc, cd) = lehmer_step(&u, &v, ulen, vlen);
+            if steps == 0 {
+                let qbuf_len = mp_div_qlen(ulen, vlen);
+                let mut qb = [0u64; WS];
+                let mut rb = [0u64; WS];
+                mp_divmod(&mut qb, &mut rb, &u, ulen, &v, vlen);
+                let mut qlen = qbuf_len.min(WS);
+                while qlen > 1 && qb[qlen - 1] == 0 {
+                    qlen -= 1;
+                }
+                let qz = Ibz::copy_digits(&qb, qlen);
+                let new_cv = cu.sub(&qz.mul(&cv));
+                cu = cv;
+                cv = new_cv;
+                u[..vlen].copy_from_slice(&v[..vlen]);
+                for x in u[vlen..l].iter_mut() {
+                    *x = 0;
+                }
+                v[..vlen].copy_from_slice(&rb[..vlen]);
+                for x in v[vlen..l].iter_mut() {
+                    *x = 0;
+                }
+            } else {
+                let reslen = ulen.max(vlen) + 2;
+                let mut nu = [0u64; WS];
+                let mut nv = [0u64; WS];
+                mp_lehmer_combine(&mut nu, reslen, ca, &u, ulen, cb, &v, vlen);
+                mp_lehmer_combine(&mut nv, reslen, cc, &u, ulen, cd, &v, vlen);
+                let new_cu = mul_small_signed(ca, &cu).add(&mul_small_signed(cb, &cv));
+                let new_cv = mul_small_signed(cc, &cu).add(&mul_small_signed(cd, &cv));
+                cu = new_cu;
+                cv = new_cv;
+                for x in u[..l].iter_mut() {
+                    *x = 0;
+                }
+                for x in v[..l].iter_mut() {
+                    *x = 0;
+                }
+                let cc2 = reslen.min(l);
+                u[..cc2].copy_from_slice(&nu[..cc2]);
+                v[..cc2].copy_from_slice(&nv[..cc2]);
+            }
+            ulen = strip(&u, l);
+            vlen = strip(&v, l);
+        }
+        let coeff = cu.cneg(a_neg);
+        let inv = super::tests::ref_modulo(&coeff, m);
+        (inv, ulen == 1 && u[0] == 1)
+    }
+
+    fn strip(x: &[u64], l: usize) -> usize {
+        let mut n = l;
+        while n > 1 && x[n - 1] == 0 {
+            n -= 1;
+        }
+        n
+    }
+
+    fn lehmer_step(u: &[u64], v: &[u64], ulen: usize, vlen: usize) -> (i32, i64, i64, i64, i64) {
+        if ulen - vlen >= 2 {
+            return (0, 0, 0, 0, 0);
+        }
+        let has_lo = ulen >= 2;
+        let x = ((u[ulen - 1] as u128) << 64) | if has_lo { u[ulen - 2] as u128 } else { 0 };
+        let y = ((v[ulen - 1] as u128) << 64) | if has_lo { v[ulen - 2] as u128 } else { 0 };
+        mp_lehmer_inner(x, y)
+    }
+
+    /// Reference `mp_mul_small_signed`.
+    fn mul_small_signed(coef: i64, x: &Ibz) -> Ibz {
+        if coef == 0 || x.is_zero() {
+            return Ibz::set(0, 1);
+        }
+        let x_neg = x.sign_mask();
+        let result_neg = ((coef < 0) as u64 ^ x_neg) & 1;
+        let abs_coef = coef.unsigned_abs();
+        let abs_x = x.cneg(x_neg);
+        let xlen = nlimbs(abs_x.bitlen);
+        let mut result = [0u64; WS];
+        mp_mul_raw(&mut result, &abs_x.limbs, xlen, &[abs_coef], 1);
+        let result_bitlen = (abs_x.bitlen + digit_bitlen(abs_coef) - 1).min(MAXB - 1);
+        let prod = Ibz::copy_bits(&result, result_bitlen);
+        if result_neg != 0 { prod.neg() } else { prod }
     }
 }
