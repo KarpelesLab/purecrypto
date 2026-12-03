@@ -69,7 +69,19 @@ COMMANDS:
 Run a command with no/invalid arguments to see its usage.";
 
 fn main() {
-    let argv: Vec<String> = std::env::args().collect();
+    // `std::env::args` panics on an argument that is not valid UTF-8; refuse
+    // it with a clean error instead.
+    let argv: Vec<String> = std::env::args_os()
+        .enumerate()
+        .map(|(i, a)| {
+            a.into_string().unwrap_or_else(|a| {
+                die(format!(
+                    "argument {i} is not valid UTF-8: {}",
+                    util::terminal_safe(&a.to_string_lossy())
+                ))
+            })
+        })
+        .collect();
     let cmd = argv.get(1).map(String::as_str);
     let rest = Args::new(argv.get(2..).unwrap_or(&[]).to_vec());
 

@@ -448,7 +448,11 @@ fn run_init(args: Args) {
     // a symlink pre-planted at any of these paths is refused rather than
     // followed (`root.key` already had this via `write_output_with_mode`).
     write_output_with_mode(
-        Some(ca.root_key().to_str().unwrap()),
+        Some(
+            ca.root_key()
+                .to_str()
+                .unwrap_or_else(|| die("CA directory path is not valid UTF-8")),
+        ),
         key_pem.as_bytes(),
         true,
     );

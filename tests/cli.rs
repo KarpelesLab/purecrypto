@@ -193,6 +193,24 @@ fn hash_unknown_algorithm_fails() {
     assert!(err.contains("unknown hash algorithm: nope"), "got: {err}");
 }
 
+/// CLI-8: a non-UTF-8 argument used to panic inside `std::env::args`; it
+/// must be refused with a clean error instead.
+#[cfg(unix)]
+#[test]
+fn non_utf8_argument_is_a_clean_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let out = Command::new(env!("CARGO_BIN_EXE_purecrypto"))
+        .arg("hash")
+        .arg(std::ffi::OsStr::from_bytes(b"sha\xff256"))
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn purecrypto");
+    assert_ne!(out.status.code(), Some(101), "the CLI panicked: {out:?}");
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("not valid UTF-8"), "{err}");
+}
+
 /// `docs/cli.md` promises `-flag` and `--flag` are interchangeable. Several
 /// subcommands looked up only the single-dash spelling, so an optional
 /// `--salt` / `--info` was silently dropped (a *different* key derived with
