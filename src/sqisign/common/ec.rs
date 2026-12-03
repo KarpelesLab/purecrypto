@@ -133,6 +133,26 @@ pub(crate) fn ec_normalize_curve_and_a24(e: &mut EcCurve) {
     }
 }
 
+/// Normalises a curve whose Montgomery coefficient is **published** and
+/// marks it public for the constant-time harness.
+///
+/// The caller must justify that the normalised `A` is public: it is the
+/// encoded public key (`E_pk`), the signature's `e_aux_a` (`E_aux`), or the
+/// challenge curve `E_chall`, which the verifier recomputes from the public
+/// key and the signature. Only `A` (with `C = 1`) and the `A24` derived from
+/// it are declassified, never the projective representative the
+/// computation produced. The commitment curve `E_com` must not go through
+/// here: only its hash is published.
+///
+/// The normalisation is unconditional (the reference skips it when `C` is
+/// already 1, a branch on the secret representative); normalising a curve
+/// with `C = 1` leaves it unchanged.
+pub(crate) fn ec_normalize_published_curve(e: &mut EcCurve) {
+    ec_normalize_curve(e);
+    ec_normalize_curve_and_a24(e);
+    crate::ct::declassify_val(e);
+}
+
 #[inline]
 pub(crate) fn ec_is_zero(p: &EcPoint) -> u32 {
     p.z.is_zero()

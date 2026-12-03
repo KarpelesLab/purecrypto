@@ -6,7 +6,7 @@
 use super::consts::{COM_DEGREE, QUATALG_PINFTY_P, SEC_DEGREE};
 use super::ec::{
     EcBasis, EcCurve, EcPoint, ec_curve_to_basis_2f_to_hint, ec_dbl_iter_basis, ec_mul,
-    ec_normalize_curve,
+    ec_normalize_curve, ec_normalize_published_curve,
 };
 use super::hd::{
     ThetaCoupleCurve, ThetaCouplePoint, theta_chain_compute_and_eval, theta_copy_bases_to_kernel,
@@ -170,6 +170,10 @@ pub(crate) fn keygen(seed: &[u8; PRNG_SEED_BYTES], pk_out: &mut [u8], sk_out: &m
             break;
         }
     }
+    // `curve` is E_pk: its normalised A is the public key. Declassifying it
+    // here makes the torsion-basis hint search below (whose loop count is
+    // the published `hint_pk`) a computation on public data.
+    ec_normalize_published_curve(&mut curve);
     let (canonical_basis, hint_pk) =
         ec_curve_to_basis_2f_to_hint(&mut curve, CHALLENGE_BITS + EC_EXTRA_TORSION, 0);
     let mut mat = id2iso_change_of_basis_matrix_tate(
@@ -284,6 +288,13 @@ fn compute_and_set_basis_change_matrix(
     e_chall: &mut EcCurve,
     f: usize,
 ) {
+    // E_chall is recomputed by the verifier from the public key and the
+    // signature's challenge; E_aux's normalised A is the signature's
+    // `e_aux_a`. Both are public, so the hint searches (whose loop counts
+    // are the published hints) and the curve checks downstream run on public
+    // data.
+    ec_normalize_published_curve(e_chall);
+    ec_normalize_published_curve(e_aux_2);
     let (b_can_chall, hint_chall) = ec_curve_to_basis_2f_to_hint(e_chall, TORSION_EVEN_POWER, f);
     sig.hint_chall = hint_chall;
     let (b_aux_2_can, hint_aux) = ec_curve_to_basis_2f_to_hint(e_aux_2, TORSION_EVEN_POWER, f);
