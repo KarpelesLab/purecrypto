@@ -5735,6 +5735,71 @@ fn ca_crl_zero_days_and_control_char_sans_are_refused() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// CLI-1: `ca crl` used to read `revoked.jsonl` with
+/// `read_to_string(..).unwrap_or_default()`, so a deleted, unreadable or
+/// non-UTF-8 ledger signed a valid, newer CRL with zero entries — silently
+/// un-revoking everything. It must fail closed instead.
+#[test]
+fn ca_crl_refuses_lost_or_corrupt_revocation_ledger() {
+    let dir = std::env::temp_dir().join(format!("pc_ca_ledger_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let d = dir.to_str().unwrap().to_string();
+    let ledger = dir.join("revoked.jsonl");
+    assert!(run(&["ca", "init", "-dir", &d, "-cn", "Ledger CA"], b"").1);
+
+    // A CA that never published a CRL may lack the ledger (older layout).
+    std::fs::remove_file(&ledger).unwrap();
+    let (_o, err, ok) = run_capture(&["ca", "crl", "-dir", &d], b"");
+    assert!(ok, "fresh CA without a ledger must still sign: {err}");
+
+    let (_o, err, ok) = run_capture(&["ca", "revoke", "-dir", &d, "-serial", "5", "-force"], b"");
+    assert!(
+        !ok,
+        "revoke recreated a lost ledger after a CRL was published"
+    );
+    assert!(err.contains("missing"), "got: {err}");
+
+    std::fs::write(
+        &ledger,
+        "{\"serial\":5,\"revoked_at\":1,\"reason\":\"KeyCompromise\"}\n",
+    )
+    .unwrap();
+    let (out, err, ok) = run_capture(&["ca", "crl", "-dir", &d], b"");
+    assert!(ok, "{err}");
+    assert!(out.contains("1 revocations"), "got: {out}");
+
+    // Ledger gone after a CRL was published: refuse, don't sign an empty CRL.
+    std::fs::remove_file(&ledger).unwrap();
+    let (_o, err, ok) = run_capture(&["ca", "crl", "-dir", &d], b"");
+    assert!(!ok, "signed a CRL from a missing ledger");
+    assert!(err.contains("missing"), "got: {err}");
+
+    // Non-UTF-8 ledger.
+    std::fs::write(&ledger, b"\xff\xfe{}\n").unwrap();
+    let (_o, err, ok) = run_capture(&["ca", "crl", "-dir", &d], b"");
+    assert!(!ok, "signed a CRL from a non-UTF-8 ledger");
+    assert!(err.contains("UTF-8"), "got: {err}");
+
+    // Unreadable ledger (a directory in its place).
+    std::fs::remove_file(&ledger).unwrap();
+    std::fs::create_dir(&ledger).unwrap();
+    let (_o, _err, ok) = run_capture(&["ca", "crl", "-dir", &d], b"");
+    assert!(!ok, "signed a CRL from an unreadable ledger");
+    std::fs::remove_dir(&ledger).unwrap();
+
+    // Malformed row.
+    std::fs::write(
+        &ledger,
+        "{\"serial\":5,\"serial\":6,\"revoked_at\":1,\"reason\":\"Unspecified\"}\n",
+    )
+    .unwrap();
+    let (_o, err, ok) = run_capture(&["ca", "crl", "-dir", &d], b"");
+    assert!(!ok, "signed a CRL from a malformed ledger");
+    assert!(err.contains("bad revoked.jsonl row"), "got: {err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Ed448 keys come out of `genpkey` and `ca init -algorithm ED448`, and the
 /// library's `CertSigner` signs with them, but the CLI's key loader only knew
 /// RSA / EC / Ed25519, so `req`, `x509 -new` and `x509 -req -CAkey` refused

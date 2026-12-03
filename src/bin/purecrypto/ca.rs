@@ -850,10 +850,7 @@ fn run_revoke(args: Args) {
 
     // Revoking twice is a no-op, not a second CRL entry: duplicate entries for
     // one serial are malformed-ish and make the CRL grow without bound.
-    if parse_revoked_jsonl(&ca.revoked())
-        .iter()
-        .any(|r| r.serial == serial)
-    {
+    if load_revoked_ledger(&ca).iter().any(|r| r.serial == serial) {
         println!("serial {serial} was already revoked; nothing to do");
         return;
     }
@@ -878,19 +875,94 @@ struct RevokedRow {
     reason: CrlReason,
 }
 
-fn parse_revoked_jsonl(path: &Path) -> Vec<RevokedRow> {
-    let raw = std::fs::read_to_string(path).unwrap_or_default();
+/// Reads `revoked.jsonl` for a command that is about to act on it (`revoke`,
+/// `crl`).
+///
+/// The ledger is the *only* record of what this CA has revoked, so reading
+/// it must fail closed: treating an unreadable, non-UTF-8, or malformed
+/// ledger as "no revocations" would make `ca crl` sign a perfectly valid,
+/// newer CRL with zero entries — silently un-revoking every certificate.
+/// Any read error other than "file not found" dies. A missing ledger is only
+/// accepted for a CA that has never published a CRL (no `crl.pem`, and a
+/// `crlnumber` still at its initial 1); otherwise the ledger was deleted
+/// or moved and the operator must restore it.
+fn load_revoked_ledger(ca: &CaDir) -> Vec<RevokedRow> {
+    let path = ca.revoked();
+    let raw = match std::fs::read(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if ca_has_published_crl(ca) {
+                die(format!(
+                    "{} is missing but this CA has already published a CRL — refusing to \
+                     treat a lost revocation ledger as \"no revocations\" (restore the file)",
+                    path.display()
+                ));
+            }
+            return Vec::new();
+        }
+        Err(e) => die(format!("cannot read {}: {e}", path.display())),
+    };
+    let text = String::from_utf8(raw)
+        .unwrap_or_else(|_| die(format!("{} is not valid UTF-8", path.display())));
+    parse_revoked_rows(&text).unwrap_or_else(|e| die(format!("{}: {e}", path.display())))
+}
+
+/// Whether this CA has already issued a CRL: `crl.pem` exists, or the
+/// `crlnumber` counter has moved past its initial value of 1.
+fn ca_has_published_crl(ca: &CaDir) -> bool {
+    if ca.crl_pem().exists() {
+        return true;
+    }
+    let path = ca.crl_number();
+    match std::fs::read_to_string(&path) {
+        Ok(s) => {
+            s.trim()
+                .parse::<u64>()
+                .unwrap_or_else(|_| die(format!("bad CRL number in {}", path.display())))
+                > 1
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => die(format!("cannot read {}: {e}", path.display())),
+    }
+}
+
+/// Parses the `revoked.jsonl` rows. Strict: a row with a missing or
+/// duplicated key, trailing garbage after a number, or an unknown reason is
+/// an error rather than something to guess at — the ledger is
+/// machine-written, so any such row was hand-edited or corrupted.
+fn parse_revoked_rows(raw: &str) -> Result<Vec<RevokedRow>, String> {
     let mut out = Vec::new();
     for line in raw.lines() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
+        let bad = || {
+            format!(
+                "bad revoked.jsonl row: {}",
+                crate::util::terminal_safe(line)
+            )
+        };
         // Tiny hand parser: {"serial":N,"revoked_at":T,"reason":"Word"}.
-        let serial = extract_u64(line, "\"serial\":")
-            .unwrap_or_else(|| die(format!("bad revoked.jsonl row: {line}")));
-        let revoked_at = extract_u64(line, "\"revoked_at\":").unwrap_or(0);
-        let reason_str = extract_str(line, "\"reason\":\"").unwrap_or_else(|| "Unspecified".into());
+        if !line.starts_with('{') || !line.ends_with('}') {
+            return Err(bad());
+        }
+        for key in ["\"serial\":", "\"revoked_at\":", "\"reason\":"] {
+            if line.matches(key).count() > 1 {
+                return Err(bad());
+            }
+        }
+        let serial = extract_u64_strict(line, "\"serial\":").ok_or_else(bad)?;
+        let revoked_at = if line.contains("\"revoked_at\":") {
+            extract_u64_strict(line, "\"revoked_at\":").ok_or_else(bad)?
+        } else {
+            0
+        };
+        let reason_str = if line.contains("\"reason\":") {
+            extract_str(line, "\"reason\":\"").ok_or_else(bad)?
+        } else {
+            "Unspecified".into()
+        };
         let reason = match reason_str.as_str() {
             "Unspecified" => CrlReason::Unspecified,
             "KeyCompromise" => CrlReason::KeyCompromise,
@@ -902,7 +974,7 @@ fn parse_revoked_jsonl(path: &Path) -> Vec<RevokedRow> {
             "RemoveFromCRL" => CrlReason::RemoveFromCRL,
             "PrivilegeWithdrawn" => CrlReason::PrivilegeWithdrawn,
             "AaCompromise" => CrlReason::AaCompromise,
-            _ => CrlReason::Unspecified,
+            _ => return Err(bad()),
         };
         out.push(RevokedRow {
             serial,
@@ -910,7 +982,23 @@ fn parse_revoked_jsonl(path: &Path) -> Vec<RevokedRow> {
             reason,
         });
     }
-    out
+    Ok(out)
+}
+
+/// Like [`extract_u64`] but the digits must be followed by `,`, `}` or
+/// whitespace — `"serial":12x` is malformed, not serial 12.
+fn extract_u64_strict(line: &str, prefix: &str) -> Option<u64> {
+    let i = line.find(prefix)?;
+    let rest = line[i + prefix.len()..].trim_start();
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    match rest[end..].chars().next() {
+        Some(',') | Some('}') => {}
+        Some(c) if c.is_whitespace() => {}
+        _ => return None,
+    }
+    rest[..end].parse().ok()
 }
 
 fn extract_u64(line: &str, prefix: &str) -> Option<u64> {
@@ -967,7 +1055,7 @@ fn run_crl(args: Args) {
     // directory, or a hand-edited file) must still produce exactly one
     // `revokedCertificates` entry. The first record wins — it carries the
     // earliest revocation date, which is the one relying parties need.
-    let rows = parse_revoked_jsonl(&ca.revoked());
+    let rows = load_revoked_ledger(&ca);
     let mut seen: Vec<u64> = Vec::with_capacity(rows.len());
     let mut emitted = 0usize;
     for r in &rows {
@@ -1354,5 +1442,36 @@ mod tests {
         // almost * 86_400 fits, but +1 day overflows.
         assert!(compute(0, almost).is_some());
         assert_eq!(compute(0, almost + 1), None);
+    }
+
+    /// CLI-1: the revocation ledger parser is strict — a row it cannot read
+    /// unambiguously must fail rather than be guessed at or skipped.
+    #[test]
+    fn revoked_rows_parse_strictly() {
+        let ok = parse_revoked_rows(
+            "{\"serial\":7,\"revoked_at\":100,\"reason\":\"KeyCompromise\"}\n\n\
+             {\"serial\":8,\"revoked_at\":200,\"reason\":\"Unspecified\"}\n",
+        )
+        .unwrap();
+        assert_eq!(ok.len(), 2);
+        assert_eq!(ok[0].serial, 7);
+        assert_eq!(ok[0].revoked_at, 100);
+        assert!(matches!(ok[0].reason, CrlReason::KeyCompromise));
+        assert_eq!(ok[1].serial, 8);
+        assert!(parse_revoked_rows("").unwrap().is_empty());
+
+        for bad in [
+            // Two serials in one row: which one is revoked?
+            "{\"serial\":7,\"serial\":8,\"revoked_at\":1,\"reason\":\"Unspecified\"}",
+            "{\"serial\":7,\"revoked_at\":1,\"revoked_at\":2,\"reason\":\"Unspecified\"}",
+            "{\"serial\":12x,\"revoked_at\":1,\"reason\":\"Unspecified\"}",
+            "{\"serial\":-1,\"revoked_at\":1,\"reason\":\"Unspecified\"}",
+            "{\"revoked_at\":1,\"reason\":\"Unspecified\"}",
+            "{\"serial\":7,\"revoked_at\":1,\"reason\":\"Bogus\"}",
+            "\"serial\":7,\"revoked_at\":1",
+            "garbage",
+        ] {
+            assert!(parse_revoked_rows(bad).is_err(), "accepted: {bad}");
+        }
     }
 }

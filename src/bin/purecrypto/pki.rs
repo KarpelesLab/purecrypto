@@ -161,7 +161,7 @@ pub(crate) fn load_key(path: &str) -> PrivateKey {
 /// Each attribute value is screened for ASCII control characters (`< 0x20`)
 /// and rejected if any are present. The CA records issued/revoked rows as
 /// one JSON object per line in `issued.jsonl` / `revoked.jsonl`; a stray
-/// `\n` in a CN would corrupt subsequent records, and `parse_revoked_jsonl`
+/// `\n` in a CN would corrupt subsequent records, and `parse_revoked_rows`
 /// can be tricked into reading the wrong field if `\\"` appears unescaped.
 pub(crate) fn parse_subject(subj: &str) -> DistinguishedName {
     try_parse_subject(subj).unwrap_or_else(|e| die(e))
