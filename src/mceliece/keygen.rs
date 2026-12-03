@@ -326,6 +326,7 @@ pub(crate) fn pk_gen<P: Params>(
     mat.data.zeroize();
     l.zeroize();
     inv.zeroize();
+    g.zeroize();
     ok
 }
 
