@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- *(dh)* lower `DhGroup::MAX_CUSTOM_GROUP_BITS` from 16384 to 8192 (the largest named group, ffdhe8192/group18): `from_custom`, `from_custom_unchecked` and `from_params` now reject wider peer-supplied primes, which could cost 30-60 s of CPU to validate
+
 ## [0.10.6](https://github.com/KarpelesLab/purecrypto/compare/v0.10.5...v0.10.6) - 2026-11-11
 
 ### Other

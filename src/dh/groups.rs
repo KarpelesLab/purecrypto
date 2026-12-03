@@ -137,11 +137,16 @@ impl DhGroup {
     /// width. Without a cap a malicious server can hand over a
     /// megabit "prime" and pin the client's CPU for minutes before the
     /// primality test even finishes (a 65536-bit modulus already costs
-    /// ~90 s to validate). 16384 bits is twice the largest RFC 3526 group
-    /// (group18, 8192 bits) and matches the RSA modulus cap; 8192 is the
-    /// largest size any deployment should actually accept, and RFC 4419
-    /// clients bound the size they *ask* for anyway (`max` in the request).
-    pub const MAX_CUSTOM_GROUP_BITS: usize = 16384;
+    /// ~90 s to validate). The cap is 8192 bits, the largest named group
+    /// (RFC 3526 group18 / RFC 7919 ffdhe8192) and the largest size RFC 4419
+    /// clients ask for (`max` in the request). At the cap the worst case is
+    /// about 35 full-width 8192-bit exponentiations for
+    /// [`from_custom`](Self::from_custom) (32 Miller-Rabin rounds on `q`
+    /// plus the generator and Lucas checks, ~5 s in an optimized build) and
+    /// about 64 for [`from_params`](Self::from_params) with a `q` nearly as
+    /// wide as `p` (~11 s). A 16384-bit cap cost up to ~30-60 s per group,
+    /// since each exponentiation grows roughly eightfold with doubled width.
+    pub const MAX_CUSTOM_GROUP_BITS: usize = 8192;
 
     /// Miller-Rabin rounds [`from_custom`](Self::from_custom) spends on
     /// `q = (p − 1) / 2` for primes of at most 3072 bits. For a candidate
@@ -200,7 +205,7 @@ impl DhGroup {
     /// * `p` is odd (Montgomery arithmetic requires an odd modulus, and any
     ///   safe prime is odd anyway);
     /// * `MIN_CUSTOM_GROUP_BITS ≤ p.bit_len() ≤ MAX_CUSTOM_GROUP_BITS`
-    ///   (2048..=16384) — below the floor the DLP is broken in practice, see
+    ///   (2048..=8192) — below the floor the DLP is broken in practice, see
     ///   RFC 4419 §3 and the LogJam precomputation results; above the cap a
     ///   peer-chosen prime is a CPU-exhaustion vector. Pinned legacy interop
     ///   can bypass the floor (not the cap) via
@@ -354,7 +359,7 @@ impl DhGroup {
     ///
     /// Checks:
     /// * `MIN_PARAMS_GROUP_BITS ≤ p.bit_len() ≤ MAX_CUSTOM_GROUP_BITS`
-    ///   (1024..=16384) and `q.bit_len() ≥ MIN_PARAMS_Q_BITS` (160), before
+    ///   (1024..=8192) and `q.bit_len() ≥ MIN_PARAMS_Q_BITS` (160), before
     ///   any arithmetic;
     /// * `p` and `q` odd, `g ∈ [2, p − 2]` (as
     ///   [`from_custom_unchecked`](Self::from_custom_unchecked));
@@ -1305,36 +1310,53 @@ mod tests {
         assert!(DhGroup::from_custom(group14().p().clone(), BoxedUint::from_u64(2), 256).is_ok());
     }
 
-    /// BN-2: a peer-chosen prime wider than `MAX_CUSTOM_GROUP_BITS` must be
-    /// rejected *before* any primality arithmetic — a 16385-bit odd `p`
-    /// fails fast on both constructors, a 16384-bit one reaches the checks.
+    /// BN-2 / RSADH-1: a peer-chosen prime wider than `MAX_CUSTOM_GROUP_BITS`
+    /// (8192, the largest named group) must be rejected *before* any
+    /// primality arithmetic — an 8193-bit or 16384-bit odd `p` fails fast on
+    /// both constructors and `from_params`, an 8192-bit one reaches the
+    /// checks.
     #[test]
     fn from_custom_enforces_max_bits() {
-        // 16385 bits = 2049 bytes with only the top bit of the first byte set
-        // (bit index 16384), odd.
-        let mut p_bytes = alloc::vec![0u8; 2049];
-        p_bytes[0] = 0x01;
-        p_bytes[2048] = 0x01;
-        let p = BoxedUint::from_be_bytes(&p_bytes);
-        assert_eq!(p.bit_len(), 16385);
-        // Both rejections happen before any primality arithmetic, so this
-        // runs in microseconds even though `p` is far beyond group18.
-        assert!(matches!(
-            DhGroup::from_custom(p.clone(), BoxedUint::from_u64(2), 512),
-            Err(Error::InvalidGroup)
-        ));
-        assert!(matches!(
-            DhGroup::from_custom_unchecked(p, BoxedUint::from_u64(2), 512),
-            Err(Error::InvalidGroup)
-        ));
-        // Exactly 16384 bits passes the size gate on the unchecked path
-        // (2048 bytes, top bit set, odd).
-        let mut p_bytes = alloc::vec![0u8; 2048];
+        assert_eq!(DhGroup::MAX_CUSTOM_GROUP_BITS, 8192);
+        for bits in [8193usize, 16384, 16385] {
+            // `bits` wide: top bit set, odd.
+            let len = bits.div_ceil(8);
+            let mut p_bytes = alloc::vec![0u8; len];
+            p_bytes[0] = 1u8 << ((bits - 1) % 8);
+            p_bytes[len - 1] |= 0x01;
+            let p = BoxedUint::from_be_bytes(&p_bytes);
+            assert_eq!(p.bit_len(), bits);
+            // All rejections happen before any primality arithmetic, so this
+            // runs in microseconds even though `p` is beyond group18.
+            assert!(matches!(
+                DhGroup::from_custom(p.clone(), BoxedUint::from_u64(2), 512),
+                Err(Error::InvalidGroup)
+            ));
+            // A 161-bit odd `q`, so only the `p` width trips the gate.
+            let mut q_bytes = [0u8; 21];
+            q_bytes[0] = 0x01;
+            q_bytes[20] = 0x01;
+            let q = BoxedUint::from_be_bytes(&q_bytes);
+            assert!(q.bit_len() >= DhGroup::MIN_PARAMS_Q_BITS);
+            assert!(matches!(
+                DhGroup::from_params(p.clone(), BoxedUint::from_u64(2), q),
+                Err(Error::InvalidGroup)
+            ));
+            assert!(matches!(
+                DhGroup::from_custom_unchecked(p, BoxedUint::from_u64(2), 512),
+                Err(Error::InvalidGroup)
+            ));
+        }
+        // Exactly 8192 bits passes the size gate on the unchecked path
+        // (1024 bytes, top bit set, odd).
+        let mut p_bytes = alloc::vec![0u8; 1024];
         p_bytes[0] = 0x80;
-        p_bytes[2047] = 0x01;
+        p_bytes[1023] = 0x01;
         let p = BoxedUint::from_be_bytes(&p_bytes);
         assert_eq!(p.bit_len(), DhGroup::MAX_CUSTOM_GROUP_BITS);
         assert!(DhGroup::from_custom_unchecked(p, BoxedUint::from_u64(2), 512).is_ok());
+        // group18 itself, the largest named group, is at the cap.
+        assert_eq!(group18().p().bit_len(), DhGroup::MAX_CUSTOM_GROUP_BITS);
     }
 
     /// A degenerate private-exponent budget must be refused by the checked
@@ -1366,7 +1388,7 @@ mod tests {
     }
 
     /// `from_params` must not spend the full 64 rounds on a wide `q`: `q` is
-    /// only bounded above by `p` (16384 bits), and 64 rounds on
+    /// only bounded above by `p` (8192 bits), and 64 rounds on
     /// `q = (p − 1) / 2` on top of the `p` test cost three times the
     /// `from_custom` budget for the same prime.
     #[test]
