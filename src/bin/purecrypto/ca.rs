@@ -121,6 +121,12 @@ fn replace_state_file(path: &Path, data: &str) {
 /// pre-check would leave a swap-the-link race); the file itself is created
 /// by `ca init` with `create_new`, and re-created the same way if it is
 /// missing.
+///
+/// The row and its newline go out in ONE `write_all` of one buffer (an
+/// `O_APPEND` write of a single small buffer is atomic with respect to other
+/// appenders; `writeln!` issues two writes, so a concurrent appender could
+/// land between the row and its `\n` and merge two rows). Callers also hold
+/// the CA lock ([`ca_lock`]) around every ledger append.
 fn append_line(path: &Path, line: &str) {
     use std::io::Write;
     if !path.exists() {
@@ -130,7 +136,9 @@ fn append_line(path: &Path, line: &str) {
     opts.append(true);
     let mut f = open_nofollow(&mut opts, path)
         .unwrap_or_else(|e| die(format!("cannot open {}: {e}", path.display())));
-    writeln!(f, "{line}").unwrap_or_else(|e| die(format!("cannot write {}: {e}", path.display())));
+    let row = format!("{line}\n");
+    f.write_all(row.as_bytes())
+        .unwrap_or_else(|e| die(format!("cannot write {}: {e}", path.display())));
 }
 
 /// Records a certificate that has ALREADY been delivered: allocates its
@@ -148,8 +156,12 @@ fn record_issued(ca: &CaDir, serial: u64, row: impl FnOnce(u64) -> String) -> u6
          recorded in {}; note the serial (`ca revoke -serial {serial:#x} -force` revokes it)",
         ca.issued().display()
     )));
-    let index = allocate_index(ca);
+    // One lock across the index allocation and the ledger append, so rows
+    // land in `issued.jsonl` in index order and never interleave.
+    let lock = ca_lock(ca);
+    let index = allocate_index_locked(ca);
     append_line(&ca.issued(), &row(index));
+    drop(lock);
     set_die_note(None);
     index
 }
@@ -255,8 +267,14 @@ fn bump_serial(ca: &CaDir, current: u64) {
     replace_state_file(&ca.serial(), &format!("{next}\n"));
 }
 
+/// The CA directory's inter-process lock (`DIR/serial.lock`). Guards the
+/// counters and every append to the JSONL ledgers. Not re-entrant.
+fn ca_lock(ca: &CaDir) -> SentinelLock {
+    SentinelLock::acquire(ca.dir.join("serial.lock"), "`purecrypto ca`")
+}
+
 /// Reads the current issuance index, hands it back, and bumps the on-disk
-/// counter — all under an inter-process [`SentinelLock`] so two racing
+/// counter. The caller must hold the inter-process [`ca_lock`] so two racing
 /// `purecrypto ca` invocations cannot see the same value at `next_serial`,
 /// write the same `current + 1` back, and record two certificates under one
 /// index (which would break the auditing invariants the ledger depends on).
@@ -267,19 +285,25 @@ fn bump_serial(ca: &CaDir, current: u64) {
 /// predictable, which is the entropy a chosen-prefix hash collision needs);
 /// serials come from [`random_serial`]. This counter survives purely as the
 /// audit index printed by `ca show` and stored in each `issued.jsonl` row.
-fn allocate_index(ca: &CaDir) -> u64 {
-    let _lock = SentinelLock::acquire(ca.dir.join("serial.lock"), "`purecrypto ca`");
+fn allocate_index_locked(ca: &CaDir) -> u64 {
     let serial = next_serial(ca);
     bump_serial(ca, serial);
     serial
 }
 
+/// [`allocate_index_locked`] under its own [`ca_lock`].
+#[cfg(test)]
+fn allocate_index(ca: &CaDir) -> u64 {
+    let _lock = ca_lock(ca);
+    allocate_index_locked(ca)
+}
+
 /// Reads, bumps, and returns the CRL sequence number (RFC 5280 §5.2.3's
 /// `cRLNumber` — monotonically increasing across every CRL this CA issues).
-/// Same inter-process lock as [`allocate_index`]; a pre-0.9 CA directory has
-/// no `crlnumber` file, so a missing one starts at 1.
-fn allocate_crl_number(ca: &CaDir) -> u64 {
-    let _lock = SentinelLock::acquire(ca.dir.join("serial.lock"), "`purecrypto ca`");
+/// Same inter-process lock as the issuance index; a pre-0.9 CA directory has
+/// no `crlnumber` file, so a missing one starts at 1. The caller must hold
+/// [`ca_lock`].
+fn allocate_crl_number_locked(ca: &CaDir) -> u64 {
     let path = ca.crl_number();
     let current = if path.exists() {
         read_string(&path)
@@ -836,6 +860,12 @@ fn run_revoke(args: Args) {
         .unwrap_or(CrlReason::Unspecified);
     let force = args.flag("-force") || args.flag("--force");
 
+    // The issued check, the duplicate check and the append form one
+    // read-modify-write of the ledgers: hold the CA lock across all of it so
+    // two concurrent revokes of one serial cannot both pass the duplicate
+    // check, and no append interleaves with an issuance.
+    let _lock = ca_lock(&ca);
+
     // A revocation for a serial this CA never issued puts a meaningless entry
     // on the CRL forever (CRL entries are never removed) and usually means a
     // typo in `-serial`. Refuse unless the operator insists — a CA directory
@@ -1055,6 +1085,10 @@ fn run_crl(args: Args) {
     // directory, or a hand-edited file) must still produce exactly one
     // `revokedCertificates` entry. The first record wins — it carries the
     // earliest revocation date, which is the one relying parties need.
+    // Hold the CA lock from reading the ledger through publishing crl.pem, so
+    // a concurrent `revoke` either lands in this CRL or after it, and CRL
+    // numbers are handed out in publication order.
+    let _lock = ca_lock(&ca);
     let rows = load_revoked_ledger(&ca);
     let mut seen: Vec<u64> = Vec::with_capacity(rows.len());
     let mut emitted = 0usize;
@@ -1078,7 +1112,7 @@ fn run_crl(args: Args) {
     // parties use it to tell a newer CRL from an older one. The persisted
     // counter is allocated once per emitted CRL (monotonic across
     // invocations) and stamped into the CRL's crlExtensions.
-    let crl_number = allocate_crl_number(&ca);
+    let crl_number = allocate_crl_number_locked(&ca);
     b.crl_number(crl_number);
     let crl = b
         .sign(&root_key.signer())

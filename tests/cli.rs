@@ -5800,6 +5800,72 @@ fn ca_crl_refuses_lost_or_corrupt_revocation_ledger() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// CLI-4: concurrent `ca revoke` runs must leave one well-formed ledger
+/// row per distinct serial. `revoke` used to take no lock, so two runs for
+/// the same serial could both pass the duplicate check, and `writeln!`'s two
+/// writes could interleave rows from different processes.
+#[test]
+fn ca_concurrent_revokes_keep_the_ledger_consistent() {
+    let dir = std::env::temp_dir().join(format!("pc_ca_conc_revoke_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let d = dir.to_str().unwrap().to_string();
+    assert!(run(&["ca", "init", "-dir", &d, "-cn", "Concurrent CA"], b"").1);
+
+    // Serials 1..=6 each requested twice, all at once.
+    let mut children = Vec::new();
+    for _ in 0..2 {
+        for serial in 1..=6u32 {
+            children.push(
+                Command::new(env!("CARGO_BIN_EXE_purecrypto"))
+                    .args([
+                        "ca",
+                        "revoke",
+                        "-dir",
+                        &d,
+                        "-serial",
+                        &serial.to_string(),
+                        "-force",
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("spawn purecrypto"),
+            );
+        }
+    }
+    for c in children {
+        let out = c.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "revoke failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let ledger = std::fs::read_to_string(dir.join("revoked.jsonl")).unwrap();
+    let mut serials: Vec<u32> = ledger
+        .lines()
+        .map(|l| {
+            assert!(
+                l.starts_with("{\"serial\":")
+                    && l.ends_with('}')
+                    && l.matches("serial").count() == 1,
+                "torn ledger row: {l:?}"
+            );
+            l["{\"serial\":".len()..]
+                .split(',')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        })
+        .collect();
+    serials.sort_unstable();
+    assert_eq!(serials, vec![1, 2, 3, 4, 5, 6], "ledger: {ledger}");
+    assert!(!dir.join("serial.lock").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Ed448 keys come out of `genpkey` and `ca init -algorithm ED448`, and the
 /// library's `CertSigner` signs with them, but the CLI's key loader only knew
 /// RSA / EC / Ed25519, so `req`, `x509 -new` and `x509 -req -CAkey` refused
