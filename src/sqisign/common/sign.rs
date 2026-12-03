@@ -90,23 +90,32 @@ pub(crate) fn secret_key_to_bytes(enc: &mut [u8], sk: &SecretKey, pk: &PublicKey
 /// invertible modulo `2^CHALLENGE_BITS` (odd determinant). Every honestly
 /// generated key passes; a corrupted key that fails would otherwise feed
 /// zero moduli and degenerate ideals into the signing arithmetic.
+///
+/// Every check runs on every key and only the combined verdict is
+/// declassified (it is the public outcome of the import).
 fn secret_key_is_well_formed(sk: &SecretKey) -> bool {
     let id = &sk.secret_ideal;
     let n = &id.norm;
-    if !n.is_odd() || n.cmp(&Ibz::ONE) <= 0 {
-        return false;
-    }
-    if !id.x.is_positive() || !id.y.is_positive() || id.x.cmp(n) >= 0 || id.y.cmp(n) >= 0 {
-        return false;
+    let bit = |b: bool| (b as u64).wrapping_neg();
+    let mut ok = bit(n.is_odd()) & bit(n.cmp(&Ibz::ONE) > 0);
+    ok &= bit(id.x.is_positive()) & bit(id.y.is_positive());
+    ok &= bit(id.x.cmp(n) < 0) & bit(id.y.cmp(n) < 0);
+    // The divisibility test runs with n replaced by 1 when n is not a
+    // usable modulus (masked, so that no zero divisor is ever used).
+    let mut n_safe = *n;
+    for (i, l) in n_safe.limbs.iter_mut().enumerate() {
+        let one = (i == 0) as u64;
+        *l = one ^ (ok & (*l ^ one));
     }
     let x2 = id.x.add(&id.x);
     let y2 = id.y.add(&id.y).add(&Ibz::ONE);
     let t = x2.mul(&x2).add(&y2.mul(&y2)).add(&QUATALG_PINFTY_P);
-    if !Ibz::modulo(&t, &n.mul_2exp(2)).is_zero() {
-        return false;
-    }
+    ok &= Ibz::modulo(&t, &n_safe.mul_2exp(2)).zero_mask();
     let m = &sk.mat_bacan_to_ba0_two.m;
-    (m[0][0].is_odd() && m[1][1].is_odd()) != (m[0][1].is_odd() && m[1][0].is_odd())
+    let det_odd = (m[0][0].limbs[0] & m[1][1].limbs[0]) ^ (m[0][1].limbs[0] & m[1][0].limbs[0]);
+    ok &= (det_odd & 1).wrapping_neg();
+    // Declassified verdict: whether the key imports is public.
+    crate::ct::declassify_value(ok) != 0
 }
 
 /// `secret_key_from_bytes`; `None` if the embedded public key is malformed
@@ -370,7 +379,11 @@ pub(crate) fn sign(
         Some(x) => x,
         None => return false,
     };
-    if !Ibz::gcd(&ideal_skchall.norm, &ideal_commit.norm).is_one() {
+    // Declassified verdicts here and below: the norms tested for being
+    // coprime are a prime of about half of p's size and a public or random
+    // norm of a different size; for a well-formed key they share a factor
+    // only with negligible probability, and a failure aborts the signature.
+    if !crate::ct::declassify_value(Ibz::gcd(&ideal_skchall.norm, &ideal_commit.norm).is_one()) {
         return false;
     }
     let mut remain = Ibz::ONE.mul_2exp(RESPONSE_BITS as u32);
@@ -380,8 +393,13 @@ pub(crate) fn sign(
     // huge and the representation search below run for practically ever.
     // The bound also keeps the auxiliary norm above 2^(RESPONSE_BITS−1),
     // which the representation search relies on for its public bounds.
+    // Declassified verdict (masks, one decision): never true for a
+    // well-formed key.
     let half = Ibz::ONE.mul_2exp(RESPONSE_BITS as u32 - 1);
-    if deg_odd.is_zero() || !deg_odd.is_positive() || deg_odd.cmp(&half) >= 0 {
+    let bad = deg_odd.zero_mask()
+        | deg_odd.sign_mask()
+        | ((deg_odd.cmp(&half) >= 0) as u64).wrapping_neg();
+    if crate::ct::declassify_value(bad) != 0 {
         return false;
     }
     let mut random_aux_norm = remain.sub(&deg_odd);
@@ -397,9 +415,9 @@ pub(crate) fn sign(
         None => return false,
     };
     drop(resp_domain);
-    if !Ibz::gcd(&aux_ideal.norm, &ideal_skchall.norm).is_one()
-        || !Ibz::gcd(&aux_ideal.norm, &sk.secret_ideal.norm).is_one()
-    {
+    let coprime = Ibz::gcd(&aux_ideal.norm, &ideal_skchall.norm).is_one()
+        & Ibz::gcd(&aux_ideal.norm, &sk.secret_ideal.norm).is_one();
+    if !crate::ct::declassify_value(coprime) {
         return false;
     }
     let ideal_skchall_aux = quat_ideal_intersect_o0(&aux_ideal, &ideal_skchall, Some(&aux_split));

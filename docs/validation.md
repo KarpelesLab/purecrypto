@@ -1241,7 +1241,13 @@ on a secret is a bug:
   `E_pk` (the public key), `E_aux` (the signature's `e_aux_a`) and
   `E_chall` (recomputed by the verifier from the public key and the
   signature), declassified before their torsion-basis hint searches; the
-  commitment curve is not declassified.
+  commitment curve is not declassified. In the protocol layer: the
+  private-key import verdict (every structural check runs on every key,
+  one combined verdict), the signer's range guard on the response norm
+  (never true for a well-formed key) and its three coprimality verdicts
+  on ideal norms (a shared factor between a ~half-size prime and a
+  public or random norm has negligible probability for a well-formed
+  key); each failure aborts the signature or the import.
 - **QR-UOV signing** (`qruov`): the rank of the signing system, i.e.
   whether a vinegar assignment is abandoned and how many salts are tried
   (specification v3.0, Appendix A, treats it as observable), each salt and
