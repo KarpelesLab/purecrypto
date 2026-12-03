@@ -38,10 +38,35 @@ pub(super) fn mul_u64(a: u64, b: u8) -> u64 {
     (a & bit_mask(b, 0)) ^ (a1 & bit_mask(b, 1)) ^ (a2 & bit_mask(b, 2)) ^ (a3 & bit_mask(b, 3))
 }
 
+/// Spreads the four bits of a field element one per nibble.
+#[inline(always)]
+fn spread(x: u8) -> u32 {
+    let x = u32::from(x & 0xf);
+    (x & 1) | ((x & 2) << 3) | ((x & 4) << 6) | ((x & 8) << 9)
+}
+
 /// Field multiplication of two elements (low nibbles).
+///
+/// The carry-less product is one integer multiplication of the operands
+/// spread one bit per nibble: each nibble of the product counts at most four
+/// terms, so it never carries into the next, and its low bit is the GF(2)
+/// coefficient. (Masking `a·xⁱ` by the bits of `b`, as [`mul_u64`] does, was
+/// compiled into a branch per bit of `b` here, which the Valgrind harness
+/// flagged; a multiplication cannot be.)
 #[inline(always)]
 pub(super) fn mul(a: u8, b: u8) -> u8 {
-    (mul_u64(u64::from(a & 0xf), b) & 0xf) as u8
+    let c = spread(a).wrapping_mul(spread(b)) & 0x0111_1111;
+    // Gather the seven coefficients (bits 0, 4, ..., 24) into bits 0..6.
+    let r = (c & 1)
+        | ((c >> 3) & 2)
+        | ((c >> 6) & 4)
+        | ((c >> 9) & 8)
+        | ((c >> 12) & 16)
+        | ((c >> 15) & 32)
+        | ((c >> 18) & 64);
+    // Reduce by x⁴ = x + 1: x⁴⁺ʲ = xʲ + xʲ⁺¹ for j < 3.
+    let hi = r >> 4;
+    ((r & 0xf) ^ hi ^ (hi << 1)) as u8
 }
 
 /// Multiplicative inverse (`a¹⁴`; maps 0 to 0).

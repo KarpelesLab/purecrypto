@@ -219,7 +219,9 @@ fn ef(a: &mut [u8], nrows: usize, ncols: usize) {
         for row in lower..=(nrows - 1).min(upper + 32) {
             let is_pivot_row = ct_eq_mask(row as u64, pivot_row);
             let below = ct_gt_mask(row as u64, pivot_row);
-            let sel = is_pivot_row | (below & pivot_is_zero);
+            // Opaque, so LLVM cannot turn the masked accumulation below
+            // into a branch on the (secret) pivot row; it did.
+            let sel = core::hint::black_box(is_pivot_row | (below & pivot_is_zero));
             for j in 0..row_len {
                 prow[j] ^= sel & packed[row * row_len + j];
             }
@@ -235,7 +237,7 @@ fn ef(a: &mut [u8], nrows: usize, ncols: usize) {
 
         // Write it to the pivot row, if a pivot was found.
         for row in lower..=upper {
-            let do_copy = ct_eq_mask(row as u64, pivot_row) & !pivot_is_zero;
+            let do_copy = core::hint::black_box(ct_eq_mask(row as u64, pivot_row) & !pivot_is_zero);
             for j in 0..row_len {
                 let cell = &mut packed[row * row_len + j];
                 *cell = (!do_copy & *cell) | (do_copy & prow2[j]);
