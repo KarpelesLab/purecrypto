@@ -55,7 +55,16 @@ const TWO_P: i64 = 0xffffffffffffe;
 
 /// Whether the IFMA ladder may run.
 pub(crate) fn supported() -> bool {
-    !crate::ct::force_portable() && crate::cpu::avx512ifma() && crate::cpu::avx512vl()
+    !crate::ct::force_portable() && cpu_has_ifma()
+}
+
+/// The CPU features the `target_feature` kernels below need — the safety
+/// precondition of the safe wrappers, debug-asserted in each. (Unlike
+/// [`supported`], this ignores the force-portable switch, which is a policy
+/// choice and not a soundness requirement.)
+#[inline]
+fn cpu_has_ifma() -> bool {
+    crate::cpu::avx512ifma() && crate::cpu::avx512vl()
 }
 
 /// `x·19` lane-wise (`x + 2x + 16x`); inputs `< 2^59`.
@@ -207,6 +216,7 @@ unsafe fn splat_lanes(v: [&Fe; 4]) -> F4 {
 /// the u-coordinate `x1` (limbs `< 2^51`), returning `(x₂, z₂)` — the same
 /// projective result as the scalar ladder in `x25519`. The caller wipes `k`.
 pub(crate) fn ladder(k: &[u8; 32], x1: &Fe) -> (Fe, Fe) {
+    debug_assert!(cpu_has_ifma(), "IFMA kernel called without AVX-512 IFMA/VL");
     // SAFETY: the caller checked `supported()` (AVX-512 IFMA + VL).
     unsafe { ladder_ifma(k, x1) }
 }
@@ -459,6 +469,7 @@ mod edwards {
         top: usize,
         base: &Base,
     ) -> Point {
+        debug_assert!(cpu_has_ifma(), "IFMA kernel called without AVX-512 IFMA/VL");
         // SAFETY: the caller checked `supported()` (AVX-512 IFMA + VL).
         unsafe { double_scalar_mult_vartime_ifma(naf_a, p, naf_b, top, base) }
     }
@@ -530,6 +541,7 @@ mod edwards {
     /// `[2^256]B` or the identity. `digits` are secret; the caller wipes them.
     #[cfg(feature = "ed25519-table")]
     pub(crate) fn mul_base(digits: &[i8; 65]) -> Point {
+        debug_assert!(cpu_has_ifma(), "IFMA kernel called without AVX-512 IFMA/VL");
         // SAFETY: the caller checked `supported()` (AVX-512 IFMA + VL).
         unsafe { mul_base_ifma(digits) }
     }
@@ -583,6 +595,7 @@ mod edwards {
         not(feature = "ed25519-table")
     ))]
     pub(crate) fn scalar_mult(digits: &[i8; 65], p: &Point) -> Point {
+        debug_assert!(cpu_has_ifma(), "IFMA kernel called without AVX-512 IFMA/VL");
         // SAFETY: the caller checked `supported()` (AVX-512 IFMA + VL).
         unsafe { scalar_mult_ifma(digits, p) }
     }
