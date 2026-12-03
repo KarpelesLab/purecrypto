@@ -102,6 +102,9 @@ pub mod mceliece;
 #[cfg(feature = "mldsa")]
 pub mod mldsa;
 
+#[cfg(feature = "hqc")]
+pub mod hqc;
+
 #[cfg(feature = "mlkem")]
 pub mod mlkem;
 
