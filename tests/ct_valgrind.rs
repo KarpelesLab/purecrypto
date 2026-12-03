@@ -131,6 +131,8 @@ use purecrypto::zkp::sign_to_contract as s2c;
 use purecrypto::zkp::surjection::SurjectionProof;
 use purecrypto::zkp::{adaptor, rangeproof, whitelist};
 
+use purecrypto::csidh::{Csidh512PrivateKey, Csidh512PublicKey};
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -3117,6 +3119,36 @@ fn symmetric_fast_paths_2026_10() -> String {
 }
 
 // ---------------------------------------------------------------------------
+// CSIDH
+// ---------------------------------------------------------------------------
+
+/// CSIDH-512: key generation from secret randomness (the rejection sampler's
+/// accept bits are declassified in the library), the constant-time group
+/// action on the base curve (public key) and on a peer curve (shared
+/// secret). The peer is public. The one declassification inside the action
+/// is whether a kernel point is infinity, which depends on the random point
+/// only. (CSIDH-1024 runs the same generic code; one action takes about 50
+/// times longer under memcheck, so it is left out.)
+fn csidh512() -> String {
+    let sk = Csidh512PrivateKey::generate(&mut TaintRng::new(700));
+    let mut pe = [0i8; 74];
+    for (i, e) in pe.iter_mut().enumerate() {
+        *e = (i % 3) as i8 - 1;
+    }
+    pe[73] = 0;
+    let peer = Csidh512PrivateKey::from_exponents(&pe).expect("in range");
+    let peer_pk = peer.public_key();
+    let peer_pk = Csidh512PublicKey::from_bytes(public(peer_pk.as_bytes())).expect("valid");
+    let pk = sk.public_key();
+    let ss = sk.agree(&peer_pk).expect("validated peer");
+    format!(
+        "pk={} ss={}",
+        hex8(public(pk.as_bytes())),
+        hex8(public(ss.as_bytes()))
+    )
+}
+
+// ---------------------------------------------------------------------------
 // Driver
 // ---------------------------------------------------------------------------
 
@@ -3286,6 +3318,8 @@ const CASES: &[Case] = &[
     ("uov_is_pkc_skc", uov_is_pkc_skc),
     ("uov_ip_pkc", uov_ip_pkc),
     ("uov_ip_pkc_skc", uov_ip_pkc_skc),
+    // CSIDH
+    ("csidh512", csidh512),
 ];
 
 fn main() {
