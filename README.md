@@ -170,6 +170,7 @@ known limitations for each row live in [docs/validation.md](docs/validation.md).
 | `mldsa` | ML-DSA-44/65/87 (FIPS 204), hedged and deterministic |
 | `slhdsa` | SLH-DSA, all 12 parameter sets (FIPS 205) |
 | `falcon` | Falcon-512/1024 (FN-DSA, FIPS 206 draft) with a constant-time emulated-float sampler |
+| `cross` | CROSS signatures (NIST additional signatures round 2, spec v2.2): all 18 R-SDP / R-SDP(G) sets, KAT-exact (opt-in) |
 | `lms`, `xmss` | LMS/HSS and XMSS/XMSS^MT stateful hash-based signatures (SP 800-208) |
 | `ascon` | Ascon-AEAD128, Ascon-Hash256, XOF128, CXOF128 (SP 800-232) |
 | `aez` | AEZ v5 robust authenticated encryption |

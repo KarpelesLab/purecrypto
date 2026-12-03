@@ -283,6 +283,10 @@ hazmat-mldsa = ["mldsa"]
 # SLH-DSA (FIPS 205) hash-based signatures. Needs alloc for the large
 # signatures (up to ~50 KB); built purely from the hash primitives.
 slhdsa = ["hash", "rng"]
+# CROSS (NIST additional-signatures round 2, spec v2.2): code-based signatures
+# from restricted syndrome decoding, all 18 R-SDP / R-SDP(G) parameter sets.
+# Opt-in; needs alloc for the signing / verification working memory.
+cross = ["hash", "rng", "alloc"]
 # Ascon (NIST SP 800-232 lightweight cryptography): Ascon-AEAD128 plus
 # Ascon-Hash256 / Ascon-XOF128 / Ascon-CXOF128, all from one 320-bit
 # permutation.

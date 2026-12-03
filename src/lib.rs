@@ -114,6 +114,9 @@ pub mod quic;
 #[cfg(feature = "slhdsa")]
 pub mod slhdsa;
 
+#[cfg(feature = "cross")]
+pub mod cross;
+
 #[cfg(feature = "ascon")]
 pub mod ascon;
 
