@@ -42,8 +42,13 @@
 //! Encodings are the specification's: a public key is `mseed_eq ‖ ŷ`, a
 //! private key `pk ‖ x`, and a signature `sig_id ‖ salt ‖ nonce ‖ opening`
 //! (§2.3). Signing draws a λ-bit master seed and a λ-bit salt from the
-//! caller's RNG, in that order, exactly as the reference does; there is no
-//! deterministic mode in the specification.
+//! caller's RNG, in that order, exactly as the reference does, but then
+//! *hedges* them: the values used are a SHAKE256 hash of that output
+//! together with the private key and the message (see
+//! [`PrivateKey::sign`]), so a repeated RNG output across two messages does
+//! not reveal the witness. The KAT tests drive the unhedged specification
+//! core directly and still match byte for byte; there is no deterministic
+//! mode in the specification.
 //!
 //! # Constant time and memory
 //!
@@ -339,16 +344,39 @@ impl PrivateKey {
         self.set.signature_size()
     }
 
-    /// Signs `msg` (spec Algorithm 3), drawing the λ-bit master seed and
-    /// then the λ-bit salt from `rng`.
+    /// Signs `msg` (spec Algorithm 3).
+    ///
+    /// Signing is *hedged*: `rng` supplies `2λ/8` fresh bytes (λ-bit master
+    /// seed then λ-bit salt sized, as the reference draws them), and the
+    /// master seed and salt actually used are derived as
+    /// `SHAKE256("purecrypto/MQOM/hedge/v1" ‖ set ‖ sk ‖ rnd ‖ msg)`. A
+    /// repeated or predictable RNG output (a forked process, a restored VM
+    /// snapshot) therefore no longer reuses the secret master seed across
+    /// two different messages, which would reveal the witness. With a
+    /// healthy RNG the output distribution is that of the specification,
+    /// and the signatures verify under any MQOM verifier.
     pub fn sign<R: RngCore + CryptoRng>(&self, rng: &mut R, msg: &[u8]) -> Vec<u8> {
         let lda = self.set.params().lda;
         loop {
+            let mut rnd = [0u8; 2 * MAX_LDA];
+            rng.fill_bytes(&mut rnd[..lda]);
+            rng.fill_bytes(&mut rnd[lda..2 * lda]);
             let mut mseed = [0u8; MAX_LDA];
             let mut salt = [0u8; MAX_LDA];
-            rng.fill_bytes(&mut mseed[..lda]);
-            rng.fill_bytes(&mut salt[..lda]);
+            {
+                use crate::hash::{ExtendableOutput, Shake256, XofReader};
+                let mut x = Shake256::new();
+                x.update(b"purecrypto/MQOM/hedge/v1");
+                x.update(&[self.set as u8]);
+                x.update(self.to_bytes());
+                x.update(&rnd[..2 * lda]);
+                x.update(msg);
+                let mut r = x.finalize_xof();
+                r.read(&mut mseed[..lda]);
+                r.read(&mut salt[..lda]);
+            }
             let sig = self.sign_with(msg, &mseed[..lda], &salt[..lda]);
+            crate::zeroize::Zeroize::zeroize(&mut rnd);
             crate::zeroize::Zeroize::zeroize(&mut mseed);
             if let Some(sig) = sig {
                 return sig;
@@ -358,7 +386,9 @@ impl PrivateKey {
         }
     }
 
-    /// Signs with explicit randomness. `None` is the specification's `⊥`.
+    /// The specification's deterministic signing core, with explicit
+    /// randomness used verbatim (the KAT tests drive it with the reference
+    /// `randombytes` output). `None` is the specification's `⊥`.
     fn sign_with(&self, msg: &[u8], mseed: &[u8], salt: &[u8]) -> Option<Vec<u8>> {
         let p = self.set.params();
         let mut sig = alloc::vec![0u8; p.sig_size()];

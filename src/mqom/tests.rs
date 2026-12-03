@@ -58,7 +58,14 @@ fn run_kat(set: ParamSet, seed: &[u8; 48], msg: &[u8]) -> (Vec<u8>, Vec<u8>, Vec
     use crate::rng::nist_kat::NistKatDrbg;
     let mut drbg = NistKatDrbg::new(seed);
     let (sk, pk) = PrivateKey::generate(set, &mut drbg);
-    let sig = sk.sign(&mut drbg, msg);
+    // `crypto_sign` uses its master seed and salt verbatim (the public API
+    // hedges them).
+    let lda = set.params().lda;
+    let mut mseed = alloc::vec![0u8; lda];
+    let mut salt = alloc::vec![0u8; lda];
+    crate::rng::RngCore::fill_bytes(&mut drbg, &mut mseed);
+    crate::rng::RngCore::fill_bytes(&mut drbg, &mut salt);
+    let sig = sk.sign_with(msg, &mseed, &salt).expect("sign");
     assert!(
         pk.verify(msg, &sig),
         "{}: own signature rejected",
@@ -290,4 +297,45 @@ fn differential_vs_reference() {
         n += 1;
     }
     assert!(n > 0);
+}
+
+/// An RNG that always returns the same bytes (a forked / snapshot-restored
+/// generator).
+struct StuckRng;
+
+impl crate::rng::RngCore for StuckRng {
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        dest.fill(0x5a);
+    }
+}
+
+impl crate::rng::CryptoRng for StuckRng {}
+
+#[test]
+fn signing_is_hedged_against_rng_repeats() {
+    use crate::hash::Sha256;
+    use crate::rng::HmacDrbg;
+    let set = ParamSet::L1Gf16FastCt;
+    let mut rng = HmacDrbg::<Sha256>::new(b"mqom hedge", b"", &[]);
+    let (sk, pk) = PrivateKey::generate(set, &mut rng);
+    let lda = set.params().lda;
+    let s1 = sk.sign(&mut StuckRng, b"message one");
+    let s2 = sk.sign(&mut StuckRng, b"message two");
+    assert!(pk.verify(b"message one", &s1));
+    assert!(pk.verify(b"message two", &s2));
+    // The salt (after `sig_id`) and the master-seed-dependent opening
+    // differ although the RNG output was identical.
+    assert_ne!(s1[2 * lda..3 * lda], s2[2 * lda..3 * lda]);
+    assert_ne!(s1[3 * lda + 4..], s2[3 * lda + 4..]);
+    // Same message, same RNG output: deterministic.
+    assert_eq!(s1, sk.sign(&mut StuckRng, b"message one"));
+    // The unhedged core with the raw RNG bytes gives a different signature.
+    let raw = sk
+        .sign_with(
+            b"message one",
+            &alloc::vec![0x5a; lda],
+            &alloc::vec![0x5a; lda],
+        )
+        .expect("sign");
+    assert_ne!(raw, s1);
 }
