@@ -56,7 +56,7 @@
 use crate::ct::ConstantTimeEq;
 use crate::dh::DhPrivateKey;
 use crate::ec::x25519::X25519PrivateKey;
-use crate::ec::{BoxedEcdhPrivateKey, BoxedEcdsaPublicKey, CurveId};
+use crate::ec::{BoxedEcdhPrivateKey, CurveId};
 use crate::mlkem::{CIPHERTEXT_BYTES, MlKem768Ciphertext, MlKem768DecapsKey, MlKem1024DecapsKey};
 use crate::rng::RngCore;
 use crate::signature_registry::SignaturePolicy;
@@ -2359,8 +2359,7 @@ impl DtlsClientConnection13 {
                 Ok(out)
             }
             NamedGroup::SECP256R1 => {
-                let peer = BoxedEcdsaPublicKey::from_sec1(CurveId::P256, server_pub)
-                    .map_err(|_| Error::Decode)?;
+                let peer = super::peer_uncompressed_point(CurveId::P256, server_pub)?;
                 let ss = self
                     .p256
                     .diffie_hellman(&peer)
@@ -2368,8 +2367,7 @@ impl DtlsClientConnection13 {
                 Ok(ss)
             }
             NamedGroup::SECP384R1 => {
-                let peer = BoxedEcdsaPublicKey::from_sec1(CurveId::P384, server_pub)
-                    .map_err(|_| Error::Decode)?;
+                let peer = super::peer_uncompressed_point(CurveId::P384, server_pub)?;
                 let ss = self
                     .p384
                     .diffie_hellman(&peer)

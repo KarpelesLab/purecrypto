@@ -627,6 +627,24 @@ pub(crate) const SUITES_12: [SuiteParams12; 6] = [
     },
 ];
 
+/// Parses a peer's ECDHE public value as an **uncompressed** SEC1 point on
+/// `curve`. `BoxedEcdsaPublicKey::from_sec1` also decodes the compressed
+/// forms (`0x02`/`0x03`), which the protocol does not allow: RFC 8422
+/// §5.4.1 deprecates every point format but `uncompressed` (the only one we
+/// advertise in `ec_point_formats`), and RFC 8446 §4.2.8.2 (what DTLS 1.3
+/// follows) defines `UncompressedPointRepresentation` only. Pin the form and
+/// the length first (`illegal_parameter`); an off-curve point is a decode
+/// error, as before.
+pub(crate) fn peer_uncompressed_point(
+    curve: CurveId,
+    bytes: &[u8],
+) -> Result<BoxedEcdsaPublicKey, Error> {
+    if bytes.len() != 1 + 2 * curve.field_len() || bytes[0] != 0x04 {
+        return Err(Error::IllegalParameter);
+    }
+    BoxedEcdsaPublicKey::from_sec1(curve, bytes).map_err(|_| Error::Decode)
+}
+
 /// Looks up the parameters for a wire suite, if it's one we offer.
 ///
 /// Exposed at `pub(crate)` so the DTLS 1.2 client/server can pin a suite
@@ -3874,8 +3892,7 @@ impl ClientConnection12 {
                 Ok((ss.to_vec(), self.x25519.public_key().to_vec()))
             }
             NamedGroup::SECP256R1 => {
-                let peer = BoxedEcdsaPublicKey::from_sec1(CurveId::P256, peer_point)
-                    .map_err(|_| Error::Decode)?;
+                let peer = peer_uncompressed_point(CurveId::P256, peer_point)?;
                 let ss = self
                     .p256
                     .diffie_hellman(&peer)
@@ -3883,8 +3900,7 @@ impl ClientConnection12 {
                 Ok((ss, self.p256.public_key().to_sec1()))
             }
             NamedGroup::SECP384R1 => {
-                let peer = BoxedEcdsaPublicKey::from_sec1(CurveId::P384, peer_point)
-                    .map_err(|_| Error::Decode)?;
+                let peer = peer_uncompressed_point(CurveId::P384, peer_point)?;
                 let ss = self
                     .p384
                     .diffie_hellman(&peer)
@@ -3892,8 +3908,7 @@ impl ClientConnection12 {
                 Ok((ss, self.p384.public_key().to_sec1()))
             }
             NamedGroup::SECP521R1 => {
-                let peer = BoxedEcdsaPublicKey::from_sec1(CurveId::P521, peer_point)
-                    .map_err(|_| Error::Decode)?;
+                let peer = peer_uncompressed_point(CurveId::P521, peer_point)?;
                 let ss = self
                     .p521
                     .diffie_hellman(&peer)

@@ -54,7 +54,7 @@
 
 use crate::ct::ConstantTimeEq;
 use crate::ec::x25519::X25519PrivateKey;
-use crate::ec::{BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, BoxedEcdsaPublicKey, CurveId};
+use crate::ec::{BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, CurveId};
 use crate::mlkem::{ENCAPS_KEY_BYTES, MlKem768EncapsKey};
 use crate::rng::RngCore;
 use crate::signature_registry::SignaturePolicy;
@@ -3438,8 +3438,7 @@ impl<R: RngCore> DtlsServerConnection13<R> {
             }
             NamedGroup::SECP256R1 => {
                 let sk = BoxedEcdhPrivateKey::generate(CurveId::P256, &mut self.rng);
-                let peer = BoxedEcdsaPublicKey::from_sec1(CurveId::P256, client_pub)
-                    .map_err(|_| Error::Decode)?;
+                let peer = super::peer_uncompressed_point(CurveId::P256, client_pub)?;
                 let ss = sk
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::PeerMisbehaved)?;
@@ -3447,8 +3446,7 @@ impl<R: RngCore> DtlsServerConnection13<R> {
             }
             NamedGroup::SECP384R1 => {
                 let sk = BoxedEcdhPrivateKey::generate(CurveId::P384, &mut self.rng);
-                let peer = BoxedEcdsaPublicKey::from_sec1(CurveId::P384, client_pub)
-                    .map_err(|_| Error::Decode)?;
+                let peer = super::peer_uncompressed_point(CurveId::P384, client_pub)?;
                 let ss = sk
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::PeerMisbehaved)?;

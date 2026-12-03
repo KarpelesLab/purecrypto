@@ -129,6 +129,24 @@ pub(crate) fn system_now() -> Option<Time> {
     None
 }
 
+/// Parses a peer's ECDHE public value as an **uncompressed** SEC1 point on
+/// `curve`. `BoxedEcdsaPublicKey::from_sec1` also decodes the compressed
+/// forms (`0x02`/`0x03`), which the protocol does not allow: RFC 8422
+/// §5.4.1 (DTLS 1.2) deprecates every point format but `uncompressed` (the only one we
+/// advertise in `ec_point_formats`), and RFC 8446 §4.2.8.2 (what DTLS 1.3
+/// follows) defines `UncompressedPointRepresentation` only. Pin the form and
+/// the length first (`illegal_parameter`); an off-curve point is a decode
+/// error, as before.
+pub(crate) fn peer_uncompressed_point(
+    curve: crate::ec::CurveId,
+    bytes: &[u8],
+) -> Result<crate::ec::BoxedEcdsaPublicKey, Error> {
+    if bytes.len() != 1 + 2 * curve.field_len() || bytes[0] != 0x04 {
+        return Err(Error::IllegalParameter);
+    }
+    crate::ec::BoxedEcdsaPublicKey::from_sec1(curve, bytes).map_err(|_| Error::Decode)
+}
+
 pub(crate) mod ack;
 pub(crate) mod cid;
 pub mod client12;

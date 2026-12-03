@@ -46,7 +46,7 @@ use super::ticket12::{Ticket12Plaintext, open_ticket, seal_ticket};
 use crate::ct::ConditionallySelectable;
 use crate::ct::ConstantTimeEq;
 use crate::ec::x25519::X25519PrivateKey;
-use crate::ec::{BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, BoxedEcdsaPublicKey, CurveId};
+use crate::ec::{BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, CurveId};
 #[cfg(feature = "tls-legacy")]
 use crate::hash::{Digest, Md5, Sha1};
 use crate::hash::{Sha256, Sha384, Sha512};
@@ -2595,22 +2595,22 @@ impl<R: RngCore> ServerConnection12<R> {
                     }
                     NamedGroup::SECP256R1 => {
                         let sk = self.p256.as_ref().ok_or(Error::InappropriateState)?;
-                        let peer = BoxedEcdsaPublicKey::from_sec1(CurveId::P256, &cke.point)
-                            .map_err(|_| Error::Decode)?;
+                        let peer =
+                            super::client12::peer_uncompressed_point(CurveId::P256, &cke.point)?;
                         sk.diffie_hellman(&peer)
                             .map_err(|_| Error::PeerMisbehaved)?
                     }
                     NamedGroup::SECP384R1 => {
                         let sk = self.p384.as_ref().ok_or(Error::InappropriateState)?;
-                        let peer = BoxedEcdsaPublicKey::from_sec1(CurveId::P384, &cke.point)
-                            .map_err(|_| Error::Decode)?;
+                        let peer =
+                            super::client12::peer_uncompressed_point(CurveId::P384, &cke.point)?;
                         sk.diffie_hellman(&peer)
                             .map_err(|_| Error::PeerMisbehaved)?
                     }
                     NamedGroup::SECP521R1 => {
                         let sk = self.p521.as_ref().ok_or(Error::InappropriateState)?;
-                        let peer = BoxedEcdsaPublicKey::from_sec1(CurveId::P521, &cke.point)
-                            .map_err(|_| Error::Decode)?;
+                        let peer =
+                            super::client12::peer_uncompressed_point(CurveId::P521, &cke.point)?;
                         sk.diffie_hellman(&peer)
                             .map_err(|_| Error::PeerMisbehaved)?
                     }
@@ -3477,22 +3477,19 @@ impl<R: RngCore> ServerConnection12<R> {
             }
             NamedGroup::SECP256R1 => {
                 let sk = self.p256.as_ref().ok_or(Error::InappropriateState)?;
-                let peer = BoxedEcdsaPublicKey::from_sec1(CurveId::P256, &cke.point)
-                    .map_err(|_| Error::Decode)?;
+                let peer = super::client12::peer_uncompressed_point(CurveId::P256, &cke.point)?;
                 sk.diffie_hellman(&peer)
                     .map_err(|_| Error::PeerMisbehaved)?
             }
             NamedGroup::SECP384R1 => {
                 let sk = self.p384.as_ref().ok_or(Error::InappropriateState)?;
-                let peer = BoxedEcdsaPublicKey::from_sec1(CurveId::P384, &cke.point)
-                    .map_err(|_| Error::Decode)?;
+                let peer = super::client12::peer_uncompressed_point(CurveId::P384, &cke.point)?;
                 sk.diffie_hellman(&peer)
                     .map_err(|_| Error::PeerMisbehaved)?
             }
             NamedGroup::SECP521R1 => {
                 let sk = self.p521.as_ref().ok_or(Error::InappropriateState)?;
-                let peer = BoxedEcdsaPublicKey::from_sec1(CurveId::P521, &cke.point)
-                    .map_err(|_| Error::Decode)?;
+                let peer = super::client12::peer_uncompressed_point(CurveId::P521, &cke.point)?;
                 sk.diffie_hellman(&peer)
                     .map_err(|_| Error::PeerMisbehaved)?
             }
@@ -5162,6 +5159,37 @@ mod tests {
             b"s12-legacy-ri-bad",
         );
         assert!(r.is_err(), "malformed renegotiation_info must be refused");
+    }
+
+    /// T12-5: the ECDHE peer value must be an uncompressed SEC1 point
+    /// (RFC 8422 §5.4.1); the compressed encoding of a valid point, and
+    /// wrong lengths, are refused with `illegal_parameter`.
+    #[test]
+    fn tls12_ecdhe_rejects_compressed_points() {
+        use super::super::client12::peer_uncompressed_point;
+        use crate::ec::BoxedEcdhPrivateKey;
+        let mut rng = HmacDrbg::<Sha256>::new(b"s12-compressed", b"nonce", &[]);
+        for curve in [CurveId::P256, CurveId::P384, CurveId::P521] {
+            let sk = BoxedEcdhPrivateKey::generate(curve, &mut rng);
+            let unc = sk.public_key().to_sec1();
+            assert!(peer_uncompressed_point(curve, &unc).is_ok());
+            let flen = curve.field_len();
+            let mut comp = alloc::vec![0x02 | (unc[unc.len() - 1] & 1)];
+            comp.extend_from_slice(&unc[1..1 + flen]);
+            assert!(
+                crate::ec::BoxedEcdsaPublicKey::from_sec1(curve, &comp).is_ok(),
+                "fixture: the compressed form decodes in from_sec1"
+            );
+            assert!(matches!(
+                peer_uncompressed_point(curve, &comp),
+                Err(Error::IllegalParameter)
+            ));
+            assert!(matches!(
+                peer_uncompressed_point(curve, &unc[..unc.len() - 1]),
+                Err(Error::IllegalParameter)
+            ));
+            assert!(peer_uncompressed_point(curve, &[]).is_err());
+        }
     }
 
     /// RFC 5246 §7.4.1.2: `SessionID<0..32>`. A longer one is rejected with

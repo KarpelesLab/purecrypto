@@ -25,7 +25,7 @@
 //! Secret status of the original session (RFC 7627 §5.3).
 
 use crate::ec::x25519::X25519PrivateKey;
-use crate::ec::{BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, BoxedEcdsaPublicKey, CurveId};
+use crate::ec::{BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, CurveId};
 use crate::hash::{Sha256, Sha384, Sha512};
 use crate::rng::RngCore;
 use crate::rsa::BoxedRsaPrivateKey;
@@ -2342,22 +2342,19 @@ impl<R: RngCore> DtlsServerConnection12<R> {
             }
             NamedGroup::SECP256R1 => {
                 let sk = self.p256.as_ref().ok_or(Error::InappropriateState)?;
-                let peer = BoxedEcdsaPublicKey::from_sec1(CurveId::P256, &cke.point)
-                    .map_err(|_| Error::Decode)?;
+                let peer = super::peer_uncompressed_point(CurveId::P256, &cke.point)?;
                 sk.diffie_hellman(&peer)
                     .map_err(|_| Error::PeerMisbehaved)?
             }
             NamedGroup::SECP384R1 => {
                 let sk = self.p384.as_ref().ok_or(Error::InappropriateState)?;
-                let peer = BoxedEcdsaPublicKey::from_sec1(CurveId::P384, &cke.point)
-                    .map_err(|_| Error::Decode)?;
+                let peer = super::peer_uncompressed_point(CurveId::P384, &cke.point)?;
                 sk.diffie_hellman(&peer)
                     .map_err(|_| Error::PeerMisbehaved)?
             }
             NamedGroup::SECP521R1 => {
                 let sk = self.p521.as_ref().ok_or(Error::InappropriateState)?;
-                let peer = BoxedEcdsaPublicKey::from_sec1(CurveId::P521, &cke.point)
-                    .map_err(|_| Error::Decode)?;
+                let peer = super::peer_uncompressed_point(CurveId::P521, &cke.point)?;
                 sk.diffie_hellman(&peer)
                     .map_err(|_| Error::PeerMisbehaved)?
             }

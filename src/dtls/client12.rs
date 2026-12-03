@@ -43,7 +43,7 @@
 //! machine accumulates its transcript.
 
 use crate::ec::x25519::X25519PrivateKey;
-use crate::ec::{BoxedEcdhPrivateKey, BoxedEcdsaPublicKey, CurveId};
+use crate::ec::{BoxedEcdhPrivateKey, CurveId};
 use crate::rng::RngCore;
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::codec::extension as ext;
@@ -1952,8 +1952,7 @@ impl DtlsClientConnection12 {
                 Ok((ss.to_vec(), self.x25519.public_key().to_vec()))
             }
             NamedGroup::SECP256R1 => {
-                let peer = BoxedEcdsaPublicKey::from_sec1(CurveId::P256, peer_point)
-                    .map_err(|_| Error::Decode)?;
+                let peer = super::peer_uncompressed_point(CurveId::P256, peer_point)?;
                 let ss = self
                     .p256
                     .diffie_hellman(&peer)
@@ -1961,8 +1960,7 @@ impl DtlsClientConnection12 {
                 Ok((ss, self.p256.public_key().to_sec1()))
             }
             NamedGroup::SECP384R1 => {
-                let peer = BoxedEcdsaPublicKey::from_sec1(CurveId::P384, peer_point)
-                    .map_err(|_| Error::Decode)?;
+                let peer = super::peer_uncompressed_point(CurveId::P384, peer_point)?;
                 let ss = self
                     .p384
                     .diffie_hellman(&peer)
@@ -1970,8 +1968,7 @@ impl DtlsClientConnection12 {
                 Ok((ss, self.p384.public_key().to_sec1()))
             }
             NamedGroup::SECP521R1 => {
-                let peer = BoxedEcdsaPublicKey::from_sec1(CurveId::P521, peer_point)
-                    .map_err(|_| Error::Decode)?;
+                let peer = super::peer_uncompressed_point(CurveId::P521, peer_point)?;
                 let ss = self
                     .p521
                     .diffie_hellman(&peer)
