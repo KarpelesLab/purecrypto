@@ -27,6 +27,10 @@ pub(crate) type Fe = Uint<4>;
 /// the boxed path (`src/ec/boxed.rs`), which already rejects. Mirroring the
 /// rejection collapses the bias to zero. P-256's `n` is so close to `2^256`
 /// that the per-iteration acceptance probability is effectively 1.
+///
+/// Unbounded: every caller is an infallible `generate` constructor with no
+/// error channel, so an RNG that never yields an in-range value (e.g. one
+/// stuck at all zeros) makes it loop forever.
 pub(crate) fn random_scalar<R: RngCore>(rng: &mut R) -> Fe {
     let n = P256::order();
     loop {

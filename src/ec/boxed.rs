@@ -129,6 +129,11 @@ pub(super) fn bits2int(data: &[u8], qlen: usize) -> BoxedUint {
 /// (528 bits) while `n` is ~521 bits, so naive reduction is biased by
 /// roughly `2^-7` on a band of residues. We instead reject any sample `≥ n`
 /// (and zero) and resample — bias collapses to zero.
+///
+/// Unbounded: every caller is an infallible `generate` constructor with no
+/// error channel, so an RNG that never yields an in-range value (e.g. one
+/// stuck at all zeros) makes it loop forever. With a working RNG a draw is
+/// accepted with probability above 1/2.
 fn random_scalar<R: RngCore>(curve: &BoxedCurve, n: &BoxedUint, rng: &mut R) -> BoxedUint {
     let bytes = curve.order_len();
     // Mask the high byte to `n.bit_len()` bits so the draw is uniform over
@@ -734,6 +739,10 @@ impl BoxedEcdsaPrivateKey {
 
     /// Generates a new private key on `curve` from `rng`. The RNG must be a
     /// cryptographically secure CSPRNG (see [`CryptoRng`]).
+    ///
+    /// Infallible, so it keeps drawing until a scalar in `[1, n-1]` is
+    /// accepted: an RNG that never yields one (e.g. stuck at all zeros) makes
+    /// it loop forever.
     pub fn generate<R: RngCore + CryptoRng>(curve: impl Into<BoxedCurve>, rng: &mut R) -> Self {
         let curve = curve.into();
         let n = curve.curve().order();
@@ -1499,6 +1508,10 @@ impl BoxedEcdhPrivateKey {
     /// layers can thread a single shared RNG type through ephemeral
     /// key-share generation; production callers should pass `OsRng` or an
     /// HMAC-DRBG seeded from one.
+    ///
+    /// Infallible, so it keeps drawing until a scalar in `[1, n-1]` is
+    /// accepted: an RNG that never yields one (e.g. stuck at all zeros) makes
+    /// it loop forever.
     pub fn generate<R: RngCore>(curve: impl Into<BoxedCurve>, rng: &mut R) -> Self {
         let curve = curve.into();
         let n = curve.curve().order();

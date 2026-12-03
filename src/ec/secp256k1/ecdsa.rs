@@ -101,6 +101,10 @@ pub struct Secp256k1EcdsaSignature {
 /// (the same discipline as the P-256 and boxed paths: no modulo bias). `n` is
 /// within `2^-128` of `2^256`, so a draw is accepted with probability
 /// effectively 1.
+///
+/// Unbounded: its only caller is the infallible `generate` constructor, so an
+/// RNG that never yields an in-range value (e.g. one stuck at all zeros) makes
+/// it loop forever.
 fn random_scalar<R: RngCore>(rng: &mut R) -> Scalar {
     let n = Scalar::ORDER;
     loop {
@@ -139,6 +143,10 @@ impl Secp256k1EcdsaPrivateKey {
 
     /// Generates a new private key from `rng`. The RNG must be a
     /// cryptographically secure CSPRNG (see [`CryptoRng`]).
+    ///
+    /// Infallible, so it keeps drawing until a scalar in `[1, n-1]` is
+    /// accepted: an RNG that never yields one (e.g. stuck at all zeros) makes
+    /// it loop forever.
     pub fn generate<R: RngCore + CryptoRng>(rng: &mut R) -> Self {
         Secp256k1EcdsaPrivateKey {
             d: random_scalar(rng),

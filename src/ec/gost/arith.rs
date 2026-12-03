@@ -34,17 +34,24 @@ pub(super) fn digest_to_e<const L: usize>(curve: &GostCurve<L>, digest: &[u8]) -
     Uint::conditional_select(&Uint::ONE, &e, e.is_zero())
 }
 
+/// Upper bound on rejection-sampling draws in [`random_scalar`]. Each draw
+/// is accepted with probability above 1/2, so this many consecutive
+/// rejections happen with probability below `2^-128`: hitting the cap means
+/// the RNG is stuck (e.g. all zeros), not bad luck.
+const MAX_SCALAR_DRAWS: usize = 128;
+
 /// A uniformly random scalar in `[1, q − 1]` by rejection sampling on
 /// `q`'s bit length (each draw is accepted with probability above 1/2).
+/// `None` after [`MAX_SCALAR_DRAWS`] rejected draws (a broken RNG).
 pub(super) fn random_scalar<const L: usize, R: RngCore + ?Sized>(
     curve: &GostCurve<L>,
     rng: &mut R,
-) -> Uint<L> {
+) -> Option<Uint<L>> {
     let q = curve.engine.subgroup_order();
     let bits = q.bit_len();
     let mut buf = [0u8; 64];
     let bytes = &mut buf[..8 * L];
-    loop {
+    for _ in 0..MAX_SCALAR_DRAWS {
         rng.fill_bytes(bytes);
         // Clear everything above `bits` (little-endian: the top byte last).
         let full = bits / 8;
@@ -58,10 +65,12 @@ pub(super) fn random_scalar<const L: usize, R: RngCore + ?Sized>(
         let mut k = Uint::<L>::from_le_bytes(bytes);
         if in_scalar_range(&k, q) {
             bytes.zeroize();
-            return k;
+            return Some(k);
         }
         k.zeroize();
     }
+    bytes.zeroize();
+    None
 }
 
 /// One signing attempt with nonce `k ∈ [1, q − 1]` and reduced, non-zero
@@ -110,7 +119,8 @@ pub(super) fn sign<const L: usize, R: RngCore + ?Sized>(
 ) -> Result<(Uint<L>, Uint<L>), Error> {
     let e = digest_to_e(curve, digest);
     for _ in 0..MAX_SIGN_ATTEMPTS {
-        let mut k = random_scalar(curve, rng);
+        // A stuck RNG fails here instead of spinning forever.
+        let mut k = random_scalar(curve, rng).ok_or(Error::InvalidInput)?;
         let sig = sign_with_nonce(curve, d, &e, &k);
         k.zeroize();
         if let Some(sig) = sig {

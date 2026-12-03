@@ -596,6 +596,31 @@ fn round_trip_every_parameter_set() {
     }
 }
 
+/// An RNG stuck at all zeros never yields a nonce in `[1, q − 1]`; signing
+/// must return an error instead of spinning forever.
+#[test]
+fn stuck_rng_sign_errors_instead_of_hanging() {
+    struct ZeroRng;
+    impl crate::rng::RngCore for ZeroRng {
+        fn fill_bytes(&mut self, dest: &mut [u8]) {
+            dest.fill(0);
+        }
+    }
+    impl crate::rng::CryptoRng for ZeroRng {}
+
+    let mut rng = drbg(b"stuck-rng");
+    let a = Gost256PrivateKey::generate(ParamSet256::ALL[0], &mut rng);
+    assert_eq!(
+        a.sign(b"msg", &mut ZeroRng).unwrap_err(),
+        Error::InvalidInput
+    );
+    let b = Gost512PrivateKey::generate(ParamSet512::ALL[0], &mut rng);
+    assert_eq!(
+        b.sign(b"msg", &mut ZeroRng).unwrap_err(),
+        Error::InvalidInput
+    );
+}
+
 #[test]
 fn signature_range_checks() {
     let mut rng = drbg(b"range");

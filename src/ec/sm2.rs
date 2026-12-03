@@ -87,10 +87,18 @@ enum SignFailure {
     Fatal(Error),
 }
 
+/// Upper bound on rejection-sampling draws in [`random_scalar`]. The high
+/// byte is masked to `n.bit_len()` bits, so each draw is accepted with
+/// probability above 1/2 and `MAX_SCALAR_DRAWS` consecutive rejections happen
+/// with probability below `2^-128`: hitting the cap means the RNG is stuck
+/// (e.g. all zeros), not bad luck.
+const MAX_SCALAR_DRAWS: usize = 128;
+
 /// A uniformly random scalar in `[1, n-1]` via rejection sampling, masking the
 /// high byte to `n.bit_len()` bits to keep the rejection rate low. Pass
-/// `n - 1` as `n` to draw a private key from `[1, n-2]`.
-fn random_scalar<R: RngCore>(n: &BoxedUint, rng: &mut R) -> BoxedUint {
+/// `n - 1` as `n` to draw a private key from `[1, n-2]`. `None` after
+/// [`MAX_SCALAR_DRAWS`] rejected draws (a broken RNG).
+fn random_scalar<R: RngCore>(n: &BoxedUint, rng: &mut R) -> Option<BoxedUint> {
     let bytes = CURVE.order_len();
     let nbits = n.bit_len();
     let high_keep_bits = ((nbits - 1) % 8) + 1;
@@ -99,7 +107,7 @@ fn random_scalar<R: RngCore>(n: &BoxedUint, rng: &mut R) -> BoxedUint {
     } else {
         (1u8 << high_keep_bits) - 1
     };
-    loop {
+    for _ in 0..MAX_SCALAR_DRAWS {
         let mut buf = vec![0u8; bytes];
         rng.fill_bytes(&mut buf);
         buf[0] &= high_mask;
@@ -107,10 +115,11 @@ fn random_scalar<R: RngCore>(n: &BoxedUint, rng: &mut R) -> BoxedUint {
         // The raw bytes are the secret scalar; don't leave them on the heap.
         wipe(&mut buf);
         if in_range(&candidate, n) {
-            return candidate;
+            return Some(candidate);
         }
         candidate.zeroize();
     }
+    None
 }
 
 /// Best-effort wipe of a heap buffer holding secret material (a scalar's raw
@@ -346,6 +355,9 @@ impl Sm2PublicKey {
     /// Encrypts `msg` to this public key with the SM2 hybrid PKE, returning the
     /// `C1 ‖ C3 ‖ C2` ciphertext (GB/T 32918.4, RFC 8998 §3 ordering). The nonce
     /// `k` is drawn from `rng`, which MUST be a CSPRNG.
+    ///
+    /// Returns [`Error::InvalidInput`] if `rng` is broken (it never yields an
+    /// in-range nonce within a bounded number of draws).
     pub fn encrypt<R: RngCore + CryptoRng>(
         &self,
         msg: &[u8],
@@ -355,7 +367,9 @@ impl Sm2PublicKey {
         let n = c.order();
         let point = c.lift_affine(&self.x, &self.y);
         loop {
-            let mut k = random_scalar(&n, rng);
+            // A broken RNG that never yields an in-range scalar fails here
+            // rather than spinning forever.
+            let mut k = random_scalar(&n, rng).ok_or(Error::InvalidInput)?;
             // C1 = [k]G (uncompressed point).
             let (x1, y1) = c
                 .to_affine(&c.mul_generator(&k))
@@ -439,11 +453,21 @@ impl Sm2PrivateKey {
     }
 
     /// Generates a new SM2 private key from `rng` (a CSPRNG).
+    ///
+    /// This constructor is infallible, so it keeps drawing until a scalar is
+    /// accepted: an RNG that never yields an in-range value (e.g. one stuck at
+    /// all zeros) makes it loop forever. The fallible operations
+    /// ([`Sm2PublicKey::encrypt`], [`Self::sign`]) instead return an error
+    /// after a bounded number of draws.
     pub fn generate<R: RngCore + CryptoRng>(rng: &mut R) -> Self {
         let n = CURVE.curve().order();
         // Draw from [1, n-2]: bound the sampler by n-1.
         let n_minus_1 = n.sub(&BoxedUint::from_u64(1));
-        Self::from_scalar(random_scalar(&n_minus_1, rng))
+        loop {
+            if let Some(d) = random_scalar(&n_minus_1, rng) {
+                return Self::from_scalar(d);
+            }
+        }
     }
 
     /// Wraps an in-range scalar, deriving its public key once.
@@ -474,6 +498,9 @@ impl Sm2PrivateKey {
     /// Signs `msg` under identity `id`, drawing the nonce `k` from `rng`
     /// (a CSPRNG). See [`Self::sign_with_k`] for the pinned-nonce variant used
     /// by Known-Answer-Tests.
+    ///
+    /// Returns [`Error::InvalidInput`] if `rng` is broken (it never yields a
+    /// usable nonce within a bounded number of draws).
     pub fn sign<R: RngCore + CryptoRng>(
         &self,
         msg: &[u8],
@@ -526,7 +553,10 @@ impl Sm2PrivateKey {
     ) -> Result<Sm2Signature, Error> {
         let n = CURVE.curve().order();
         for _ in 0..MAX_SIGN_ATTEMPTS {
-            let mut k = random_scalar(&n, rng);
+            let Some(mut k) = random_scalar(&n, rng) else {
+                // Only a broken RNG gets here (see `MAX_SCALAR_DRAWS`).
+                return Err(Error::InvalidInput);
+            };
             let out = self.sign_e_with_k(e, &k);
             // The nonce alone recovers the private key; wipe it on every path.
             k.zeroize();
@@ -1115,6 +1145,41 @@ mod tests {
         // Decryption recovers the plaintext.
         let pt = sk.decrypt(&ct).unwrap();
         assert_eq!(pt, msg);
+    }
+
+    /// An RNG stuck at all zeros never yields a scalar in `[1, n-1]`; the
+    /// fallible operations must fail instead of spinning forever.
+    #[test]
+    fn stuck_rng_errors_instead_of_hanging() {
+        struct ZeroRng;
+        impl RngCore for ZeroRng {
+            fn next_u32(&mut self) -> u32 {
+                0
+            }
+            fn next_u64(&mut self) -> u64 {
+                0
+            }
+            fn fill_bytes(&mut self, dest: &mut [u8]) {
+                dest.fill(0);
+            }
+        }
+        impl CryptoRng for ZeroRng {}
+
+        let mut rng = HmacDrbg::<Sha256>::new(b"sm2-stuck", b"n", &[]);
+        let sk = Sm2PrivateKey::generate(&mut rng);
+        let pk = sk.public_key();
+        assert_eq!(
+            sk.sign(b"msg", DEFAULT_ID, &mut ZeroRng).unwrap_err(),
+            Error::InvalidInput
+        );
+        assert_eq!(
+            sk.sign_prehash(&[1u8; 32], &mut ZeroRng).unwrap_err(),
+            Error::InvalidInput
+        );
+        assert_eq!(
+            pk.encrypt(b"msg", &mut ZeroRng).unwrap_err(),
+            Error::InvalidInput
+        );
     }
 
     #[test]

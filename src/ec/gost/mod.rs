@@ -405,10 +405,17 @@ macro_rules! gost_types {
 
         impl $priv {
             /// Generates a fresh key: `d` uniform in `[1, q − 1]`.
+            ///
+            /// This constructor is infallible, so it keeps drawing until a
+            /// scalar is accepted: an RNG that never yields an in-range value
+            /// (e.g. one stuck at all zeros) makes it loop forever. Signing,
+            /// which returns a `Result`, fails after a bounded number of draws
+            /// instead.
             pub fn generate<R: RngCore + CryptoRng + ?Sized>(params: $ps, rng: &mut R) -> Self {
-                Self {
-                    params,
-                    d: arith::random_scalar(params.curve(), rng),
+                loop {
+                    if let Some(d) = arith::random_scalar(params.curve(), rng) {
+                        return Self { params, d };
+                    }
                 }
             }
 
@@ -461,7 +468,8 @@ macro_rules! gost_types {
             ///
             /// # Errors
             ///
-            /// [`Error::InvalidInput`] only if the RNG is broken (64
+            /// [`Error::InvalidInput`] only if the RNG is broken (no
+            /// in-range nonce within a bounded number of draws, or 64
             /// consecutive degenerate nonces).
             pub fn sign<R: RngCore + CryptoRng + ?Sized>(
                 &self,

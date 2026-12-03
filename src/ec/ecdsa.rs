@@ -82,6 +82,10 @@ impl EcdsaPrivateKey {
 
     /// Generates a new private key from `rng`. The RNG must be a cryptographically
     /// secure CSPRNG (see [`CryptoRng`]).
+    ///
+    /// Infallible, so it keeps drawing until a scalar in `[1, n-1]` is
+    /// accepted: an RNG that never yields one (e.g. stuck at all zeros) makes
+    /// it loop forever.
     pub fn generate<R: RngCore + CryptoRng>(rng: &mut R) -> EcdsaPrivateKey {
         EcdsaPrivateKey {
             d: random_scalar(rng),
