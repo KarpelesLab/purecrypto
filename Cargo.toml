@@ -283,6 +283,10 @@ hqc = ["hash", "rng"]
 # transient per signature and megabytes of variable-width big-integer churn in
 # NTRUSolve, so no fixed scratch buffer would make it embedded-usable.
 falcon = ["hash", "rng"]
+# MAYO (NIST additional PQ signatures, Round 3 specification): all four
+# parameter sets, keygen + sign + verify. no_std and allocation-free: the
+# expanded public map is regenerated from its AES-128-CTR seed on the fly.
+mayo = ["hash", "cipher", "rng"]
 # ML-DSA (FIPS 204) signatures. Needs alloc for the variable-width signature
 # encoding; the polynomial arithmetic itself is on the stack.
 mldsa = ["hash", "rng"]
