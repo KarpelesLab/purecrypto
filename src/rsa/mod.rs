@@ -17,6 +17,9 @@ mod digest_info;
 mod emsa;
 #[cfg(all(feature = "der", feature = "alloc"))]
 mod encoding;
+// RSA-KEM (ISO/IEC 18033-2 §11.5, RFC 9690) over the boxed keys.
+#[cfg(feature = "alloc")]
+mod kem;
 #[cfg(feature = "key")]
 mod key_impl;
 // Buffer-passing PKCS#1 / PSS / OAEP: available with or without `alloc`.
@@ -30,6 +33,8 @@ pub(crate) mod registry;
 
 #[cfg(feature = "alloc")]
 pub use boxed::{BoxedRsaPrivateKey, BoxedRsaPublicKey, MIN_RSA_INSECURE_BITS};
+#[cfg(feature = "alloc")]
+pub use kem::RsaKemKdf;
 pub use keys::{RsaPrivateKey, RsaPublicKey};
 pub use prime::{is_prime, random_prime};
 
