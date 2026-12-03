@@ -151,7 +151,7 @@ p256-table = ["ec"]
 # the constant-time windowed ladder: identical results, a smaller binary,
 # slower signing and key generation. (Verification never uses the table.)
 secp256k1-table = ["ec"]
-tls = ["cipher", "hash", "kdf", "ec", "rsa", "x509", "der", "rng", "mlkem", "alloc"]
+tls = ["cipher", "hash", "kdf", "ec", "rsa", "dh", "x509", "der", "rng", "mlkem", "alloc"]
 # DTLS (RFC 6347 + RFC 9147). Builds on the `tls` stack — the record / replay /
 # reassembly / cookie chassis lives in `src/dtls/`, with version-specific
 # client and server state machines layered on top in later commits.

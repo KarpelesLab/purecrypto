@@ -91,6 +91,16 @@ u16_id!(
         SECP521R1 = 0x0019,
         /// x25519.
         X25519 = 0x001d,
+        /// ffdhe2048 (RFC 7919 Appendix A.1).
+        FFDHE2048 = 0x0100,
+        /// ffdhe3072 (RFC 7919 Appendix A.2).
+        FFDHE3072 = 0x0101,
+        /// ffdhe4096 (RFC 7919 Appendix A.3).
+        FFDHE4096 = 0x0102,
+        /// ffdhe6144 (RFC 7919 Appendix A.4).
+        FFDHE6144 = 0x0103,
+        /// ffdhe8192 (RFC 7919 Appendix A.5).
+        FFDHE8192 = 0x0104,
         /// SecP256r1MLKEM768 hybrid (RFC 10024): secp256r1 ECDH combined
         /// with ML-KEM-768, the ECDH part first.
         SECP256R1MLKEM768 = 0x11eb,

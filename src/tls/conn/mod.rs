@@ -17,7 +17,7 @@ pub(crate) use client::EchOutcome;
 #[allow(unused_imports)]
 pub(crate) use client::{
     ClientCertConfig, ClientConnection, DEFAULT_GROUPS, DEFAULT_SHARE_GROUPS,
-    ReceivedSessionTicket, StoredSession, select_offered_groups,
+    ReceivedSessionTicket, SUPPORTED_GROUPS, StoredSession, select_offered_groups,
 };
 // The signing key behind a client identity: `tls::crypto::sign` signs the
 // client `CertificateVerify` of every engine with it, and the DTLS clients

@@ -54,6 +54,7 @@
 //! - Out of scope: external PSKs.
 
 use crate::ct::ConstantTimeEq;
+use crate::dh::DhPrivateKey;
 use crate::ec::x25519::X25519PrivateKey;
 use crate::ec::{BoxedEcdhPrivateKey, BoxedEcdsaPublicKey, CurveId};
 use crate::mlkem::{CIPHERTEXT_BYTES, MlKem768Ciphertext, MlKem768DecapsKey, MlKem1024DecapsKey};
@@ -440,6 +441,12 @@ pub struct DtlsClientConnection13 {
     /// (RFC 8446 §4.1.2), straight from here — no public point is computed
     /// twice.
     share_cache: Vec<(NamedGroup, Vec<u8>)>,
+    /// Seed of the RFC 7919 FFDHE exponents (`kex::ffdhe_key`), drawn at
+    /// construction — only when an FFDHE group is offered — so that a
+    /// HelloRetryRequest asking for one needs no RNG.
+    ffdhe_seed: crate::zeroize::Zeroizing<[u8; 32]>,
+    /// The FFDHE keys derived so far, one per group a share was built for.
+    ffdhe: Vec<(NamedGroup, DhPrivateKey)>,
     client_random: Random,
     server_random: Option<Random>,
 
@@ -581,6 +588,10 @@ impl DtlsClientConnection13 {
         // the default ClientHello's cost, for a group no default share uses.
         let mlkem_seeds = MlKemSeeds::draw(rng);
         let mlkem1024_seeds = MlKemSeeds::draw(rng);
+        let mut ffdhe_seed = crate::zeroize::Zeroizing::new([0u8; 32]);
+        if config.groups.iter().any(|g| kex::is_ffdhe(*g)) {
+            rng.fill_bytes(&mut ffdhe_seed[..]);
+        }
         let mut client_random: Random = [0u8; 32];
         rng.fill_bytes(&mut client_random);
         let cid_pool = draw_cid_pool(rng, config.connection_id.as_ref().map_or(0, |c| c.len()));
@@ -668,6 +679,8 @@ impl DtlsClientConnection13 {
             mlkem1024: None,
             mlkem1024_seeds,
             share_cache: Vec::new(),
+            ffdhe_seed,
+            ffdhe: Vec::new(),
             client_random,
             server_random: None,
             cookie_extension: None,
@@ -2323,6 +2336,17 @@ impl DtlsClientConnection13 {
     /// `key_share` (RFC 8446 §7.4 / draft-ietf-tls-ecdhe-mlkem §3).
     fn key_agreement(&self, group: NamedGroup, server_pub: &[u8]) -> Result<Vec<u8>, Error> {
         match group {
+            // RFC 7919 FFDHE, shared with the TLS 1.3 engine; a group the
+            // hello never shared has no key (the ServerHello check already
+            // refused it).
+            g if kex::is_ffdhe(g) => {
+                let (_, sk) = self
+                    .ffdhe
+                    .iter()
+                    .find(|(k, _)| *k == g)
+                    .ok_or(Error::IllegalParameter)?;
+                kex::ffdhe_client(sk, server_pub).map(|s| s.as_slice().to_vec())
+            }
             NamedGroup::X25519 => {
                 let peer: [u8; 32] = server_pub.try_into().map_err(|_| Error::Decode)?;
                 // RFC 7748 §6.1 / RFC 8446 §7.4.2: reject all-zero output.
@@ -2849,6 +2873,12 @@ impl DtlsClientConnection13 {
                 self.mlkem1024();
                 let mlkem = self.mlkem1024.as_ref().expect("expanded above");
                 kex::p384_mlkem1024_client_share(&self.p384, mlkem)
+            }
+            g if kex::is_ffdhe(g) => {
+                let sk = kex::ffdhe_key(g, &self.ffdhe_seed)?;
+                let share = kex::ffdhe_share(&sk);
+                self.ffdhe.push((g, sk));
+                share
             }
             _ => return None,
         };

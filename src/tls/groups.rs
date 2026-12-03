@@ -41,13 +41,25 @@ pub enum NamedGroup {
     /// SecP384r1MLKEM1024 PQ-hybrid (RFC 10024): secp384r1 ECDH with
     /// ML-KEM-1024.
     SecP384r1MlKem1024,
+    /// ffdhe2048: the 2048-bit RFC 7919 finite-field group. Not offered
+    /// by default; see [`NamedGroup::FFDHE`].
+    Ffdhe2048,
+    /// ffdhe3072: the 3072-bit RFC 7919 finite-field group.
+    Ffdhe3072,
+    /// ffdhe4096: the 4096-bit RFC 7919 finite-field group.
+    Ffdhe4096,
+    /// ffdhe6144: the 6144-bit RFC 7919 finite-field group.
+    Ffdhe6144,
+    /// ffdhe8192: the 8192-bit RFC 7919 finite-field group.
+    Ffdhe8192,
 }
 
 impl NamedGroup {
-    /// Every group the engines implement, in the order they are offered
-    /// (and, on a server, accepted) when
+    /// The groups offered (and, on a server, accepted) when
     /// [`key_exchange_groups`](super::ConfigBuilder::key_exchange_groups)
-    /// is not set.
+    /// is not set, in that order: every implemented group except the
+    /// RFC 7919 finite-field ones ([`NamedGroup::FFDHE`]), which are
+    /// opt-in.
     pub const ALL: [NamedGroup; 7] = [
         NamedGroup::X25519MlKem768,
         NamedGroup::X25519,
@@ -58,9 +70,28 @@ impl NamedGroup {
         NamedGroup::Secp521r1,
     ];
 
+    /// The RFC 7919 finite-field groups, smallest first. TLS 1.3 and
+    /// DTLS 1.3 implement them in both roles (RFC 8446 §4.2.8.1), but they
+    /// are never offered or accepted unless listed in
+    /// [`key_exchange_groups`](super::ConfigBuilder::key_exchange_groups):
+    /// each costs a full-width modular exponentiation per side (milliseconds
+    /// even for ffdhe2048, where X25519 takes microseconds) and a share as
+    /// wide as the prime (256 to 1024 bytes). Name them for peers that
+    /// speak nothing else, or for policies that require finite-field DH.
+    /// (D)TLS 1.2 has no DHE cipher suites here, so they play no part in a
+    /// 1.2 handshake.
+    pub const FFDHE: [NamedGroup; 5] = [
+        NamedGroup::Ffdhe2048,
+        NamedGroup::Ffdhe3072,
+        NamedGroup::Ffdhe4096,
+        NamedGroup::Ffdhe6144,
+        NamedGroup::Ffdhe8192,
+    ];
+
     /// The IANA registry name (`x25519`, `secp256r1`, `secp384r1`,
     /// `secp521r1`, `X25519MLKEM768`, `SecP256r1MLKEM768`,
-    /// `SecP384r1MLKEM1024`), as `openssl -groups` and log lines spell it.
+    /// `SecP384r1MLKEM1024`, `ffdhe2048` … `ffdhe8192`), as
+    /// `openssl -groups` and log lines spell it.
     pub fn name(self) -> &'static str {
         match self {
             NamedGroup::Secp256r1 => "secp256r1",
@@ -70,6 +101,11 @@ impl NamedGroup {
             NamedGroup::Secp521r1 => "secp521r1",
             NamedGroup::SecP256r1MlKem768 => "SecP256r1MLKEM768",
             NamedGroup::SecP384r1MlKem1024 => "SecP384r1MLKEM1024",
+            NamedGroup::Ffdhe2048 => "ffdhe2048",
+            NamedGroup::Ffdhe3072 => "ffdhe3072",
+            NamedGroup::Ffdhe4096 => "ffdhe4096",
+            NamedGroup::Ffdhe6144 => "ffdhe6144",
+            NamedGroup::Ffdhe8192 => "ffdhe8192",
         }
     }
 
@@ -79,6 +115,7 @@ impl NamedGroup {
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
+            .chain(Self::FFDHE)
             .find(|g| g.name().eq_ignore_ascii_case(name))
     }
 
@@ -105,6 +142,11 @@ impl NamedGroup {
             super::codec::NamedGroup::SECP521R1 => Some(NamedGroup::Secp521r1),
             super::codec::NamedGroup::SECP256R1MLKEM768 => Some(NamedGroup::SecP256r1MlKem768),
             super::codec::NamedGroup::SECP384R1MLKEM1024 => Some(NamedGroup::SecP384r1MlKem1024),
+            super::codec::NamedGroup::FFDHE2048 => Some(NamedGroup::Ffdhe2048),
+            super::codec::NamedGroup::FFDHE3072 => Some(NamedGroup::Ffdhe3072),
+            super::codec::NamedGroup::FFDHE4096 => Some(NamedGroup::Ffdhe4096),
+            super::codec::NamedGroup::FFDHE6144 => Some(NamedGroup::Ffdhe6144),
+            super::codec::NamedGroup::FFDHE8192 => Some(NamedGroup::Ffdhe8192),
             _ => None,
         }
     }
@@ -119,6 +161,11 @@ impl NamedGroup {
             NamedGroup::Secp521r1 => super::codec::NamedGroup::SECP521R1,
             NamedGroup::SecP256r1MlKem768 => super::codec::NamedGroup::SECP256R1MLKEM768,
             NamedGroup::SecP384r1MlKem1024 => super::codec::NamedGroup::SECP384R1MLKEM1024,
+            NamedGroup::Ffdhe2048 => super::codec::NamedGroup::FFDHE2048,
+            NamedGroup::Ffdhe3072 => super::codec::NamedGroup::FFDHE3072,
+            NamedGroup::Ffdhe4096 => super::codec::NamedGroup::FFDHE4096,
+            NamedGroup::Ffdhe6144 => super::codec::NamedGroup::FFDHE6144,
+            NamedGroup::Ffdhe8192 => super::codec::NamedGroup::FFDHE8192,
         }
     }
 }
@@ -149,5 +196,28 @@ mod tests {
         }
         assert_eq!(NamedGroup::from_codepoint(0x001e), None); // x448
         assert_eq!(NamedGroup::from_name("x448"), None);
+    }
+
+    /// RFC 7919 §8 / RFC 8446 §4.2.7: ffdhe2048..ffdhe8192 are 0x0100..
+    /// 0x0104, none of them in the default offer.
+    #[test]
+    fn ffdhe_codepoints_and_names() {
+        let expected = [
+            (NamedGroup::Ffdhe2048, 0x0100, "ffdhe2048"),
+            (NamedGroup::Ffdhe3072, 0x0101, "ffdhe3072"),
+            (NamedGroup::Ffdhe4096, 0x0102, "ffdhe4096"),
+            (NamedGroup::Ffdhe6144, 0x0103, "ffdhe6144"),
+            (NamedGroup::Ffdhe8192, 0x0104, "ffdhe8192"),
+        ];
+        assert_eq!(expected.map(|(g, _, _)| g), NamedGroup::FFDHE);
+        for (g, cp, name) in expected {
+            assert!(!NamedGroup::ALL.contains(&g));
+            assert_eq!(g.codepoint(), cp);
+            assert_eq!(NamedGroup::from_codepoint(cp), Some(g));
+            assert_eq!(g.name(), name);
+            assert_eq!(NamedGroup::from_name(&name.to_ascii_uppercase()), Some(g));
+        }
+        // 0x0105..0x01ff are reserved for future FFDHE groups.
+        assert_eq!(NamedGroup::from_codepoint(0x0105), None);
     }
 }

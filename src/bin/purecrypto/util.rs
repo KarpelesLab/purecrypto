@@ -1128,7 +1128,11 @@ pub(crate) fn parse_group(name: &str, flag: &str) -> purecrypto::tls::NamedGroup
         _ => name,
     };
     NamedGroup::from_name(canonical).unwrap_or_else(|| {
-        let known: Vec<&str> = NamedGroup::ALL.iter().map(|g| g.name()).collect();
+        let known: Vec<&str> = NamedGroup::ALL
+            .iter()
+            .chain(&NamedGroup::FFDHE)
+            .map(|g| g.name())
+            .collect();
         die(format!(
             "{flag}: unknown group '{name}' ({})",
             known.join(", ")

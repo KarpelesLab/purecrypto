@@ -2886,7 +2886,7 @@ impl<R: RngCore> ServerConnection<R> {
         // `None` under `psk_ke`: the ServerHello then carries no
         // `key_share` (RFC 8446 §4.2.9) and the key schedule runs on the
         // PSK alone.
-        let key_exchange: Option<(Vec<u8>, Secret)> = match client_share {
+        let key_exchange: Option<(Vec<u8>, kex::KexSecret)> = match client_share {
             Some((group, client_pub)) => Some(self.key_agreement(*group, client_pub)?),
             None => None,
         };
@@ -3188,10 +3188,23 @@ impl<R: RngCore> ServerConnection<R> {
                 | NamedGroup::SECP256R1MLKEM768
                 | NamedGroup::SECP384R1MLKEM1024
                 | NamedGroup::SECP521R1
-        )
+        ) || kex::is_ffdhe(g)
     }
 
     fn key_agreement(
+        &mut self,
+        group: NamedGroup,
+        client_pub: &[u8],
+    ) -> Result<(Vec<u8>, kex::KexSecret), Error> {
+        if kex::is_ffdhe(group) {
+            return kex::ffdhe_server(group, &mut self.rng, client_pub);
+        }
+        self.ec_key_agreement(group, client_pub)
+            .map(|(share, secret)| (share, secret.into()))
+    }
+
+    /// [`Self::key_agreement`] for the (EC)DHE and hybrid groups.
+    fn ec_key_agreement(
         &mut self,
         group: NamedGroup,
         client_pub: &[u8],

@@ -3289,14 +3289,18 @@ fn resolve_connection_id(
 /// caller listed, in the caller's order, and fails closed with
 /// [`Error::HandshakeFailure`] when nothing is left (an empty list, or one
 /// naming only groups this engine lacks — the DTLS 1.2 engines have no
-/// ML-KEM hybrid), exactly as the TLS engines do.
+/// ML-KEM hybrid), exactly as the TLS engines do. Without a restriction
+/// the engine keeps its `defaults`, which may be narrower than `supported`
+/// (the DTLS 1.3 engines implement the RFC 7919 FFDHE groups but only use
+/// them when listed).
 #[cfg(feature = "dtls")]
 fn restrict_dtls_groups(
+    defaults: &[super::codec::NamedGroup],
     supported: &[super::codec::NamedGroup],
     wanted: Option<&[NamedGroup]>,
 ) -> Result<Vec<super::codec::NamedGroup>, Error> {
     let Some(wanted) = wanted else {
-        return Ok(supported.to_vec());
+        return Ok(defaults.to_vec());
     };
     let mut picked: Vec<super::codec::NamedGroup> = Vec::new();
     for g in wanted {
@@ -3390,7 +3394,7 @@ fn build_dtls12_client(cfg: &Config) -> Result<crate::dtls::DtlsClientConnection
     }
     dc = dc.with_signature_policy(signature_policy.clone());
     dc.cipher_suites = restrict_dtls_cipher_suites(dc.cipher_suites, cipher_suites)?;
-    dc.groups = restrict_dtls_groups(&dc.groups, key_exchange_groups)?;
+    dc.groups = restrict_dtls_groups(&dc.groups, &dc.groups, key_exchange_groups)?;
     dc.key_log = key_log.clone();
     dc.connection_id = connection_id;
     // RFC 5077 ticket resumption from a stored DTLS 1.2 session; any other
@@ -3445,7 +3449,11 @@ fn build_dtls13_client(cfg: &Config) -> Result<crate::dtls::DtlsClientConnection
     }
     dc = dc.with_signature_policy(alloc::sync::Arc::new(signature_policy.clone()));
     dc.cipher_suites = restrict_dtls_cipher_suites(dc.cipher_suites, cipher_suites)?;
-    dc.groups = restrict_dtls_groups(&dc.groups, key_exchange_groups)?;
+    dc.groups = restrict_dtls_groups(
+        &dc.groups,
+        &super::conn::SUPPORTED_GROUPS,
+        key_exchange_groups,
+    )?;
     // `key_shares` narrows the shares, never the offer: a group listed here
     // but not offered is simply ignored, and a list naming none of the
     // offered groups sends no share at all (the server then asks for one).
@@ -3726,7 +3734,7 @@ fn build_dtls12_server(
     }
     sc = sc.with_require_ems(require_extended_master_secret);
     sc = sc.with_alpn(alpn_protocols.to_vec());
-    let groups = restrict_dtls_groups(&sc.groups, key_exchange_groups)?;
+    let groups = restrict_dtls_groups(&sc.groups, &sc.groups, key_exchange_groups)?;
     sc = sc.with_groups(groups);
     if cipher_suites.is_some() {
         let supported = super::conn::SUITES_12.iter().map(|s| s.suite).collect();
@@ -3803,7 +3811,11 @@ fn build_dtls13_server(
     }
     sc.max_record_size = max_record_size;
     sc.alpn_protocols = alpn_protocols.to_vec();
-    sc.groups = restrict_dtls_groups(&sc.groups, key_exchange_groups)?;
+    sc.groups = restrict_dtls_groups(
+        &sc.groups,
+        &super::conn::SUPPORTED_GROUPS,
+        key_exchange_groups,
+    )?;
     if cipher_suites.is_some() {
         let supported = super::crypto::supported_suites()
             .iter()
@@ -4388,6 +4400,103 @@ mod tests {
             let mut server = Connection::server(&tls13_server_cfg(false)).unwrap();
             drive_pair(&mut client, &mut server);
             assert!(!client.hello_retry_request_used());
+            assert_eq!(client.negotiated_group(), Some(g));
+            assert_eq!(server.negotiated_group(), Some(g));
+        }
+    }
+
+    /// RFC 7919 FFDHE over TLS 1.3 (RFC 8446 §4.2.8.1): opt-in on both
+    /// sides, negotiated with a share or through a HelloRetryRequest, and
+    /// never accepted by a server that did not list it.
+    #[test]
+    fn ffdhe_negotiates_over_tls13_when_listed() {
+        use crate::tls::NamedGroup;
+        let client_cfg = |groups: &[NamedGroup], shares: Option<&[NamedGroup]>| {
+            let mut b = Config::builder()
+                .rng(alloc::sync::Arc::new(crate::rng::OsRng))
+                .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
+                .server_name("tls.example")
+                .verify_certificates(false)
+                .key_exchange_groups(groups);
+            if let Some(s) = shares {
+                b = b.key_shares(s);
+            }
+            b.build()
+        };
+        let g = NamedGroup::Ffdhe2048;
+        let mut server_cfg = tls13_server_cfg(false);
+        server_cfg.key_exchange_groups = Some(alloc::vec![g, NamedGroup::X25519]);
+
+        // Shared up front: no HelloRetryRequest; data flows.
+        let mut client = Connection::client(&client_cfg(&[g], None)).unwrap();
+        let mut server = Connection::server(&server_cfg).unwrap();
+        drive_pair(&mut client, &mut server);
+        assert!(!client.hello_retry_request_used());
+        assert_eq!(client.negotiated_group(), Some(g));
+        assert_eq!(server.negotiated_group(), Some(g));
+        client.send(b"over ffdhe").unwrap();
+        server.feed(&client.pop().unwrap()).unwrap();
+        assert_eq!(server.recv().unwrap(), b"over ffdhe");
+
+        // Offered but not shared: a server that accepts only FFDHE asks
+        // for it (the share is computed then, from the seed drawn up front).
+        let mut client = Connection::client(&client_cfg(
+            &[NamedGroup::X25519, g],
+            Some(&[NamedGroup::X25519]),
+        ))
+        .unwrap();
+        let mut ffdhe_only = tls13_server_cfg(false);
+        ffdhe_only.key_exchange_groups = Some(alloc::vec![g]);
+        let mut server = Connection::server(&ffdhe_only).unwrap();
+        drive_pair(&mut client, &mut server);
+        assert!(client.hello_retry_request_used());
+        assert_eq!(client.negotiated_group(), Some(g));
+        assert_eq!(server.negotiated_group(), Some(g));
+
+        // A default server does not accept FFDHE: an FFDHE-only client
+        // fails, and one also offering X25519 lands on X25519.
+        let mut client = Connection::client(&client_cfg(&[g], None)).unwrap();
+        let mut server = Connection::server(&tls13_server_cfg(false)).unwrap();
+        for _ in 0..8 {
+            let _ = client.handshake();
+            if let Ok(c) = client.pop()
+                && !c.is_empty()
+            {
+                let _ = server.feed(&c);
+            }
+            let _ = server.handshake();
+            if let Ok(s) = server.pop()
+                && !s.is_empty()
+            {
+                let _ = client.feed(&s);
+            }
+        }
+        assert!(!client.is_handshake_complete() && !server.is_handshake_complete());
+        let mut client = Connection::client(&client_cfg(&[g, NamedGroup::X25519], None)).unwrap();
+        let mut server = Connection::server(&tls13_server_cfg(false)).unwrap();
+        drive_pair(&mut client, &mut server);
+        assert_eq!(client.negotiated_group(), Some(NamedGroup::X25519));
+    }
+
+    /// Every RFC 7919 group end to end (the 6144/8192-bit exponentiations
+    /// are slow in a debug build).
+    #[test]
+    #[ignore = "slow in debug builds; run with --release -- --ignored"]
+    fn ffdhe_all_groups_over_tls13() {
+        use crate::tls::NamedGroup;
+        for g in NamedGroup::FFDHE {
+            let client_cfg = Config::builder()
+                .rng(alloc::sync::Arc::new(crate::rng::OsRng))
+                .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
+                .server_name("tls.example")
+                .verify_certificates(false)
+                .key_exchange_groups(&[g])
+                .build();
+            let mut server_cfg = tls13_server_cfg(false);
+            server_cfg.key_exchange_groups = Some(alloc::vec![g]);
+            let mut client = Connection::client(&client_cfg).unwrap();
+            let mut server = Connection::server(&server_cfg).unwrap();
+            drive_pair(&mut client, &mut server);
             assert_eq!(client.negotiated_group(), Some(g));
             assert_eq!(server.negotiated_group(), Some(g));
         }
@@ -6315,6 +6424,49 @@ mod tests {
         drive_dtls_pair(&mut client, &mut server);
         assert!(!client.hello_retry_request_used());
         assert!(!server.hello_retry_request_used());
+    }
+
+    /// RFC 7919 FFDHE over DTLS 1.3, as over TLS 1.3: opt-in on both sides,
+    /// with a share or through a HelloRetryRequest. DTLS 1.2 has no DHE
+    /// suites, so an FFDHE-only list leaves its engines nothing.
+    #[cfg(feature = "dtls")]
+    #[test]
+    fn dtls13_negotiates_ffdhe_when_listed() {
+        use super::super::NamedGroup;
+        let version = ProtocolVersion::DTLSv1_3;
+        let g = NamedGroup::Ffdhe2048;
+        let mut server_cfg = dtls_server_cfg_without_cookie_secret(version);
+        server_cfg.require_cookie = false;
+        server_cfg.key_exchange_groups = Some(alloc::vec![g]);
+
+        let client_cfg = dtls_client_builder(version)
+            .key_exchange_groups(&[g])
+            .build();
+        let mut server = Connection::server(&server_cfg).unwrap();
+        let mut client = Connection::client(&client_cfg).unwrap();
+        drive_dtls_pair(&mut client, &mut server);
+        assert_eq!(client.negotiated_group(), Some(g));
+        assert_eq!(server.negotiated_group(), Some(g));
+        assert!(!client.hello_retry_request_used());
+
+        let client_cfg = dtls_client_builder(version)
+            .key_exchange_groups(&[NamedGroup::X25519, g])
+            .key_shares(&[NamedGroup::X25519])
+            .build();
+        let mut server = Connection::server(&server_cfg).unwrap();
+        let mut client = Connection::client(&client_cfg).unwrap();
+        drive_dtls_pair(&mut client, &mut server);
+        assert_eq!(client.negotiated_group(), Some(g));
+        assert_eq!(server.negotiated_group(), Some(g));
+        assert!(client.hello_retry_request_used());
+
+        let client_cfg = dtls_client_builder(ProtocolVersion::DTLSv1_2)
+            .key_exchange_groups(&[g])
+            .build();
+        assert!(matches!(
+            Connection::client(&client_cfg),
+            Err(Error::HandshakeFailure)
+        ));
     }
 
     /// `Connection::request_key_update` and the `KeyUpdate` tallies work

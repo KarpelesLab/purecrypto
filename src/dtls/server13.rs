@@ -3494,6 +3494,9 @@ impl<R: RngCore> DtlsServerConnection13<R> {
                 .map(|(share, s)| (share, s.as_slice().to_vec())),
             NamedGroup::SECP384R1MLKEM1024 => kex::p384_mlkem1024_server(&mut self.rng, client_pub)
                 .map(|(share, s)| (share, s.as_slice().to_vec())),
+            // RFC 7919 FFDHE, likewise shared with the TLS 1.3 engine.
+            g if kex::is_ffdhe(g) => kex::ffdhe_server(g, &mut self.rng, client_pub)
+                .map(|(share, s)| (share, s.as_slice().to_vec())),
             _ => Err(Error::HandshakeFailure),
         }
     }

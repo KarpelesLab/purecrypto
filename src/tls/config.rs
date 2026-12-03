@@ -395,8 +395,10 @@ pub struct Config {
     /// (D)TLS 1.2 (no key shares).
     pub key_shares: Option<Vec<NamedGroup>>,
     /// The (EC)DHE / hybrid key-exchange groups this endpoint uses, in
-    /// preference order. `None` (the default) is every implemented group,
-    /// in the order of [`NamedGroup::ALL`].
+    /// preference order. `None` (the default) is the groups of
+    /// [`NamedGroup::ALL`], in that order. The RFC 7919 finite-field groups
+    /// ([`NamedGroup::FFDHE`]) are implemented by TLS 1.3, DTLS 1.3 and
+    /// QUIC in both roles but never used unless listed here.
     ///
     /// Client (TLS 1.3 / QUIC): the `supported_groups` offer, in this
     /// order, with a `key_share` for each (narrowed further by

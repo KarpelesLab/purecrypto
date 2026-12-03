@@ -13,6 +13,7 @@
 //! traffic keys.
 
 use super::common::{ConnectionCore, Incoming};
+use crate::dh::DhPrivateKey;
 use crate::ec::x25519::X25519PrivateKey;
 use crate::ec::{
     BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, BoxedEcdsaPublicKey, CurveId, Ed448PrivateKey,
@@ -825,17 +826,37 @@ pub(crate) const DEFAULT_SHARE_GROUPS: [NamedGroup; 3] = [
     NamedGroup::SECP256R1,
 ];
 
+/// Every group the TLS 1.3 / DTLS 1.3 engines implement: the
+/// [`DEFAULT_GROUPS`], then the RFC 7919 FFDHE groups, which are only used
+/// when a [`ClientConfig::groups`] (server: `groups`) list names them —
+/// see [`crate::tls::NamedGroup::FFDHE`].
+pub(crate) const SUPPORTED_GROUPS: [NamedGroup; 12] = [
+    NamedGroup::X25519MLKEM768,
+    NamedGroup::X25519,
+    NamedGroup::SECP256R1,
+    NamedGroup::SECP384R1,
+    NamedGroup::SECP256R1MLKEM768,
+    NamedGroup::SECP384R1MLKEM1024,
+    NamedGroup::SECP521R1,
+    NamedGroup::FFDHE2048,
+    NamedGroup::FFDHE3072,
+    NamedGroup::FFDHE4096,
+    NamedGroup::FFDHE6144,
+    NamedGroup::FFDHE8192,
+];
+
 /// Resolves [`ClientConfig::groups`] against [`DEFAULT_GROUPS`]: an empty
-/// restriction offers everything; otherwise the restriction's order is kept
-/// and unimplemented groups are dropped. Fails closed when nothing is left,
-/// so a typo cannot silently widen the offer back to the defaults.
+/// restriction offers the defaults; otherwise the restriction's order is
+/// kept and groups outside [`SUPPORTED_GROUPS`] are dropped. Fails closed
+/// when nothing is left, so a typo cannot silently widen the offer back to
+/// the defaults.
 pub(crate) fn select_offered_groups(restriction: &[NamedGroup]) -> Result<Vec<NamedGroup>, Error> {
     if restriction.is_empty() {
         return Ok(DEFAULT_GROUPS.to_vec());
     }
     let mut out = Vec::with_capacity(restriction.len());
     for g in restriction {
-        if DEFAULT_GROUPS.contains(g) && !out.contains(g) {
+        if SUPPORTED_GROUPS.contains(g) && !out.contains(g) {
             out.push(*g);
         }
     }
@@ -887,6 +908,12 @@ pub struct ClientConnection {
     /// key. Each half is wiped as soon as its key is derived; the rest on
     /// drop.
     mlkem_seeds: Zeroizing<[u8; 128]>,
+    /// Seed of the RFC 7919 FFDHE exponents (one per group, derived by
+    /// `kex::ffdhe_key`), drawn at construction for the same reason as
+    /// `mlkem_seeds`; all-zero (and unused) when no FFDHE group is offered.
+    ffdhe_seed: Zeroizing<[u8; 32]>,
+    /// The FFDHE keys derived so far, one per group a share was built for.
+    ffdhe: Vec<(NamedGroup, DhPrivateKey)>,
     /// The `key_exchange` value of every group a hello has carried a share
     /// for, computed once by [`Self::prepare_key_shares`] and reused by
     /// every build of the hello: CH2 after a HelloRetryRequest repeats
@@ -1751,6 +1778,14 @@ impl ClientConnection {
         // and 32 µs, which a hello that only shares X25519 never pays.
         let mut mlkem_seeds = Zeroizing::new([0u8; 128]);
         rng.fill_bytes(&mut mlkem_seeds[..]);
+        // Seed for the RFC 7919 FFDHE exponents (`kex::ffdhe_key`), drawn
+        // only when an FFDHE group is offered so that the default offer's
+        // RNG consumption is unchanged; the keys themselves are derived when
+        // a share first needs one.
+        let mut ffdhe_seed = Zeroizing::new([0u8; 32]);
+        if groups.iter().any(|g| kex::is_ffdhe(*g)) {
+            rng.fill_bytes(&mut ffdhe_seed[..]);
+        }
         // Whether this ClientHello also offers TLS 1.2 (set by the
         // version-spanning client front-end via `ClientConfig::offer_tls12`).
         // Captured before `config` is moved into the struct below.
@@ -1884,6 +1919,8 @@ impl ClientConnection {
             mlkem: None,
             mlkem1024: None,
             mlkem_seeds,
+            ffdhe_seed,
+            ffdhe: Vec::new(),
             key_shares: Vec::new(),
             client_random: random,
             offered_suites: effective_suites.clone(),
@@ -1892,7 +1929,7 @@ impl ClientConnection {
                 .iter()
                 .copied()
                 .filter(|g| share_groups.is_empty() || share_groups.contains(g))
-                .filter(|g| DEFAULT_GROUPS.contains(g))
+                .filter(|g| SUPPORTED_GROUPS.contains(g))
                 .collect(),
             hrr_processed: false,
             negotiated_group: None,
@@ -3086,7 +3123,7 @@ impl ClientConnection {
         }
 
         // ECDHE from the server's key share (`psk_dhe_ke` / full handshake).
-        let shared: Option<Secret> = match ks_ext {
+        let shared: Option<kex::KexSecret> = match ks_ext {
             Some(ks_ext) => {
                 let (group, server_pub) = ext::parse_server_key_share(ks_ext)?;
                 // RFC 8446 §4.1.3: the server's key_share group MUST be one
@@ -3709,7 +3746,22 @@ impl ClientConnection {
         Ok((outer_ch, inner_ch2))
     }
 
-    fn key_agreement(&self, group: NamedGroup, server_pub: &[u8]) -> Result<Secret, Error> {
+    fn key_agreement(&self, group: NamedGroup, server_pub: &[u8]) -> Result<kex::KexSecret, Error> {
+        if kex::is_ffdhe(group) {
+            // A group the hello never shared has no key: the ServerHello
+            // check already refused that as `illegal_parameter`.
+            let (_, sk) = self
+                .ffdhe
+                .iter()
+                .find(|(g, _)| *g == group)
+                .ok_or(Error::IllegalParameter)?;
+            return kex::ffdhe_client(sk, server_pub);
+        }
+        self.ec_key_agreement(group, server_pub).map(Into::into)
+    }
+
+    /// [`Self::key_agreement`] for the (EC)DHE and hybrid groups.
+    fn ec_key_agreement(&self, group: NamedGroup, server_pub: &[u8]) -> Result<Secret, Error> {
         match group {
             NamedGroup::X25519 => {
                 let peer: [u8; 32] = server_pub.try_into().map_err(|_| Error::Decode)?;
@@ -3862,6 +3914,14 @@ impl ClientConnection {
                     self.mlkem1024();
                     let dk = self.mlkem1024.as_ref().expect("derived above");
                     kex::p384_mlkem1024_client_share(&self.p384, dk)
+                }
+                g if kex::is_ffdhe(g) => {
+                    let Some(sk) = kex::ffdhe_key(g, &self.ffdhe_seed) else {
+                        continue;
+                    };
+                    let share = kex::ffdhe_share(&sk);
+                    self.ffdhe.push((g, sk));
+                    share
                 }
                 _ => continue,
             };
