@@ -202,14 +202,12 @@ known limitations for each row live in [docs/validation.md](docs/validation.md).
 
 The default feature set is `std` plus most modules and the CLI. Opt-in
 features are `quic`, `hpke`, `ech`, `falcon`, `ristretto255`, `bip340`, the
-`zkp-*` set, the `hazmat-*` set, `ntruprime`, `dsa`, `bls`, `bn254`, `bls12-377`, `fpe`, `chunked`,
-features are `quic`, `hpke`, `ech`, `falcon`, `mceliece`, `ristretto255`, `bip340`, the
-features are `quic`, `hpke`, `ech`, `falcon`, `mayo`, `ristretto255`, `bip340`, the
-features are `quic`, `hpke`, `ech`, `falcon`, `faest`, `ristretto255`, `bip340`, the
-`zkp-*` set, the `hazmat-*` set, `uov`, `dsa`, `bls`, `bn254`, `bls12-377`, `fpe`, `chunked`,
-`legacy-ec`, `ec-custom`, `gost`, `legacy-ciphers`, `legacy-hashes`, `vmac`, `tls-legacy`, `wasi-getrandom`,
-`ffi`, `tokio` and `mio`. Disable the defaults for a `no_std` build and re-enable
-only what you need:
+`zkp-*` set, the `hazmat-*` set, the additional post-quantum schemes (`ntru`,
+`ntruprime`, `frodokem`, `hqc`, `bike`, `mceliece`, `mayo`, `uov`, `cross`,
+`faest`, `sqisign`), `dsa`, `bls`, `bn254`, `bls12-377`, `fpe`, `chunked`,
+`legacy-ec`, `ec-custom`, `gost`, `legacy-ciphers`, `legacy-hashes`, `vmac`,
+`tls-legacy`, `wasi-getrandom`, `ffi`, `tokio` and `mio`. Disable the defaults
+for a `no_std` build and re-enable only what you need:
 
 ```toml
 # Bare no_std, no allocator: `ct` plus whatever primitives you turn on.
