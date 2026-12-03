@@ -162,6 +162,12 @@ impl Encapsulator for RsaKemEncapsulationKey {
 /// An RSA private key bound to [`RsaKemParams`]: the RSA-KEM decapsulation
 /// key of the [`key`](crate::key) facade ([`Decapsulator`]); see
 /// [`BoxedRsaPrivateKey::kem_decapsulate`].
+///
+/// The wrapped key should be dedicated to RSA-KEM: RFC 9690 advises
+/// against reusing an RSA-KEM key pair for signatures or other RSA
+/// encryption schemes (see the key-separation note on
+/// [`BoxedRsaPrivateKey::kem_decapsulate`]). This type does not, and cannot,
+/// enforce that.
 #[derive(Clone, Debug)]
 pub struct RsaKemDecapsulationKey {
     key: BoxedRsaPrivateKey,

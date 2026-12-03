@@ -21,6 +21,12 @@
 //! [`BoxedRsaPrivateKey::raw_private`]), then hashes the fixed-length `Z`:
 //! the only data-dependent branch is the public `c < n` range check (RFC
 //! 9690 Appendix A.2, step 2). `Z` and every KDF block are wiped after use.
+//!
+//! # Key separation
+//!
+//! An RSA-KEM key pair should not be reused for other RSA operations
+//! (RFC 9690, following RFC 5990); see the note on
+//! [`BoxedRsaPrivateKey::kem_decapsulate`].
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -147,6 +153,16 @@ impl BoxedRsaPrivateKey {
     /// private operation is the key's usual blinded, fault-checked one (as
     /// in [`raw_private`](Self::raw_private)), followed by a hash of the
     /// fixed-length `Z`.
+    ///
+    /// # Key separation
+    /// Use a key pair dedicated to RSA-KEM. RFC 9690 (following RFC 5990)
+    /// advises that an RSA-KEM key pair not also be used for signatures or
+    /// other RSA encryption schemes: decapsulation applies the raw private
+    /// operation to any in-range ciphertext, so a shared key lets one
+    /// scheme's oracle serve attacks on another, and their security proofs
+    /// stop composing. This is key-management policy the library does not
+    /// enforce (in X.509, issue the key under `id-rsa-kem` or restrict its
+    /// `keyUsage` to `keyEncipherment`).
     ///
     /// # Errors
     /// * [`Error::InvalidLength`] — `ct` is not exactly `nLen` octets, or
