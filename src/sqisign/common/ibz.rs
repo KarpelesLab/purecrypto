@@ -880,11 +880,16 @@ impl MontCtx {
     }
 
     fn eq(&self, a: &[u64; IBZ_NLIMBS], b: &[u64; IBZ_NLIMBS]) -> bool {
+        self.eq_mask(a, b) != 0
+    }
+
+    /// All-ones iff `a == b`.
+    fn eq_mask(&self, a: &[u64; IBZ_NLIMBS], b: &[u64; IBZ_NLIMBS]) -> u64 {
         let mut acc = 0u64;
         for i in 0..self.nl {
             acc |= a[i] ^ b[i];
         }
-        ct_nz(acc) == 0
+        !ct_nz(acc)
     }
 
     fn sub(&self, a: &[u64; IBZ_NLIMBS], b: &[u64; IBZ_NLIMBS]) -> [u64; IBZ_NLIMBS] {
@@ -921,6 +926,89 @@ impl MontCtx {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Constant-time number theory helpers: small moduli and Jacobi symbols.
+// ---------------------------------------------------------------------------
+
+/// `x mod d` for `x < 2^64` and a public `2 ≤ d < 2^32`, with the public
+/// `recip = ⌊(2^64 − 1)/d⌋`: the quotient estimate from the high product
+/// is at most two short, fixed by masked subtractions. No division
+/// instruction sees the secret operand.
+#[inline]
+fn ct_mod_small(x: u64, d: u64, recip: u64) -> u64 {
+    let q = ((x as u128 * recip as u128) >> 64) as u64;
+    let mut r = x.wrapping_sub(q.wrapping_mul(d));
+    for _ in 0..2 {
+        let lt = core::hint::black_box(
+            ((((r as u128).wrapping_sub(d as u128)) >> 64) as u64 & 1).wrapping_neg(),
+        );
+        r = r.wrapping_sub(d & !lt);
+    }
+    r
+}
+
+/// `n mod m` for a public `2 ≤ m < 2^32`, reading the `NUM_LIMBS(bitlen)`
+/// limbs as unsigned (the reference's `mod_digit`), in constant time:
+/// half-limb steps keep every partial value below `2^64`.
+fn mod_digit(n: &Ibz, m: u64) -> u64 {
+    let recip = u64::MAX / m;
+    let mut r = 0u64;
+    for i in (0..nlimbs(n.bitlen)).rev() {
+        r = ct_mod_small((r << 32) | (n.limbs[i] >> 32), m, recip);
+        r = ct_mod_small((r << 32) | (n.limbs[i] & 0xffff_ffff), m, recip);
+    }
+    r
+}
+
+/// The binary (Stein) Jacobi iteration on `(x, y)`, `y` odd, over `l`
+/// limbs for a fixed `iters`: when `x` is odd, swap in the larger of the
+/// two (flipping the sign by quadratic reciprocity) and subtract; then
+/// halve `x` (flipping by `(2/y)`). Each iteration at least halves `x·y`,
+/// so `iters ≥ bits(x) + bits(y)` ends with `x = 0` and `y = gcd`.
+/// Returns the sign parity and leaves `y` in place.
+fn ct_jacobi_steps(x: &mut [u64], y: &mut [u64], l: usize, iters: i32) -> u64 {
+    let mut t = 0u64;
+    for _ in 0..iters {
+        let odd = (x[0] & 1).wrapping_neg();
+        let lt = odd & !ct_ge_raw(x, y, l);
+        t ^= lt & ((x[0] & y[0]) >> 1) & 1;
+        for i in 0..l {
+            let d = lt & (x[i] ^ y[i]);
+            x[i] ^= d;
+            y[i] ^= d;
+        }
+        let mut borrow = 0u64;
+        for i in 0..l {
+            let d = (x[i] as u128).wrapping_sub((y[i] & odd) as u128 + borrow as u128);
+            x[i] = d as u64;
+            borrow = ((d >> 64) as u64) & 1;
+        }
+        t ^= ((y[0] >> 1) ^ (y[0] >> 2)) & 1;
+        for i in 0..l - 1 {
+            x[i] = (x[i] >> 1) | (x[i + 1] << 63);
+        }
+        x[l - 1] >>= 1;
+    }
+    t
+}
+
+/// The Jacobi symbol `(a / n)` of `a ≥ 0` and an odd `n > 0` given as
+/// `l`-limb values with `bits(a) + bits(n) ≤ iters`, in constant time:
+/// `+1`, `−1`, or `0` when `gcd(a, n) > 1`.
+fn ct_jacobi_raw(a: &[u64], n: &[u64], l: usize, iters: i32) -> i32 {
+    let mut x = [0u64; IBZ_NLIMBS];
+    let mut y = [0u64; IBZ_NLIMBS];
+    x[..l].copy_from_slice(&a[..l]);
+    y[..l].copy_from_slice(&n[..l]);
+    let t = ct_jacobi_steps(&mut x, &mut y, l, iters);
+    let mut acc = y[0] ^ 1;
+    for &w in &y[1..l] {
+        acc |= w;
+    }
+    let unit = !ct_nz(acc);
+    (1 - 2 * (t as i32)) & (unit as i32)
+}
+
 const SMALL_PRIMES: [u32; 171] = [
     3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97,
     101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193,
@@ -937,16 +1025,6 @@ const JACOBI_BASES: [u32; 34] = [
     2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97,
     101, 103, 107, 109, 113, 127, 131, 137, 139,
 ];
-
-/// `n mod m` for a small positive `m`, reading `NUM_LIMBS(bitlen)` limbs.
-fn mod_digit(n: &Ibz, m: u64) -> u64 {
-    let mut r: u64 = 0;
-    for i in (0..nlimbs(n.bitlen)).rev() {
-        let x = ((r as u128) << 64) + n.limbs[i] as u128;
-        r = (x % m as u128) as u64;
-    }
-    r
-}
 
 impl Ibz {
     /// A zero-initialised `ibz_t x = { 0 }` (bit length 0).
@@ -1716,37 +1794,17 @@ impl Ibz {
         Ibz::modulo(&x0, &prod)
     }
 
-    /// `ibz_legendre` (Jacobi symbol, reference loop).
+    /// `ibz_legendre`: the Jacobi symbol `(a / p)` of `a ≥ 0` for an odd
+    /// `p > 0`, constant time in the values (binary steps over the public
+    /// bounds; the reference loops until its value reaches 1). `0` for
+    /// `a = 0`, like the reference; the reference does not terminate when
+    /// `gcd(a, p) > 1` otherwise, where this returns `0`.
     pub(crate) fn legendre(a: &Ibz, p: &Ibz) -> i32 {
-        if a.is_zero() {
-            return 0;
-        }
-        let mut u = *a;
-        let mut v = *p;
-        let mut sym = true;
-        while !u.is_one() {
-            let u4 = u.limbs[0] % 4;
-            if u4 == 0 {
-                u = u.div_2exp(2);
-                continue;
-            }
-            if u4 == 2 {
-                u = u.div_2exp(1);
-                if v.limbs[0] % 8 == 3 || v.limbs[0] % 8 == 5 {
-                    sym = !sym;
-                }
-                continue;
-            }
-            if u.cmp(&v) >= 0 {
-                u = u.sub(&v);
-                continue;
-            }
-            if u4 == 3 && v.limbs[0] % 4 == 3 {
-                sym = !sym;
-            }
-            core::mem::swap(&mut u, &mut v);
-        }
-        if sym { 1 } else { -1 }
+        let l = nlimbs(a.bitlen.max(p.bitlen));
+        let (ua, _, _) = a.abs_raw();
+        let (up, _, _) = p.abs_raw();
+        let j = ct_jacobi_raw(&ua, &up, l, a.bitlen + p.bitlen);
+        j & !(a.zero_mask() as i32)
     }
 
     /// `ibz_invmod`: returns `(inverse in [0, mod), exists)`, constant
@@ -1918,12 +1976,12 @@ impl Ibz {
         }
     }
 
-    /// `ibz_sqrt_m1_mod_verified`: deterministic `sqrt(−1) mod n` attempt.
-    pub(crate) fn sqrt_m1_mod_verified(n: &Ibz) -> Option<Ibz> {
+    /// `ibz_sqrt_m1_mod_verified`: deterministic `sqrt(−1) mod n` attempt,
+    /// constant time in `n`: `(root, ok)`, the root valid only when `ok`
+    /// (the reference returns early when no base is a non-residue or the
+    /// candidate fails; the caller branches on `ok` instead).
+    pub(crate) fn sqrt_m1_mod_verified(n: &Ibz) -> (Ibz, bool) {
         let a = find_jacobi_minus_one(n);
-        if a == 0 {
-            return None;
-        }
         let ctx = MontCtx::new(n);
         let mut ai = Ibz::INIT0;
         ai.limbs[0] = a as u64;
@@ -1932,10 +1990,8 @@ impl Ibz {
         let e = n.div_2exp(2);
         let x = ctx.pow(&x, &e);
         let y = ctx.add(&ctx.mul(&x, &x), &ctx.one);
-        if !ctx.eq(&y, &ctx.zero()) {
-            return None;
-        }
-        Some(ctx.to_ibz(&x, n.bitlen))
+        let ok = ct_nz(a as u64) & ctx.eq_mask(&y, &ctx.zero());
+        (ctx.to_ibz(&x, n.bitlen), ok != 0)
     }
 
     /// `ibz_probab_prime` (BPSW plus `reps − 24` random Miller-Rabin rounds
@@ -1957,33 +2013,36 @@ impl Ibz {
     }
 }
 
+/// The first base in [`JACOBI_BASES`] that is a quadratic non-residue
+/// modulo `n` (Euler's criterion on `n` reduced mod the base; `2` when
+/// `n ≡ 5 mod 8`), or `0`; constant time: every base is tested and the
+/// first hit is selected with masks.
 fn find_jacobi_minus_one(n: &Ibz) -> u32 {
+    let mut res = 0u64;
+    let mut found = 0u64;
     for &a in JACOBI_BASES.iter() {
-        if a == 2 {
-            if n.limbs[0] & 7 == 5 {
-                return 2;
+        let hit = if a == 2 {
+            !ct_nz((n.limbs[0] & 7) ^ 5)
+        } else {
+            let a = a as u64;
+            let recip = u64::MAX / a;
+            let r = mod_digit(n, a);
+            let mut e = (a - 1) >> 1;
+            let mut base = r;
+            let mut acc = 1u64;
+            while e != 0 {
+                let m = (e & 1).wrapping_neg();
+                acc = ct_sel(m, ct_mod_small(acc * base, a, recip), acc);
+                base = ct_mod_small(base * base, a, recip);
+                e >>= 1;
             }
-            continue;
-        }
-        let r = mod_digit(n, a as u64) as u32;
-        if r == 0 {
-            continue;
-        }
-        let mut e = (a - 1) >> 1;
-        let mut base = r as u64;
-        let mut acc = 1u64;
-        while e != 0 {
-            if e & 1 == 1 {
-                acc = (acc * base) % a as u64;
-            }
-            base = (base * base) % a as u64;
-            e >>= 1;
-        }
-        if acc == a as u64 - 1 {
-            return a;
-        }
+            ct_nz(r) & !ct_nz(acc ^ (a - 1))
+        };
+        let take = hit & !found;
+        res = ct_sel(take, a as u64, res);
+        found |= hit;
     }
-    0
+    res as u32
 }
 
 /// Strong probable-prime test to base `x` (Montgomery form).
@@ -2862,6 +2921,72 @@ mod tests {
     }
 
     #[test]
+    fn ct_jacobi_family_matches_reference() {
+        let mut r = Rng(0x1ac0_b1ac_0b1a_c0b1);
+        // Small exhaustive: odd n, every a below 3n.
+        for n in (1i64..200).step_by(2) {
+            for a in 0..3 * n {
+                let ai = Ibz::set(a, 12);
+                let ni = Ibz::set(n, 10);
+                let want = jacobi_small(a, &ni);
+                let l = 1;
+                assert_eq!(
+                    ct_jacobi_raw(&ai.limbs, &ni.limbs, l, 22),
+                    want,
+                    "({a}/{n})"
+                );
+                if a > 0 && Ibz::gcd(&ai, &ni).is_one() {
+                    assert_eq!(Ibz::legendre(&ai, &ni), ref_legendre(&ai, &ni), "({a}/{n})");
+                }
+                if a == 0 {
+                    assert_eq!(Ibz::legendre(&ai, &ni), 0);
+                }
+            }
+        }
+        // Wide: random odd n, random a (coprime for the reference legendre).
+        for _ in 0..3000 {
+            let nb = 3 + (r.next() % 600) as i32;
+            let ns = nb + 1 + (r.next() % 64) as i32;
+            let mut n = positive(&mut r, nb, ns);
+            n.limbs[0] |= 1;
+            let ab = 1 + (r.next() % 700) as i32;
+            let as_ = ab + 1 + (r.next() % 64) as i32;
+            let a = positive(&mut r, ab, as_);
+            if Ibz::gcd(&a, &n).is_one() && !a.is_zero() {
+                assert_eq!(Ibz::legendre(&a, &n), ref_legendre(&a, &n), "{a:?} {n:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn ct_small_mods_match() {
+        let mut r = Rng(0x5a5a_a5a5_1234_4321);
+        for _ in 0..2000 {
+            let x = sample(&mut r);
+            for &q in SMALL_PRIMES
+                .iter()
+                .chain(&[2u32, 4, 6, 1 << 20, (1 << 31) - 1])
+            {
+                assert_eq!(mod_digit(&x, q as u64), ref_mod_digit(&x, q as u64));
+            }
+            let v = r.next();
+            for d in [2u64, 3, 509, 1021, 65537, (1 << 32) - 5] {
+                assert_eq!(ct_mod_small(v, d, u64::MAX / d), v % d);
+            }
+        }
+        for n in 0..5000u64 {
+            let mut x = Ibz::INIT0;
+            x.bitlen = 40;
+            x.limbs[0] = n * 8 + 1;
+            assert_eq!(
+                find_jacobi_minus_one(&x),
+                ref_find_jacobi_minus_one(&x),
+                "{n}"
+            );
+        }
+    }
+
+    #[test]
     fn ct_div2by1_matches_u128() {
         let mut r = Rng(0x0dd5_eed5_1234_5678);
         for i in 0..200000 {
@@ -3467,5 +3592,76 @@ mod reference {
         let result_bitlen = (abs_x.bitlen + digit_bitlen(abs_coef) - 1).min(MAXB - 1);
         let prod = Ibz::copy_bits(&result, result_bitlen);
         if result_neg != 0 { prod.neg() } else { prod }
+    }
+    /// `n mod m` for a small positive `m`, reading `NUM_LIMBS(bitlen)` limbs.
+    pub(super) fn ref_mod_digit(n: &Ibz, m: u64) -> u64 {
+        let mut r: u64 = 0;
+        for i in (0..nlimbs(n.bitlen)).rev() {
+            let x = ((r as u128) << 64) + n.limbs[i] as u128;
+            r = (x % m as u128) as u64;
+        }
+        r
+    }
+
+    /// `ibz_legendre` (Jacobi symbol, reference loop).
+    pub(super) fn ref_legendre(a: &Ibz, p: &Ibz) -> i32 {
+        if a.is_zero() {
+            return 0;
+        }
+        let mut u = *a;
+        let mut v = *p;
+        let mut sym = true;
+        while !u.is_one() {
+            let u4 = u.limbs[0] % 4;
+            if u4 == 0 {
+                u = u.div_2exp(2);
+                continue;
+            }
+            if u4 == 2 {
+                u = u.div_2exp(1);
+                if v.limbs[0] % 8 == 3 || v.limbs[0] % 8 == 5 {
+                    sym = !sym;
+                }
+                continue;
+            }
+            if u.cmp(&v) >= 0 {
+                u = u.sub(&v);
+                continue;
+            }
+            if u4 == 3 && v.limbs[0] % 4 == 3 {
+                sym = !sym;
+            }
+            core::mem::swap(&mut u, &mut v);
+        }
+        if sym { 1 } else { -1 }
+    }
+
+    pub(super) fn ref_find_jacobi_minus_one(n: &Ibz) -> u32 {
+        for &a in JACOBI_BASES.iter() {
+            if a == 2 {
+                if n.limbs[0] & 7 == 5 {
+                    return 2;
+                }
+                continue;
+            }
+            let r = ref_mod_digit(n, a as u64) as u32;
+            if r == 0 {
+                continue;
+            }
+            let mut e = (a - 1) >> 1;
+            let mut base = r as u64;
+            let mut acc = 1u64;
+            while e != 0 {
+                if e & 1 == 1 {
+                    acc = (acc * base) % a as u64;
+                }
+                base = (base * base) % a as u64;
+                e >>= 1;
+            }
+            if acc == a as u64 - 1 {
+                return a;
+            }
+        }
+        0
     }
 }

@@ -844,7 +844,10 @@ pub(crate) fn ibz_cornacchia_prime(p: &Ibz) -> Option<(Ibz, Ibz)> {
     if p.get() & 3 != 1 {
         return None;
     }
-    let root = Ibz::sqrt_m1_mod_verified(p)?;
+    let (root, ok) = Ibz::sqrt_m1_mod_verified(p);
+    if !ok {
+        return None;
+    }
     let (mut x, mut y) = quat_lll_dim2_sumofsquares(p, &root);
     let x2 = x.mul(&x).add(&y.mul(&y));
     if x.cmp(&y) > 0 {
