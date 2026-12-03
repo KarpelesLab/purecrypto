@@ -19,6 +19,13 @@ pub(crate) struct Proj<const N: usize> {
     pub(crate) z: Fe<N>,
 }
 
+impl<const N: usize> crate::zeroize::Zeroize for Proj<N> {
+    fn zeroize(&mut self) {
+        self.x.zeroize();
+        self.z.zeroize();
+    }
+}
+
 impl<const N: usize> Proj<N> {
     /// Swaps two pairs when `c`.
     #[inline(always)]

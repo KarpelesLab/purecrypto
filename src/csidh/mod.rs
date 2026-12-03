@@ -269,9 +269,12 @@ macro_rules! csidh_set {
 
             fn act(&self, a: &[u64; $n], a_bytes: &[u8; $bytes]) -> [u8; $bytes] {
                 let a_mont = $params.to_mont(a);
-                let out = $params.action(&a_mont, a_bytes, &self.e, $name.as_bytes());
+                let mut out = $params.action(&a_mont, a_bytes, &self.e, $name.as_bytes());
                 let mut bytes = [0u8; $bytes];
                 $params.encode(&out, &mut bytes);
+                // `out` is the shared secret (or public key) in Montgomery
+                // form; only its encoding leaves this function.
+                out.zeroize();
                 bytes
             }
         }

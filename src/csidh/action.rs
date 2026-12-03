@@ -103,7 +103,7 @@ impl<const N: usize, const L: usize> Params<N, L> {
             if count.iter().all(|&c| c == 0) {
                 break;
             }
-            let aff = self.affine(&a);
+            let mut aff = self.affine(&a);
             a = Proj {
                 x: aff,
                 z: self.one,
@@ -114,7 +114,7 @@ impl<const N: usize, const L: usize> Params<N, L> {
             // opposite sides (curve / twist) since −1 is a non-square. For
             // A = 0 use x1 = u, x2 = −u.
             prg.read(&mut ub[..8 * N]);
-            let u = self.to_mont(&limbs_from_le(&ub[..8 * N]));
+            let mut u = self.to_mont(&limbs_from_le(&ub[..8 * N]));
             let a_is_zero = is_zero(&aff);
             let mut p0 = Proj {
                 x: aff,
@@ -142,13 +142,14 @@ impl<const N: usize, const L: usize> Params<N, L> {
                 // Kernel side first.
                 Proj::cswap(&mut p0, &mut p1, negative[i]);
                 let k_cof = self.prime_product(1, |j| j < i && count[j] != 0);
-                let k = self.xmul(&p0, &a, &k_cof);
+                let mut k = self.xmul(&p0, &a, &k_cof);
                 // Public by design: whether the random point has an
                 // ℓi-component does not depend on the private exponents.
                 if k.is_infinity().declassify() {
                     // p0 already has no ℓi-component; strip it from p1.
                     p1 = self.xmul_small(&p1, &a, l);
                     Proj::cswap(&mut p0, &mut p1, negative[i]);
+                    k.zeroize();
                     continue;
                 }
                 let real = Choice::from(((remaining[i] as u16).wrapping_neg() >> 15) as u8);
@@ -167,11 +168,26 @@ impl<const N: usize, const L: usize> Params<N, L> {
                 Proj::cswap(&mut p0, &mut p1, negative[i]);
                 remaining[i] = remaining[i].wrapping_sub(real.unwrap_u8());
                 count[i] -= 1;
+                // Secret intermediates of this step (the kernel point, the
+                // candidate codomain, the pushed-through points).
+                k.zeroize();
+                a_new.zeroize();
+                pts.zeroize();
+                q0.zeroize();
+                q1.zeroize();
             }
+            aff.zeroize();
+            u.zeroize();
+            p0.zeroize();
+            p1.zeroize();
         }
         remaining.zeroize();
+        negative.zeroize();
         ub.zeroize();
-        self.affine(&a)
+        let out = self.affine(&a);
+        // The last intermediate curve is the (projective) result itself.
+        a.zeroize();
+        out
     }
 
     /// Decodes a canonical little-endian `A` and checks the basic conditions
@@ -264,7 +280,10 @@ impl<const N: usize, const L: usize> Params<N, L> {
 
     /// Canonical little-endian encoding of a Montgomery-form element.
     pub(crate) fn encode(&self, x: &Fe<N>, out: &mut [u8]) {
-        limbs_to_le(&self.decode_mont(x), out);
+        let mut plain = self.decode_mont(x);
+        limbs_to_le(&plain, out);
+        // `x` may be a shared secret: don't leave its plain form behind.
+        plain.zeroize();
     }
 }
 
