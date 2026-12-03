@@ -1117,6 +1117,10 @@ pub struct ClientConnection {
     /// Used to enforce the RFC 9001 §8.2 "at most once" rule on top of the
     /// existing TLS extension-uniqueness check.
     peer_quic_params_seen: bool,
+    /// QUIC mode: the encryption level the handshake bytes being processed
+    /// arrived at (RFC 9001 §4.1.3), checked against the level each
+    /// message is allowed at. `None` before the first QUIC feed.
+    quic_rx_level: Option<super::super::quic_hooks::Level>,
 
     /// Per-handshake ECH state retained across CH emission (so SH
     /// processing can verify the accept signal over `Hash(inner_CH ||
@@ -1576,14 +1580,16 @@ impl ClientConnection {
     /// state machine. Mirrors `read_tls` + `process_new_packets` on the
     /// TLS side.
     ///
-    /// `level` is accepted into the signature so that Phase 4+ can plug in
-    /// per-level validation (RFC 9001 §4.1.4 mandates that the receiver
-    /// reject handshake messages at unexpected levels). Phase 3 ignores it.
+    /// Every message is checked against the encryption level its state
+    /// expects (RFC 9001 §4.1.3: ServerHello at Initial, EncryptedExtensions
+    /// through Finished at Handshake, post-handshake messages at 1-RTT); a
+    /// message at the wrong level, or a level change in the middle of a
+    /// message, is `unexpected_message`.
     // Used by the QUIC engine path (lands in Phase 4); silent otherwise.
     #[allow(dead_code)]
     pub(crate) fn process_quic_handshake_bytes(
         &mut self,
-        _level: super::super::quic_hooks::Level,
+        level: super::super::quic_hooks::Level,
         bytes: &[u8],
     ) -> Result<(), Error> {
         debug_assert_eq!(
@@ -1591,8 +1597,29 @@ impl ClientConnection {
             super::super::quic_hooks::EngineMode::Quic,
             "process_quic_handshake_bytes called outside QUIC mode"
         );
+        if self.core.has_pending_handshake_bytes() && self.quic_rx_level != Some(level) {
+            let e = Error::UnexpectedMessage;
+            self.fail(&e);
+            return Err(e);
+        }
+        self.quic_rx_level = Some(level);
         self.core.quic_feed_handshake(bytes)?;
         self.process_new_packets()
+    }
+
+    /// QUIC mode: the encryption level a handshake message is allowed at in
+    /// the current state (RFC 9001 §4.1.3).
+    fn expected_quic_level(&self) -> super::super::quic_hooks::Level {
+        use super::super::quic_hooks::Level;
+        match self.state {
+            State::WaitServerHello => Level::Initial,
+            State::WaitEncryptedExtensions
+            | State::WaitCertificate
+            | State::WaitCertificateVerify
+            | State::WaitFinished
+            | State::AwaitingCertVerifySignature => Level::Handshake,
+            State::Connected | State::Closed => Level::OneRtt,
+        }
     }
 
     /// Starts a client handshake to `server_name`, emitting the `ClientHello`.
@@ -2000,6 +2027,7 @@ impl ClientConnection {
             engine_mode,
             hooks,
             peer_quic_params_seen: false,
+            quic_rx_level: None,
             #[cfg(feature = "ech")]
             ech_state: None,
             #[cfg(feature = "ech")]
@@ -2777,6 +2805,13 @@ impl ClientConnection {
     fn handle_handshake(&mut self, msg: Vec<u8>) -> Result<(), Error> {
         let mut c = ReadCursor::new(&msg);
         let (msg_type, body) = read_handshake(&mut c)?;
+        if self.engine_mode == super::super::quic_hooks::EngineMode::Quic
+            && self
+                .quic_rx_level
+                .is_some_and(|l| l != self.expected_quic_level())
+        {
+            return Err(Error::UnexpectedMessage);
+        }
 
         match self.state {
             State::WaitServerHello => self.on_server_hello(msg_type, body, &msg),

@@ -383,6 +383,12 @@ impl ConnectionCore {
         self.append_handshake_bytes(bytes)
     }
 
+    /// Whether handshake bytes are buffered that do not yet form a complete
+    /// message (after a drain, everything left in `hs_pending` is partial).
+    pub(crate) fn has_pending_handshake_bytes(&self) -> bool {
+        !self.hs_pending.is_empty()
+    }
+
     /// Appends handshake-message bytes to the reassembly buffer, enforcing
     /// [`MAX_HANDSHAKE_REASSEMBLY`]. A peer that streams a giant length-claim
     /// or fragments without ever completing a message would otherwise grow

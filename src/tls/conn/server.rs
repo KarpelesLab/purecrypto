@@ -1145,6 +1145,10 @@ pub struct ServerConnection<R: RngCore> {
     /// Used to enforce the RFC 9001 §8.2 "at most once" rule on top of the
     /// existing TLS extension-uniqueness check.
     peer_quic_params_seen: bool,
+    /// QUIC mode: the encryption level the handshake bytes being processed
+    /// arrived at (RFC 9001 §4.1.3), checked against the level each
+    /// message is allowed at. `None` before the first QUIC feed.
+    quic_rx_level: Option<super::super::quic_hooks::Level>,
     /// Whether the client advertised `status_request` (OCSP stapling, RFC
     /// 6066 §8) in its `ClientHello`. Gates emission of the per-cert
     /// `status_request` extension on the leaf `CertificateEntry`
@@ -1321,6 +1325,7 @@ impl<R: RngCore> ServerConnection<R> {
             engine_mode,
             hooks,
             peer_quic_params_seen: false,
+            quic_rx_level: None,
             peer_offered_ocsp_staple: false,
             peer_offered_server_cert_type: false,
             peer_offered_client_cert_type: false,
@@ -1499,13 +1504,16 @@ impl<R: RngCore> ServerConnection<R> {
     /// handshake bytes at the given encryption level, then drive the
     /// state machine. Mirrors `read_tls` + `process_new_packets`.
     ///
-    /// `level` is accepted into the signature so that Phase 4+ can plug in
-    /// per-level validation (RFC 9001 §4.1.4); Phase 3 ignores it.
+    /// Every message is checked against the encryption level its state
+    /// expects (RFC 9001 §4.1.3: ClientHello at Initial, the client's
+    /// Certificate / CertificateVerify / Finished at Handshake,
+    /// post-handshake messages at 1-RTT); a message at the wrong level, or
+    /// a level change in the middle of a message, is `unexpected_message`.
     // Used by the QUIC engine path (lands in Phase 4); silent otherwise.
     #[allow(dead_code)]
     pub(crate) fn process_quic_handshake_bytes(
         &mut self,
-        _level: super::super::quic_hooks::Level,
+        level: super::super::quic_hooks::Level,
         bytes: &[u8],
     ) -> Result<(), Error> {
         debug_assert_eq!(
@@ -1513,8 +1521,29 @@ impl<R: RngCore> ServerConnection<R> {
             super::super::quic_hooks::EngineMode::Quic,
             "process_quic_handshake_bytes called outside QUIC mode"
         );
+        if self.core.has_pending_handshake_bytes() && self.quic_rx_level != Some(level) {
+            let e = Error::UnexpectedMessage;
+            self.core.send_alert(alert_for(&e));
+            self.close();
+            return Err(e);
+        }
+        self.quic_rx_level = Some(level);
         self.core.quic_feed_handshake(bytes)?;
         self.process_new_packets()
+    }
+
+    /// QUIC mode: the encryption level a handshake message is allowed at in
+    /// the current state (RFC 9001 §4.1.3).
+    fn expected_quic_level(&self) -> super::super::quic_hooks::Level {
+        use super::super::quic_hooks::Level;
+        match self.state {
+            State::WaitClientHello | State::WaitClientHelloRetry => Level::Initial,
+            State::WaitClientCertificate
+            | State::WaitClientCertVerify
+            | State::WaitClientFinished
+            | State::AwaitingCertVerifySignature => Level::Handshake,
+            State::Connected | State::Closed => Level::OneRtt,
+        }
     }
 
     /// The peer's certificate chain in wire order (DER), leaf first. Empty
@@ -1989,6 +2018,13 @@ impl<R: RngCore> ServerConnection<R> {
     fn handle_handshake(&mut self, msg: Vec<u8>) -> Result<(), Error> {
         let mut c = ReadCursor::new(&msg);
         let (msg_type, body) = read_handshake(&mut c)?;
+        if self.engine_mode == super::super::quic_hooks::EngineMode::Quic
+            && self
+                .quic_rx_level
+                .is_some_and(|l| l != self.expected_quic_level())
+        {
+            return Err(Error::UnexpectedMessage);
+        }
         match self.state {
             State::WaitClientHello => self.on_client_hello(msg_type, body, &msg),
             State::WaitClientHelloRetry => self.on_client_hello_retry(msg_type, body, &msg),
@@ -6597,6 +6633,71 @@ mod tests {
         assert!(server.state != State::WaitClientHelloRetry);
         assert_eq!(server.hrr_selected_group, None);
         assert_eq!(server.negotiated_group, Some(NamedGroup::X25519));
+    }
+
+    /// RFC 9001 §4.1.3: a QUIC server accepts the ClientHello only at the
+    /// Initial level, and refuses a level change in the middle of a
+    /// partially received message.
+    #[test]
+    fn quic_handshake_messages_are_checked_against_the_encryption_level() {
+        use crate::rng::HmacDrbg;
+        use crate::tls::quic_hooks::Level;
+        use crate::tls::quic_hooks::tests::CapturingHooks;
+        let new_server = || {
+            ServerConnection::new_for_quic(
+                test_server_config(),
+                HmacDrbg::<Sha256>::new(b"quic-level-s", b"nonce", &[]),
+                alloc::boxed::Box::new(CapturingHooks::new(alloc::vec![0x51u8, 0x52])),
+            )
+        };
+        let mut crng = HmacDrbg::<Sha256>::new(b"quic-level-c", b"nonce", &[]);
+        let share = X25519PrivateKey::generate(&mut crng).public_key().to_vec();
+        let ch = ClientHello {
+            legacy_version: 0x0303,
+            random: [0x77; 32],
+            session_id: Vec::new(),
+            cipher_suites: alloc::vec![CipherSuite::AES_128_GCM_SHA256],
+            extensions: alloc::vec![
+                ext::client_supported_versions(),
+                ext::supported_groups_list(&[NamedGroup::X25519]),
+                ext::signature_algorithms(),
+                ext::quic_transport_parameters(&[0xc1]),
+                ext::client_key_shares(&[(NamedGroup::X25519, share)]),
+            ],
+        }
+        .encode();
+
+        // ClientHello at the Handshake (or 1-RTT) level.
+        for level in [Level::Handshake, Level::OneRtt] {
+            let mut server = new_server();
+            assert_eq!(
+                server.process_quic_handshake_bytes(level, &ch),
+                Err(Error::UnexpectedMessage)
+            );
+        }
+        // Half a ClientHello at Initial, the rest at Handshake.
+        let mut server = new_server();
+        let (a, b) = ch.split_at(ch.len() / 2);
+        server
+            .process_quic_handshake_bytes(Level::Initial, a)
+            .unwrap();
+        assert_eq!(
+            server.process_quic_handshake_bytes(Level::Handshake, b),
+            Err(Error::UnexpectedMessage)
+        );
+        // Control: the whole ClientHello at Initial is served.
+        let mut server = new_server();
+        server
+            .process_quic_handshake_bytes(Level::Initial, &ch)
+            .unwrap();
+        assert!(server.state == State::WaitClientFinished);
+        // ...and a (whole) client Finished at Initial is refused.
+        let mut finished = alloc::vec![20u8, 0, 0, 32];
+        finished.extend_from_slice(&[0u8; 32]);
+        assert_eq!(
+            server.process_quic_handshake_bytes(Level::Initial, &finished),
+            Err(Error::UnexpectedMessage)
+        );
     }
 
     /// Builds a QUIC-mode server that prefers X25519 and a CH1 offering
