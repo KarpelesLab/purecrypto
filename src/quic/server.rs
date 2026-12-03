@@ -196,6 +196,18 @@ pub const DEFAULT_MAX_HALF_OPEN: usize = 1024;
 /// long lets a spoofing peer keep 30 seconds' worth of arrivals resident.
 const HALF_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long any server connection may take to complete its handshake,
+/// whether or not the peer's address has been validated.
+///
+/// [`HALF_OPEN_TIMEOUT`] only covers connections whose peer has proved
+/// nothing. A peer that *has* validated its address (sent a Handshake packet
+/// or returned a Retry token) but then never finishes the handshake would
+/// otherwise hold a connection slot indefinitely: every authenticated packet
+/// it sends — a retransmitted Initial included — re-arms the idle timer.
+/// Generous on purpose (a slow, lossy handshake with a large certificate
+/// chain still fits many times over), but finite.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Cap on [`QuicServer`]'s queue of connection-less responses (stateless
 /// resets and Version Negotiation packets). The queue is fed by
 /// unauthenticated inbound datagrams, so it needs an explicit bound; a host
@@ -450,6 +462,20 @@ impl QuicServer {
         !h.conn.is_handshake_complete() && !h.conn.is_address_validated()
     }
 
+    /// The router-imposed deadline, measured from the connection's start, by
+    /// which a still-handshaking connection is discarded: [`HALF_OPEN_TIMEOUT`]
+    /// while the peer has proved nothing, [`HANDSHAKE_TIMEOUT`] once its
+    /// address is validated, none once the handshake has completed.
+    fn handshake_deadline(h: &Hosted) -> Option<Duration> {
+        if h.conn.is_handshake_complete() {
+            None
+        } else if Self::is_half_open(h) {
+            Some(HALF_OPEN_TIMEOUT)
+        } else {
+            Some(HANDSHAKE_TIMEOUT)
+        }
+    }
+
     /// Sets the coarse wall-clock seconds source used for Retry-token minting
     /// (see [`QuicConnection::set_now_secs`]), propagated to every connection.
     ///
@@ -636,12 +662,12 @@ impl QuicServer {
         self.conns
             .values()
             .filter_map(|h| {
-                // M-4: a half-open connection also has its own, shorter
-                // deadline — the host must be woken for it even when the
-                // connection itself has no timer armed.
-                let half_open = Self::is_half_open(h).then_some(HALF_OPEN_TIMEOUT);
+                // M-4: a still-handshaking connection also has its own
+                // router deadline — the host must be woken for it even when
+                // the connection itself has no timer armed.
+                let handshake = Self::handshake_deadline(h);
                 let conn = h.conn.next_timeout();
-                let deadline = match (conn, half_open) {
+                let deadline = match (conn, handshake) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (Some(a), None) => Some(a),
                     (None, b) => b,
@@ -670,8 +696,9 @@ impl QuicServer {
         self.half_open -= validated;
         self.reap_closed();
         // M-4: half-open connections get a much shorter deadline than the
-        // connection-level idle timeout.
-        self.reap_half_open(now);
+        // connection-level idle timeout, and no connection may stay in the
+        // handshake forever.
+        self.reap_stalled_handshakes(now);
     }
 
     /// Iterates the hosted connections mutably, each paired with its peer
@@ -944,13 +971,19 @@ impl QuicServer {
     /// still unvalidated after ten seconds is a spoofed or abandoned
     /// arrival, and waiting for the (much longer) idle timer to reach it
     /// lets an attacker keep that many seconds of arrivals resident.
-    fn reap_half_open(&mut self, now: Instant) {
+    ///
+    /// Also drops any connection, validated or not, whose handshake has not
+    /// completed within [`HANDSHAKE_TIMEOUT`]: a validated peer that keeps
+    /// the idle timer alive without ever finishing would otherwise hold its
+    /// slot indefinitely.
+    fn reap_stalled_handshakes(&mut self, now: Instant) {
         let dead: Vec<u64> = self
             .conns
             .iter()
             .filter(|(_, h)| {
-                Self::is_half_open(h)
-                    && now.saturating_duration_since(h.conn.started_at()) >= HALF_OPEN_TIMEOUT
+                Self::handshake_deadline(h).is_some_and(|limit| {
+                    now.saturating_duration_since(h.conn.started_at()) >= limit
+                })
             })
             .map(|(&id, _)| id)
             .collect();
@@ -1915,6 +1948,76 @@ mod server_tests {
                 "a queued reset carries a token the client would act on"
             );
         }
+    }
+
+    /// QUIC-2 — a peer that validates its address (here: by returning a
+    /// Retry token) but never completes the handshake is no longer half-open,
+    /// so the [`HALF_OPEN_TIMEOUT`] reaper used to skip it, and any
+    /// authenticated packet it sent kept the idle timer alive: it held its
+    /// slot indefinitely. It is now dropped at [`HANDSHAKE_TIMEOUT`], even
+    /// when the idle timeout is far longer.
+    #[test]
+    fn validated_but_stalled_handshake_is_reaped() {
+        let (_, cert) = server_identity();
+        let long_idle = || TransportParameters {
+            max_idle_timeout_ms: Some(600_000),
+            ..tp()
+        };
+        let mut srv = QuicServer::with_reset_key(RETRY_RESET_KEY, move || {
+            Ok(QuicConfig {
+                tls: server_identity().0,
+                transport_params: long_idle(),
+                require_retry: true,
+                retry_secret: Some([0x62; 32].into()),
+                ..QuicConfig::default()
+            })
+        })
+        .expect("server build");
+        srv.set_now_secs(1_000);
+        let mut c = QuicConnection::client(
+            QuicConfig {
+                tls: client_config(&cert),
+                transport_params: long_idle(),
+                ..QuicConfig::default()
+            },
+            "loopback.example",
+        )
+        .expect("client build");
+        let ca = addr(43300);
+        exchange_retry(&mut srv, &mut c, ca);
+        // The token-bearing Initial validates the address; the server's
+        // reply is dropped, so the handshake never progresses further.
+        let retried = c.pop_datagram();
+        srv.recv(ca, EcnCodepoint::NotEct, &retried).unwrap();
+        while srv.poll_transmit().is_some() {}
+        assert_eq!(srv.connection_count(), 1);
+        {
+            let h = srv.conns.values().next().unwrap();
+            assert!(h.conn.is_address_validated());
+            assert!(!h.conn.is_handshake_complete());
+        }
+        assert_eq!(srv.half_open_count(), 0, "validated: not half-open");
+        // The router asks to be woken no later than the handshake deadline.
+        assert!(srv.next_timeout().is_some_and(|t| t <= HANDSHAKE_TIMEOUT));
+
+        // Past the half-open deadline but inside the handshake one: kept.
+        let rewind = |srv: &mut QuicServer, by: Duration| {
+            let at = Instant::now() - by;
+            for h in srv.conns.values_mut() {
+                h.conn.set_start_for_test(at);
+            }
+        };
+        rewind(&mut srv, HALF_OPEN_TIMEOUT + Duration::from_secs(1));
+        srv.on_timeout();
+        assert_eq!(srv.connection_count(), 1);
+
+        // Past the handshake deadline (still well inside the 600 s idle
+        // timeout): dropped, with its routes.
+        rewind(&mut srv, HANDSHAKE_TIMEOUT + Duration::from_secs(1));
+        srv.on_timeout();
+        assert_eq!(srv.connection_count(), 0);
+        assert!(srv.by_cid.is_empty() && srv.by_initial.is_empty());
+        srv.assert_tables_consistent(None);
     }
 
     /// The same race when the half-open connection that sent the Retry is
