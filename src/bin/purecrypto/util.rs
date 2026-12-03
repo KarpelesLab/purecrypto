@@ -1269,6 +1269,28 @@ mod tests {
         assert_eq!(r.err().as_deref(), Some("missing value for --out"));
     }
 
+    /// `-groups` / `-key-shares` take the RFC 7919 FFDHE groups by their
+    /// OpenSSL names (any case), as the interop matrix passes them, even
+    /// though `NamedGroup::ALL` (the default offer) leaves them out.
+    #[test]
+    fn parse_group_takes_the_ffdhe_names() {
+        use purecrypto::tls::NamedGroup;
+        let cases = [
+            ("ffdhe2048", NamedGroup::Ffdhe2048),
+            ("ffdhe3072", NamedGroup::Ffdhe3072),
+            ("ffdhe4096", NamedGroup::Ffdhe4096),
+            ("ffdhe6144", NamedGroup::Ffdhe6144),
+            ("FFDHE8192", NamedGroup::Ffdhe8192),
+        ];
+        for (name, group) in cases {
+            assert_eq!(parse_group(name, "-groups"), group, "{name}");
+        }
+        assert_eq!(
+            crate::tlsinfo::parse_groups("x25519:ffdhe2048", "-groups"),
+            [NamedGroup::X25519, NamedGroup::Ffdhe2048]
+        );
+    }
+
     /// The accessors refuse an undeclared view and a flag asked for in the
     /// wrong role, so a subcommand cannot forget to declare a value flag.
     #[test]
