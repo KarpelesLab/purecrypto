@@ -42,22 +42,20 @@
 //!
 //! # Side channels
 //!
-//! Key generation and signing are **not yet fully constant time**. The work
-//! to make them so is in progress and tracked in `docs/sqisign-constant-time.md`;
-//! the state today:
+//! Key generation and signing run in constant time in secret data **except
+//! for the verdicts of their search loops**, which are made public one per
+//! trial, as listed below. The work is tracked in
+//! `docs/sqisign-constant-time.md`; the state today:
 //!
 //! * `GF(p²)` arithmetic (Montgomery, fully reduced, mask-based selects),
 //!   the curve ladders and bi-ladders, the torsion-basis hints, the pairings
 //!   and their discrete logarithms, the theta-model isogeny chains and the
-//!   lattice-reduction package are constant time in secret data. Under the
-//!   Valgrind harness's full level-I key generation + signing run they show
-//!   no secret-dependent branch or memory index, directly or through the
-//!   big-integer helpers they call. Degenerate-input checks on secret points
-//!   are computed as masks and only the final abort verdict is made public
-//!   (it fails only on malformed input). The curves whose coefficient is
-//!   published — the public-key curve, the auxiliary curve and the challenge
-//!   curve — are treated as public once normalised; the commitment curve is
-//!   not.
+//!   lattice-reduction package are constant time in secret data.
+//!   Degenerate-input checks on secret points are computed as masks and
+//!   only the final abort verdict is made public (it fails only on
+//!   malformed input). The curves whose coefficient is published — the
+//!   public-key curve, the auxiliary curve and the challenge curve — are
+//!   treated as public once normalised; the commitment curve is not.
 //! * The big-integer layer is constant time in the values given public
 //!   bit-length bounds: comparisons and bit-size scans, division and
 //!   remainders, gcd, extended gcd and modular inversion (Bernstein–Yang
@@ -65,20 +63,28 @@
 //!   exponentiation, the integer square root and the square root modulo
 //!   the protocol's (public) prime norms, and the stages of the primality
 //!   test, each of which makes only its verdict public (a failing
-//!   candidate is discarded). Where the reference draws a
-//!   number of random bytes that depends on a secret value's bit size (the
-//!   extra Miller–Rabin witnesses, the response sampler, the norm-equation
-//!   coefficients of signing), the same bytes are drawn without branching
-//!   on, or indexing memory with, that length or the resulting stream
-//!   position. One search in the norm-equation solver still sizes its
-//!   arithmetic and draws by bounds derived from secret values.
-//! * Still **variable time** in secret data, as in the reference (whose
-//!   constant-time test suite explicitly exempts them): the quaternion
-//!   layer (ideal arithmetic, rejection-sampling loops, the norm-equation
-//!   solver) and parts of the ideal-to-isogeny translation, which branch
-//!   on secret values and on verdicts computed from them. Key generation
-//!   and signing may therefore leak timing information about the secret
-//!   key; avoid exposing signing timings to attackers.
+//!   candidate is discarded). Where the reference draws a number of random
+//!   bytes that depends on a secret value's bit size (the extra
+//!   Miller–Rabin witnesses, the response sampler, the norm-equation
+//!   coefficients), the same bytes are drawn without branching on, or
+//!   indexing memory with, that length or the resulting stream position.
+//! * The quaternion and ideal layer, the norm-equation solver (Qlapoty)
+//!   and the ideal-to-isogeny translation are constant time in the values:
+//!   case splits on secret parities, signs and norms are masked selects,
+//!   the Gaussian-integer Euclid runs a fixed number of masked steps, and
+//!   bounds are public. What they make public is control flow the
+//!   reference's random draws or iteration counts depend on: one verdict
+//!   per trial of each search (the prime-norm sampling, the
+//!   small-equivalent enumeration, the ball sampler, the representation
+//!   search, the two Qlapoty loops), plus abort verdicts that only
+//!   malformed input triggers. A rejected trial is discarded, so a verdict
+//!   says nothing about the accepted value beyond the number of trials it
+//!   took; for most searches that number depends on secret, per-signature
+//!   values only through the density of primes (or of coprime values)
+//!   near them, which is an argument rather than a proof
+//!   (`docs/validation.md` lists every verdict and its argument). Under
+//!   the Valgrind harness's full level-I key generation + signing run
+//!   nothing else branches on, or indexes memory with, secret data.
 //! * Verification handles only public data.
 //!
 //! Private-key bytes and the drawn seeds are zeroized; intermediate values
@@ -157,8 +163,9 @@ pub(crate) const CT_CHECK_LVL1_OUTPUT: usize = 3 * lvl1::params::FP2_ENCODED_BYT
 /// on secret inputs, for the Valgrind harness (`ct::hooks`): `GF(p²)`
 /// multiplication, squaring, inversion, square root and quadratic-residue
 /// test, the Montgomery ladder `[k]P` and the bi-ladder `[a]P + [b]Q` on the
-/// public `E0[2^f]` basis, and point normalisation. The quaternion layer is
-/// documented as variable time and is not reached from here.
+/// public `E0[2^f]` basis, and point normalisation. Key generation and
+/// signing as a whole (the quaternion layer included) are covered by the
+/// opt-in `sqisign_lvl1_full` case instead.
 #[cfg(feature = "__ct-check")]
 pub(crate) fn ct_check_lvl1(secret: &[u8; CT_CHECK_LVL1_INPUT]) -> [u8; CT_CHECK_LVL1_OUTPUT] {
     use lvl1::consts::BASIS_EVEN;

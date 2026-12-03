@@ -54,7 +54,8 @@ change inlining; compare file by file.
 | 2 | leaks in the code the module claims constant time (curve, theta, pairings/dlog, LLL); declassify degenerate-input verdicts and the published curves | done | 363 |
 | 3 | big-integer layer: public bounds (A), compare/bitsize (D), `Ibz::mul`/loop-bound leftovers (H), Montgomery context and modexp (E), and the PRNG-draw-length decision (G) | done | 202 |
 | 4 | big-integer CT algorithms: division (B), gcd/xgcd/invmod (C), primality/Jacobi/Legendre/sqrt (F) | done | 81 |
-| 5 | quaternion, Qlapoty and id2iso control flow; verdict declassification with written key-independence arguments; then make `sqisign_lvl1_full` a default CI case and add levels III and V | to do | |
+| 5 | quaternion, ideal, Qlapoty and id2iso: constant-time bodies; declassified search and degenerate-input verdicts with written arguments | done | 0 |
+| 6 | make `sqisign_lvl1_full` a default CI case; add levels III and V and more seeds | to do | |
 
 ### Step 2 results
 
@@ -271,7 +272,7 @@ Result: **81 sites** (202 after step 3), 183 contexts (1,448).
 
 The 13 left in `ibz.rs` are the arithmetic and comparisons of
 `quat_qlapoty_loop_one` on its square roots, whose bounds are the
-reference's secret ones (category A below), and one verdict of `is_one`
+reference's secret ones (closed in step 5), and one verdict of `is_one`
 branched on by its caller (`quat_ideal_create_o0_odd`), reported inside
 the inlined helper. As in step 3, a few verdict branches surface in the
 callers now that the routine below them no longer branches
@@ -287,72 +288,158 @@ inputs' public bounds, often far above the values, and the extra
 Miller–Rabin rounds use a binary ladder (a squaring and a multiplication
 per bit) instead of the 4-bit window.
 
-## Remaining inventory (after step 4)
+### Step 5 results
 
-81 sites: 13 in the big-integer layer (`ibz.rs`), 68 in the layers above.
+Rewritten (each output-identical, KATs byte-exact; the reference's
+routines are kept in test-only `reference` modules of `quat.rs`,
+`ideal.rs` and `qlapoty.rs`, and unit tests compare the two):
 
-### Big-integer layer (`ibz.rs`)
+- **Masks and selects**: `Ibz` gained `one_mask`, `odd_mask` and
+  `ct_select` (both operands sign-extended to the larger public bound,
+  then a limb-wise masked select), and `ct_mask` turns a comparison into a
+  mask behind an optimisation barrier. The zero tests of vectors
+  (`ibz_vec_2/4_zero_mask`), the exactness flags of the scalar divisions
+  and of `quat_lattice_contains`, `quat_alg_make_primitive`'s zero-content
+  case (divide by one), `ibz_mat_2x2_inv_with_det_as_denom` (the adjugate
+  cleared by a mask) and `ibz_mat_2x2_normalize` (the first decisive entry
+  found with masks, the flip a select) no longer branch.
+- **Where the reference's bound follows a secret case split**, the selected
+  value carries the larger of the two bounds. The value is the same; the
+  bound only sizes later arithmetic, and every truncation downstream is
+  either an explicit `set_bound` (which gives the same value whatever the
+  incoming bound) or cannot cut a value that fits the smaller bound. The
+  KATs confirm it.
+- **Gaussian gcd**: the reference's nearest-rounding Euclid in `Z[i]` (the
+  unit of the result matters downstream) runs its first division and then
+  `B + 8` masked steps for the public bound `B` of `b`'s coordinates (a
+  zero remainder divides by one and keeps its state). Every step at least
+  halves the norm, so `2B` would be a proof; `B` steps are half the cost and
+  run out only for an average shrink below 2 bits per step against a
+  measured 3.15 ± 1.5 per step, more than 10 standard deviations for the
+  bounds in use (the KAT maximum is under 40 % of the budget). If it ever
+  ran out, a declassified check finishes with the reference's loop.
+- **Cornacchia** runs in full on every candidate it is called for (only
+  after a public primality verdict) and declassifies one verdict;
+  `p ≤ 2` is a declassified degenerate case.
+- **`quat_ideal_create_o0_inert_odd`**: the fix-up for a `j`-part norm `s`
+  sharing a factor with the norm is computed in every case and selected.
+  The reference's loop `q ← q / gcd(q, s)` becomes one gcd:
+  `q = norm / gcd(norm, s^(2^t) mod norm)` with `2^t` above every prime
+  exponent of the odd norm. The final "still not coprime" verdict is
+  declassified (never true in the KATs; the reference then silently keeps
+  the old ideal).
+- **`quat_ideal_create_o0_odd`**: the `±i → 1` unit fix is a select.
+- **`quat_ideal_create_o0_pow_two`** takes a norm `2^k` whose `k` may be
+  secret: both generator fix-ups and the `norm = 1` special ideal are
+  selects; only "not cyclic at 2" (never reached) is declassified. This
+  serves `id2iso_kernel_dlogs_to_ideal_even`, whose case split on the
+  parity of a secret content (norm `2^f` or `2^(f−1)`) is now a select, and
+  `quat_ideal_create_o0_inert`, whose reduction modulo `2^val` is computed
+  and selected. The latter's 2-part reduction loop is entered through a
+  declassified verdict: it strips a factor `O0·(1 + i)` of norm 2, which an
+  ideal of minimal norm in its class (the callers pass a shortest-vector
+  generator) cannot have; it ran zero times in the 900 KAT calls. A
+  fixed-count masked loop would cost `bitlen(norm)` quaternion reductions
+  per call for a loop that does not run.
+- **`quat_ideal_shortest_equivalent`**: the `2x > N` normalisation is a
+  select.
+- **Qlapoty bounds initialisation**: the ceiling, the minimum and the
+  interval test are masks, and the search for factors 5 runs its full
+  public cap (`5^f < bits(n)^4`) masked; `f` itself is declassified (almost
+  always 0: 30 nonzero values in 900 runs, never above 2), because it sets
+  how many Gaussian squarings follow and the sizes of everything after,
+  which a constant-time version could only absorb by computing
+  `(2 ± i)^(2^(cap−1))`, far beyond the integer width. The interval verdict
+  `big_interval` is a mask; `quat_qlapoty_loop_one` computes both of its
+  gcds and selects.
+- **G residual, decided**: `quat_qlapoty_loop_one`'s coefficients are
+  drawn with `rand_interval_secret_bound` below square roots computed by
+  `sqrt_floor_bounded` with public caps, and carry those public bounds. The
+  reference's secret bounds only size the Gaussian clean-up loop's
+  truncations (`size_k = 2·bound(k)`), and those never cut a value: each
+  step replaces `k` by `k·γ/γ̄` (exact, since `γ | k̄`), of the same norm, so
+  the coordinates stay below `√absq₁`, within either bound. The fixed
+  small coefficients all get the bound 4 for the same reason. A unit test
+  forces the drawing branch (taken in 4 of the 900 Qlapoty runs of the KATs) with wide
+  synthetic intervals on real data and checks the values and the stream
+  position against the reference.
+- **Search loops** (the classes are listed in
+  [validation.md](validation.md#declassification-points)): the per-trial verdicts of
+  the prime-norm sampler, the small-equivalent enumeration, the ball
+  sampler, the representation search, the auxiliary generator's
+  re-randomisation and both Qlapoty loops are declassified, one per
+  decision the reference's draws or iteration count depend on, after a
+  constant-time body. `quat_qlapoty_loop_two` computes every `λ`'s target
+  and checks it with one combined pre-check verdict instead of the
+  reference's early `gcd(λ, 4n) ≠ 1` exit, which would reveal exactly
+  which small primes divide `n`; that costs about 2 % (extra modular
+  inversions).
+- **Degenerate verdicts** (never true for a well-formed key; failure aborts
+  or restarts key generation with fresh randomness): zero norms and
+  shortest vectors, zero denominators, Qlapoty's "norm too low" and
+  `λ > bound`, a zero side of the ball sampler's box (the sampler keeps the
+  reference's loop for it), a zero representation, the representation
+  counter running out, which test the coprime enumeration applies.
 
-Categories B, C, D, E, F, G (except below) and H are closed. Left:
+Result: **0 sites** (81 after step 4) in `sqisign_lvl1_full`, 0 contexts
+(183); the same public key and signature digests as before.
+`sqisign_lvl1_field_ladders` and the rest of the default suite are still at
+0 errors.
 
-| cat | sites | what | step |
-|---|---|---|---|
-| A | 12 | `quat_qlapoty_loop_one`'s square roots carry the reference's (secret) bounds, so the `mul`/`cmp`/`cneg`/`sign_mask` loops over them follow a secret length (see the G residual) | 5 |
-| — | 1 | `is_one` inlined into `quat_ideal_create_o0_odd`, which branches on the verdict | 5 |
+| file | after step 4 | after step 5 |
+|---|---|---|
+| `ideal.rs` | 28 | 0 |
+| `quat.rs` | 19 | 0 |
+| `qlapoty.rs` | 19 | 0 |
+| `ibz.rs` | 13 | 0 |
+| `id2iso.rs` | 2 | 0 |
 
-**G residual**: `quat_qlapoty_loop_one` draws its two coefficients below
-square roots that carry the reference's (secret) bounds, so those draws
-have secret lengths too. They are rare: the search usually takes the
-fixed small coefficients (3 draws in the 100 level-I KAT signatures). So
-the KATs cannot show that giving the coefficients public bounds keeps the
-later `set_bound(2·bound(k))` truncations identical. This is left for the
-Qlapoty work of step 5. The draw itself can use
-`rand_interval_secret_bound` with `sqrt_floor_bounded`; the open question
-is which bounds the coefficients carry afterwards.
+The memcheck run covers one key generation and one signature, so it does
+not reach the rarely taken branches (Qlapoty's drawn coefficients, `f > 0`,
+the inert fix-up, the degenerate fallbacks); those are built from the same
+masked primitives and covered by the unit tests against the reference.
 
-### Quaternion, ideal, Qlapoty, id2iso and protocol layers
+Cost (100 key generations + 100 signatures per level, release, user CPU
+time, the step-4 build and this one measured back to back on a shared Zen 5
+whose load varied a lot; the cleaner of two interleaved runs): level I
+8.5 → 9.7 s (+14 %), level III 32.1 → 36.8 s (+15 %), level V 66.6 →
+75.6 s (+14 %). Instruction counts (Callgrind, the first KAT vector's key
+generation, signature and verification): +12.9 %, +9.9 % and +5.9 %. Most
+of it is the Gaussian gcd (about 6 % of the instructions at level III,
+against 1 % before: a fixed `B + 8` steps where the values typically need
+a third of that), then the second Qlapoty loop's extra modular inversions
+(about 2 %). With steps 3 and 4 that is roughly 1.7–2× the original
+cost.
 
-Each is a branch on a secret value or on a verdict computed from one.
+## What remains (after step 5)
 
-| site | leak | fix | step |
-|---|---|---|---|
-| `ideal.rs` `quat_ideal_create_o0_pow_two` (170, 181, 182, 193) | parity case split on the secret generator | CT select between the cases | 5 |
-| `ideal.rs` `quat_random_ideal_o0_given_prime_norm` (243, 253) | rejection on Legendre symbol and `tmp & 3`; `if bit & 1` | declassify the per-draw verdict (fresh randomness, key-independent) with a CT body; CT select | 5 |
-| `ideal.rs` `quat_ideal_create_o0_inert` (470, 474–476), `quat_ideal_create_o0_inert_odd` (91, 109), `quat_ideal_create_o0_odd` (149) | parity / 2-adic case split, the 2-power reduction loop, `is_one` tests of norms | CT select; a loop over the public bound with masks | 5 |
-| `ideal.rs` `quat_lattice_sample_from_ball` (559, 571, 583) | box-is-zero tests; rejection whose acceptance rate depends on the secret lattice | analysis, or a fixed-trial sampler with CT selection | 5 |
-| `ideal.rs` `quat_ideal_small_equivalent_coprime_enumeration` (725, 726, 733) | `found`, primality/coprimality test, early return | declassify the per-trial verdict with a written argument; CT body | 5 |
-| `ideal.rs` `quat_ideal_shortest_equivalent` (609, 634, 642, 661, 666), `quat_ideal_intersect_o0` (312), `quat_response_element` (796, 805), `quat_random_ideal_o0_given_arbitrary_odd_norm` (289) | degenerate-norm and coprimality verdicts, the `2x > N` normalisation | declassify the structural verdicts (abort on malformed input); CT select for the normalisation | 5 |
-| `quat.rs` `ibz_cornacchia_prime` (838–856), `quat_represent_integer` (919, 929) | `p ≡ 1 mod 4` early return, `sqrt(−1)` failure, the search's zero and verdict tests | declassify per-candidate verdicts with an argument, or CT Cornacchia | 5 |
-| `quat.rs` `ibz_vec_4_scalar_div` (369), `quat_lattice_contains` (781), `ibz_vec_2_is_zero`, `ibz_vec_4_is_zero`, `ibz_mat_2x2_normalize`, `ibz_mat_2x2_inv_with_det_as_denom`, `ibz_vec_2_gaussian_gcd`, `quat_alg_make_primitive` | `&&` short circuits and branches on zero and sign tests | combine masks; CT selects | 5 |
-| `qlapoty.rs` `quat_qlapoty_initialize_bounds` (133–156), `quat_qlapoty_loop_one` (219–325), `quat_qlapoty_loop_two` (362–413), `quat_qlapoty_normeq` (460) | case splits on secret bounds and parities; rejections with targets derived from the secret response; the G residual above | CT selects; verdict arguments + CT bodies | 5 |
-| `id2iso.rs` `id2iso_kernel_dlogs_to_ideal_even` (150), `dim2id2iso_ideal_to_isogeny_qlapoty` (224) | branch on the parity of a dlog-derived secret; retry verdict | CT select; declassify the verdict | 5 |
+No site is left in the level-I full run. The open items:
 
-Callers to audit once the big-integer layer is constant time (their
-data-dependent control flow is partly visible only through `ibz`):
-`quat_alg_normalize` / `quat_alg_make_primitive`,
-`ibz_vec_2_gaussian_euclidean_division`, and the Qlapoty functions
-(`gen_to_dim2_lattice`, `get_short_basis`).
-
-### Rejection and search loops
-
-| loop | classification |
-|---|---|
-| keygen outer retry (prime-norm ideal → small equivalent → isogeny evaluation) | key-independent (fresh candidate per attempt): declassify each attempt's verdict |
-| prime-norm sampling (`ideal.rs:243`) | key-independent: declassify |
-| small-equivalent enumeration (`ideal.rs:720–728`) | plausibly key-independent (fresh coefficients; success density set by public bounds): declassify with an argument, CT body |
-| extra Miller–Rabin rounds (G) | **done** (step 3): stream length handled in constant time; the per-round verdicts are part of F |
-| primality-test stages (F) | **done** (step 4): each stage constant time with one declassified verdict; a failure discards the candidate |
-| Tonelli–Shanks non-residue draws | **done** (step 4): fresh uniform draws, each a non-residue with probability 1/2; per-draw verdict declassified |
-| ball sampling (`ideal.rs:585`) | acceptance rate depends on the secret lattice: needs analysis |
-| Qlapoty searches, `represent_integer`, Cornacchia | target derived from the secret response: per-loop analysis |
-| torsion-basis hint searches | **done** (step 2): run on declassified published curves |
-| sign-level guards | **done** (step 3): one declassified verdict each |
+- **The search verdicts are the residual.** Making a search run a fixed
+  number of trials would multiply the cost many times (the representation
+  search averages 500–1,000 draws, the enumeration 100–200 trials,
+  Qlapoty's second loop 300–2,700 values of `λ`), and the first `λ` that
+  works is inherently data-dependent. The argument for each is written at its site
+  and in [validation.md](validation.md#declassification-points); the
+  ones that rest on a heuristic (acceptance rates set by prime densities
+  near ephemeral values) are marked as such there. A reviewer may want to
+  look at the ball sampler, whose acceptance rate is the share of lattice
+  points of the (secret, per-signature) product lattice in the box, and at
+  `quat_qlapoty_loop_two`, whose number of steps is a deterministic
+  function of the translated ideal.
+- **Next (step 6)**: make `sqisign_lvl1_full` a default CI case (it runs in
+  about 11 s under memcheck) and add level-III and level-V cases; extend
+  the run to more seeds or to inputs that reach the rare branches above.
+- The Gaussian gcd's budget and the inert loop's verdict rest on
+  measurements and a minimality argument rather than on a worst-case
+  proof; both fall back to the reference's variable-time code if the
+  assumption ever fails, so the output is unaffected (the fallback itself
+  would then show in the timing).
 
 ## Rules for declassification
 
-Only verdicts and values that are public by specification are declassified,
-each with a comment at the site saying why, and each listed in
-[validation.md](validation.md#declassification-points). In particular:
+Every declassified value has a comment at the site saying why and is listed
+in [validation.md](validation.md#declassification-points). In particular:
 
 - an abort verdict is declassified only after the work it guards has run in
   full, and only if failure means malformed input (negligible probability
@@ -360,4 +447,10 @@ each with a comment at the site saying why, and each listed in
 - a curve is declassified only once normalised, and only if its coefficient
   is in the public key or the signature or is recomputed by the verifier
   from them; the commitment curve `E_com` is published only through the
-  challenge hash and is not declassified.
+  challenge hash and is not declassified;
+- a search's per-trial verdict is declassified only where the reference's
+  random draws or iteration count depend on it, after the trial's body has
+  run in constant time, and only if a rejected trial is discarded; the site
+  says what the number of trials depends on. These verdicts are not public
+  by specification: they are the documented residual of the constant-time
+  claim, listed as their own class.

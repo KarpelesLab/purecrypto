@@ -1067,13 +1067,12 @@ Every entry runs the positive control, then the full case list.
 - **Not covered**: everything not in that list (notably the TLS/DTLS/QUIC
   handshake state machines above the record layer, the `halfagg` module,
   which has no secret input, the hazmat surfaces, SQIsign key generation
-  and signing as a whole — its quaternion layer is variable time, as in the
-  reference, and documented so; the harness has an **opt-in** case,
+  and signing as a whole — the harness has an **opt-in** case,
   `sqisign_lvl1_full`, outside the default run and CI, that runs level-I
   key generation (secret seed) and signing (classified private key, secret
-  randomness) end to end and is expected to be flagged: it measures the
-  remaining variable-time surface for the constant-time rework (plan,
-  progress and the remaining findings:
+  randomness) end to end; it reports no error since the constant-time
+  rework's step 5, with the search-loop verdicts listed below declassified
+  (plan, progress and what remains:
   [sqisign-constant-time.md](sqisign-constant-time.md)). Run it by
   naming it exactly (a substring filter does not select opt-in cases):
   `valgrind --tool=memcheck --track-origins=yes --error-limit=no
@@ -1255,7 +1254,50 @@ on a secret is a bug:
   "no Selfridge parameter among the first 128" verdict (probability
   about 2⁻⁵⁵); and the per-draw non-residue verdict of the square root
   modulo the fixed prime norms (each draw fresh and uniform, a
-  non-residue with probability exactly 1/2).
+  non-residue with probability exactly 1/2). In the quaternion, ideal and
+  Qlapoty layers and the ideal-to-isogeny translation (step 5), three
+  kinds, each argued at its site:
+  - *Degenerate input, never true for a well-formed key* (failure aborts
+    the operation or, in key generation, restarts the attempt with fresh
+    randomness): a zero norm or a zero shortest vector
+    (`quat_ideal_shortest_equivalent`, `quat_ideal_intersect_o0`,
+    `quat_response_element`, the challenge ideal's norm in `sign`), a zero
+    denominator of the translation's endomorphisms, Qlapoty's "norm too
+    low" and `λ`-bound failures, a box with a zero side in the ball
+    sampler, a zero representation, a non-cyclic generator in
+    `quat_ideal_create_o0_pow_two`, an `s` still sharing a factor with the
+    norm after `quat_ideal_create_o0_inert_odd`'s fix-up, the 2-part
+    reduction loop of `quat_ideal_create_o0_inert` (it never runs for a
+    generator of a minimal-norm ideal), a zero divisor in the Gaussian
+    gcd, Cornacchia on `p ≤ 2`, the representation search's counter
+    running out (probability below e^−80), the Gaussian Euclid not
+    finishing within its fixed budget (more than 10 standard deviations),
+    and which test the coprime enumeration applies (fixed by the caller).
+  - *Fresh-randomness rejection with a public acceptance rate*: the
+    prime-norm ideal sampler's per-draw verdict (the norm is the public key
+    or commitment degree), and the enumeration's all-zero coefficient draw.
+  - *Search verdicts on per-signature (or per-key-generation-attempt)
+    data*: one verdict per trial of the small-equivalent enumeration
+    (parity, then primality or coprimality of the candidate norm), of the
+    ball sampler (norm too large or divisible by 4), of the
+    representation search (empty range for `c3`, then the target's
+    primality and Cornacchia verdict), of the auxiliary generator's
+    re-randomisation (norm coprime to the auxiliary norm), and of the two
+    Qlapoty loops (whether the coefficients are drawn, an empty range,
+    a trial's checks, the Gaussian clean-up steps, and for each `λ` the
+    combined pre-check and the primality and Cornacchia verdicts); the
+    shortest-equivalent step's "norms share a factor" verdict; and `f`,
+    the number of factors 5 Qlapoty removes (almost always 0). In each
+    search a rejected trial is discarded and the accepted value is
+    distributed alike whatever the number of rejections; that number, and
+    the one-bit verdicts, depend on the secret only through ephemeral
+    values (the commitment, the auxiliary norm, the response, a key
+    generation attempt's ideal) and, heuristically, only through the
+    density of primes (or of values coprime to a given norm) of their
+    size. This is an argument, not a proof; it is the documented residual
+    of SQIsign's constant-time claim (`src/sqisign/mod.rs`). Making these
+    searches run a fixed number of trials would multiply the signing time
+    many times over.
 - **QR-UOV signing** (`qruov`): the rank of the signing system, i.e.
   whether a vinegar assignment is abandoned and how many salts are tried
   (specification v3.0, Appendix A, treats it as observable), each salt and
