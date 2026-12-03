@@ -429,9 +429,9 @@ pub fn peek_connection_id(datagram: &[u8], cid_len: usize) -> Option<&[u8]> {
     let first = *datagram.first()?;
     if first == TLS12_CID_CONTENT_TYPE {
         // type(1) ‖ version(2) ‖ epoch(2) ‖ sequence_number(6) ‖ cid.
-        datagram.get(11..11 + cid_len)
+        datagram.get(11..11usize.checked_add(cid_len)?)
     } else if first & 0b1110_0000 == 0b0010_0000 && first & 0b0001_0000 != 0 {
-        datagram.get(1..1 + cid_len)
+        datagram.get(1..1usize.checked_add(cid_len)?)
     } else {
         None
     }
@@ -649,5 +649,10 @@ mod tests {
         assert_eq!(peek_connection_id(&[22, 0xfe, 0xfd, 0, 0], 2), None);
         assert_eq!(peek_connection_id(&[], 2), None);
         assert_eq!(peek_connection_id(&d13, 0), None);
+        // A huge cid_len must not overflow the range end (a debug-build
+        // panic, a wrapped empty range in release).
+        assert_eq!(peek_connection_id(&d12, usize::MAX), None);
+        assert_eq!(peek_connection_id(&d12, usize::MAX - 10), None);
+        assert_eq!(peek_connection_id(&d13, usize::MAX), None);
     }
 }
