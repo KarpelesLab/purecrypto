@@ -70,6 +70,11 @@
 //!   `m - Δ` makes the reference signer fail outright (probability about
 //!   `q^-((Δ+1)^2)`, never observed). [`PrivateKey::sign`] instead draws
 //!   fresh seeds and tries again, up to 16 times.
+//! * **Hedged signing.** The vinegar, salt and solution seeds are derived
+//!   from the RNG output together with `seed_sk` and the message (see
+//!   [`PrivateKey::sign`]), so a repeated RNG output across two messages
+//!   does not reveal the key. The KAT tests drive the unhedged
+//!   specification core directly and still match byte for byte.
 //! * **Memory.** Public keys reach 173 KB and key generation works on up to
 //!   about 0.6 MB of evaluation-domain matrices, so the module requires
 //!   `alloc`; secret buffers are wiped with [`crate::zeroize`].
@@ -296,10 +301,18 @@ impl PrivateKey {
         self.set.signature_size()
     }
 
-    /// Signs `msg`. Each attempt draws `seed_y`, `seed_r` and `seed_sol`
-    /// (32 bytes each, three `fill_bytes` calls in that order, as the
-    /// reference's `randombytes`); `rng` must be a CSPRNG, since a repeated
-    /// vinegar seed across two messages leaks the key.
+    /// Signs `msg`.
+    ///
+    /// Signing is *hedged*: each attempt draws 96 fresh bytes from `rng`
+    /// (three 32-byte `fill_bytes` calls, sized like the reference's
+    /// `seed_y`, `seed_r` and `seed_sol`), and the three seeds actually
+    /// used are derived as
+    /// `SHAKE256("purecrypto/QR-UOV/hedge/v1" ‖ set ‖ seed_sk ‖ attempt ‖ rnd ‖ msg)`.
+    /// A repeated or predictable RNG output (a forked process, a restored
+    /// VM snapshot) therefore no longer reuses the vinegar seed across two
+    /// different messages, which would reveal the key. With a healthy RNG
+    /// the output distribution is that of the specification, and the
+    /// signatures verify under any QR-UOV verifier.
     pub fn sign<R: RngCore + CryptoRng>(&self, rng: &mut R, msg: &[u8]) -> Result<Vec<u8>, Error> {
         let mut sig = alloc::vec![0u8; self.signature_len()];
         self.sign_into(rng, msg, &mut sig)?;
@@ -317,25 +330,46 @@ impl PrivateKey {
         if out.len() != self.signature_len() {
             return Err(Error::InvalidLength);
         }
-        let p = self.set.params();
-        for _ in 0..16 {
+        for attempt in 0..16u8 {
+            let mut rnd = [0u8; 3 * SEED_SK_LEN];
+            for chunk in rnd.chunks_exact_mut(SEED_SK_LEN) {
+                rng.fill_bytes(chunk);
+            }
             let mut seeds = SignSeeds {
                 y: [0; SEED_SK_LEN],
                 r: [0; SEED_SK_LEN],
                 sol: [0; SEED_SK_LEN],
             };
-            rng.fill_bytes(&mut seeds.y);
-            rng.fill_bytes(&mut seeds.r);
-            rng.fill_bytes(&mut seeds.sol);
-            let ok = match p.l {
-                3 => scheme::sign::<3>(p, self.set.aes(), &self.seed, &seeds, msg, out),
-                _ => scheme::sign::<10>(p, self.set.aes(), &self.seed, &seeds, msg, out),
-            };
-            if ok {
+            {
+                use crate::hash::{ExtendableOutput, Shake256, XofReader};
+                let mut x = Shake256::new();
+                x.update(b"purecrypto/QR-UOV/hedge/v1");
+                x.update(&[self.set as u8, attempt]);
+                x.update(&self.seed);
+                x.update(&rnd);
+                x.update(msg);
+                let mut r = x.finalize_xof();
+                r.read(&mut seeds.y);
+                r.read(&mut seeds.r);
+                r.read(&mut seeds.sol);
+            }
+            crate::zeroize::Zeroize::zeroize(&mut rnd);
+            if self.sign_with_seeds(&seeds, msg, out) {
                 return Ok(());
             }
         }
         Err(Error::SigningFailed)
+    }
+
+    /// The specification's deterministic signing core, with `seed_y`,
+    /// `seed_r` and `seed_sol` used verbatim (the KAT tests drive it with
+    /// the reference `randombytes` output); `false` when the attempt fails.
+    fn sign_with_seeds(&self, seeds: &SignSeeds, msg: &[u8], out: &mut [u8]) -> bool {
+        let p = self.set.params();
+        match p.l {
+            3 => scheme::sign::<3>(p, self.set.aes(), &self.seed, seeds, msg, out),
+            _ => scheme::sign::<10>(p, self.set.aes(), &self.seed, seeds, msg, out),
+        }
     }
 }
 

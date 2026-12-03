@@ -52,7 +52,18 @@ fn sha3(parts: &[&[u8]]) -> [u8; 32] {
 fn run(set: ParamSet, seed: &[u8; 48], msg: &[u8]) -> (PublicKey, PrivateKey, Vec<u8>) {
     let mut drbg = NistKatDrbg::new(seed);
     let (sk, pk) = PrivateKey::generate(set, &mut drbg);
-    let sig = sk.sign(&mut drbg, msg).expect("signing");
+    // `crypto_sign` uses `seed_y`, `seed_r`, `seed_sol` verbatim (the
+    // public API hedges them).
+    let mut seeds = scheme::SignSeeds {
+        y: [0; SEED_SK_LEN],
+        r: [0; SEED_SK_LEN],
+        sol: [0; SEED_SK_LEN],
+    };
+    drbg.fill_bytes(&mut seeds.y);
+    drbg.fill_bytes(&mut seeds.r);
+    drbg.fill_bytes(&mut seeds.sol);
+    let mut sig = vec![0u8; set.signature_size()];
+    assert!(sk.sign_with_seeds(&seeds, msg, &mut sig), "signing");
     (pk, sk, sig)
 }
 
@@ -303,4 +314,40 @@ fn oracle_differential() {
         n += 1;
     }
     std::println!("{n} oracle vectors matched");
+}
+
+/// An RNG that always returns the same bytes (a forked / snapshot-restored
+/// generator).
+struct StuckRng;
+
+impl RngCore for StuckRng {
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        dest.fill(0x5a);
+    }
+}
+
+impl CryptoRng for StuckRng {}
+
+#[test]
+fn signing_is_hedged_against_rng_repeats() {
+    let set = ParamSet::ALL[0];
+    let (sk, pk) = PrivateKey::from_seed(set, &[3u8; SEED_SK_LEN]);
+    let s1 = sk.sign(&mut StuckRng, b"message one").unwrap();
+    let s2 = sk.sign(&mut StuckRng, b"message two").unwrap();
+    assert!(pk.verify(&s1, b"message one"));
+    assert!(pk.verify(&s2, b"message two"));
+    // The salt and the vinegar-dependent solution differ although the RNG
+    // output was identical.
+    assert_ne!(s1, s2);
+    // Same message, same RNG output: deterministic.
+    assert_eq!(s1, sk.sign(&mut StuckRng, b"message one").unwrap());
+    // The unhedged core with the raw RNG bytes gives a different signature.
+    let seeds = scheme::SignSeeds {
+        y: [0x5a; SEED_SK_LEN],
+        r: [0x5a; SEED_SK_LEN],
+        sol: [0x5a; SEED_SK_LEN],
+    };
+    let mut raw = vec![0u8; set.signature_size()];
+    assert!(sk.sign_with_seeds(&seeds, b"message one", &mut raw));
+    assert_ne!(raw, s1);
 }
