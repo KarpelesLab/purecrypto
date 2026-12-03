@@ -67,9 +67,12 @@ fn bm<P: Params>(out: &mut [Gf], s: &[Gf]) {
         for i in 0..=n.min(t) {
             d ^= gf::mul::<P>(c[i], s[n - i]);
         }
-        let mne = ((d as u16).wrapping_sub(1) >> 15).wrapping_sub(1);
-        let mut mle = ((n as u16).wrapping_sub(2 * l) >> 15).wrapping_sub(1);
-        mle &= mne;
+        // Both masks are secret and opaque: LLVM turned the masked update
+        // of `b` below into a branch on `mle` (found by the Valgrind
+        // harness).
+        let mne = core::hint::black_box(((d as u16).wrapping_sub(1) >> 15).wrapping_sub(1));
+        let mle = core::hint::black_box(((n as u16).wrapping_sub(2 * l) >> 15).wrapping_sub(1));
+        let mle = core::hint::black_box(mle & mne);
 
         big_t[..=t].copy_from_slice(&c[..=t]);
         let f = gf::frac::<P>(bb, d);

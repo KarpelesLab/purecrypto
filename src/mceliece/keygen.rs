@@ -135,6 +135,9 @@ impl Matrix {
     /// `rows[dst][from..] ^= rows[src][from..] & mask`.
     #[inline(always)]
     fn xor_row(&mut self, dst: usize, src: usize, from: usize, mask: u64) {
+        // Opaque, or LLVM skips the whole row when the (secret) mask is
+        // zero — it did, in the elimination of `pk_gen`.
+        let mask = core::hint::black_box(mask);
         let w = self.words;
         let (d, s) = if dst < src {
             let (lo, hi) = self.data.split_at_mut(src * w);

@@ -3,8 +3,8 @@
 //! `GF(2^12)` is defined by `z^12 + z^3 + 1` and `GF(2^13)` by
 //! `z^13 + z^4 + z^3 + z + 1` (round-4 specification, §2 / Table 1).
 //! Elements are `u16`s holding `m` bits. Every routine is branch-free and
-//! table-free: multiplication is a masked shift-and-xor carry-less product
-//! followed by a fixed reduction.
+//! table-free: multiplication is a carry-less product built from integer
+//! multiplications followed by a fixed reduction.
 
 use super::params::{MAX_T, Params};
 
@@ -21,15 +21,28 @@ pub(crate) fn is_zero_mask(a: Gf) -> u16 {
 
 /// Carry-less product of two `m`-bit values, reduced mod the field
 /// polynomial.
+///
+/// The carry-less product is computed with integer multiplications "with
+/// holes" (as BearSSL's `bmul`): each operand is split into three
+/// interleaved classes of bits, `i ≡ 0, 1, 2 (mod 3)`, so every coefficient
+/// of a class product is a count of at most 5 terms and fits in the 3-bit
+/// gap before the next coefficient of the same class; its low bit is the
+/// GF(2) coefficient. The masked shift-and-xor loop of the reference was
+/// compiled by LLVM into a branch per bit of `b` (found by the Valgrind
+/// harness), which a multiplication cannot be.
 #[inline(always)]
 pub(crate) fn mul<P: Params>(a: Gf, b: Gf) -> Gf {
-    let t0 = a as u64;
-    let t1 = b as u64;
-    let mut tmp = 0u64;
-    for i in 0..P::M {
-        tmp ^= (t0 << i) & 0u64.wrapping_sub((t1 >> i) & 1);
-    }
-    reduce::<P>(tmp)
+    // Bits 0, 3, 6, ..., 27: covers the product's 2m − 1 ≤ 25 bits.
+    const M0: u32 = 0x0924_9249;
+    const M1: u32 = M0 << 1;
+    const M2: u32 = M0 << 2;
+    let (a, b) = (u32::from(a), u32::from(b));
+    let (a0, a1, a2) = (a & M0, a & M1, a & M2);
+    let (b0, b1, b2) = (b & M0, b & M1, b & M2);
+    let c0 = (a0.wrapping_mul(b0) ^ a1.wrapping_mul(b2) ^ a2.wrapping_mul(b1)) & M0;
+    let c1 = (a0.wrapping_mul(b1) ^ a1.wrapping_mul(b0) ^ a2.wrapping_mul(b2)) & M1;
+    let c2 = (a0.wrapping_mul(b2) ^ a1.wrapping_mul(b1) ^ a2.wrapping_mul(b0)) & M2;
+    reduce::<P>(u64::from(c0 | c1 | c2))
 }
 
 /// Reduces a product of degree `< 2m - 1` modulo the field polynomial.
