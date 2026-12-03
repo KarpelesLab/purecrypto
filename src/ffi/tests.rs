@@ -68,6 +68,100 @@ fn aead_encrypt_rejects_bad_nonce_lengths() {
     }
 }
 
+/// `pc_aead_decrypt` round-trips every AEAD and reports a tampered input as
+/// `PC_VERIFICATION` with nothing written. Its working buffer (which holds
+/// plaintext once a mode has decrypted in place) is now the self-wiping
+/// `AeadBuf`, so every exit path — success, tag failure, early return, caught
+/// panic — scrubs it; this pins that all those paths still behave.
+#[test]
+fn aead_decrypt_roundtrips_and_rejects_tampering() {
+    use cipher::{aead_id, pc_aead_decrypt, pc_aead_encrypt};
+
+    let pt = b"top secret plaintext";
+    let aad = b"header";
+    // (algorithm, key length, nonce length, tag length)
+    let cases: &[(i32, usize, usize, usize)] = &[
+        (aead_id::AES128_GCM, 16, 12, 16),
+        (aead_id::AES256_GCM, 32, 12, 16),
+        (aead_id::CHACHA20_POLY1305, 32, 12, 16),
+        (aead_id::AES128_CCM, 16, 12, 16),
+        (aead_id::AES256_CCM, 32, 12, 16),
+        (aead_id::AES128_CCM8, 16, 12, 8),
+        (aead_id::AES256_CCM8, 32, 12, 8),
+        (aead_id::AES128_GCM_SIV, 16, 12, 16),
+        (aead_id::AES256_GCM_SIV, 32, 12, 16),
+        (aead_id::XCHACHA20_POLY1305, 32, 24, 16),
+        (aead_id::AES128_SIV, 32, 7, 16),
+        (aead_id::AES256_SIV, 64, 7, 16),
+        (aead_id::AEGIS128L, 16, 16, 16),
+        (aead_id::AEGIS256, 32, 32, 16),
+        (aead_id::ASCON_AEAD128, 16, 16, 16),
+    ];
+    for &(alg, klen, nlen, tlen) in cases {
+        let key = vec![0x42u8; klen];
+        let nonce = vec![0x24u8; nlen];
+        let mut ct = vec![0u8; pt.len() + tlen];
+        let mut ct_len = ct.len();
+        let st = unsafe {
+            pc_aead_encrypt(
+                alg,
+                key.as_ptr(),
+                key.len(),
+                nonce.as_ptr(),
+                nonce.len(),
+                aad.as_ptr(),
+                aad.len(),
+                pt.as_ptr(),
+                pt.len(),
+                ct.as_mut_ptr(),
+                &mut ct_len,
+            )
+        };
+        assert_eq!(st, PcStatus::Ok, "algorithm {alg} encrypt");
+        assert_eq!(ct_len, ct.len());
+        let decrypt = |blob: &[u8], out: &mut [u8]| -> (PcStatus, usize) {
+            let mut out_len = out.len();
+            let st = unsafe {
+                pc_aead_decrypt(
+                    alg,
+                    key.as_ptr(),
+                    key.len(),
+                    nonce.as_ptr(),
+                    nonce.len(),
+                    aad.as_ptr(),
+                    aad.len(),
+                    blob.as_ptr(),
+                    blob.len(),
+                    out.as_mut_ptr(),
+                    &mut out_len,
+                )
+            };
+            (st, out_len)
+        };
+        let mut out = vec![0u8; pt.len()];
+        assert_eq!(
+            decrypt(&ct, &mut out),
+            (PcStatus::Ok, pt.len()),
+            "algorithm {alg}"
+        );
+        assert_eq!(&out[..], &pt[..], "algorithm {alg} round trip");
+        for idx in [0, ct.len() - 1] {
+            let mut bad = ct.clone();
+            bad[idx] ^= 1;
+            let mut out = vec![0u8; pt.len()];
+            assert_eq!(
+                decrypt(&bad, &mut out).0,
+                PcStatus::Verification,
+                "algorithm {alg} accepted a flipped byte {idx}"
+            );
+            assert!(
+                out.iter().all(|b| *b == 0),
+                "algorithm {alg} wrote on failure"
+            );
+        }
+    }
+}
+
 /// The KDF entry points surface a parameter the KDF itself rejects — a zero
 /// PBKDF2 iteration count, an HKDF output past `255 * HashLen` — as
 /// `PC_UNSUPPORTED` with nothing written, rather than as a caught panic

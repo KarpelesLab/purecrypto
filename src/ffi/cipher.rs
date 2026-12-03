@@ -140,7 +140,8 @@ fn decrypt_ok(res: Result<(), AeadError>) -> Option<bool> {
 /// The in-place AEAD working buffer, scrubbed on **every** exit path.
 ///
 /// `pc_aead_encrypt` copies the caller's plaintext in here before the cipher
-/// runs; without a `Drop` scrub, any early `return` (or a caught panic) would
+/// runs, and `pc_aead_decrypt` copies the ciphertext (decrypted in place,
+/// so it holds plaintext — authenticated or not); without a `Drop` scrub, any early `return` (or a caught panic) would
 /// return that copy to the allocator intact.
 struct AeadBuf(Vec<u8>);
 
@@ -364,13 +365,12 @@ pub unsafe extern "C" fn pc_aead_decrypt(
                 return PcStatus::Unsupported;
             };
             return match siv.try_open(&[n], blob) {
-                Ok(mut pt_bytes) => {
-                    let st = unsafe { out_write(&pt_bytes, pt, pt_len) };
-                    // Scrub the recovered plaintext before its backing
-                    // storage is returned to the allocator (mirrors
-                    // pc_sm2_decrypt / pc_rsa_decrypt_oaep).
-                    wipe_vec(&mut pt_bytes);
-                    st
+                Ok(pt_bytes) => {
+                    // `AeadBuf` scrubs the recovered plaintext before its
+                    // backing storage is returned to the allocator, on every
+                    // exit path including a caught panic.
+                    let work = AeadBuf(pt_bytes);
+                    unsafe { out_write(&work.0, pt, pt_len) }
                 }
                 Err(AeadError::TagMismatch) => PcStatus::Verification,
                 Err(_) => PcStatus::Unsupported,
@@ -381,12 +381,16 @@ pub unsafe extern "C" fn pc_aead_decrypt(
             return PcStatus::BadEncoding;
         }
         let (ct, tag) = blob.split_at(blob.len() - tag_size);
-        let mut buf: Vec<u8> = ct.to_vec();
+        // `AeadBuf` scrubs on drop: the working buffer holds (possibly
+        // unauthenticated) plaintext once a mode has decrypted in place, and
+        // must be wiped on every exit path — early return or caught panic.
+        let mut work = AeadBuf(ct.to_vec());
+        let buf: &mut [u8] = &mut work.0;
         let ok = match alg {
             aead_id::AES128_GCM => {
                 let key = KeyBuf::<16>(k.try_into().unwrap());
                 let t: [u8; 16] = tag.try_into().unwrap();
-                let res = Aes128Gcm::new(Aes128::new(key.r())).try_decrypt(n, a, &mut buf, &t);
+                let res = Aes128Gcm::new(Aes128::new(key.r())).try_decrypt(n, a, buf, &t);
                 match decrypt_ok(res) {
                     Some(ok) => ok,
                     None => return PcStatus::Unsupported,
@@ -395,7 +399,7 @@ pub unsafe extern "C" fn pc_aead_decrypt(
             aead_id::AES256_GCM => {
                 let key = KeyBuf::<32>(k.try_into().unwrap());
                 let t: [u8; 16] = tag.try_into().unwrap();
-                let res = Aes256Gcm::new(Aes256::new(key.r())).try_decrypt(n, a, &mut buf, &t);
+                let res = Aes256Gcm::new(Aes256::new(key.r())).try_decrypt(n, a, buf, &t);
                 match decrypt_ok(res) {
                     Some(ok) => ok,
                     None => return PcStatus::Unsupported,
@@ -409,13 +413,13 @@ pub unsafe extern "C" fn pc_aead_decrypt(
                 };
                 let t: [u8; 16] = tag.try_into().unwrap();
                 ChaCha20Poly1305::new(key.r())
-                    .decrypt(&nonce, a, &mut buf, &t)
+                    .decrypt(&nonce, a, buf, &t)
                     .is_ok()
             }
             aead_id::AES128_CCM => {
                 let key = KeyBuf::<16>(k.try_into().unwrap());
                 let t: [u8; 16] = tag.try_into().unwrap();
-                let res = Aes128Ccm::new(Aes128::new(key.r())).try_decrypt(n, a, &mut buf, &t);
+                let res = Aes128Ccm::new(Aes128::new(key.r())).try_decrypt(n, a, buf, &t);
                 match decrypt_ok(res) {
                     Some(ok) => ok,
                     None => return PcStatus::Unsupported,
@@ -424,7 +428,7 @@ pub unsafe extern "C" fn pc_aead_decrypt(
             aead_id::AES256_CCM => {
                 let key = KeyBuf::<32>(k.try_into().unwrap());
                 let t: [u8; 16] = tag.try_into().unwrap();
-                let res = Aes256Ccm::new(Aes256::new(key.r())).try_decrypt(n, a, &mut buf, &t);
+                let res = Aes256Ccm::new(Aes256::new(key.r())).try_decrypt(n, a, buf, &t);
                 match decrypt_ok(res) {
                     Some(ok) => ok,
                     None => return PcStatus::Unsupported,
@@ -433,7 +437,7 @@ pub unsafe extern "C" fn pc_aead_decrypt(
             aead_id::AES128_CCM8 => {
                 let key = KeyBuf::<16>(k.try_into().unwrap());
                 let t: [u8; 8] = tag.try_into().unwrap();
-                let res = Aes128Ccm8::new(Aes128::new(key.r())).try_decrypt(n, a, &mut buf, &t);
+                let res = Aes128Ccm8::new(Aes128::new(key.r())).try_decrypt(n, a, buf, &t);
                 match decrypt_ok(res) {
                     Some(ok) => ok,
                     None => return PcStatus::Unsupported,
@@ -442,7 +446,7 @@ pub unsafe extern "C" fn pc_aead_decrypt(
             aead_id::AES256_CCM8 => {
                 let key = KeyBuf::<32>(k.try_into().unwrap());
                 let t: [u8; 8] = tag.try_into().unwrap();
-                let res = Aes256Ccm8::new(Aes256::new(key.r())).try_decrypt(n, a, &mut buf, &t);
+                let res = Aes256Ccm8::new(Aes256::new(key.r())).try_decrypt(n, a, buf, &t);
                 match decrypt_ok(res) {
                     Some(ok) => ok,
                     None => return PcStatus::Unsupported,
@@ -457,7 +461,7 @@ pub unsafe extern "C" fn pc_aead_decrypt(
                 let Ok(siv) = AesGcmSiv::try_new(k) else {
                     return PcStatus::Unsupported;
                 };
-                siv.decrypt(&nonce, a, &mut buf, &t).is_ok()
+                siv.decrypt(&nonce, a, buf, &t).is_ok()
             }
             aead_id::XCHACHA20_POLY1305 => {
                 let key = KeyBuf::<32>(k.try_into().unwrap());
@@ -467,7 +471,7 @@ pub unsafe extern "C" fn pc_aead_decrypt(
                 };
                 let t: [u8; 16] = tag.try_into().unwrap();
                 XChaCha20Poly1305::new(key.r())
-                    .decrypt(&nonce, a, &mut buf, &t)
+                    .decrypt(&nonce, a, buf, &t)
                     .is_ok()
             }
             aead_id::AEGIS128L => {
@@ -477,9 +481,7 @@ pub unsafe extern "C" fn pc_aead_decrypt(
                     Err(_) => return PcStatus::Unsupported,
                 };
                 let t: [u8; 16] = tag.try_into().unwrap();
-                Aegis128L::new(key.r())
-                    .decrypt(&nonce, a, &mut buf, &t)
-                    .is_ok()
+                Aegis128L::new(key.r()).decrypt(&nonce, a, buf, &t).is_ok()
             }
             aead_id::AEGIS256 => {
                 let key = KeyBuf::<32>(k.try_into().unwrap());
@@ -488,9 +490,7 @@ pub unsafe extern "C" fn pc_aead_decrypt(
                     Err(_) => return PcStatus::Unsupported,
                 };
                 let t: [u8; 16] = tag.try_into().unwrap();
-                Aegis256::new(key.r())
-                    .decrypt(&nonce, a, &mut buf, &t)
-                    .is_ok()
+                Aegis256::new(key.r()).decrypt(&nonce, a, buf, &t).is_ok()
             }
             aead_id::ASCON_AEAD128 => {
                 let key = KeyBuf::<16>(k.try_into().unwrap());
@@ -500,23 +500,17 @@ pub unsafe extern "C" fn pc_aead_decrypt(
                 };
                 let t: [u8; 16] = tag.try_into().unwrap();
                 AsconAead128::new(key.r())
-                    .decrypt(&nonce, a, &mut buf, &t)
+                    .decrypt(&nonce, a, buf, &t)
                     .is_ok()
             }
             _ => return PcStatus::Unsupported,
         };
         if !ok {
             // Some modes decrypt in place before the tag check fails, so
-            // `buf` may hold (unauthenticated) plaintext — scrub it too.
-            wipe_vec(&mut buf);
+            // `buf` may hold (unauthenticated) plaintext; `AeadBuf` scrubs it.
             return PcStatus::Verification;
         }
-        let st = unsafe { out_write(&buf, pt, pt_len) };
-        // Scrub the recovered plaintext before its backing storage is
-        // returned to the allocator (mirrors pc_sm2_decrypt /
-        // pc_rsa_decrypt_oaep).
-        wipe_vec(&mut buf);
-        st
+        unsafe { out_write(buf, pt, pt_len) }
     });
     unsafe { settle_out_len(pt_len, st) }
 }
