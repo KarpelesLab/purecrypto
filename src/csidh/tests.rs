@@ -146,6 +146,40 @@ fn params_1024() {
     check_params(&params::P1024);
 }
 
+/// The borrow-chain `uint_lt` against a most-significant-limb-first scan,
+/// on operands that differ in one limb, in several, or not at all.
+#[test]
+fn uint_lt_matches_limb_scan() {
+    fn reference(a: &[u64; 4], b: &[u64; 4]) -> bool {
+        for i in (0..4).rev() {
+            if a[i] != b[i] {
+                return a[i] < b[i];
+            }
+        }
+        false
+    }
+    let words = [0, 1, 2, u64::MAX - 1, u64::MAX, 1 << 63];
+    let mut s = 0x9e37_79b9_7f4a_7c15u64;
+    for _ in 0..4000 {
+        let mut a = [0u64; 4];
+        let mut b = [0u64; 4];
+        for i in 0..4 {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            a[i] = words[(s >> 33) as usize % words.len()];
+            b[i] = if (s >> 13) & 3 == 0 {
+                words[(s >> 20) as usize % words.len()]
+            } else {
+                a[i]
+            };
+        }
+        assert_eq!(uint_lt(&a, &b), reference(&a, &b), "{a:x?} {b:x?}");
+        assert_eq!(uint_lt(&b, &a), reference(&b, &a), "{a:x?} {b:x?}");
+        assert!(!uint_lt(&a, &a));
+    }
+}
+
 macro_rules! vector_tests {
     ($module:ident, $text:ident, $sk:ident, $pk:ident, $l:literal, $fast_pk:expr, $fast_ss:expr) => {
         mod $module {

@@ -280,14 +280,22 @@ pub(crate) fn uint_mul_small<const N: usize>(x: &mut [u64; N], m: u64) {
 }
 
 /// `a < b` for public integers.
+///
+/// Callers only pass public values, but the comparison is still a full
+/// borrow chain rather than an early-exit limb scan: on 32-bit Arm the scan
+/// compiled to `orrs` (which keeps the carry flag) followed by `bne`, and
+/// memcheck, evaluating that condition from the flags thunk across a
+/// superblock boundary, charged it with the stale carry left by the secret
+/// group action that ran before — a false positive in the Valgrind harness
+/// (the decision only depends on `a` and `b`). A `subs`/`sbcs` chain sets
+/// every flag from its operands.
 #[inline]
 pub(crate) fn uint_lt<const N: usize>(a: &[u64; N], b: &[u64; N]) -> bool {
-    for i in (0..N).rev() {
-        if a[i] != b[i] {
-            return a[i] < b[i];
-        }
+    let mut borrow = 0u64;
+    for i in 0..N {
+        (_, borrow) = sbb(a[i], b[i], borrow);
     }
-    false
+    borrow == 1
 }
 
 /// Bit length of a public integer.
