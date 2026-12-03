@@ -7,9 +7,9 @@
 //! ChaCha20-Poly1305 with that subkey and a 96-bit nonce of `0⁴² ‖ nonce[16..]`
 //! (draft §2.3).
 
-use super::TagMismatch;
 use super::chacha20::hchacha20;
 use super::chacha20poly1305::ChaCha20Poly1305;
+use super::{AeadError, TagMismatch};
 use crate::zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// An XChaCha20-Poly1305 AEAD context keyed with a 256-bit key.
@@ -41,9 +41,29 @@ impl XChaCha20Poly1305 {
     }
 
     /// Encrypts `buffer` in place and returns the 16-byte tag, binding `aad`.
+    ///
+    /// # Panics
+    /// Panics if `buffer.len()` exceeds
+    /// [`ChaCha20Poly1305::MAX_PLAINTEXT_LEN`](super::ChaCha20Poly1305::MAX_PLAINTEXT_LEN).
+    /// Callers whose input sizes come from untrusted input should use
+    /// [`try_encrypt`](Self::try_encrypt).
     pub fn encrypt(&self, nonce: &[u8; 24], aad: &[u8], buffer: &mut [u8]) -> [u8; 16] {
         let (aead, inner_nonce) = self.inner(nonce);
         aead.encrypt(&inner_nonce, aad, buffer)
+    }
+
+    /// Fallible [`encrypt`](Self::encrypt): returns
+    /// [`AeadError::InputTooLong`] instead of panicking when `buffer.len()`
+    /// exceeds the ChaCha20-Poly1305 message cap. `buffer` is untouched on
+    /// error.
+    pub fn try_encrypt(
+        &self,
+        nonce: &[u8; 24],
+        aad: &[u8],
+        buffer: &mut [u8],
+    ) -> Result<[u8; 16], AeadError> {
+        let (aead, inner_nonce) = self.inner(nonce);
+        aead.try_encrypt(&inner_nonce, aad, buffer)
     }
 
     /// Verifies `tag` and, only on match, decrypts `buffer` in place.
@@ -51,6 +71,12 @@ impl XChaCha20Poly1305 {
     /// The tag is checked in constant time; on mismatch the buffer is left as
     /// ciphertext and [`TagMismatch`] is returned (matching
     /// [`ChaCha20Poly1305`](super::ChaCha20Poly1305)).
+    ///
+    /// # Panics
+    /// Panics if `buffer.len()` exceeds
+    /// [`ChaCha20Poly1305::MAX_PLAINTEXT_LEN`](super::ChaCha20Poly1305::MAX_PLAINTEXT_LEN).
+    /// Callers whose input sizes come from untrusted input should use
+    /// [`try_decrypt`](Self::try_decrypt).
     pub fn decrypt(
         &self,
         nonce: &[u8; 24],
@@ -60,6 +86,22 @@ impl XChaCha20Poly1305 {
     ) -> Result<(), TagMismatch> {
         let (aead, inner_nonce) = self.inner(nonce);
         aead.decrypt(&inner_nonce, aad, buffer, tag)
+    }
+
+    /// Fallible [`decrypt`](Self::decrypt): returns
+    /// [`AeadError::InputTooLong`] instead of panicking when `buffer.len()`
+    /// exceeds the ChaCha20-Poly1305 message cap, and
+    /// [`AeadError::TagMismatch`] when the tag does not verify. `buffer` is
+    /// left as ciphertext on either error.
+    pub fn try_decrypt(
+        &self,
+        nonce: &[u8; 24],
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag: &[u8; 16],
+    ) -> Result<(), AeadError> {
+        let (aead, inner_nonce) = self.inner(nonce);
+        aead.try_decrypt(&inner_nonce, aad, buffer, tag)
     }
 }
 
@@ -117,6 +159,20 @@ mod tests {
         // Round-trip.
         aead.decrypt(&nonce, &aad, &mut buf, &tag).unwrap();
         assert_eq!(buf, plaintext);
+
+        // The fallible twins produce the same ciphertext/tag and reject a
+        // corrupted tag with `TagMismatch`.
+        let mut buf2 = plaintext.clone();
+        assert_eq!(aead.try_encrypt(&nonce, &aad, &mut buf2), Ok(tag));
+        assert_eq!(buf2, expected_ct);
+        let mut bad = tag;
+        bad[15] ^= 0x80;
+        assert_eq!(
+            aead.try_decrypt(&nonce, &aad, &mut buf2, &bad),
+            Err(AeadError::TagMismatch)
+        );
+        aead.try_decrypt(&nonce, &aad, &mut buf2, &tag).unwrap();
+        assert_eq!(buf2, plaintext);
     }
 
     #[test]

@@ -110,7 +110,8 @@ pub enum Error {
     /// `DeriveKeyPair` did not produce a valid scalar within 256 tries
     /// (NIST curves; X25519 always succeeds on the first try).
     DeriveKeyPair,
-    /// An AEAD seal/open failed (open: tag mismatch).
+    /// An AEAD seal/open failed (open: tag mismatch; either: the input
+    /// exceeds the AEAD's per-message length cap).
     AeadError,
     /// The Context sequence counter overflowed the per-suite limit
     /// (`2^(8·Nn) − 1` invocations). Open a fresh setup_* to continue.

@@ -98,16 +98,20 @@ impl HpkeAead {
         let nonce: &[u8; 12] = nonce.try_into().map_err(|_| Error::AeadError)?;
         let (body, tag_out) = out[..total].split_at_mut(pt.len());
         body.copy_from_slice(pt);
+        // The fallible `try_encrypt` forms: a plaintext past the AEAD's
+        // length cap (GCM 2^39 − 256 bits, ChaCha20-Poly1305 (2^32 − 1)·64
+        // bytes) is an `AeadError`, not a panic.
         let tag = match (self, cipher) {
-            (HpkeAead::Aes128Gcm, AeadCipher::Aes128(c)) => c.encrypt(nonce, aad, body),
-            (HpkeAead::Aes256Gcm, AeadCipher::Aes256(c)) => c.encrypt(nonce, aad, body),
+            (HpkeAead::Aes128Gcm, AeadCipher::Aes128(c)) => c.try_encrypt(nonce, aad, body),
+            (HpkeAead::Aes256Gcm, AeadCipher::Aes256(c)) => c.try_encrypt(nonce, aad, body),
             (HpkeAead::ChaCha20Poly1305, AeadCipher::ChaCha20Poly1305(c)) => {
-                c.encrypt(nonce, aad, body)
+                c.try_encrypt(nonce, aad, body)
             }
             // A cipher keyed for another AEAD (or none) is a crate bug, never
             // reached: the contexts key `cipher` from their own suite.
             _ => return Err(Error::AeadError),
-        };
+        }
+        .map_err(|_| Error::AeadError)?;
         tag_out.copy_from_slice(&tag);
         Ok(total)
     }
@@ -143,11 +147,16 @@ impl HpkeAead {
         tag_arr.copy_from_slice(tag);
         let buf = &mut out[..body.len()];
         buf.copy_from_slice(body);
+        // As in `seal`: an over-cap ciphertext is an `AeadError`, not a panic.
         let res = match (self, cipher) {
-            (HpkeAead::Aes128Gcm, AeadCipher::Aes128(c)) => c.decrypt(nonce, aad, buf, &tag_arr),
-            (HpkeAead::Aes256Gcm, AeadCipher::Aes256(c)) => c.decrypt(nonce, aad, buf, &tag_arr),
+            (HpkeAead::Aes128Gcm, AeadCipher::Aes128(c)) => {
+                c.try_decrypt(nonce, aad, buf, &tag_arr)
+            }
+            (HpkeAead::Aes256Gcm, AeadCipher::Aes256(c)) => {
+                c.try_decrypt(nonce, aad, buf, &tag_arr)
+            }
             (HpkeAead::ChaCha20Poly1305, AeadCipher::ChaCha20Poly1305(c)) => {
-                c.decrypt(nonce, aad, buf, &tag_arr)
+                c.try_decrypt(nonce, aad, buf, &tag_arr)
             }
             // See `seal`.
             _ => return Err(Error::AeadError),

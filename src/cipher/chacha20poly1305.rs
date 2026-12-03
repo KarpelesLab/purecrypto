@@ -8,9 +8,9 @@
 //!
 //! As with any (key, nonce)-based AEAD, a nonce must never repeat under one key.
 
-use super::TagMismatch;
 use super::chacha20::ChaCha20;
 use super::poly1305::Poly1305;
+use super::{AeadError, TagMismatch};
 use crate::ct::ConstantTimeEq;
 
 /// A ChaCha20-Poly1305 AEAD context keyed with a 256-bit key.
@@ -99,15 +99,42 @@ impl ChaCha20Poly1305 {
     /// catastrophic.
     pub const MAX_PLAINTEXT_LEN: u64 = (u32::MAX as u64) * 64;
 
+    /// [`AeadError::InputTooLong`] past [`Self::MAX_PLAINTEXT_LEN`].
+    fn check_len(len: u64) -> Result<(), AeadError> {
+        if len > Self::MAX_PLAINTEXT_LEN {
+            return Err(AeadError::InputTooLong);
+        }
+        Ok(())
+    }
+
     /// Encrypts `buffer` in place and returns the 16-byte tag, binding `aad`.
     ///
     /// # Panics
-    /// Panics if `buffer.len()` exceeds [`Self::MAX_PLAINTEXT_LEN`].
+    /// Panics if `buffer.len()` exceeds [`Self::MAX_PLAINTEXT_LEN`]. Callers
+    /// whose input sizes come from untrusted input should use
+    /// [`try_encrypt`](Self::try_encrypt).
     pub fn encrypt(&self, nonce: &[u8; 12], aad: &[u8], buffer: &mut [u8]) -> [u8; 16] {
         assert!(
-            (buffer.len() as u64) <= Self::MAX_PLAINTEXT_LEN,
+            Self::check_len(buffer.len() as u64).is_ok(),
             "ChaCha20-Poly1305 plaintext exceeds 2^32 − 1 blocks (RFC 8439 §2.8)"
         );
+        self.encrypt_inner(nonce, aad, buffer)
+    }
+
+    /// Fallible [`encrypt`](Self::encrypt): returns
+    /// [`AeadError::InputTooLong`] instead of panicking when `buffer.len()`
+    /// exceeds [`Self::MAX_PLAINTEXT_LEN`]. `buffer` is untouched on error.
+    pub fn try_encrypt(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buffer: &mut [u8],
+    ) -> Result<[u8; 16], AeadError> {
+        Self::check_len(buffer.len() as u64)?;
+        Ok(self.encrypt_inner(nonce, aad, buffer))
+    }
+
+    fn encrypt_inner(&self, nonce: &[u8; 12], aad: &[u8], buffer: &mut [u8]) -> [u8; 16] {
         let mut otk = self.poly_key(nonce);
         let mut mac = Self::mac_with_aad(&otk, aad);
         #[cfg(target_arch = "x86_64")]
@@ -133,7 +160,9 @@ impl ChaCha20Poly1305 {
     /// ciphertext and [`TagMismatch`] is returned.
     ///
     /// # Panics
-    /// Panics if `buffer.len()` exceeds [`Self::MAX_PLAINTEXT_LEN`].
+    /// Panics if `buffer.len()` exceeds [`Self::MAX_PLAINTEXT_LEN`]. Callers
+    /// whose input sizes come from untrusted input should use
+    /// [`try_decrypt`](Self::try_decrypt).
     pub fn decrypt(
         &self,
         nonce: &[u8; 12],
@@ -142,9 +171,35 @@ impl ChaCha20Poly1305 {
         tag: &[u8; 16],
     ) -> Result<(), TagMismatch> {
         assert!(
-            (buffer.len() as u64) <= Self::MAX_PLAINTEXT_LEN,
+            Self::check_len(buffer.len() as u64).is_ok(),
             "ChaCha20-Poly1305 ciphertext exceeds 2^32 − 1 blocks (RFC 8439 §2.8)"
         );
+        self.decrypt_inner(nonce, aad, buffer, tag)
+    }
+
+    /// Fallible [`decrypt`](Self::decrypt): returns
+    /// [`AeadError::InputTooLong`] instead of panicking when `buffer.len()`
+    /// exceeds [`Self::MAX_PLAINTEXT_LEN`], and [`AeadError::TagMismatch`]
+    /// when the tag does not verify. `buffer` is left as ciphertext on
+    /// either error.
+    pub fn try_decrypt(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag: &[u8; 16],
+    ) -> Result<(), AeadError> {
+        Self::check_len(buffer.len() as u64)?;
+        Ok(self.decrypt_inner(nonce, aad, buffer, tag)?)
+    }
+
+    fn decrypt_inner(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag: &[u8; 16],
+    ) -> Result<(), TagMismatch> {
         let mut otk = self.poly_key(nonce);
         let mut mac = Self::mac_with_aad(&otk, aad);
         // The stitched loop decrypts its prefix while authenticating it; on
@@ -328,6 +383,41 @@ only one tip for the future, sunscreen would be it.",
                 assert_eq!(buf, pt, "round trip len={len}");
             }
         }
+    }
+
+    /// The fallible twins' guard: exactly `MAX_PLAINTEXT_LEN` is accepted,
+    /// one byte more is `InputTooLong` (a buffer that size cannot be
+    /// allocated in a test, so the comparison is driven directly).
+    #[test]
+    fn try_length_guard_reports_input_too_long() {
+        let cap = core::hint::black_box(ChaCha20Poly1305::MAX_PLAINTEXT_LEN);
+        assert_eq!(ChaCha20Poly1305::check_len(cap), Ok(()));
+        assert_eq!(
+            ChaCha20Poly1305::check_len(cap + 1),
+            Err(AeadError::InputTooLong)
+        );
+    }
+
+    /// `try_encrypt` / `try_decrypt` agree with the panicking API and report
+    /// a bad tag as `TagMismatch`, leaving the ciphertext in place.
+    #[test]
+    fn try_encrypt_decrypt_roundtrip() {
+        let aead = ChaCha20Poly1305::new(&[3u8; 32]);
+        let nonce = [4u8; 12];
+        let pt = [0x6Bu8; 300];
+        let (mut a, mut b) = (pt, pt);
+        let ta = aead.encrypt(&nonce, b"ad", &mut a);
+        let tb = aead.try_encrypt(&nonce, b"ad", &mut b).unwrap();
+        assert_eq!((a, ta), (b, tb));
+        let mut bad = tb;
+        bad[0] ^= 1;
+        assert_eq!(
+            aead.try_decrypt(&nonce, b"ad", &mut b, &bad),
+            Err(AeadError::TagMismatch)
+        );
+        assert_eq!(b, a);
+        aead.try_decrypt(&nonce, b"ad", &mut b, &tb).unwrap();
+        assert_eq!(b, pt);
     }
 
     #[test]

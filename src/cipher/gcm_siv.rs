@@ -286,11 +286,28 @@ impl AesGcmSiv {
     /// RFC 8452 §6 AAD cap, 2^36 bytes.
     pub const MAX_AAD_LEN: u64 = 1u64 << 36;
 
-    /// Enforces the RFC 8452 §6 input-length limits, mirroring `gcm::validate`.
+    /// Enforces the RFC 8452 §6 input-length limits, mirroring `gcm::validate`:
+    /// [`AeadError::InputTooLong`] if `aad.len()` or `buffer.len()` exceeds
+    /// 2^36 bytes.
+    fn validate(aad: &[u8], buffer: &[u8]) -> Result<(), AeadError> {
+        Self::check_lens(aad.len() as u64, buffer.len() as u64)
+    }
+
+    /// The length comparison behind [`validate`](Self::validate), on plain
+    /// integers so the over-cap branch is testable without a 2^36-byte buffer.
+    fn check_lens(aad_len: u64, buffer_len: u64) -> Result<(), AeadError> {
+        if buffer_len > Self::MAX_PLAINTEXT_LEN || aad_len > Self::MAX_AAD_LEN {
+            return Err(AeadError::InputTooLong);
+        }
+        Ok(())
+    }
+
+    /// The panic the infallible entry points raise where the fallible twins
+    /// return [`AeadError::InputTooLong`].
     ///
     /// # Panics
-    /// Panics if `aad.len()` or `buffer.len()` exceeds 2^36 bytes.
-    fn validate(aad: &[u8], buffer: &[u8]) {
+    /// Always: if `aad.len()` or `buffer.len()` exceeds 2^36 bytes.
+    fn validate_or_panic(aad: &[u8], buffer: &[u8]) {
         assert!(
             (buffer.len() as u64) <= Self::MAX_PLAINTEXT_LEN,
             "AES-GCM-SIV plaintext exceeds 2^36 bytes (RFC 8452 §6)"
@@ -355,9 +372,28 @@ impl AesGcmSiv {
     ///
     /// # Panics
     /// Panics if `aad.len()` or `buffer.len()` exceeds the RFC 8452 §6 cap of
-    /// 2^36 bytes.
+    /// 2^36 bytes. Callers whose input sizes come from untrusted input should
+    /// use [`try_encrypt`](Self::try_encrypt).
     pub fn encrypt(&self, nonce: &[u8; 12], aad: &[u8], buffer: &mut [u8]) -> [u8; 16] {
-        Self::validate(aad, buffer);
+        Self::validate_or_panic(aad, buffer);
+        self.encrypt_inner(nonce, aad, buffer)
+    }
+
+    /// Fallible [`encrypt`](Self::encrypt): returns
+    /// [`AeadError::InputTooLong`] instead of panicking when `aad.len()` or
+    /// `buffer.len()` exceeds the RFC 8452 §6 cap of 2^36 bytes. `buffer` is
+    /// untouched on error.
+    pub fn try_encrypt(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buffer: &mut [u8],
+    ) -> Result<[u8; 16], AeadError> {
+        Self::validate(aad, buffer)?;
+        Ok(self.encrypt_inner(nonce, aad, buffer))
+    }
+
+    fn encrypt_inner(&self, nonce: &[u8; 12], aad: &[u8], buffer: &mut [u8]) -> [u8; 16] {
         let (mut auth_key, enc_cipher) = self.derive_keys(nonce);
         let tag = Self::make_tag(&auth_key, &enc_cipher, nonce, aad, buffer);
         Self::ctr(&enc_cipher, &tag, buffer);
@@ -375,7 +411,8 @@ impl AesGcmSiv {
     ///
     /// # Panics
     /// Panics if `aad.len()` or `buffer.len()` exceeds the RFC 8452 §6 cap of
-    /// 2^36 bytes.
+    /// 2^36 bytes. Callers whose input sizes come from untrusted input should
+    /// use [`try_decrypt`](Self::try_decrypt).
     pub fn decrypt(
         &self,
         nonce: &[u8; 12],
@@ -383,7 +420,33 @@ impl AesGcmSiv {
         buffer: &mut [u8],
         tag: &[u8; 16],
     ) -> Result<(), TagMismatch> {
-        Self::validate(aad, buffer);
+        Self::validate_or_panic(aad, buffer);
+        self.decrypt_inner(nonce, aad, buffer, tag)
+    }
+
+    /// Fallible [`decrypt`](Self::decrypt): returns
+    /// [`AeadError::InputTooLong`] instead of panicking when `aad.len()` or
+    /// `buffer.len()` exceeds the RFC 8452 §6 cap of 2^36 bytes (`buffer` is
+    /// untouched), and [`AeadError::TagMismatch`] when the tag does not
+    /// verify (`buffer` is wiped, as in [`decrypt`](Self::decrypt)).
+    pub fn try_decrypt(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag: &[u8; 16],
+    ) -> Result<(), AeadError> {
+        Self::validate(aad, buffer)?;
+        Ok(self.decrypt_inner(nonce, aad, buffer, tag)?)
+    }
+
+    fn decrypt_inner(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag: &[u8; 16],
+    ) -> Result<(), TagMismatch> {
         let (mut auth_key, enc_cipher) = self.derive_keys(nonce);
         // CTR-decrypt first (POLYVAL is over the plaintext).
         Self::ctr(&enc_cipher, tag, buffer);
@@ -582,8 +645,50 @@ mod tests {
         assert_eq!(AesGcmSiv::MAX_PLAINTEXT_LEN, 1u64 << 36);
         assert_eq!(AesGcmSiv::MAX_AAD_LEN, 1u64 << 36);
         // Ordinary inputs pass the guard without panicking.
-        AesGcmSiv::validate(&[0u8; 32], &[0u8; 64]);
-        AesGcmSiv::validate(&[], &[]);
+        AesGcmSiv::validate_or_panic(&[0u8; 32], &[0u8; 64]);
+        AesGcmSiv::validate_or_panic(&[], &[]);
+        assert_eq!(AesGcmSiv::validate(&[0u8; 32], &[0u8; 64]), Ok(()));
+        assert_eq!(AesGcmSiv::validate(&[], &[]), Ok(()));
+    }
+
+    /// The fallible twins' guard: exactly at the RFC 8452 §6 caps is
+    /// accepted, one byte over either cap is `InputTooLong` (so `try_encrypt`
+    /// / `try_decrypt` report it instead of panicking).
+    #[test]
+    fn try_length_guard_reports_input_too_long() {
+        let cap = core::hint::black_box(AesGcmSiv::MAX_PLAINTEXT_LEN);
+        assert_eq!(AesGcmSiv::check_lens(cap, cap), Ok(()));
+        assert_eq!(
+            AesGcmSiv::check_lens(0, cap + 1),
+            Err(AeadError::InputTooLong)
+        );
+        assert_eq!(
+            AesGcmSiv::check_lens(cap + 1, 0),
+            Err(AeadError::InputTooLong)
+        );
+    }
+
+    /// `try_encrypt` / `try_decrypt` agree with the panicking API on valid
+    /// input and report a bad tag as `TagMismatch`, wiping the buffer.
+    #[test]
+    fn try_encrypt_decrypt_roundtrip() {
+        let siv = AesGcmSiv::new(&[7u8; 32]);
+        let nonce = [9u8; 12];
+        let pt = *b"fallible GCM-SIV round trip.....";
+        let mut a = pt;
+        let mut b = pt;
+        let ta = siv.encrypt(&nonce, b"ad", &mut a);
+        let tb = siv.try_encrypt(&nonce, b"ad", &mut b).unwrap();
+        assert_eq!((a, ta), (b, tb));
+        siv.try_decrypt(&nonce, b"ad", &mut b, &tb).unwrap();
+        assert_eq!(b, pt);
+        let mut bad = tb;
+        bad[3] ^= 0x10;
+        assert_eq!(
+            siv.try_decrypt(&nonce, b"ad", &mut a, &bad),
+            Err(AeadError::TagMismatch)
+        );
+        assert_eq!(a, [0u8; 32]);
     }
 
     // The guard rejects inputs above the cap. We can't allocate 2^36 bytes to
