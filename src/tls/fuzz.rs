@@ -89,6 +89,9 @@ pub mod selector {
     pub const ECH_RETRY_CONFIGS: u8 = 32;
     /// [`ech_outer_position`](super::ech_outer_position) (`ech`).
     pub const ECH_OUTER_POSITION: u8 = 33;
+    /// [`compressed_certificate`](super::compressed_certificate)
+    /// (`cert-compression`).
+    pub const COMPRESSED_CERTIFICATE: u8 = 34;
     /// [`extension_body`](super::extension_body): the next byte picks the
     /// extension-body parser.
     pub const EXTENSION_BODY: u8 = 40;
@@ -141,6 +144,8 @@ pub fn dispatch(data: &[u8]) {
         ECH_RETRY_CONFIGS => drop(ech_retry_configs(body)),
         #[cfg(feature = "ech")]
         ECH_OUTER_POSITION => drop(ech_outer_position(body)),
+        #[cfg(feature = "cert-compression")]
+        COMPRESSED_CERTIFICATE => drop(compressed_certificate(body)),
         EXTENSION_BODY => {
             if let Some((&which, rest)) = body.split_first() {
                 drop(extension_body(which, rest));
@@ -331,6 +336,14 @@ pub fn new_session_ticket12(body: &[u8]) -> Result<(), Error> {
 // ---- ECH ----------------------------------------------------------------
 
 /// `encrypted_client_hello` extension body decoder (outer / inner forms).
+/// Decodes an RFC 8879 `CompressedCertificate` body (algorithm,
+/// `uncompressed_length`, compressed bytes) and runs the selected
+/// decompressor under the bomb cap; the decompressed bytes are dropped.
+#[cfg(feature = "cert-compression")]
+pub fn compressed_certificate(body: &[u8]) -> Result<(), Error> {
+    crate::tls::cert_compression::decode_compressed_certificate(body).map(drop)
+}
+
 #[cfg(feature = "ech")]
 pub fn ech_extension(body: &[u8]) -> Result<(), Error> {
     crate::tls::ech::extension::EchExtension::decode(body).map(drop)
@@ -479,6 +492,13 @@ mod tests {
             certificate_verify(&[0x04, 0x01, 0, 0]),
             Err(Error::IllegalParameter)
         ));
+        // CompressedCertificate: truncated framing and an unknown
+        // algorithm are both refused.
+        #[cfg(feature = "cert-compression")]
+        {
+            assert!(compressed_certificate(&[]).is_err());
+            assert!(compressed_certificate(&[0xFF, 0xFF, 0, 0, 1, 0, 0, 1, 0]).is_err());
+        }
     }
 
     /// `verify_server_chain` accepts a root-anchored leaf for its own name,
