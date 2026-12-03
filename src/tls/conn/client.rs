@@ -3249,9 +3249,16 @@ impl ClientConnection {
                             .replace_buf(state.inner_ch_bytes.clone());
                     }
                     state.outcome = Some(EchOutcome::Accepted);
+                } else if state.inner_transcript_swapped {
+                    // RFC 9849 §6.1.5: the HelloRetryRequest confirmed
+                    // acceptance, so the ServerHello must too; a change of
+                    // mind is an `illegal_parameter` abort, not a rejection.
+                    return Err(Error::IllegalParameter);
                 } else {
                     state.outcome = Some(EchOutcome::Rejected);
                 }
+            } else if state.inner_transcript_swapped {
+                return Err(Error::IllegalParameter);
             } else {
                 state.outcome = Some(EchOutcome::Rejected);
             }

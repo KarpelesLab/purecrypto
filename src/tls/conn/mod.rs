@@ -6139,6 +6139,99 @@ mod loopback_tests {
         assert_eq!(client.take_received_plaintext(), b"hrr+ech pong");
     }
 
+    /// RFC 9849 §6.1.5: once a HelloRetryRequest has confirmed ECH
+    /// acceptance, a ServerHello whose confirmation does not match is an
+    /// `illegal_parameter` abort — the client must not quietly downgrade to
+    /// "rejected" and carry on with the outer handshake.
+    #[cfg(feature = "ech")]
+    #[test]
+    fn ech_hrr_accepted_then_sh_unconfirmed_is_illegal_parameter() {
+        use crate::hpke::{HpkeAead, HpkeKdf, HpkeKem};
+        use crate::tls::ech::HpkeSymCipherSuite;
+        use crate::tls::ech::keys::{EchKeyPair, EchKeyRing};
+        use crate::tls::ech::{EchClient, EchConfigList, EchServer};
+
+        let mut srvkey_rng = HmacDrbg::<Sha256>::new(b"ech-hrr-sh-srvkey", b"nonce", &[]);
+        let key = Ed25519PrivateKey::generate(&mut srvkey_rng);
+        let validity = Validity::new(
+            Time::utc(2024, 1, 1, 0, 0, 0),
+            Time::utc(2034, 1, 1, 0, 0, 0),
+        );
+        let cert = Certificate::self_signed_general(
+            &CertSigner::Ed25519(&key),
+            &DistinguishedName::common_name("secret.example"),
+            &validity,
+            1,
+            false,
+            &["secret.example"],
+        )
+        .unwrap();
+        let cert_der = cert.to_der().to_vec();
+        let mut keygen_rng = HmacDrbg::<Sha256>::new(b"ech-hrr-sh-keygen", b"nonce", &[]);
+        let suites = alloc::vec![HpkeSymCipherSuite {
+            kdf_id: HpkeKdf::HkdfSha256.id(),
+            aead_id: HpkeAead::Aes128Gcm.id(),
+        }];
+        let pair = EchKeyPair::generate(
+            &mut keygen_rng,
+            HpkeKem::DhkemX25519HkdfSha256,
+            0x77,
+            b"public.example",
+            64,
+            suites,
+        )
+        .expect("ech keygen");
+        let list = EchConfigList::new(alloc::vec![pair.config().clone()]);
+        let ring = EchKeyRing::from_pairs(alloc::vec![pair]);
+        let server_config = ServerConfig::with_ed25519(alloc::vec![cert_der.clone()], key)
+            .with_ech_server(EchServer::new(ring, list.clone()))
+            .with_preferred_key_exchange_group(crate::tls::NamedGroup::Secp384r1);
+        let mut roots = RootCertStore::new();
+        roots.add_der(cert_der).unwrap();
+        let mut client_cfg = client_config(roots);
+        client_cfg.ech = Some(EchClient::from_config_list(list));
+        let mut crng = HmacDrbg::<Sha256>::new(b"ech-hrr-sh-c", b"nonce", &[]);
+        let srng = HmacDrbg::<Sha256>::new(b"ech-hrr-sh-s", b"nonce", &[]);
+        let mut client = ClientConnection::new_with_offer_partial_shares(
+            client_cfg,
+            "secret.example",
+            &mut crng,
+            &[CipherSuite::AES_128_GCM_SHA256],
+            &[NamedGroup::X25519, NamedGroup::SECP384R1],
+            &[NamedGroup::X25519],
+        );
+        let mut server = ServerConnection::new(server_config, srng);
+
+        // CH1 -> HRR (accepting) -> CH2.
+        server.read_tls(&client.write_tls());
+        server.process_new_packets().unwrap();
+        client.read_tls(&server.write_tls());
+        client.process_new_packets().unwrap();
+        server.read_tls(&client.write_tls());
+        server.process_new_packets().unwrap();
+        let mut flight = server.write_tls();
+
+        // Flip a bit of the ServerHello's random[24..32] (the ECH
+        // confirmation): handshake bytes 30..38 of the SH record.
+        let mut p = 0;
+        let mut patched = false;
+        while p + 5 <= flight.len() {
+            let frag_len = ((flight[p + 3] as usize) << 8) | (flight[p + 4] as usize);
+            if flight[p] == 0x16 && flight[p + 5] == 0x02 {
+                flight[p + 5 + 30] ^= 0x01;
+                patched = true;
+                break;
+            }
+            p += 5 + frag_len;
+        }
+        assert!(patched, "no ServerHello record found");
+        client.read_tls(&flight);
+        assert_eq!(
+            client.process_new_packets(),
+            Err(crate::tls::Error::IllegalParameter)
+        );
+    }
+
     /// Negative ECH HRR signal: a man-in-the-middle (modeled here by
     /// flipping a byte of the HRR's `encrypted_client_hello` payload
     /// on the wire between server and client) breaks the
