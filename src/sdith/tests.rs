@@ -97,7 +97,12 @@ mod kat {
         use crate::rng::nist_kat::NistKatDrbg;
         let mut drbg = NistKatDrbg::new(seed);
         let (sk, pk) = PrivateKey::generate(set, &mut drbg);
-        let sig = sk.sign(&mut drbg, msg);
+        // `crypto_sign` uses its `randombytes` output verbatim (the public
+        // API hedges it).
+        let mut entropy = alloc::vec![0u8; 2 * set.params().lb()];
+        crate::rng::RngCore::fill_bytes(&mut drbg, &mut entropy);
+        let mut sig = alloc::vec![0u8; set.signature_size()];
+        sk.sign_with_entropy(msg, &entropy, &mut sig);
         assert!(
             pk.verify(&sig, msg),
             "{}: own signature rejected",
@@ -237,4 +242,40 @@ fn round_trip_and_tamper() {
         let mut out = alloc::vec![0u8; sig.len() + 1];
         assert!(sk.sign_into(&mut rng, msg, &mut out).is_err());
     }
+}
+
+/// An RNG that always returns the same bytes (a forked / snapshot-restored
+/// generator).
+struct StuckRng;
+
+impl crate::rng::RngCore for StuckRng {
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        dest.fill(0x5a);
+    }
+}
+
+impl crate::rng::CryptoRng for StuckRng {}
+
+#[test]
+fn signing_is_hedged_against_rng_repeats() {
+    use crate::hash::Sha256;
+    use crate::rng::HmacDrbg;
+    let set = ParamSet::L1Fast;
+    let mut rng = HmacDrbg::<Sha256>::new(b"sdith hedge", b"", &[]);
+    let (sk, pk) = PrivateKey::generate(set, &mut rng);
+    let lb = set.params().lb();
+    let s1 = sk.sign(&mut StuckRng, b"message one");
+    let s2 = sk.sign(&mut StuckRng, b"message two");
+    assert!(pk.verify(&s1, b"message one"));
+    assert!(pk.verify(&s2, b"message two"));
+    // The salt and the root-seed-dependent parts differ although the RNG
+    // output was identical (the salt is the signature's first field).
+    assert_ne!(s1[..lb], s2[..lb]);
+    assert_ne!(s1[lb..], s2[lb..]);
+    // Same message, same RNG output: deterministic.
+    assert_eq!(s1, sk.sign(&mut StuckRng, b"message one"));
+    // The unhedged core with the raw RNG bytes gives a different signature.
+    let mut raw = alloc::vec![0u8; set.signature_size()];
+    sk.sign_with_entropy(b"message one", &alloc::vec![0x5a; 2 * lb], &mut raw);
+    assert_ne!(raw, s1);
 }

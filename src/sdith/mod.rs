@@ -62,6 +62,12 @@
 //! is the key-generation sampler's accept / reject bit for a discarded
 //! out-of-range draw. Secret intermediates are wiped on drop.
 //!
+//! Signing is hedged: the salt and root seed are derived from the RNG
+//! output together with the private key and the message (see
+//! [`PrivateKey::sign`]), so a repeated RNG output across two messages does
+//! not reveal the witness. The KAT tests drive the unhedged specification
+//! core directly and still match byte for byte.
+//!
 //! Signing keeps the whole seed tree (`2 τ 2^κ` seeds: ~0.7 MB for
 //! category I short, ~3 MB for category V short) plus the λ × L VOLE
 //! matrix and its transpose, so the module requires `alloc`.
@@ -300,8 +306,16 @@ impl PrivateKey {
         self.set.signature_size()
     }
 
-    /// Signs `msg` (spec §3.1.2), drawing the `2λ/8`-byte salt and root seed
-    /// from `rng`.
+    /// Signs `msg` (spec §3.1.2).
+    ///
+    /// Signing is *hedged*: `rng` supplies `2λ/8` fresh bytes, and the salt
+    /// and root seed are derived as
+    /// `SHAKE256("purecrypto/SDitH/hedge/v1" ‖ set ‖ sk ‖ rnd ‖ msg)`. A
+    /// repeated or predictable RNG output (a forked process, a restored VM
+    /// snapshot) therefore no longer reuses the secret root seed across two
+    /// different messages, which would reveal the witness. With a healthy
+    /// RNG the output distribution is that of the specification, and the
+    /// signatures verify under any SDitH verifier.
     pub fn sign<R: RngCore + CryptoRng>(&self, rng: &mut R, msg: &[u8]) -> Vec<u8> {
         let mut sig = alloc::vec![0u8; self.signature_len()];
         self.sign_into(rng, msg, &mut sig)
@@ -310,7 +324,8 @@ impl PrivateKey {
     }
 
     /// Signs `msg` into `out`, which must be exactly
-    /// [`signature_len`](Self::signature_len) bytes.
+    /// [`signature_len`](Self::signature_len) bytes. Hedged as described on
+    /// [`sign`](Self::sign).
     pub fn sign_into<R: RngCore + CryptoRng>(
         &self,
         rng: &mut R,
@@ -321,13 +336,29 @@ impl PrivateKey {
             return Err(Error::InvalidLength);
         }
         let p = self.set.params();
+        let n = 2 * p.lb();
+        let mut rnd = [0u8; 64];
+        rng.fill_bytes(&mut rnd[..n]);
         let mut entropy = [0u8; 64];
-        rng.fill_bytes(&mut entropy[..2 * p.lb()]);
-        self.sign_with_entropy(msg, &entropy[..2 * p.lb()], out);
+        {
+            use crate::hash::{ExtendableOutput, Shake256, XofReader};
+            let mut x = Shake256::new();
+            x.update(b"purecrypto/SDitH/hedge/v1");
+            x.update(&[self.set as u8]);
+            x.update(self.to_bytes());
+            x.update(&rnd[..n]);
+            x.update(msg);
+            x.finalize_xof().read(&mut entropy[..n]);
+        }
+        self.sign_with_entropy(msg, &entropy[..n], out);
+        crate::zeroize::Zeroize::zeroize(&mut rnd);
         crate::zeroize::Zeroize::zeroize(&mut entropy);
         Ok(())
     }
 
+    /// The specification's deterministic signing core, with
+    /// `entropy = salt ‖ root_seed` used verbatim (the KAT tests drive it
+    /// with the reference `randombytes` output).
     fn sign_with_entropy(&self, msg: &[u8], entropy: &[u8], out: &mut [u8]) {
         let p = self.set.params();
         let sk = self.to_bytes();
