@@ -1,0 +1,3 @@
+# Test vectors are compared byte-for-byte (and some parsers split on "\n\n"):
+# check them out exactly as committed on every platform, never with CRLF.
+testdata/** -text
