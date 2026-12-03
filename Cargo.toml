@@ -306,6 +306,10 @@ slhdsa = ["hash", "rng"]
 # from restricted syndrome decoding, all 18 R-SDP / R-SDP(G) parameter sets.
 # Opt-in; needs alloc for the signing / verification working memory.
 cross = ["hash", "rng", "alloc"]
+# SQIsign (NIST additional signatures, round 3): isogeny-based signatures,
+# keygen/sign/verify for the three parameter sets (NIST levels I/III/V).
+# Pure integer arithmetic, no allocator needed.
+sqisign = ["hash", "rng"]
 # Ascon (NIST SP 800-232 lightweight cryptography): Ascon-AEAD128 plus
 # Ascon-Hash256 / Ascon-XOF128 / Ascon-CXOF128, all from one 320-bit
 # permutation.

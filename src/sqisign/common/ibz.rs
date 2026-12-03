@@ -1,0 +1,1889 @@
+//! Fixed-width signed big integers (reference `mp/ref/lvlx/mp.c`).
+//!
+//! Faithful port of the reference `ibz_t`: two's-complement limbs plus a
+//! tracked bit-length bound `bitlen` (`−2^(bitlen−1) < value < 2^(bitlen−1)`).
+//! The bound is part of the observable behaviour — e.g. the number of bytes
+//! `ibz_rand_interval` draws depends on it — so every function updates it
+//! exactly as the reference does, and the limb-level routines are ported
+//! line by line. Algorithms whose result is mathematically determined
+//! (division, square roots, modular exponentiation, primality) use local
+//! implementations that produce the same values, bounds and randomness draws.
+//!
+//! Like the reference, everything here except the `ct_*` family and the
+//! `*_ct` helpers is variable time.
+
+#![allow(dead_code)]
+#![allow(clippy::needless_range_loop)]
+
+use super::params::IBZ_NLIMBS;
+use crate::sqisign::prng::PrngDomain;
+
+const NB: i32 = 64;
+const MAXB: i32 = IBZ_NLIMBS as i32 * NB;
+
+#[inline]
+const fn nlimbs(bits: i32) -> usize {
+    ((bits + (NB - 1)) / NB) as usize
+}
+
+/// A reference `ibz_t`.
+#[derive(Clone, Copy)]
+pub(crate) struct Ibz {
+    pub(crate) bitlen: i32,
+    pub(crate) limbs: [u64; IBZ_NLIMBS],
+}
+
+impl core::fmt::Debug for Ibz {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let neg = !self.is_positive();
+        let a = self.abs();
+        let n = nlimbs(a.bitlen);
+        if neg {
+            f.write_str("-")?;
+        }
+        f.write_str("0x")?;
+        let mut started = false;
+        for i in (0..n).rev() {
+            if started {
+                write!(f, "{:016x}", a.limbs[i])?;
+            } else if a.limbs[i] != 0 || i == 0 {
+                write!(f, "{:x}", a.limbs[i])?;
+                started = true;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl PartialEq for Ibz {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == 0
+    }
+}
+
+#[inline]
+fn propagate_bit(a: &mut u64, i: i32) {
+    let v = 1u64 << i;
+    *a = (*a & (v - 1)).wrapping_sub(*a & v);
+}
+
+#[inline]
+fn digit_bitlen(x: u64) -> i32 {
+    64 - x.leading_zeros() as i32
+}
+
+#[inline]
+fn ct_limb_bit_length(x: u64) -> i32 {
+    (64 - (x | 1).leading_zeros() as i32) & ((x != 0) as i32).wrapping_neg()
+}
+
+// ---------------------------------------------------------------------------
+// Unsigned limb helpers.
+// ---------------------------------------------------------------------------
+
+/// Scratch width for the unsigned helpers.
+const WS: usize = 2 * IBZ_NLIMBS + 4;
+
+/// Logical right shift by `1..=63` over `nwords` limbs (reference `mp_shiftr`).
+fn mp_shiftr(x: &mut [u64], shift: u32, nwords: usize) -> u64 {
+    let bit_out = x[0] & 1;
+    for i in 0..nwords - 1 {
+        x[i] = (x[i] >> shift) ^ (x[i + 1] << (64 - shift));
+    }
+    x[nwords - 1] >>= shift;
+    bit_out
+}
+
+fn multiple_mp_shiftr(x: &mut [u64], shift: u32, nwords: usize) {
+    let mut t = shift;
+    while t > 63 {
+        mp_shiftr(x, 63, nwords);
+        t -= 63;
+    }
+    if t > 0 {
+        mp_shiftr(x, t, nwords);
+    }
+}
+
+fn multiple_mp_shiftl(x: &mut [u64], shift: u32, nwords: usize) {
+    let word_shift = (shift / 64) as isize;
+    let bit_shift = shift % 64;
+    for i in (0..nwords as isize).rev() {
+        let src = i - word_shift;
+        let lo = if src >= 0 { x[src as usize] } else { 0 };
+        let hi = if src > 0 { x[(src - 1) as usize] } else { 0 };
+        x[i as usize] = if bit_shift == 0 {
+            lo
+        } else {
+            (lo << bit_shift) | (hi >> (64 - bit_shift))
+        };
+    }
+}
+
+/// Unsigned `u / v` (Knuth D). `u` has `ulen` limbs, `v` has `vlen` limbs
+/// with `v[vlen−1] != 0`. Writes `q` (`ulen − vlen + 1` limbs, rest zero up to
+/// `q.len()`) and `r` (`vlen` limbs).
+fn mp_divmod(q: &mut [u64], r: &mut [u64], u: &[u64], ulen: usize, v: &[u64], vlen: usize) {
+    for x in q.iter_mut() {
+        *x = 0;
+    }
+    for x in r.iter_mut().take(vlen) {
+        *x = 0;
+    }
+    // compare
+    if ulen < vlen || (ulen == vlen && mp_compare(&u[..ulen], &v[..vlen]) < 0) {
+        r[..ulen].copy_from_slice(&u[..ulen]);
+        return;
+    }
+    if vlen == 1 {
+        let d = v[0] as u128;
+        let mut rem: u128 = 0;
+        for i in (0..ulen).rev() {
+            let cur = (rem << 64) | u[i] as u128;
+            q[i] = (cur / d) as u64;
+            rem = cur % d;
+        }
+        r[0] = rem as u64;
+        return;
+    }
+    let s = v[vlen - 1].leading_zeros();
+    let mut vn = [0u64; WS];
+    let mut un = [0u64; WS];
+    for i in (1..vlen).rev() {
+        vn[i] = (v[i] << s) | if s > 0 { v[i - 1] >> (64 - s) } else { 0 };
+    }
+    vn[0] = v[0] << s;
+    un[ulen] = if s > 0 { u[ulen - 1] >> (64 - s) } else { 0 };
+    for i in (1..ulen).rev() {
+        un[i] = (u[i] << s) | if s > 0 { u[i - 1] >> (64 - s) } else { 0 };
+    }
+    un[0] = u[0] << s;
+    let b: u128 = 1 << 64;
+    for j in (0..=(ulen - vlen)).rev() {
+        let num = ((un[j + vlen] as u128) << 64) | un[j + vlen - 1] as u128;
+        let mut qhat = num / vn[vlen - 1] as u128;
+        let mut rhat = num % vn[vlen - 1] as u128;
+        while qhat >= b || qhat * vn[vlen - 2] as u128 > ((rhat << 64) | un[j + vlen - 2] as u128) {
+            qhat -= 1;
+            rhat += vn[vlen - 1] as u128;
+            if rhat >= b {
+                break;
+            }
+        }
+        // multiply and subtract
+        let mut borrow: i128 = 0;
+        let mut carry: u128 = 0;
+        for i in 0..vlen {
+            let p = qhat * vn[i] as u128 + carry;
+            carry = p >> 64;
+            let t = un[i + j] as i128 - borrow - (p as u64) as i128;
+            un[i + j] = t as u64;
+            borrow = if t < 0 { 1 } else { 0 };
+        }
+        let t = un[j + vlen] as i128 - borrow - carry as i128;
+        un[j + vlen] = t as u64;
+        if t < 0 {
+            qhat -= 1;
+            let mut c: u128 = 0;
+            for i in 0..vlen {
+                let s2 = un[i + j] as u128 + vn[i] as u128 + c;
+                un[i + j] = s2 as u64;
+                c = s2 >> 64;
+            }
+            un[j + vlen] = un[j + vlen].wrapping_add(c as u64);
+        }
+        q[j] = qhat as u64;
+    }
+    for i in 0..vlen {
+        r[i] = if s > 0 {
+            (un[i] >> s) | (un[i + 1] << (64 - s))
+        } else {
+            un[i]
+        };
+    }
+}
+
+fn mp_compare(a: &[u64], b: &[u64]) -> i32 {
+    let n = a.len().max(b.len());
+    for i in (0..n).rev() {
+        let x = if i < a.len() { a[i] } else { 0 };
+        let y = if i < b.len() { b[i] } else { 0 };
+        if x > y {
+            return 1;
+        }
+        if x < y {
+            return -1;
+        }
+    }
+    0
+}
+
+fn mp_add_raw(r: &mut [u64], rlen: usize, a: &[u64], alen: usize, b: &[u64], blen: usize) -> u64 {
+    let mut carry = 0u64;
+    for i in 0..rlen {
+        let x = if i < alen { a[i] } else { 0 };
+        let y = if i < blen { b[i] } else { 0 };
+        let s = x as u128 + y as u128 + carry as u128;
+        r[i] = s as u64;
+        carry = (s >> 64) as u64;
+    }
+    carry
+}
+
+fn mp_sub_raw(r: &mut [u64], rlen: usize, a: &[u64], alen: usize, b: &[u64], blen: usize) -> u64 {
+    let mut borrow = 0u64;
+    for i in 0..rlen {
+        let x = if i < alen { a[i] } else { 0 };
+        let y = if i < blen { b[i] } else { 0 };
+        let d = (x as u128).wrapping_sub(y as u128 + borrow as u128);
+        r[i] = d as u64;
+        borrow = ((d >> 64) as u64) & 1;
+    }
+    borrow
+}
+
+/// `prod[0..alen+blen] = a * b` (unsigned).
+fn mp_mul_raw(prod: &mut [u64], a: &[u64], alen: usize, b: &[u64], blen: usize) {
+    for x in prod.iter_mut().take(alen + blen) {
+        *x = 0;
+    }
+    for i in 0..alen {
+        let mut carry: u128 = 0;
+        for j in 0..blen {
+            let s = prod[i + j] as u128 + a[i] as u128 * b[j] as u128 + carry;
+            prod[i + j] = s as u64;
+            carry = s >> 64;
+        }
+        prod[i + blen] = carry as u64;
+    }
+}
+
+/// Reference `mp_div_qlen`.
+fn mp_div_qlen(ulen: usize, vlen: usize) -> usize {
+    let n = vlen;
+    let un_len = ulen + 1;
+    let mut t = un_len / n;
+    if !un_len.is_multiple_of(n) {
+        t += 1;
+    }
+    t * n + 1
+}
+
+// ---------------------------------------------------------------------------
+// Lehmer (Jebelean double-digit) helpers, ported verbatim.
+// ---------------------------------------------------------------------------
+
+fn mp_lehmer_inner(x: u128, y: u128) -> (i32, i64, i64, i64, i64) {
+    let (mut a, mut b, mut c, mut d): (i128, i128, i128, i128) = (1, 0, 0, 1);
+    let mut xx = x;
+    let mut yy = y;
+    let bound: i128 = 1 << 62;
+    let q_bound: u128 = 1 << 64;
+    let q_small = 32;
+    let mut steps = 0;
+    loop {
+        if yy == 0 {
+            break;
+        }
+        let q;
+        let rem;
+        {
+            let mut r = xx;
+            let mut cnt = 0;
+            while cnt < q_small && r >= yy {
+                r -= yy;
+                cnt += 1;
+            }
+            if r < yy {
+                q = cnt as u128;
+                rem = r;
+            } else {
+                let extra_q = r / yy;
+                q = q_small as u128 + extra_q;
+                rem = r - extra_q * yy;
+            }
+        }
+        if q >= q_bound {
+            break;
+        }
+        let w = q as i128;
+        let nc = a - w * c;
+        let nd = b - w * d;
+        if nc > bound || nc < -bound || nd > bound || nd < -bound {
+            break;
+        }
+        let na = c;
+        let nb = d;
+        let nx = yy;
+        let ny = rem;
+        let mut v_diff = nd - d;
+        if v_diff < 0 {
+            v_diff = -v_diff;
+        }
+        let abs_nd = if nd < 0 { -nd } else { nd };
+        if !(ny >= abs_nd as u128 && nx - ny >= v_diff as u128) {
+            break;
+        }
+        a = na;
+        b = nb;
+        c = nc;
+        d = nd;
+        xx = nx;
+        yy = ny;
+        steps += 1;
+        if b == 0 {
+            break;
+        }
+    }
+    (steps, a as i64, b as i64, c as i64, d as i64)
+}
+
+/// `result[0..reslen] = A*u + B*v`.
+fn mp_lehmer_combine(
+    result: &mut [u64],
+    reslen: usize,
+    a: i64,
+    u: &[u64],
+    len1: usize,
+    b: i64,
+    v: &[u64],
+    len2: usize,
+) {
+    let neg1 = a < 0;
+    let neg2 = b < 0;
+    let abs1 = a.unsigned_abs();
+    let abs2 = b.unsigned_abs();
+    let mut term1 = [0u64; WS];
+    let mut term2 = [0u64; WS];
+    let mut tmp1 = [0u64; WS];
+    let mut tmp2 = [0u64; WS];
+    mp_mul_raw(&mut tmp1, u, len1, &[abs1], 1);
+    mp_mul_raw(&mut tmp2, v, len2, &[abs2], 1);
+    let c1 = (len1 + 1).min(reslen);
+    let c2 = (len2 + 1).min(reslen);
+    term1[..c1].copy_from_slice(&tmp1[..c1]);
+    term2[..c2].copy_from_slice(&tmp2[..c2]);
+    if neg1 == neg2 {
+        mp_add_raw(result, reslen, &term1, reslen, &term2, reslen);
+    } else {
+        let (p, n) = if neg1 {
+            (&term2, &term1)
+        } else {
+            (&term1, &term2)
+        };
+        mp_sub_raw(result, reslen, p, reslen, n, reslen);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Variable-size Montgomery arithmetic for odd moduli (modexp helpers).
+// ---------------------------------------------------------------------------
+
+struct MontCtx {
+    n: [u64; IBZ_NLIMBS],
+    nl: usize,
+    ninv: u64,
+    r2: [u64; IBZ_NLIMBS],
+    one: [u64; IBZ_NLIMBS],
+}
+
+impl MontCtx {
+    /// `m` odd, positive.
+    fn new(m: &Ibz) -> MontCtx {
+        let bits = m.bitsize();
+        let nl = nlimbs(bits).max(1);
+        let mut n = [0u64; IBZ_NLIMBS];
+        n[..nl].copy_from_slice(&m.limbs[..nl]);
+        let mut x: u64 = 1;
+        for _ in 0..7 {
+            x = x.wrapping_mul(2u64.wrapping_sub(n[0].wrapping_mul(x)));
+        }
+        // R mod n and R^2 mod n via division
+        let mut big = [0u64; WS];
+        big[nl] = 1;
+        let mut q = [0u64; WS];
+        let mut r = [0u64; WS];
+        mp_divmod(&mut q, &mut r, &big, nl + 1, &n, nl);
+        let mut one = [0u64; IBZ_NLIMBS];
+        one[..nl].copy_from_slice(&r[..nl]);
+        let mut big2 = [0u64; WS];
+        big2[2 * nl] = 1;
+        mp_divmod(&mut q, &mut r, &big2, 2 * nl + 1, &n, nl);
+        let mut r2 = [0u64; IBZ_NLIMBS];
+        r2[..nl].copy_from_slice(&r[..nl]);
+        MontCtx {
+            n,
+            nl,
+            ninv: x.wrapping_neg(),
+            r2,
+            one,
+        }
+    }
+
+    fn mul(&self, a: &[u64; IBZ_NLIMBS], b: &[u64; IBZ_NLIMBS]) -> [u64; IBZ_NLIMBS] {
+        let nl = self.nl;
+        let mut t = [0u64; IBZ_NLIMBS + 2];
+        for i in 0..nl {
+            let mut carry: u128 = 0;
+            for j in 0..nl {
+                let s = t[j] as u128 + a[i] as u128 * b[j] as u128 + carry;
+                t[j] = s as u64;
+                carry = s >> 64;
+            }
+            let s = t[nl] as u128 + carry;
+            t[nl] = s as u64;
+            t[nl + 1] = (s >> 64) as u64;
+            let m = t[0].wrapping_mul(self.ninv) as u128;
+            let s = t[0] as u128 + m * self.n[0] as u128;
+            let mut carry = s >> 64;
+            for j in 1..nl {
+                let s = t[j] as u128 + m * self.n[j] as u128 + carry;
+                t[j - 1] = s as u64;
+                carry = s >> 64;
+            }
+            let s = t[nl] as u128 + carry;
+            t[nl - 1] = s as u64;
+            t[nl] = t[nl + 1] + (s >> 64) as u64;
+        }
+        let mut r = [0u64; IBZ_NLIMBS];
+        r[..nl].copy_from_slice(&t[..nl]);
+        if t[nl] != 0 || mp_compare(&r[..nl], &self.n[..nl]) >= 0 {
+            let mut d = [0u64; IBZ_NLIMBS];
+            mp_sub_raw(&mut d, nl, &r, nl, &self.n, nl);
+            r = d;
+        }
+        r
+    }
+
+    fn to_mont(&self, x: &Ibz) -> [u64; IBZ_NLIMBS] {
+        // x is reduced in [0, n)
+        let mut a = [0u64; IBZ_NLIMBS];
+        a[..self.nl].copy_from_slice(&x.limbs[..self.nl]);
+        self.mul(&a, &self.r2)
+    }
+
+    fn from_mont(&self, a: &[u64; IBZ_NLIMBS]) -> [u64; IBZ_NLIMBS] {
+        let mut one = [0u64; IBZ_NLIMBS];
+        one[0] = 1;
+        self.mul(a, &one)
+    }
+
+    fn pow(&self, a: &[u64; IBZ_NLIMBS], e: &Ibz) -> [u64; IBZ_NLIMBS] {
+        let nb = e.bitsize();
+        let mut acc = self.one;
+        for i in (0..nb).rev() {
+            acc = self.mul(&acc, &acc);
+            if (e.limbs[(i / 64) as usize] >> (i % 64)) & 1 == 1 {
+                acc = self.mul(&acc, a);
+            }
+        }
+        acc
+    }
+
+    fn eq(&self, a: &[u64; IBZ_NLIMBS], b: &[u64; IBZ_NLIMBS]) -> bool {
+        a[..self.nl] == b[..self.nl]
+    }
+
+    fn sub(&self, a: &[u64; IBZ_NLIMBS], b: &[u64; IBZ_NLIMBS]) -> [u64; IBZ_NLIMBS] {
+        let mut r = [0u64; IBZ_NLIMBS];
+        let borrow = mp_sub_raw(&mut r, self.nl, a, self.nl, b, self.nl);
+        if borrow != 0 {
+            let mut s = [0u64; IBZ_NLIMBS];
+            mp_add_raw(&mut s, self.nl, &r, self.nl, &self.n, self.nl);
+            r = s;
+        }
+        r
+    }
+
+    fn add(&self, a: &[u64; IBZ_NLIMBS], b: &[u64; IBZ_NLIMBS]) -> [u64; IBZ_NLIMBS] {
+        let mut r = [0u64; IBZ_NLIMBS + 1];
+        let c = mp_add_raw(&mut r, self.nl, a, self.nl, b, self.nl);
+        let mut out = [0u64; IBZ_NLIMBS];
+        out[..self.nl].copy_from_slice(&r[..self.nl]);
+        if c != 0 || mp_compare(&out[..self.nl], &self.n[..self.nl]) >= 0 {
+            let mut d = [0u64; IBZ_NLIMBS];
+            mp_sub_raw(&mut d, self.nl, &out, self.nl, &self.n, self.nl);
+            out = d;
+        }
+        out
+    }
+
+    fn zero(&self) -> [u64; IBZ_NLIMBS] {
+        [0u64; IBZ_NLIMBS]
+    }
+
+    fn to_ibz(&self, a: &[u64; IBZ_NLIMBS], bitlen: i32) -> Ibz {
+        let v = self.from_mont(a);
+        let mut r = Ibz::INIT0;
+        r.limbs[..self.nl].copy_from_slice(&v[..self.nl]);
+        r.bitlen = bitlen;
+        r
+    }
+}
+
+const SMALL_PRIMES: [u32; 171] = [
+    3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97,
+    101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193,
+    197, 199, 211, 223, 227, 229, 233, 239, 241, 251, 257, 263, 269, 271, 277, 281, 283, 293, 307,
+    311, 313, 317, 331, 337, 347, 349, 353, 359, 367, 373, 379, 383, 389, 397, 401, 409, 419, 421,
+    431, 433, 439, 443, 449, 457, 461, 463, 467, 479, 487, 491, 499, 503, 509, 521, 523, 541, 547,
+    557, 563, 569, 571, 577, 587, 593, 599, 601, 607, 613, 617, 619, 631, 641, 643, 647, 653, 659,
+    661, 673, 677, 683, 691, 701, 709, 719, 727, 733, 739, 743, 751, 757, 761, 769, 773, 787, 797,
+    809, 811, 821, 823, 827, 829, 839, 853, 857, 859, 863, 877, 881, 883, 887, 907, 911, 919, 929,
+    937, 941, 947, 953, 967, 971, 977, 983, 991, 997, 1009, 1013, 1019, 1021,
+];
+
+const JACOBI_BASES: [u32; 34] = [
+    2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97,
+    101, 103, 107, 109, 113, 127, 131, 137, 139,
+];
+
+/// `n mod m` for a small positive `m`, reading `NUM_LIMBS(bitlen)` limbs.
+fn mod_digit(n: &Ibz, m: u64) -> u64 {
+    let mut r: u64 = 0;
+    for i in (0..nlimbs(n.bitlen)).rev() {
+        let x = ((r as u128) << 64) + n.limbs[i] as u128;
+        r = (x % m as u128) as u64;
+    }
+    r
+}
+
+impl Ibz {
+    /// A zero-initialised `ibz_t x = { 0 }` (bit length 0).
+    pub(crate) const INIT0: Ibz = Ibz {
+        bitlen: 0,
+        limbs: [0u64; IBZ_NLIMBS],
+    };
+    pub(crate) const ZERO: Ibz = Ibz::from_raw(1, &[0]);
+    pub(crate) const ONE: Ibz = Ibz::from_raw(2, &[1]);
+    pub(crate) const TWO: Ibz = Ibz::from_raw(3, &[2]);
+    pub(crate) const THREE: Ibz = Ibz::from_raw(3, &[3]);
+
+    pub(crate) const fn from_raw(bitlen: i32, limbs: &[u64]) -> Ibz {
+        let mut l = [0u64; IBZ_NLIMBS];
+        let mut i = 0;
+        while i < limbs.len() {
+            l[i] = limbs[i];
+            i += 1;
+        }
+        Ibz { bitlen, limbs: l }
+    }
+
+    /// `ibz_init`.
+    pub(crate) fn new() -> Ibz {
+        Ibz::set(0, 0)
+    }
+
+    fn normalise(&mut self) {
+        let n = nlimbs(self.bitlen);
+        let b = self.bitlen - NB * (n as i32 - 1);
+        self.limbs[n - 1] &= u64::MAX >> (NB - b);
+        propagate_bit(&mut self.limbs[n - 1], b - 1);
+    }
+
+    /// `ibz_set(a, x, bitlen)`.
+    pub(crate) fn set(x: i64, bitlen: i32) -> Ibz {
+        let mut bitlen = bitlen;
+        bitlen += (bitlen == 0) as i32;
+        let flag = (bitlen <= 32) as i32;
+        let mut a = Ibz::INIT0;
+        a.bitlen = flag * bitlen + (1 - flag) * 32;
+        a.limbs[0] = x as u64;
+        a.normalise();
+        a
+    }
+
+    #[inline]
+    pub(crate) fn get_bound(&self) -> i32 {
+        self.bitlen
+    }
+
+    /// `ibz_set_bound`.
+    pub(crate) fn set_bound(&mut self, bitlen: i32) {
+        let bitlen = bitlen.clamp(0, MAXB);
+        if bitlen == self.bitlen {
+            return;
+        }
+        if bitlen > self.bitlen {
+            let n0 = nlimbs(self.bitlen);
+            let n1 = nlimbs(bitlen);
+            let bit = if n0 > 0 { self.limbs[n0 - 1] >> 63 } else { 0 };
+            for i in n0..n1 {
+                self.limbs[i] = bit.wrapping_neg();
+            }
+            self.bitlen = bitlen;
+        } else {
+            self.bitlen = bitlen + (bitlen == 0) as i32;
+            self.normalise();
+        }
+    }
+
+    pub(crate) fn with_bound(mut self, bitlen: i32) -> Ibz {
+        self.set_bound(bitlen);
+        self
+    }
+
+    /// `ibz_set_bound_ct`.
+    pub(crate) fn set_bound_ct(&mut self, bitlen: i32) {
+        let bitlen = bitlen.clamp(0, MAXB);
+        if bitlen >= self.bitlen {
+            let n0 = nlimbs(self.bitlen);
+            let n1 = nlimbs(bitlen);
+            let bit = if n0 > 0 { self.limbs[n0 - 1] >> 63 } else { 0 };
+            for i in n0..n1 {
+                self.limbs[i] = bit.wrapping_neg();
+            }
+            self.bitlen = bitlen;
+        } else {
+            self.bitlen = bitlen + (bitlen == 0) as i32;
+            let n = nlimbs(self.bitlen);
+            let b = self.bitlen - NB * (n as i32 - 1);
+            let mask_p = if b >= NB { u64::MAX } else { (1u64 << b) - 1 };
+            let signmask = ((self.limbs[n - 1] >> (b - 1)) & 1).wrapping_neg();
+            self.limbs[n - 1] = (self.limbs[n - 1] & mask_p) | (signmask & !mask_p);
+        }
+    }
+
+    /// `ibz_copy_bits`.
+    pub(crate) fn copy_bits(source: &[u64], bitlen: i32) -> Ibz {
+        let mut t = Ibz::INIT0;
+        let n = nlimbs(bitlen);
+        t.limbs[..n].copy_from_slice(&source[..n]);
+        t.bitlen = bitlen + 1;
+        let n1 = nlimbs(t.bitlen);
+        if n1 > n {
+            t.limbs[n1 - 1] = 0;
+        } else {
+            let j = bitlen - NB * (n1 as i32 - 1);
+            t.limbs[n1 - 1] &= (1u64 << j) - 1;
+        }
+        t
+    }
+
+    /// `ibz_copy_digits`.
+    pub(crate) fn copy_digits(source: &[u64], numwords: usize) -> Ibz {
+        Ibz::copy_bits(source, numwords as i32 * NB)
+    }
+
+    /// `ibz_to_digits`: writes the `NUM_LIMBS(bitsize)` significant limbs of a
+    /// non-negative value.
+    pub(crate) fn to_digits(&self, target: &mut [u64]) {
+        let bl = self.bitsize();
+        let n = nlimbs(bl);
+        target[..n].copy_from_slice(&self.limbs[..n]);
+    }
+
+    /// `ibz_to_digit_array`: zero-fills `target` then writes the digits.
+    pub(crate) fn to_digit_array(&self, target: &mut [u64]) {
+        for x in target.iter_mut() {
+            *x = 0;
+        }
+        self.to_digits(target);
+    }
+
+    /// `ibz_get`: the value mod 2^32 as `i32`.
+    #[inline]
+    pub(crate) fn get(&self) -> i32 {
+        self.limbs[0] as u32 as i32
+    }
+
+    #[inline]
+    fn sign_mask(&self) -> u64 {
+        // ~(digit_t)ibz_is_positive
+        let n = nlimbs(self.bitlen);
+        (self.limbs[n - 1] >> 63).wrapping_neg()
+    }
+
+    /// `ibz_add`.
+    pub(crate) fn add(&self, b: &Ibz) -> Ibz {
+        let a = self;
+        let la = nlimbs(a.bitlen);
+        let lb = nlimbs(b.bitlen);
+        let a_hi = a.sign_mask();
+        let b_hi = b.sign_mask();
+        let n = (a.bitlen.max(b.bitlen) + 1).min(MAXB);
+        let mut sum = Ibz::INIT0;
+        sum.bitlen = n;
+        let mut carry = 0u64;
+        for i in 0..nlimbs(n) {
+            let x = if i < la { a.limbs[i] } else { a_hi };
+            let y = if i < lb { b.limbs[i] } else { b_hi };
+            let s = x as u128 + y as u128 + carry as u128;
+            sum.limbs[i] = s as u64;
+            carry = (s >> 64) as u64;
+        }
+        sum
+    }
+
+    /// `ibz_sub`.
+    pub(crate) fn sub(&self, b: &Ibz) -> Ibz {
+        let a = self;
+        let la = nlimbs(a.bitlen);
+        let lb = nlimbs(b.bitlen);
+        let a_hi = a.sign_mask();
+        let b_hi = b.sign_mask();
+        let n = (a.bitlen.max(b.bitlen) + 1).min(MAXB);
+        let mut diff = Ibz::INIT0;
+        diff.bitlen = n;
+        let mut borrow = 0u64;
+        for i in 0..nlimbs(n) {
+            let x = if i < la { a.limbs[i] } else { a_hi };
+            let y = if i < lb { b.limbs[i] } else { b_hi };
+            let d = (x as u128).wrapping_sub(y as u128 + borrow as u128);
+            diff.limbs[i] = d as u64;
+            borrow = ((d >> 64) as u64) & 1;
+        }
+        diff
+    }
+
+    /// `ibz_mul`.
+    pub(crate) fn mul(&self, b: &Ibz) -> Ibz {
+        let a = self;
+        let m1_is_neg = a.sign_mask();
+        let m2_is_neg = b.sign_mask();
+        let m1 = a.cneg(m1_is_neg);
+        let m2 = b.cneg(m2_is_neg);
+        let mut res = Ibz::INIT0;
+        res.bitlen = (a.bitlen + b.bitlen - 1).min(MAXB);
+        let n1 = nlimbs(m1.bitlen);
+        let n2 = nlimbs(m2.bitlen);
+        for i in 0..n1 {
+            let mut carry: u64 = 0;
+            let n3 = n2.min(IBZ_NLIMBS - i);
+            let x = m1.limbs[i] as u128;
+            if x == 0 {
+                if i + n2 < IBZ_NLIMBS {
+                    res.limbs[i + n2] = 0;
+                }
+                continue;
+            }
+            for j in 0..n3 {
+                let s = x * m2.limbs[j] as u128 + res.limbs[i + j] as u128 + carry as u128;
+                res.limbs[i + j] = s as u64;
+                carry = (s >> 64) as u64;
+            }
+            if i + n2 < IBZ_NLIMBS {
+                res.limbs[i + n2] = carry;
+            }
+        }
+        res.cneg(m1_is_neg ^ m2_is_neg)
+    }
+
+    /// `ibz_neg`.
+    pub(crate) fn neg(&self) -> Ibz {
+        let n = nlimbs(self.bitlen);
+        let mut out = *self;
+        let mut carry = 1u64;
+        for i in 0..n {
+            let t = (!self.limbs[i]) as u128 + carry as u128;
+            out.limbs[i] = t as u64;
+            carry = (t >> 64) as u64;
+        }
+        out
+    }
+
+    /// `ibz_cneg`: `−a` if `mask` is all-ones, `a` if zero.
+    pub(crate) fn cneg(&self, mask: u64) -> Ibz {
+        let n = nlimbs(self.bitlen);
+        let mut out = *self;
+        let mut carry = (mask & 1) as u128;
+        for i in 0..n {
+            let t = (self.limbs[i] ^ mask) as u128 + carry;
+            out.limbs[i] = t as u64;
+            carry = t >> 64;
+        }
+        out
+    }
+
+    /// `ibz_abs`.
+    pub(crate) fn abs(&self) -> Ibz {
+        self.cneg(self.sign_mask())
+    }
+
+    /// `ibz_cswap` with an all-ones/all-zeros condition.
+    pub(crate) fn cswap(a: &mut Ibz, b: &mut Ibz, cond: u64) {
+        for i in 0..IBZ_NLIMBS {
+            let t = cond & (a.limbs[i] ^ b.limbs[i]);
+            a.limbs[i] ^= t;
+            b.limbs[i] ^= t;
+        }
+        let t1 = (cond as i32) & (a.bitlen ^ b.bitlen);
+        a.bitlen ^= t1;
+        b.bitlen ^= t1;
+    }
+
+    /// Strip and compare helpers for division-like routines.
+    fn abs_limbs(a: &Ibz, b: &Ibz) -> (Ibz, Ibz, usize, usize, usize, u64, u64) {
+        let n = a.bitlen.max(b.bitlen);
+        let l = nlimbs(n);
+        let a_neg = a.sign_mask();
+        let b_neg = b.sign_mask();
+        let mut abs_a = Ibz::INIT0;
+        let mut abs_b = Ibz::INIT0;
+        let ca = a.cneg(a_neg);
+        let cb = b.cneg(b_neg);
+        let na = nlimbs(a.bitlen);
+        let nb = nlimbs(b.bitlen);
+        abs_a.limbs[..na].copy_from_slice(&ca.limbs[..na]);
+        abs_b.limbs[..nb].copy_from_slice(&cb.limbs[..nb]);
+        abs_a.bitlen = a.bitlen;
+        abs_b.bitlen = b.bitlen;
+        let mut ulen = l;
+        while ulen > 1 && abs_a.limbs[ulen - 1] == 0 {
+            ulen -= 1;
+        }
+        let mut vlen = l;
+        while vlen > 1 && abs_b.limbs[vlen - 1] == 0 {
+            vlen -= 1;
+        }
+        (abs_a, abs_b, l, ulen, vlen, a_neg, b_neg)
+    }
+
+    /// `ibz_div`: truncating division, returns `(quotient, remainder)`.
+    pub(crate) fn div(a: &Ibz, b: &Ibz) -> (Ibz, Ibz) {
+        let (abs_a, abs_b, _l, ulen, vlen, a_neg, b_neg) = Ibz::abs_limbs(a, b);
+        let mut q = Ibz::INIT0;
+        let mut r = Ibz::INIT0;
+        let mut qb = [0u64; WS];
+        let mut rb = [0u64; WS];
+        mp_divmod(&mut qb, &mut rb, &abs_a.limbs, ulen, &abs_b.limbs, vlen);
+        let qn = (ulen + 1).min(IBZ_NLIMBS);
+        q.limbs[..qn].copy_from_slice(&qb[..qn]);
+        r.limbs[..vlen].copy_from_slice(&rb[..vlen]);
+        q.bitlen = a.bitlen;
+        r.bitlen = b.bitlen;
+        if a_neg != b_neg {
+            q = q.neg();
+        }
+        if a_neg != 0 {
+            r = r.neg();
+        }
+        (q, r)
+    }
+
+    /// `ibz_div_2exp` (logical shift of the stored limbs, like the reference).
+    pub(crate) fn div_2exp(&self, exp: u32) -> Ibz {
+        let mut q = *self;
+        if exp == 0 {
+            return q;
+        }
+        let iexp = (exp as i32).min(MAXB);
+        multiple_mp_shiftr(&mut q.limbs, iexp as u32, nlimbs(self.bitlen));
+        q.bitlen = if iexp < self.bitlen {
+            self.bitlen - iexp
+        } else {
+            1
+        };
+        q
+    }
+
+    /// `ibz_mul_2exp`.
+    pub(crate) fn mul_2exp(&self, exp: u32) -> Ibz {
+        let mut p = *self;
+        if exp == 0 {
+            return p;
+        }
+        let iexp = (exp as i32).min(MAXB);
+        let bitlen_out = (self.bitlen + iexp).min(MAXB);
+        p.set_bound(bitlen_out);
+        multiple_mp_shiftl(&mut p.limbs, iexp as u32, nlimbs(bitlen_out));
+        p
+    }
+
+    /// `ibz_two_adic`.
+    pub(crate) fn two_adic(&self) -> i32 {
+        let nwords = nlimbs(self.bitlen);
+        for i in 0..nwords {
+            let w = self.limbs[i];
+            if w != 0 {
+                return i as i32 * 64 + w.trailing_zeros() as i32;
+            }
+        }
+        0
+    }
+
+    /// `ibz_mod`: non-negative remainder (`|b|` ignored sign).
+    pub(crate) fn modulo(a: &Ibz, b: &Ibz) -> Ibz {
+        let (abs_a, abs_b, _l, ulen, vlen, a_neg, b_neg) = Ibz::abs_limbs(a, b);
+        let mut r = Ibz::INIT0;
+        let mut qb = [0u64; WS];
+        let mut rb = [0u64; WS];
+        mp_divmod(&mut qb, &mut rb, &abs_a.limbs, ulen, &abs_b.limbs, vlen);
+        r.limbs[..vlen].copy_from_slice(&rb[..vlen]);
+        r.bitlen = b.bitlen;
+        if a_neg != 0 {
+            r = r.neg();
+        }
+        if !r.is_positive() {
+            r = if b_neg != 0 { r.sub(b) } else { r.add(b) };
+        }
+        r
+    }
+
+    /// `ibz_mod2exp`.
+    pub(crate) fn mod2exp(&self, exp: u32) -> Ibz {
+        let mut r = *self;
+        r.set_bound(exp as i32 + 1);
+        let nwords = nlimbs(exp as i32 + 1);
+        let q = (exp >> 6) as usize;
+        let rr = exp & 63;
+        if q < nwords {
+            r.limbs[q] &= (1u64 << rr) - 1;
+            for i in q + 1..nwords {
+                r.limbs[i] = 0;
+            }
+        }
+        r
+    }
+
+    /// `ibz_mod_ui`.
+    pub(crate) fn mod_ui(&self, d: u64) -> u64 {
+        let d_ibz = Ibz::copy_bits(&[d], 64);
+        let r = Ibz::modulo(self, &d_ibz);
+        r.limbs[0]
+    }
+
+    /// `ibz_divides`: `b | a`.
+    pub(crate) fn divides(a: &Ibz, b: &Ibz) -> bool {
+        Ibz::modulo(a, b).is_zero()
+    }
+
+    /// `ibz_pow`.
+    pub(crate) fn pow(&self, e: u32) -> Ibz {
+        let mut e = e;
+        let mut r0 = Ibz::ONE;
+        let mut r1 = *self;
+        while e != 0 {
+            if e & 1 == 1 {
+                r0 = r0.mul(&r1);
+            }
+            e >>= 1;
+            if e != 0 {
+                r1 = r1.mul(&r1);
+            }
+        }
+        r0
+    }
+
+    /// `ibz_cmp`: `+1`, `0`, `−1`.
+    pub(crate) fn cmp(&self, b: &Ibz) -> i32 {
+        let a = self;
+        let la = nlimbs(a.bitlen);
+        let lb = nlimbs(b.bitlen);
+        let a_hi = (a.limbs[la - 1] >> 63).wrapping_neg();
+        let b_hi = (b.limbs[lb - 1] >> 63).wrapping_neg();
+        if a_hi == 0 && b_hi != 0 {
+            return 1;
+        }
+        if a_hi != 0 && b_hi == 0 {
+            return -1;
+        }
+        for i in (0..la.max(lb)).rev() {
+            let x = if i < la { a.limbs[i] } else { a_hi };
+            let y = if i < lb { b.limbs[i] } else { b_hi };
+            if x > y {
+                return 1;
+            }
+            if x < y {
+                return -1;
+            }
+        }
+        0
+    }
+
+    pub(crate) fn cmp_int32(&self, y: i32) -> i32 {
+        self.cmp(&Ibz::set(y as i64, 32))
+    }
+
+    pub(crate) fn is_zero(&self) -> bool {
+        self.limbs[..nlimbs(self.bitlen)].iter().all(|&x| x == 0)
+    }
+
+    pub(crate) fn is_one(&self) -> bool {
+        self.limbs[0] == 1 && self.limbs[1..nlimbs(self.bitlen)].iter().all(|&x| x == 0)
+    }
+
+    /// `ibz_is_positive` (zero counts as positive).
+    #[inline]
+    pub(crate) fn is_positive(&self) -> bool {
+        let n = nlimbs(self.bitlen);
+        self.limbs[n - 1] >> 63 == 0
+    }
+
+    #[inline]
+    pub(crate) fn is_even(&self) -> bool {
+        self.limbs[0] & 1 == 0
+    }
+
+    #[inline]
+    pub(crate) fn is_odd(&self) -> bool {
+        self.limbs[0] & 1 == 1
+    }
+
+    /// `ibz_rand_interval_with_domain`: uniform in `[a, b]`.
+    pub(crate) fn rand_interval(prng: &mut PrngDomain, a: &Ibz, b: &Ibz) -> Ibz {
+        let mut bma = b.sub(a);
+        bma = bma.add(&Ibz::ONE);
+        let numbits = b.bitlen + 64;
+        let numbytes = ((numbits + 7) / 8) as usize;
+        let numwords = (numbits / NB + 1) as usize;
+        let padlen = numbits - (numwords as i32 - 1) * NB;
+        let mut t = Ibz::INIT0;
+        let mut bytes = [0u8; IBZ_NLIMBS * 8];
+        prng.fill(&mut bytes[..numbytes]);
+        for i in 0..numwords {
+            let mut w = [0u8; 8];
+            w.copy_from_slice(&bytes[8 * i..8 * i + 8]);
+            t.limbs[i] = u64::from_le_bytes(w);
+        }
+        t.limbs[numwords - 1] &= (1u64 << padlen).wrapping_sub(1);
+        t.bitlen = numbits + 1;
+        t = t.add(&bma);
+        t = Ibz::modulo(&t, &bma);
+        let mut r = a.add(&t);
+        r.set_bound(b.bitlen);
+        r
+    }
+
+    /// `ibz_rand_interval_minm_m_with_domain`: uniform in `[−m, m]`.
+    pub(crate) fn rand_interval_minm_m(prng: &mut PrngDomain, m: i32) -> Ibz {
+        let mut mm = Ibz::set(m as i64, 32);
+        mm = mm.add(&mm);
+        let r = Ibz::rand_interval(prng, &Ibz::ZERO, &mm);
+        let mm = Ibz::set(m as i64, 32);
+        let mut r = r.sub(&mm);
+        r.set_bound(32);
+        r
+    }
+
+    /// `ibz_bitsize` (reference semantics, including its sign handling).
+    pub(crate) fn bitsize(&self) -> i32 {
+        let n = nlimbs(self.bitlen);
+        let sign = (self.limbs[n - 1] >> 63).wrapping_neg();
+        let mut i = n as isize - 1;
+        while i >= 0 {
+            if self.limbs[i as usize] != sign {
+                break;
+            }
+            i -= 1;
+        }
+        if i < 0 {
+            return (sign.wrapping_neg()) as i32;
+        }
+        let i = i as usize;
+        let l = i as i32 * NB;
+        let mut d = self.limbs[i] ^ sign;
+        if sign != 0 {
+            let mut carry = 1u64;
+            for j in (0..i).rev() {
+                if self.limbs[j] != 0 {
+                    carry = 0;
+                    break;
+                }
+            }
+            d = d.wrapping_add(carry);
+        }
+        if d == 0 {
+            return l + NB + 1;
+        }
+        l + digit_bitlen(d)
+    }
+
+    /// `ibz_bitsize_ct`.
+    pub(crate) fn bitsize_ct(&self) -> i32 {
+        let nwords = nlimbs(self.bitlen);
+        if nwords == 0 {
+            return 0;
+        }
+        let abs_a = self.cneg(self.sign_mask());
+        let mut top_word = 0u64;
+        let mut top_idx = 0u64;
+        let mut found = 0u64;
+        for i in (0..nwords).rev() {
+            let w = abs_a.limbs[i];
+            let nz = (w | w.wrapping_neg()) >> 63;
+            let take = core::hint::black_box((nz & (1 - found)).wrapping_neg());
+            top_word = (top_word & !take) | (w & take);
+            top_idx = (top_idx & !take) | (i as u64 & take);
+            found |= nz;
+        }
+        top_idx as i32 * NB + ct_limb_bit_length(top_word)
+    }
+
+    /// `ibz_size_in_base`.
+    pub(crate) fn size_in_base(&self, base: i32) -> i32 {
+        if base < 2 {
+            return 0;
+        }
+        let n = self.bitsize();
+        if n == 0 {
+            return 0;
+        }
+        if base & (base - 1) == 0 {
+            let k = digit_bitlen(base as u64) - 1;
+            return (n + k - 1) / k;
+        }
+        let b = digit_bitlen(base as u64) - 1;
+        (n + b - 1) / b + 1
+    }
+
+    /// `ibz_mul_by_int_and_set_bound` (constant time in the values).
+    pub(crate) fn mul_by_int_and_set_bound(&self, b: i32, result_bound: i32) -> Ibz {
+        let xs = ((b < 0) as u64).wrapping_neg();
+        let xmag = ((b as i64 as u64) ^ xs).wrapping_sub(xs);
+        let la = nlimbs(self.bitlen);
+        let as_ = if la > 0 {
+            (self.limbs[la - 1] >> 63).wrapping_neg()
+        } else {
+            0
+        };
+        let mut prod = self.cneg(as_);
+        let n = nlimbs(result_bound);
+        let mut carry: u128 = 0;
+        for i in 0..n {
+            let ai = if i < la { prod.limbs[i] } else { 0 };
+            let t = ai as u128 * xmag as u128 + carry;
+            prod.limbs[i] = t as u64;
+            carry = t >> 64;
+        }
+        prod.bitlen = n as i32 * NB;
+        let mut prod = prod.cneg(as_ ^ xs);
+        prod.set_bound_ct(result_bound);
+        prod
+    }
+
+    pub(crate) fn add_and_set_bound(&self, b: &Ibz, result_bound: i32) -> Ibz {
+        let mut s = self.add(b);
+        s.set_bound_ct(result_bound);
+        s
+    }
+
+    pub(crate) fn add_int_and_set_bound(&self, b: i32, result_bound: i32) -> Ibz {
+        let bb = Ibz::set(b as i64, 32);
+        let mut s = self.add(&bb);
+        s.set_bound(result_bound);
+        s
+    }
+
+    /// `ibz_extract_u64`: bits `[offset, offset+64)` of `|a|`.
+    pub(crate) fn extract_u64(&self, offset: i32) -> u64 {
+        let abs_a = self.cneg(self.sign_mask());
+        let n = nlimbs(abs_a.bitlen);
+        let word_off = (offset >> 6) as usize;
+        let bit_off = (offset & 63) as u32;
+        let mut w = [0u64; 2];
+        for (j, wj) in w.iter_mut().enumerate() {
+            let mut acc = 0u64;
+            for idx in 0..n {
+                let hit =
+                    core::hint::black_box((((idx ^ (word_off + j)) == 0) as u64).wrapping_neg());
+                acc |= abs_a.limbs[idx] & hit;
+            }
+            *wj = acc;
+        }
+        (w[0] >> bit_off) | ((w[1] << 1) << (63 - bit_off))
+    }
+
+    /// `ibz_extract_i64`.
+    pub(crate) fn extract_i64(&self, offset: i32) -> i64 {
+        let u = self.extract_u64(offset) & ((1u64 << 63) - 1);
+        let s: i64 = if self.is_positive() { 1 } else { -1 };
+        s * (u as i64)
+    }
+
+    // -----------------------------------------------------------------------
+    // Number theory.
+    // -----------------------------------------------------------------------
+
+    /// `ibz_gcd` (Lehmer, as in the reference).
+    pub(crate) fn gcd(a: &Ibz, b: &Ibz) -> Ibz {
+        if a.is_zero() && b.is_zero() {
+            return Ibz::set(0, 0);
+        }
+        let (abs_a, abs_b, l, _, _, _, _) = Ibz::abs_limbs(a, b);
+        let n = a.bitlen.max(b.bitlen);
+        let mut u = [0u64; WS];
+        let mut v = [0u64; WS];
+        if mp_compare(&abs_a.limbs[..l], &abs_b.limbs[..l]) >= 0 {
+            u[..l].copy_from_slice(&abs_a.limbs[..l]);
+            v[..l].copy_from_slice(&abs_b.limbs[..l]);
+        } else {
+            u[..l].copy_from_slice(&abs_b.limbs[..l]);
+            v[..l].copy_from_slice(&abs_a.limbs[..l]);
+        }
+        let (mut ulen, mut vlen) = (strip(&u, l), strip(&v, l));
+        loop {
+            if v[vlen - 1] == 0 {
+                break;
+            }
+            let (steps, ca, cb, cc, cd) = lehmer_step(&u, &v, ulen, vlen);
+            if steps == 0 {
+                let mut qb = [0u64; WS];
+                let mut rb = [0u64; WS];
+                mp_divmod(&mut qb, &mut rb, &u, ulen, &v, vlen);
+                u[..vlen].copy_from_slice(&v[..vlen]);
+                for x in u[vlen..l].iter_mut() {
+                    *x = 0;
+                }
+                v[..vlen].copy_from_slice(&rb[..vlen]);
+                for x in v[vlen..l].iter_mut() {
+                    *x = 0;
+                }
+            } else {
+                let reslen = ulen.max(vlen) + 2;
+                let mut nu = [0u64; WS];
+                let mut nv = [0u64; WS];
+                mp_lehmer_combine(&mut nu, reslen, ca, &u, ulen, cb, &v, vlen);
+                mp_lehmer_combine(&mut nv, reslen, cc, &u, ulen, cd, &v, vlen);
+                for x in u[..l].iter_mut() {
+                    *x = 0;
+                }
+                for x in v[..l].iter_mut() {
+                    *x = 0;
+                }
+                let cc2 = reslen.min(l);
+                u[..cc2].copy_from_slice(&nu[..cc2]);
+                v[..cc2].copy_from_slice(&nv[..cc2]);
+            }
+            ulen = strip(&u, l);
+            vlen = strip(&v, l);
+        }
+        let mut g = Ibz::INIT0;
+        g.bitlen = n;
+        g.limbs[..l].copy_from_slice(&u[..l]);
+        g
+    }
+
+    /// `ibz_xgcd`: `(gcd, u, v)` with `gcd = u·a + v·b`.
+    pub(crate) fn xgcd(a: &Ibz, b: &Ibz) -> (Ibz, Ibz, Ibz) {
+        let (abs_a, abs_b, l, _, _, a_neg, b_neg) = Ibz::abs_limbs(a, b);
+        let n = a.bitlen.max(b.bitlen);
+        let mut ru = [0u64; WS];
+        let mut rv = [0u64; WS];
+        let (mut cu_a, mut cu_b, mut cv_a, mut cv_b);
+        if mp_compare(&abs_a.limbs[..l], &abs_b.limbs[..l]) >= 0 {
+            ru[..l].copy_from_slice(&abs_a.limbs[..l]);
+            rv[..l].copy_from_slice(&abs_b.limbs[..l]);
+            cu_a = Ibz::set(1, 2);
+            cu_b = Ibz::set(0, 2);
+            cv_a = Ibz::set(0, 2);
+            cv_b = Ibz::set(1, 2);
+        } else {
+            ru[..l].copy_from_slice(&abs_b.limbs[..l]);
+            rv[..l].copy_from_slice(&abs_a.limbs[..l]);
+            cu_a = Ibz::set(0, 2);
+            cu_b = Ibz::set(1, 2);
+            cv_a = Ibz::set(1, 2);
+            cv_b = Ibz::set(0, 2);
+        }
+        let (mut ulen, mut vlen) = (strip(&ru, l), strip(&rv, l));
+        loop {
+            if rv[vlen - 1] == 0 {
+                break;
+            }
+            let (steps, ca, cb, cc, cd) = lehmer_step(&ru, &rv, ulen, vlen);
+            if steps == 0 {
+                let qbuf_len = mp_div_qlen(ulen, vlen);
+                let mut qb = [0u64; WS];
+                let mut rb = [0u64; WS];
+                mp_divmod(&mut qb, &mut rb, &ru, ulen, &rv, vlen);
+                let mut qlen = qbuf_len.min(WS);
+                while qlen > 1 && qb[qlen - 1] == 0 {
+                    qlen -= 1;
+                }
+                let qz = Ibz::copy_digits(&qb, qlen);
+                let new_cv_a = cu_a.sub(&qz.mul(&cv_a));
+                let new_cv_b = cu_b.sub(&qz.mul(&cv_b));
+                cu_a = cv_a;
+                cu_b = cv_b;
+                cv_a = new_cv_a;
+                cv_b = new_cv_b;
+                ru[..vlen].copy_from_slice(&rv[..vlen]);
+                for x in ru[vlen..l].iter_mut() {
+                    *x = 0;
+                }
+                rv[..vlen].copy_from_slice(&rb[..vlen]);
+                for x in rv[vlen..l].iter_mut() {
+                    *x = 0;
+                }
+            } else {
+                let reslen = ulen.max(vlen) + 2;
+                let mut nu = [0u64; WS];
+                let mut nv = [0u64; WS];
+                mp_lehmer_combine(&mut nu, reslen, ca, &ru, ulen, cb, &rv, vlen);
+                mp_lehmer_combine(&mut nv, reslen, cc, &ru, ulen, cd, &rv, vlen);
+                let new_cu_a = mul_small_signed(ca, &cu_a).add(&mul_small_signed(cb, &cv_a));
+                let new_cv_a = mul_small_signed(cc, &cu_a).add(&mul_small_signed(cd, &cv_a));
+                let new_cu_b = mul_small_signed(ca, &cu_b).add(&mul_small_signed(cb, &cv_b));
+                let new_cv_b = mul_small_signed(cc, &cu_b).add(&mul_small_signed(cd, &cv_b));
+                cu_a = new_cu_a;
+                cv_a = new_cv_a;
+                cu_b = new_cu_b;
+                cv_b = new_cv_b;
+                for x in ru[..l].iter_mut() {
+                    *x = 0;
+                }
+                for x in rv[..l].iter_mut() {
+                    *x = 0;
+                }
+                let cc2 = reslen.min(l);
+                ru[..cc2].copy_from_slice(&nu[..cc2]);
+                rv[..cc2].copy_from_slice(&nv[..cc2]);
+            }
+            ulen = strip(&ru, l);
+            vlen = strip(&rv, l);
+        }
+        let mut g = Ibz::INIT0;
+        g.bitlen = n;
+        g.limbs[..l].copy_from_slice(&ru[..l]);
+        cu_a.bitlen = cu_a.bitsize() + 1;
+        cu_b.bitlen = cu_b.bitsize() + 1;
+        (g, cu_a.cneg(a_neg), cu_b.cneg(b_neg))
+    }
+
+    /// `ibz_crt`.
+    pub(crate) fn crt(a1: &Ibz, a2: &Ibz, m1: &Ibz, m2: &Ibz) -> Ibz {
+        let (u, _ok) = Ibz::invmod(m1, m2);
+        let diff_a = a2.sub(a1);
+        let prod = diff_a.mul(&u);
+        let r = Ibz::modulo(&prod, m2);
+        let prod = m1.mul(&r);
+        let x0 = a1.add(&prod);
+        let prod = m1.mul(m2);
+        Ibz::modulo(&x0, &prod)
+    }
+
+    /// `ibz_legendre` (Jacobi symbol, reference loop).
+    pub(crate) fn legendre(a: &Ibz, p: &Ibz) -> i32 {
+        if a.is_zero() {
+            return 0;
+        }
+        let mut u = *a;
+        let mut v = *p;
+        let mut sym = true;
+        while !u.is_one() {
+            let u4 = u.limbs[0] % 4;
+            if u4 == 0 {
+                u = u.div_2exp(2);
+                continue;
+            }
+            if u4 == 2 {
+                u = u.div_2exp(1);
+                if v.limbs[0] % 8 == 3 || v.limbs[0] % 8 == 5 {
+                    sym = !sym;
+                }
+                continue;
+            }
+            if u.cmp(&v) >= 0 {
+                u = u.sub(&v);
+                continue;
+            }
+            if u4 == 3 && v.limbs[0] % 4 == 3 {
+                sym = !sym;
+            }
+            core::mem::swap(&mut u, &mut v);
+        }
+        if sym { 1 } else { -1 }
+    }
+
+    /// `ibz_invmod`: returns `(inverse in [0, mod), exists)`.
+    pub(crate) fn invmod(a: &Ibz, m: &Ibz) -> (Ibz, bool) {
+        let n = a.bitlen.max(m.bitlen);
+        let l = nlimbs(n);
+        let a_neg = a.sign_mask();
+        let mut abs_a = Ibz::INIT0;
+        let ca = a.cneg(a_neg);
+        abs_a.limbs[..nlimbs(a.bitlen)].copy_from_slice(&ca.limbs[..nlimbs(a.bitlen)]);
+        let mut abs_mod = Ibz::INIT0;
+        abs_mod.limbs[..nlimbs(m.bitlen)].copy_from_slice(&m.limbs[..nlimbs(m.bitlen)]);
+        let mut u = [0u64; WS];
+        let mut v = [0u64; WS];
+        let (mut cu, mut cv);
+        if mp_compare(&abs_a.limbs[..l], &abs_mod.limbs[..l]) >= 0 {
+            u[..l].copy_from_slice(&abs_a.limbs[..l]);
+            v[..l].copy_from_slice(&abs_mod.limbs[..l]);
+            cu = Ibz::set(1, 2);
+            cv = Ibz::set(0, 2);
+        } else {
+            u[..l].copy_from_slice(&abs_mod.limbs[..l]);
+            v[..l].copy_from_slice(&abs_a.limbs[..l]);
+            cu = Ibz::set(0, 2);
+            cv = Ibz::set(1, 2);
+        }
+        let (mut ulen, mut vlen) = (strip(&u, l), strip(&v, l));
+        loop {
+            if v[vlen - 1] == 0 {
+                break;
+            }
+            let (steps, ca, cb, cc, cd) = lehmer_step(&u, &v, ulen, vlen);
+            if steps == 0 {
+                let qbuf_len = mp_div_qlen(ulen, vlen);
+                let mut qb = [0u64; WS];
+                let mut rb = [0u64; WS];
+                mp_divmod(&mut qb, &mut rb, &u, ulen, &v, vlen);
+                let mut qlen = qbuf_len.min(WS);
+                while qlen > 1 && qb[qlen - 1] == 0 {
+                    qlen -= 1;
+                }
+                let qz = Ibz::copy_digits(&qb, qlen);
+                let new_cv = cu.sub(&qz.mul(&cv));
+                cu = cv;
+                cv = new_cv;
+                u[..vlen].copy_from_slice(&v[..vlen]);
+                for x in u[vlen..l].iter_mut() {
+                    *x = 0;
+                }
+                v[..vlen].copy_from_slice(&rb[..vlen]);
+                for x in v[vlen..l].iter_mut() {
+                    *x = 0;
+                }
+            } else {
+                let reslen = ulen.max(vlen) + 2;
+                let mut nu = [0u64; WS];
+                let mut nv = [0u64; WS];
+                mp_lehmer_combine(&mut nu, reslen, ca, &u, ulen, cb, &v, vlen);
+                mp_lehmer_combine(&mut nv, reslen, cc, &u, ulen, cd, &v, vlen);
+                let new_cu = mul_small_signed(ca, &cu).add(&mul_small_signed(cb, &cv));
+                let new_cv = mul_small_signed(cc, &cu).add(&mul_small_signed(cd, &cv));
+                cu = new_cu;
+                cv = new_cv;
+                for x in u[..l].iter_mut() {
+                    *x = 0;
+                }
+                for x in v[..l].iter_mut() {
+                    *x = 0;
+                }
+                let cc2 = reslen.min(l);
+                u[..cc2].copy_from_slice(&nu[..cc2]);
+                v[..cc2].copy_from_slice(&nv[..cc2]);
+            }
+            ulen = strip(&u, l);
+            vlen = strip(&v, l);
+        }
+        let coeff = cu.cneg(a_neg);
+        let inv = Ibz::modulo(&coeff, m);
+        (inv, ulen == 1 && u[0] == 1)
+    }
+
+    fn invmod_2e(a: &Ibz, e: i32) -> (Ibz, bool) {
+        if e == 0 {
+            return (Ibz::set(0, 1), true);
+        }
+        let exists = a.is_odd();
+        let mut x = Ibz::ONE;
+        let mut prec = 1;
+        while prec < e {
+            let next = (2 * prec).min(e);
+            let mut t = a.mul(&x);
+            t = Ibz::TWO.sub(&t);
+            x = x.mul(&t);
+            x = x.mod2exp(next as u32);
+            prec = next;
+        }
+        (x.mod2exp(e as u32), exists)
+    }
+
+    /// `ibz_invmat`: in-place inverse of `[[r1, r2], [s1, s2]]` mod `2^e`.
+    pub(crate) fn invmat(r1: &mut Ibz, r2: &mut Ibz, s1: &mut Ibz, s2: &mut Ibz, e: i32) -> bool {
+        let mut a = *r1;
+        let mut b = *r2;
+        let mut c = *s1;
+        let mut d = *s2;
+        for x in [&mut a, &mut b, &mut c, &mut d] {
+            if x.bitlen > e + 1 {
+                x.bitlen = e + 1;
+            }
+        }
+        let det = a.mul(&d).sub(&b.mul(&c));
+        let exists = det.is_odd();
+        let (det, _) = Ibz::invmod_2e(&det, e);
+        *r1 = d.mul(&det).mod2exp(e as u32);
+        *r2 = b.neg().mul(&det).mod2exp(e as u32);
+        *s1 = c.neg().mul(&det).mod2exp(e as u32);
+        *s2 = a.mul(&det).mod2exp(e as u32);
+        exists
+    }
+
+    /// `ibz_sqrt_floor`.
+    pub(crate) fn sqrt_floor(&self) -> Ibz {
+        let n = nlimbs(self.bitlen);
+        let mut b_eff = 0;
+        for i in (0..n).rev() {
+            if self.limbs[i] != 0 {
+                b_eff = i as i32 * 64 + digit_bitlen(self.limbs[i]);
+                break;
+            }
+        }
+        if b_eff == 0 {
+            return Ibz::set(0, 1);
+        }
+        // Newton iteration on non-negative magnitudes.
+        let mut a = Ibz::INIT0;
+        a.limbs[..n].copy_from_slice(&self.limbs[..n]);
+        a.bitlen = b_eff + 1;
+        // x0 = 2^ceil(b_eff/2) >= sqrt(a)
+        let mut x = Ibz::ONE.mul_2exp(((b_eff + 1) / 2) as u32);
+        loop {
+            let (q, _) = Ibz::div(&a, &x);
+            let y = x.add(&q).div_2exp(1);
+            if y.cmp(&x) >= 0 {
+                break;
+            }
+            x = y;
+        }
+        let mut digits = [0u64; IBZ_NLIMBS];
+        let xn = nlimbs(x.bitlen);
+        digits[..xn].copy_from_slice(&x.limbs[..xn]);
+        Ibz::copy_bits(&digits, (b_eff + 1) / 2)
+    }
+
+    /// `ibz_pow_mod`: `x^e mod p` (`p` odd, `0 ≤ x, e < p`).
+    pub(crate) fn pow_mod(x: &Ibz, e: &Ibz, p: &Ibz) -> Ibz {
+        let ctx = MontCtx::new(p);
+        let xx = ctx.to_mont(x);
+        let r = ctx.pow(&xx, e);
+        ctx.to_ibz(&r, p.bitlen)
+    }
+
+    /// `ibz_sqrt_mod_p`: returns `(root, is_square)`.
+    pub(crate) fn sqrt_mod_p(prng_default: &mut PrngDomain, a: &Ibz, p: &Ibz) -> (Ibz, bool) {
+        if p.get() & 3 == 3 {
+            let e = p.add(&Ibz::ONE).div_2exp(2);
+            let ctx = MontCtx::new(p);
+            let aa = ctx.to_mont(a);
+            let ss = ctx.pow(&aa, &e);
+            let ok = ctx.eq(&ctx.mul(&ss, &ss), &aa);
+            (ctx.to_ibz(&ss, p.bitlen), ok)
+        } else if p.get() & 3 == 1 {
+            // Tonelli-Shanks with a random non-residue from the default domain.
+            let pm1 = p.sub(&Ibz::ONE);
+            let s = pm1.two_adic();
+            let q = pm1.div_2exp(s as u32);
+            let qp1o2 = q.add(&Ibz::ONE).div_2exp(1);
+            let mut z;
+            loop {
+                z = Ibz::rand_interval(prng_default, &Ibz::ONE, &pm1);
+                if Ibz::legendre(&z, p) == -1 {
+                    break;
+                }
+            }
+            let ctx = MontCtx::new(p);
+            let aa = ctx.to_mont(a);
+            let zz = ctx.to_mont(&z);
+            let mut cc = ctx.pow(&zz, &q);
+            let mut tt = ctx.pow(&aa, &q);
+            let mut rr = ctx.pow(&aa, &qp1o2);
+            let mut m = s;
+            while !ctx.eq(&tt, &ctx.one) {
+                let mut tmp = tt;
+                let mut i = 0;
+                while !ctx.eq(&tmp, &ctx.one) {
+                    tmp = ctx.mul(&tmp, &tmp);
+                    i += 1;
+                    if i >= m {
+                        return (Ibz::INIT0, false);
+                    }
+                }
+                let mut bb = cc;
+                for _ in 0..(m - i - 1) {
+                    bb = ctx.mul(&bb, &bb);
+                }
+                rr = ctx.mul(&rr, &bb);
+                let bsq = ctx.mul(&bb, &bb);
+                tt = ctx.mul(&tt, &bsq);
+                cc = bsq;
+                m = i;
+            }
+            (ctx.to_ibz(&rr, p.bitlen), true)
+        } else {
+            (Ibz::INIT0, false)
+        }
+    }
+
+    /// `ibz_sqrt_m1_mod_verified`: deterministic `sqrt(−1) mod n` attempt.
+    pub(crate) fn sqrt_m1_mod_verified(n: &Ibz) -> Option<Ibz> {
+        let a = find_jacobi_minus_one(n);
+        if a == 0 {
+            return None;
+        }
+        let ctx = MontCtx::new(n);
+        let mut ai = Ibz::INIT0;
+        ai.limbs[0] = a as u64;
+        ai.bitlen = 34;
+        let x = ctx.to_mont(&ai);
+        let e = n.div_2exp(2);
+        let x = ctx.pow(&x, &e);
+        let y = ctx.add(&ctx.mul(&x, &x), &ctx.one);
+        if !ctx.eq(&y, &ctx.zero()) {
+            return None;
+        }
+        Some(ctx.to_ibz(&x, n.bitlen))
+    }
+
+    /// `ibz_probab_prime` (BPSW plus `reps − 24` random Miller-Rabin rounds
+    /// drawn from the default domain, as in the reference).
+    pub(crate) fn probab_prime(prng_default: &mut PrngDomain, n: &Ibz, reps: i32) -> bool {
+        let mut arg = *n;
+        if n.is_positive() {
+            let actual_bits = n.bitsize();
+            let tight_bound = actual_bits + 1;
+            if tight_bound < n.bitlen {
+                arg = Ibz::copy_bits(&n.limbs, actual_bits);
+            }
+        }
+        bpsw(prng_default, &arg, reps)
+    }
+}
+
+fn strip(x: &[u64], l: usize) -> usize {
+    let mut n = l;
+    while n > 1 && x[n - 1] == 0 {
+        n -= 1;
+    }
+    n
+}
+
+fn lehmer_step(u: &[u64], v: &[u64], ulen: usize, vlen: usize) -> (i32, i64, i64, i64, i64) {
+    if ulen - vlen >= 2 {
+        return (0, 0, 0, 0, 0);
+    }
+    let has_lo = ulen >= 2;
+    let x = ((u[ulen - 1] as u128) << 64) | if has_lo { u[ulen - 2] as u128 } else { 0 };
+    let y = ((v[ulen - 1] as u128) << 64) | if has_lo { v[ulen - 2] as u128 } else { 0 };
+    mp_lehmer_inner(x, y)
+}
+
+/// Reference `mp_mul_small_signed`.
+fn mul_small_signed(coef: i64, x: &Ibz) -> Ibz {
+    if coef == 0 || x.is_zero() {
+        return Ibz::set(0, 1);
+    }
+    let x_neg = x.sign_mask();
+    let result_neg = ((coef < 0) as u64 ^ x_neg) & 1;
+    let abs_coef = coef.unsigned_abs();
+    let abs_x = x.cneg(x_neg);
+    let xlen = nlimbs(abs_x.bitlen);
+    let mut result = [0u64; WS];
+    mp_mul_raw(&mut result, &abs_x.limbs, xlen, &[abs_coef], 1);
+    let result_bitlen = (abs_x.bitlen + digit_bitlen(abs_coef) - 1).min(MAXB - 1);
+    let prod = Ibz::copy_bits(&result, result_bitlen);
+    if result_neg != 0 { prod.neg() } else { prod }
+}
+
+fn find_jacobi_minus_one(n: &Ibz) -> u32 {
+    for &a in JACOBI_BASES.iter() {
+        if a == 2 {
+            if n.limbs[0] & 7 == 5 {
+                return 2;
+            }
+            continue;
+        }
+        let r = mod_digit(n, a as u64) as u32;
+        if r == 0 {
+            continue;
+        }
+        let mut e = (a - 1) >> 1;
+        let mut base = r as u64;
+        let mut acc = 1u64;
+        while e != 0 {
+            if e & 1 == 1 {
+                acc = (acc * base) % a as u64;
+            }
+            base = (base * base) % a as u64;
+            e >>= 1;
+        }
+        if acc == a as u64 - 1 {
+            return a;
+        }
+    }
+    0
+}
+
+/// Strong probable-prime test to base `x` (Montgomery form).
+fn mr_round(
+    ctx: &MontCtx,
+    x: &[u64; IBZ_NLIMBS],
+    d: &Ibz,
+    s: i32,
+    minus_one: &[u64; IBZ_NLIMBS],
+) -> bool {
+    let mut y = ctx.pow(x, d);
+    if ctx.eq(&y, &ctx.one) || ctx.eq(&y, minus_one) {
+        return true;
+    }
+    for _ in 1..s {
+        y = ctx.mul(&y, &y);
+        if ctx.eq(&y, minus_one) {
+            return true;
+        }
+        if ctx.eq(&y, &ctx.one) {
+            return false;
+        }
+    }
+    false
+}
+
+fn is_perfect_square(n: &Ibz) -> bool {
+    let r = n.sqrt_floor();
+    r.mul(&r).cmp(n) == 0
+}
+
+/// Strong Lucas probable-prime test with Selfridge parameters.
+fn strong_lucas(n: &Ibz, ctx: &MontCtx) -> bool {
+    if is_perfect_square(n) {
+        return false;
+    }
+    // Find D in 5, -7, 9, -11, ... with Jacobi(D/n) = -1.
+    let mut dabs: i64 = 5;
+    let mut sign: i64 = 1;
+    let dval;
+    loop {
+        let dd = dabs * sign;
+        let j = jacobi_small(dd, n);
+        if j == -1 {
+            dval = dd;
+            break;
+        }
+        if j == 0 {
+            // n shares a factor with |D|; composite unless n == |D|
+            let nd = Ibz::set(dabs, 32);
+            if n.cmp(&nd) != 0 {
+                return false;
+            }
+        }
+        dabs += 2;
+        sign = -sign;
+    }
+    let p: i64 = 1;
+    let q: i64 = (1 - dval) / 4;
+    // n + 1 = d * 2^s
+    let np1 = n.add(&Ibz::ONE);
+    let s = np1.two_adic();
+    let d = np1.div_2exp(s as u32);
+    let to_m = |v: i64| -> [u64; IBZ_NLIMBS] {
+        let x = Ibz::modulo(&Ibz::set(v, 33), n);
+        ctx.to_mont(&x)
+    };
+    let pm = to_m(p);
+    let qm = to_m(q);
+    let dm = to_m(dval);
+    let inv2 = {
+        let half = n.add(&Ibz::ONE).div_2exp(1);
+        ctx.to_mont(&half)
+    };
+    // binary Lucas chain on U, V, Q^k
+    let mut u = ctx.zero();
+    let mut v = to_m(2);
+    let mut qk = ctx.one;
+    let nb = d.bitsize();
+    let mut started = false;
+    for i in (0..nb).rev() {
+        if started {
+            // double
+            u = ctx.mul(&u, &v);
+            v = ctx.sub(&ctx.mul(&v, &v), &ctx.add(&qk, &qk));
+            qk = ctx.mul(&qk, &qk);
+        }
+        if (d.limbs[(i / 64) as usize] >> (i % 64)) & 1 == 1 {
+            if !started {
+                u = ctx.one;
+                v = pm;
+                qk = qm;
+                started = true;
+                continue;
+            }
+            // k -> k+1: U' = (P U + V)/2, V' = (D U + P V)/2
+            let nu = ctx.mul(&ctx.add(&ctx.mul(&pm, &u), &v), &inv2);
+            let nv = ctx.mul(&ctx.add(&ctx.mul(&dm, &u), &ctx.mul(&pm, &v)), &inv2);
+            u = nu;
+            v = nv;
+            qk = ctx.mul(&qk, &qm);
+        }
+    }
+    if ctx.eq(&u, &ctx.zero()) || ctx.eq(&v, &ctx.zero()) {
+        return true;
+    }
+    for _ in 1..s {
+        v = ctx.sub(&ctx.mul(&v, &v), &ctx.add(&qk, &qk));
+        qk = ctx.mul(&qk, &qk);
+        if ctx.eq(&v, &ctx.zero()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Jacobi symbol `(a / n)` for small signed `a` and odd positive `n`.
+fn jacobi_small(a: i64, n: &Ibz) -> i32 {
+    let mut aa = Ibz::modulo(&Ibz::set(a, 33), n);
+    let mut nn = *n;
+    let mut t = 1;
+    while !aa.is_zero() {
+        while aa.is_even() {
+            aa = aa.div_2exp(1);
+            let r = nn.limbs[0] & 7;
+            if r == 3 || r == 5 {
+                t = -t;
+            }
+        }
+        core::mem::swap(&mut aa, &mut nn);
+        if aa.limbs[0] & 3 == 3 && nn.limbs[0] & 3 == 3 {
+            t = -t;
+        }
+        aa = Ibz::modulo(&aa, &nn);
+    }
+    if nn.is_one() { t } else { 0 }
+}
+
+fn bpsw(prng_default: &mut PrngDomain, n: &Ibz, reps: i32) -> bool {
+    if n.cmp(&Ibz::TWO) < 0 {
+        return false;
+    }
+    if n.cmp(&Ibz::TWO) == 0 || n.cmp(&Ibz::THREE) == 0 {
+        return true;
+    }
+    if n.is_even() {
+        return false;
+    }
+    let sieve_bound = 509u32;
+    let small = n.bitsize() <= 32;
+    for &q in SMALL_PRIMES.iter() {
+        if q > sieve_bound {
+            break;
+        }
+        if mod_digit(n, q as u64) == 0 {
+            if small && n.limbs[0] == q as u64 {
+                continue;
+            }
+            return false;
+        }
+    }
+    if small && n.limbs[0] <= sieve_bound as u64 {
+        return true;
+    }
+    let ctx = MontCtx::new(n);
+    let nm1 = n.sub(&Ibz::ONE);
+    let s = nm1.two_adic();
+    let d = nm1.div_2exp(s as u32);
+    let minus_one = ctx.sub(&ctx.zero(), &ctx.one);
+    let two = ctx.add(&ctx.one, &ctx.one);
+    if !mr_round(&ctx, &two, &d, s, &minus_one) {
+        return false;
+    }
+    if !strong_lucas(n, &ctx) {
+        return false;
+    }
+    let extra = if reps > 24 { reps - 24 } else { 0 };
+    if extra == 0 {
+        return true;
+    }
+    let n_m2 = n.sub(&Ibz::TWO);
+    for _ in 0..extra {
+        let a = Ibz::rand_interval(prng_default, &Ibz::TWO, &n_m2);
+        let w = ctx.to_mont(&a);
+        if !mr_round(&ctx, &w, &d, s, &minus_one) {
+            return false;
+        }
+    }
+    true
+}

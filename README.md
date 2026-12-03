@@ -177,6 +177,7 @@ known limitations for each row live in [docs/validation.md](docs/validation.md).
 | `cross` | CROSS signatures (NIST additional signatures round 2, spec v2.2): all 18 R-SDP / R-SDP(G) sets, KAT-exact (opt-in) |
 | `mayo` | MAYO_1/2/3/5 multivariate signatures (NIST additional signatures, Round 3 spec), allocation-free (opt-in) |
 | `faest` | FAEST v3 (NIST additional signatures, round 3): VOLE-in-the-head signatures over AES and Even–Mansour Rijndael, all 12 parameter sets (opt-in) |
+| `sqisign` | SQIsign (NIST additional signatures, round 3) levels I/III/V, byte-exact with the official KATs |
 | `lms`, `xmss` | LMS/HSS and XMSS/XMSS^MT stateful hash-based signatures (SP 800-208) |
 | `ascon` | Ascon-AEAD128, Ascon-Hash256, XOF128, CXOF128 (SP 800-232) |
 | `aez` | AEZ v5 robust authenticated encryption |
