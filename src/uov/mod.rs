@@ -90,6 +90,9 @@ pub enum Error {
     /// fails with probability about 1/q (q = 16 or 256), so this never
     /// happens in practice.
     SigningFailed,
+    /// An expanded private key was not the one its embedded `seed_sk`
+    /// derives.
+    InvalidKey,
 }
 
 impl core::fmt::Display for Error {
@@ -97,6 +100,7 @@ impl core::fmt::Display for Error {
         f.write_str(match self {
             Error::InvalidLength => "UOV: invalid key or signature length",
             Error::SigningFailed => "UOV: no signing attempt succeeded",
+            Error::InvalidKey => "UOV: inconsistent expanded private key",
         })
     }
 }
@@ -408,12 +412,25 @@ impl PrivateKey {
         (PrivateKey { set, bytes: sk }, PublicKey { set, bytes: pk })
     }
 
-    /// Restores a private key from its encoding (`esk` or `csk`). Every
-    /// byte string of the right length is accepted; an `esk` is not checked
-    /// for internal consistency.
+    /// Restores a private key from its encoding (`esk` or `csk`). A `csk`
+    /// (pkc+skc) is any 32-byte seed. An expanded `esk` (classic, pkc) must
+    /// be the one its embedded `seed_sk` derives: `O`, `P⁽¹⁾` and `S` are
+    /// recomputed (as costly as key generation) and compared in constant
+    /// time, and a mismatch is rejected with [`Error::InvalidKey`] — a
+    /// corrupted or tampered `esk` would otherwise sign with secrets that
+    /// do not match the public key.
     pub fn from_bytes(set: ParamSet, bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() != set.private_key_size() {
             return Err(Error::InvalidLength);
+        }
+        if set.variant() != Variant::PkcSkc {
+            let seed: &[u8; SK_SEED] = bytes[..SK_SEED].try_into().expect("key holds a seed");
+            let (sk, _) = Self::from_seed(set, seed);
+            let same = crate::ct::ConstantTimeEq::ct_eq(&sk.bytes[..], bytes);
+            if !crate::ct::declassify_value(bool::from(same)) {
+                return Err(Error::InvalidKey);
+            }
+            return Ok(sk);
         }
         Ok(PrivateKey {
             set,

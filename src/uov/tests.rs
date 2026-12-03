@@ -186,6 +186,28 @@ fn roundtrip_and_rejection() {
     );
 }
 
+/// An expanded private key whose `O`, `P⁽¹⁾` or `S` part does not match
+/// its `seed_sk` is rejected.
+#[test]
+fn rejects_inconsistent_expanded_keys() {
+    for set in [ParamSet::IsClassic, ParamSet::IsPkc] {
+        let (sk, _) = PrivateKey::from_seed(set, &[0x42; 32]);
+        let esk = sk.to_bytes();
+        for at in [0, 31, 32, esk.len() / 2, esk.len() - 1] {
+            let mut bad = esk.to_vec();
+            bad[at] ^= 1;
+            assert_eq!(
+                PrivateKey::from_bytes(set, &bad).unwrap_err(),
+                Error::InvalidKey,
+                "{} flip at {at}",
+                set.name()
+            );
+        }
+    }
+    // A compressed key is any seed.
+    assert!(PrivateKey::from_bytes(ParamSet::IsPkcSkc, &[0xff; 32]).is_ok());
+}
+
 #[test]
 fn names_and_sizes() {
     assert_eq!(ParamSet::IsPkcSkc.name(), "uov-Is-pkc+skc");
