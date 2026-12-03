@@ -2045,88 +2045,151 @@ fn find_jacobi_minus_one(n: &Ibz) -> u32 {
     res as u32
 }
 
-/// Strong probable-prime test to base `x` (Montgomery form).
+/// Strong probable-prime test to base `x` (Montgomery form) as a mask,
+/// constant time: one left-to-right binary ladder over the public bound of
+/// `n − 1 = d·2^s`. After the bits from the top down to position `i` the
+/// accumulator is `x^⌊(n−1)/2^i⌋`, which is `x^d` at `i = s` and
+/// `x^(d·2^(s−i))` below, so the reference's verdict (`x^d = ±1`, or
+/// `x^(d·2^r) = −1` for some `0 < r < s`) is read off the positions
+/// `1 ≤ i ≤ s` with masks. With `base2` the multiplication by `x = 2` is
+/// a modular doubling.
 fn mr_round(
     ctx: &MontCtx,
     x: &[u64; IBZ_NLIMBS],
-    d: &Ibz,
+    nm1: &Ibz,
     s: i32,
     minus_one: &[u64; IBZ_NLIMBS],
-) -> bool {
-    let mut y = ctx.pow(x, d);
-    if ctx.eq(&y, &ctx.one) || ctx.eq(&y, minus_one) {
-        return true;
-    }
-    for _ in 1..s {
-        y = ctx.mul(&y, &y);
-        if ctx.eq(&y, minus_one) {
-            return true;
+    base2: bool,
+) -> u64 {
+    let nl = nlimbs(nm1.bitlen);
+    let mut acc = ctx.one;
+    let mut pass = 0u64;
+    for i in (1..nm1.bitlen.max(1)).rev() {
+        acc = ctx.mul(&acc, &acc);
+        let prod = if base2 {
+            ctx.add(&acc, &acc)
+        } else {
+            ctx.mul(&acc, x)
+        };
+        let li = (i / 64) as usize;
+        let bit = if li < nl {
+            (nm1.limbs[li] >> (i % 64)) & 1
+        } else {
+            0
+        };
+        let m = core::hint::black_box(bit.wrapping_neg());
+        for j in 0..ctx.nl {
+            acc[j] = ct_sel(m, prod[j], acc[j]);
         }
-        if ctx.eq(&y, &ctx.one) {
-            return false;
-        }
+        let at_s = !ct_nz((i ^ s) as u64);
+        let upto_s = !(((s - i) >> 31) as i64 as u64);
+        pass |= at_s & ctx.eq_mask(&acc, &ctx.one);
+        pass |= upto_s & ctx.eq_mask(&acc, minus_one);
     }
-    false
+    pass
 }
 
-/// `n > 0`.
-fn is_perfect_square(n: &Ibz) -> bool {
+/// Selfridge's parameter candidates tried in constant time, `D` in
+/// `5, −7, 9, −11, …, ±(5 + 2·(K − 1))`. A candidate that reaches the
+/// strong Lucas test has no prime factor up to 509 and is not a square, so
+/// every symbol is `±1`; a run of `K` symbols `+1` has probability about
+/// `2^-55` (see [`strong_lucas`]).
+const SELFRIDGE_CANDIDATES: u64 = 128;
+
+/// The Jacobi symbol `(D / n)` for `D = ±dabs` (`dabs` odd, public, below
+/// 2^9) and an odd `n > 0`, in constant time: `(−1 / n)` for the sign,
+/// reciprocity, then the symbol of `n mod dabs` over `dabs` on one limb.
+fn jacobi_small(n: &Ibz, dabs: u64, d_neg: bool) -> i32 {
+    let n3 = (n.limbs[0] >> 1) & 1;
+    let mut t = n3 & (d_neg as u64);
+    t ^= n3 & ((dabs >> 1) & 1);
+    let mut x = [mod_digit(n, dabs)];
+    let mut y = [dabs];
+    t ^= ct_jacobi_steps(&mut x, &mut y, 1, 20);
+    let unit = !ct_nz(y[0] ^ 1);
+    (1 - 2 * (t as i32)) & (unit as i32)
+}
+
+/// `n > 0`: all-ones iff `n` is a perfect square (constant time).
+fn is_perfect_square(n: &Ibz) -> u64 {
     let (r, _) = n.sqrt_floor_bounded(n.bitlen - 1);
-    r.mul(&r).cmp(n) == 0
+    !ct_nz(r.mul(&r).cmp(n) as u64)
 }
 
-/// Strong Lucas probable-prime test with Selfridge parameters.
+/// Strong Lucas probable-prime test with Selfridge parameters, for an odd
+/// `n` above 509 with no prime factor up to 509 (what [`bpsw`] passes on).
+///
+/// Constant time except for three declassified verdicts about this
+/// candidate: a square is composite (and the candidate discarded), so the
+/// square test is declassified. Selfridge's `D` is the first of
+/// [`SELFRIDGE_CANDIDATES`] candidates with `(D / n) = −1`, selected with
+/// masks after computing every symbol; no symbol is `0` for such an `n`
+/// (every candidate's prime factors are below 509), and if none is `−1`
+/// (probability about `2^-55`: the symbols are products of about 55
+/// independent quadratic characters) that is declassified and the search
+/// goes on like the reference's. The Lucas chain runs over the public
+/// bound of `n + 1`, and the reference's verdict (`U_d = 0`, or
+/// `V_(d·2^r) = 0` for some `0 ≤ r < s`) is read off the positions
+/// `1 ≤ i ≤ s` of the chain, as in [`mr_round`]; the verdict is returned
+/// declassified (a failure discards the candidate).
 fn strong_lucas(n: &Ibz, ctx: &MontCtx) -> bool {
-    if is_perfect_square(n) {
+    if crate::ct::declassify_value(is_perfect_square(n)) != 0 {
         return false;
     }
-    // Find D in 5, -7, 9, -11, ... with Jacobi(D/n) = -1.
-    let mut dabs: i64 = 5;
-    let mut sign: i64 = 1;
-    let dval;
-    loop {
-        let dd = dabs * sign;
-        let j = jacobi_small(dd, n);
-        if j == -1 {
-            dval = dd;
-            break;
-        }
-        if j == 0 {
-            // n shares a factor with |D|; composite unless n == |D|
-            let nd = Ibz::set(dabs, 32);
-            if n.cmp(&nd) != 0 {
+    let mut dsel: i64 = 0;
+    let mut found = 0u64;
+    for k in 0..SELFRIDGE_CANDIDATES {
+        let dabs = 5 + 2 * k;
+        let d_neg = k & 1 == 1;
+        let hit = !ct_nz((jacobi_small(n, dabs, d_neg) + 1) as u64);
+        let take = hit & !found;
+        let d = if d_neg { -(dabs as i64) } else { dabs as i64 };
+        dsel = ct_sel(take, d as u64, dsel as u64) as i64;
+        found |= hit;
+    }
+    if crate::ct::declassify_value(found) == 0 {
+        let mut k = SELFRIDGE_CANDIDATES;
+        loop {
+            let dabs = 5 + 2 * k;
+            let d_neg = k & 1 == 1;
+            let j = crate::ct::declassify_value(jacobi_small(n, dabs, d_neg));
+            if j == -1 {
+                dsel = if d_neg { -(dabs as i64) } else { dabs as i64 };
+                break;
+            }
+            // n shares a factor with |D|: composite unless n == |D|.
+            if j == 0 && n.cmp(&Ibz::set(dabs as i64, 32)) != 0 {
                 return false;
             }
+            k += 1;
         }
-        dabs += 2;
-        sign = -sign;
     }
     let p: i64 = 1;
-    let q: i64 = (1 - dval) / 4;
-    // n + 1 = d * 2^s
+    let q: i64 = (1 - dsel) / 4;
     let np1 = n.add(&Ibz::ONE);
     let s = np1.two_adic();
-    let d = np1.ct_shift(-s, np1.bitlen, np1.bitlen);
     let to_m = |v: i64| -> [u64; IBZ_NLIMBS] {
         let x = Ibz::modulo(&Ibz::set(v, 33), n);
         ctx.to_mont(&x)
     };
     let pm = to_m(p);
     let qm = to_m(q);
-    let dm = to_m(dval);
+    let dm = to_m(dsel);
     let inv2 = {
         let half = n.add(&Ibz::ONE).div_2exp(1);
         ctx.to_mont(&half)
     };
-    // Binary Lucas chain on U, V, Q^k over the public bound of `d`. It
-    // starts from k = 0, (U, V, Q^k) = (0, 2, 1), which doubling leaves
-    // unchanged and one step turns into (1, P, Q): so leading zero bits
-    // and the first set bit need no special case, and every bit costs a
-    // doubling plus a step kept or dropped with a mask.
+    // Binary Lucas chain on U, V, Q^k over the public bound of n + 1,
+    // from k = 0, (U, V, Q^k) = (0, 2, 1), which doubling leaves unchanged
+    // and one step turns into (1, P, Q): every bit costs a doubling plus a
+    // step kept or dropped with a mask. After position i, k = ⌊(n+1)/2^i⌋.
+    let nl = nlimbs(np1.bitlen);
+    let zero = ctx.zero();
     let mut u = ctx.zero();
     let mut v = to_m(2);
     let mut qk = ctx.one;
-    for i in (0..d.bitlen.max(1)).rev() {
+    let mut pass = 0u64;
+    for i in (1..np1.bitlen.max(1)).rev() {
         u = ctx.mul(&u, &v);
         v = ctx.sub(&ctx.mul(&v, &v), &ctx.add(&qk, &qk));
         qk = ctx.mul(&qk, &qk);
@@ -2135,8 +2198,8 @@ fn strong_lucas(n: &Ibz, ctx: &MontCtx) -> bool {
         let nv = ctx.mul(&ctx.add(&ctx.mul(&dm, &u), &ctx.mul(&pm, &v)), &inv2);
         let nq = ctx.mul(&qk, &qm);
         let li = (i / 64) as usize;
-        let bit = if li < nlimbs(d.bitlen) {
-            (d.limbs[li] >> (i % 64)) & 1
+        let bit = if li < nl {
+            (np1.limbs[li] >> (i % 64)) & 1
         } else {
             0
         };
@@ -2146,77 +2209,56 @@ fn strong_lucas(n: &Ibz, ctx: &MontCtx) -> bool {
             v[j] = ct_sel(m, nv[j], v[j]);
             qk[j] = ct_sel(m, nq[j], qk[j]);
         }
+        let at_s = !ct_nz((i ^ s) as u64);
+        let upto_s = !(((s - i) >> 31) as i64 as u64);
+        pass |= at_s & ctx.eq_mask(&u, &zero);
+        pass |= upto_s & ctx.eq_mask(&v, &zero);
     }
-    if ctx.eq(&u, &ctx.zero()) || ctx.eq(&v, &ctx.zero()) {
-        return true;
-    }
-    for _ in 1..s {
-        v = ctx.sub(&ctx.mul(&v, &v), &ctx.add(&qk, &qk));
-        qk = ctx.mul(&qk, &qk);
-        if ctx.eq(&v, &ctx.zero()) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Jacobi symbol `(a / n)` for small signed `a` and odd positive `n`.
-fn jacobi_small(a: i64, n: &Ibz) -> i32 {
-    let mut aa = Ibz::modulo(&Ibz::set(a, 33), n);
-    let mut nn = *n;
-    let mut t = 1;
-    while !aa.is_zero() {
-        while aa.is_even() {
-            aa = aa.div_2exp(1);
-            let r = nn.limbs[0] & 7;
-            if r == 3 || r == 5 {
-                t = -t;
-            }
-        }
-        core::mem::swap(&mut aa, &mut nn);
-        if aa.limbs[0] & 3 == 3 && nn.limbs[0] & 3 == 3 {
-            t = -t;
-        }
-        aa = Ibz::modulo(&aa, &nn);
-    }
-    if nn.is_one() { t } else { 0 }
+    crate::ct::declassify_value(pass) != 0
 }
 
 /// BPSW on `n` (public bound); `arg_bitlen` is the reference's (secret)
 /// bound for `n`, which decides only how many bytes the extra rounds draw.
+///
+/// Each stage runs in constant time and ends with one declassified
+/// verdict, as the reference's early returns do: the small cases and the
+/// trial division by the primes up to 509 (decided only for an `n` below
+/// 2, even, with a small factor, or itself a prime up to 509: a candidate
+/// that is discarded, or one of negligible probability for the callers'
+/// candidates of at least a hundred bits), Miller–Rabin to base 2, the
+/// strong Lucas test, and each extra Miller–Rabin round. A failed stage
+/// discards the candidate (every caller rejects it), so what the early
+/// exits show beyond the final verdict concerns discarded candidates only.
 fn bpsw(prng_default: &mut PrngDomain, n: &Ibz, arg_bitlen: i32, reps: i32) -> bool {
-    if n.cmp(&Ibz::TWO) < 0 {
-        return false;
-    }
-    if n.cmp(&Ibz::TWO) == 0 || n.cmp(&Ibz::THREE) == 0 {
-        return true;
-    }
-    if n.is_even() {
-        return false;
-    }
+    let lt2 = ((n.cmp(&Ibz::TWO) >> 31) & 1) as u64;
+    let lt2 = lt2.wrapping_neg();
+    let is2or3 = !ct_nz(n.cmp(&Ibz::TWO) as u64) | !ct_nz(n.cmp(&Ibz::THREE) as u64);
+    let even = (n.limbs[0] & 1).wrapping_sub(1);
     let sieve_bound = 509u32;
-    let small = n.bitsize() <= 32;
+    let small = !(((32 - n.bitsize()) >> 31) as i64 as u64);
+    let mut factor = 0u64;
     for &q in SMALL_PRIMES.iter() {
         if q > sieve_bound {
             break;
         }
-        if mod_digit(n, q as u64) == 0 {
-            if small && n.limbs[0] == q as u64 {
-                continue;
-            }
-            return false;
-        }
+        let hit = !ct_nz(mod_digit(n, q as u64));
+        let itself = small & !ct_nz(n.limbs[0] ^ q as u64);
+        factor |= hit & !itself;
     }
-    if small && n.limbs[0] <= sieve_bound as u64 {
-        return true;
+    let above = ((((sieve_bound as u128).wrapping_sub(n.limbs[0] as u128)) >> 64) as u64 & 1)
+        .wrapping_neg();
+    let small_prime = small & !above;
+    let early = lt2 | is2or3 | even | factor | small_prime;
+    let early_val = !lt2 & (is2or3 | (!even & !factor & small_prime));
+    if crate::ct::declassify_value(early) != 0 {
+        return crate::ct::declassify_value(early_val) != 0;
     }
     let ctx = MontCtx::new(n);
     let nm1 = n.sub(&Ibz::ONE);
     let s = nm1.two_adic();
-    let d = nm1.ct_shift(-s, nm1.bitlen, nm1.bitlen);
     let minus_one = ctx.sub(&ctx.zero(), &ctx.one);
     let two = ctx.add(&ctx.one, &ctx.one);
-    if !mr_round(&ctx, &two, &d, s, &minus_one) {
+    if crate::ct::declassify_value(mr_round(&ctx, &two, &nm1, s, &minus_one, true)) == 0 {
         return false;
     }
     if !strong_lucas(n, &ctx) {
@@ -2242,7 +2284,7 @@ fn bpsw(prng_default: &mut PrngDomain, n: &Ibz, arg_bitlen: i32, reps: i32) -> b
             Ibz::TWO.bitlen + 1,
         );
         let w = ctx.to_mont(&a);
-        if !mr_round(&ctx, &w, &d, s, &minus_one) {
+        if crate::ct::declassify_value(mr_round(&ctx, &w, &nm1, s, &minus_one, false)) == 0 {
             return false;
         }
     }
@@ -2928,7 +2970,7 @@ mod tests {
             for a in 0..3 * n {
                 let ai = Ibz::set(a, 12);
                 let ni = Ibz::set(n, 10);
-                let want = jacobi_small(a, &ni);
+                let want = ref_jacobi_small(a, &ni);
                 let l = 1;
                 assert_eq!(
                     ct_jacobi_raw(&ai.limbs, &ni.limbs, l, 22),
@@ -2955,6 +2997,105 @@ mod tests {
             if Ibz::gcd(&a, &n).is_one() && !a.is_zero() {
                 assert_eq!(Ibz::legendre(&a, &n), ref_legendre(&a, &n), "{a:?} {n:?}");
             }
+        }
+    }
+
+    #[test]
+    fn ct_selfridge_symbols_match_reference() {
+        let mut r = Rng(0x5e1f_7d9e_0011_2233);
+        for _ in 0..3000 {
+            let nb = 3 + (r.next() % 600) as i32;
+            let mut n = positive(&mut r, nb, nb + 1);
+            n.limbs[0] |= 1;
+            let d = 5 + 2 * (r.next() % 300);
+            let neg = r.next() & 1 == 1;
+            let dd = if neg { -(d as i64) } else { d as i64 };
+            assert_eq!(
+                jacobi_small(&n, d, neg),
+                ref_jacobi_small(dd, &n),
+                "{dd} {n:?}"
+            );
+        }
+    }
+
+    /// `n` and every odd number up to `n + 2·span`, through both
+    /// primality tests with twin PRNG streams: same verdicts, same stream.
+    fn check_bpsw_run(n0: &Ibz, span: i64, reps: i32, seed: u8) {
+        use crate::sqisign::prng::{DS_DEFAULT_DOMAIN, PRNG_SEED_BYTES};
+        let seed = [seed; PRNG_SEED_BYTES];
+        let mut a = PrngDomain::new(&seed, DS_DEFAULT_DOMAIN);
+        let mut b = PrngDomain::new(&seed, DS_DEFAULT_DOMAIN);
+        let mut primes = 0;
+        for k in 0..span {
+            let n = n0.add(&Ibz::set(2 * k, 34)).with_bound(n0.bitlen + 2);
+            let tight = n.bitsize() + 1;
+            let arg = if n.is_positive() && tight < n.bitlen {
+                tight
+            } else {
+                n.bitlen
+            };
+            let got = bpsw(&mut a, &n, arg, reps);
+            let want = ref_bpsw(&mut b, &n, arg, reps);
+            assert_eq!(got, want, "{n:?}");
+            primes += got as u32;
+        }
+        let mut x = [0u8; 32];
+        let mut y = [0u8; 32];
+        a.fill(&mut x);
+        b.fill(&mut y);
+        assert_eq!(x, y);
+        let _ = primes;
+    }
+
+    #[test]
+    fn ct_bpsw_matches_reference() {
+        let mut r = Rng(0xb05e_77ab_cdef_0123);
+        // Every small value, then runs of odd numbers at several sizes,
+        // with and without the extra rounds.
+        check_bpsw_run(&Ibz::set(-5, 8), 700, 32, 1);
+        check_bpsw_run(&Ibz::set(-4, 8), 700, 24, 2);
+        for (i, bits) in [20, 33, 64, 65, 100, 128, 200, 300].into_iter().enumerate() {
+            let slack = (r.next() % 70) as i32;
+            let n = positive(&mut r, bits, bits + 1 + slack);
+            check_bpsw_run(&n, 150, if i % 2 == 0 { 32 } else { 24 }, 3 + i as u8);
+        }
+        // Strong pseudoprimes to base 2 (Lucas rejects them), Carmichael
+        // numbers, squares of primes and prime powers.
+        for v in [
+            2047i64,
+            3277,
+            4033,
+            4681,
+            8321,
+            15841,
+            29341,
+            42799,
+            49141,
+            52633,
+            65281,
+            74665,
+            80581,
+            85489,
+            88357,
+            90751,
+            561,
+            1105,
+            1729,
+            2465,
+            2821,
+            6601,
+            8911,
+            1_373_653,
+            25_326_001,
+            3_215_031_751,
+            2_152_302_898_747,
+            3_474_749_660_383,
+            1_022_117 * 1_022_117,
+            1009 * 1009,
+            7919 * 7919 * 7919,
+            1_000_003 * 1_000_003,
+        ] {
+            check_bpsw_run(&Ibz::copy_bits(&[v as u64], 64), 1, 32, 9);
         }
     }
 
@@ -3663,5 +3804,213 @@ mod reference {
             }
         }
         0
+    }
+    /// Strong probable-prime test to base `x` (Montgomery form).
+    pub(super) fn ref_mr_round(
+        ctx: &MontCtx,
+        x: &[u64; IBZ_NLIMBS],
+        d: &Ibz,
+        s: i32,
+        minus_one: &[u64; IBZ_NLIMBS],
+    ) -> bool {
+        let mut y = ctx.pow(x, d);
+        if ctx.eq(&y, &ctx.one) || ctx.eq(&y, minus_one) {
+            return true;
+        }
+        for _ in 1..s {
+            y = ctx.mul(&y, &y);
+            if ctx.eq(&y, minus_one) {
+                return true;
+            }
+            if ctx.eq(&y, &ctx.one) {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// `n > 0`.
+    pub(super) fn ref_is_perfect_square(n: &Ibz) -> bool {
+        let (r, _) = n.sqrt_floor_bounded(n.bitlen - 1);
+        r.mul(&r).cmp(n) == 0
+    }
+
+    /// Strong Lucas probable-prime test with Selfridge parameters.
+    pub(super) fn ref_strong_lucas(n: &Ibz, ctx: &MontCtx) -> bool {
+        if ref_is_perfect_square(n) {
+            return false;
+        }
+        // Find D in 5, -7, 9, -11, ... with Jacobi(D/n) = -1.
+        let mut dabs: i64 = 5;
+        let mut sign: i64 = 1;
+        let dval;
+        loop {
+            let dd = dabs * sign;
+            let j = ref_jacobi_small(dd, n);
+            if j == -1 {
+                dval = dd;
+                break;
+            }
+            if j == 0 {
+                // n shares a factor with |D|; composite unless n == |D|
+                let nd = Ibz::set(dabs, 32);
+                if n.cmp(&nd) != 0 {
+                    return false;
+                }
+            }
+            dabs += 2;
+            sign = -sign;
+        }
+        let p: i64 = 1;
+        let q: i64 = (1 - dval) / 4;
+        // n + 1 = d * 2^s
+        let np1 = n.add(&Ibz::ONE);
+        let s = np1.two_adic();
+        let d = np1.ct_shift(-s, np1.bitlen, np1.bitlen);
+        let to_m = |v: i64| -> [u64; IBZ_NLIMBS] {
+            let x = Ibz::modulo(&Ibz::set(v, 33), n);
+            ctx.to_mont(&x)
+        };
+        let pm = to_m(p);
+        let qm = to_m(q);
+        let dm = to_m(dval);
+        let inv2 = {
+            let half = n.add(&Ibz::ONE).div_2exp(1);
+            ctx.to_mont(&half)
+        };
+        // Binary Lucas chain on U, V, Q^k over the public bound of `d`. It
+        // starts from k = 0, (U, V, Q^k) = (0, 2, 1), which doubling leaves
+        // unchanged and one step turns into (1, P, Q): so leading zero bits
+        // and the first set bit need no special case, and every bit costs a
+        // doubling plus a step kept or dropped with a mask.
+        let mut u = ctx.zero();
+        let mut v = to_m(2);
+        let mut qk = ctx.one;
+        for i in (0..d.bitlen.max(1)).rev() {
+            u = ctx.mul(&u, &v);
+            v = ctx.sub(&ctx.mul(&v, &v), &ctx.add(&qk, &qk));
+            qk = ctx.mul(&qk, &qk);
+            // k -> k+1: U' = (P U + V)/2, V' = (D U + P V)/2
+            let nu = ctx.mul(&ctx.add(&ctx.mul(&pm, &u), &v), &inv2);
+            let nv = ctx.mul(&ctx.add(&ctx.mul(&dm, &u), &ctx.mul(&pm, &v)), &inv2);
+            let nq = ctx.mul(&qk, &qm);
+            let li = (i / 64) as usize;
+            let bit = if li < nlimbs(d.bitlen) {
+                (d.limbs[li] >> (i % 64)) & 1
+            } else {
+                0
+            };
+            let m = core::hint::black_box(bit.wrapping_neg());
+            for j in 0..ctx.nl {
+                u[j] = ct_sel(m, nu[j], u[j]);
+                v[j] = ct_sel(m, nv[j], v[j]);
+                qk[j] = ct_sel(m, nq[j], qk[j]);
+            }
+        }
+        if ctx.eq(&u, &ctx.zero()) || ctx.eq(&v, &ctx.zero()) {
+            return true;
+        }
+        for _ in 1..s {
+            v = ctx.sub(&ctx.mul(&v, &v), &ctx.add(&qk, &qk));
+            qk = ctx.mul(&qk, &qk);
+            if ctx.eq(&v, &ctx.zero()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Jacobi symbol `(a / n)` for small signed `a` and odd positive `n`.
+    pub(super) fn ref_jacobi_small(a: i64, n: &Ibz) -> i32 {
+        let mut aa = Ibz::modulo(&Ibz::set(a, 33), n);
+        let mut nn = *n;
+        let mut t = 1;
+        while !aa.is_zero() {
+            while aa.is_even() {
+                aa = aa.div_2exp(1);
+                let r = nn.limbs[0] & 7;
+                if r == 3 || r == 5 {
+                    t = -t;
+                }
+            }
+            core::mem::swap(&mut aa, &mut nn);
+            if aa.limbs[0] & 3 == 3 && nn.limbs[0] & 3 == 3 {
+                t = -t;
+            }
+            aa = Ibz::modulo(&aa, &nn);
+        }
+        if nn.is_one() { t } else { 0 }
+    }
+
+    /// BPSW on `n` (public bound); `arg_bitlen` is the reference's (secret)
+    /// bound for `n`, which decides only how many bytes the extra rounds draw.
+    pub(super) fn ref_bpsw(
+        prng_default: &mut PrngDomain,
+        n: &Ibz,
+        arg_bitlen: i32,
+        reps: i32,
+    ) -> bool {
+        if n.cmp(&Ibz::TWO) < 0 {
+            return false;
+        }
+        if n.cmp(&Ibz::TWO) == 0 || n.cmp(&Ibz::THREE) == 0 {
+            return true;
+        }
+        if n.is_even() {
+            return false;
+        }
+        let sieve_bound = 509u32;
+        let small = n.bitsize() <= 32;
+        for &q in SMALL_PRIMES.iter() {
+            if q > sieve_bound {
+                break;
+            }
+            if ref_mod_digit(n, q as u64) == 0 {
+                if small && n.limbs[0] == q as u64 {
+                    continue;
+                }
+                return false;
+            }
+        }
+        if small && n.limbs[0] <= sieve_bound as u64 {
+            return true;
+        }
+        let ctx = MontCtx::new(n);
+        let nm1 = n.sub(&Ibz::ONE);
+        let s = nm1.two_adic();
+        let d = nm1.ct_shift(-s, nm1.bitlen, nm1.bitlen);
+        let minus_one = ctx.sub(&ctx.zero(), &ctx.one);
+        let two = ctx.add(&ctx.one, &ctx.one);
+        if !ref_mr_round(&ctx, &two, &d, s, &minus_one) {
+            return false;
+        }
+        if !ref_strong_lucas(n, &ctx) {
+            return false;
+        }
+        let extra = if reps > 24 { reps - 24 } else { 0 };
+        if extra == 0 {
+            return true;
+        }
+        let n_m2 = n.sub(&Ibz::TWO);
+        // The reference's bound for `n − 2` (`ibz_sub`: the larger bound + 1).
+        // Masked max/min: `arg_bitlen` is secret.
+        let below = ((arg_bitlen - Ibz::TWO.bitlen) >> 31) as i64 as u64;
+        let n_m2_bitlen = ct_sel_i32(below, Ibz::TWO.bitlen, arg_bitlen) + 1;
+        let over = ((MAXB - n_m2_bitlen) >> 31) as i64 as u64;
+        let n_m2_bitlen = ct_sel_i32(over, MAXB, n_m2_bitlen);
+        for _ in 0..extra {
+            let a = Ibz::rand_interval_secret_bound(
+                prng_default,
+                &Ibz::TWO,
+                &n_m2,
+                n_m2_bitlen,
+                Ibz::TWO.bitlen + 1,
+            );
+            let w = ctx.to_mont(&a);
+            if !ref_mr_round(&ctx, &w, &d, s, &minus_one) {
+                return false;
+            }
+        }
+        true
     }
 }
