@@ -16,8 +16,11 @@
 //! recompute the last real input and are dropped). Only full chunks are
 //! vectorised (every block is 64 bytes, `CHUNK_START` on block 0 and
 //! `CHUNK_END` on block 15); partial chunks and the XOF stay on the scalar
-//! path. NEON is baseline on aarch64, so [`supported`] only honours the
-//! constant-time harness's force-portable switch.
+//! path. [`supported`] checks [`crate::cpu::neon`] (NEON is not baseline on
+//! every aarch64 target) and honours the constant-time harness's
+//! force-portable switch; every entry point is reached only after it.
+//! The module is compiled only for targets that enable `neon` (a soft-float
+//! aarch64 ABI cannot use the NEON register file at all).
 #![allow(unsafe_code)]
 #![allow(unused_unsafe)]
 
@@ -29,7 +32,7 @@ pub(super) const DEGREE: usize = 4;
 
 /// Whether the NEON BLAKE3 backend is to be used on this CPU.
 pub(super) fn supported() -> bool {
-    !crate::ct::force_portable()
+    !crate::ct::force_portable() && crate::cpu::neon()
 }
 
 /// Compresses `out.len()` (1..=4) consecutive full 1024-byte chunks in
@@ -45,7 +48,7 @@ pub(super) fn hash_chunks4(
     out: &mut [[u32; 8]],
 ) {
     assert!((1..=DEGREE).contains(&out.len()) && input.len() == out.len() * CHUNK_LEN);
-    // SAFETY: NEON is a baseline aarch64 feature, and the assert above pins
+    // SAFETY: callers reach this only after `supported()` established NEON, and the assert above pins
     // `input` to the `out.len()` chunks the kernel reads.
     unsafe { neon::hash_many::<true>(input.as_ptr(), key, counter_base, flags, out) }
 }
@@ -72,7 +75,7 @@ pub(super) fn xof4(
     out: &mut [u8],
 ) {
     assert!(out.len().is_multiple_of(64) && (1..=DEGREE).contains(&(out.len() / 64)));
-    // SAFETY: NEON is a baseline aarch64 feature, and the assert above sizes
+    // SAFETY: callers reach this only after `supported()` established NEON, and the assert above sizes
     // `out` to the blocks the kernel writes.
     unsafe { neon::xof_many(cv, block, counter, block_len, flags, out) }
 }

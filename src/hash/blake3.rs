@@ -292,7 +292,12 @@ const MAX_DEPTH: usize = 54;
 /// growing.
 #[cfg(any(
     target_arch = "x86_64",
-    all(feature = "std", target_arch = "aarch64", target_endian = "little")
+    all(
+        feature = "std",
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    )
 ))]
 const MAX_BATCH: usize = 128;
 
@@ -301,7 +306,12 @@ const MAX_BATCH: usize = 128;
 /// concerned (`no_std`, wasm).
 #[cfg(not(any(
     target_arch = "x86_64",
-    all(feature = "std", target_arch = "aarch64", target_endian = "little")
+    all(
+        feature = "std",
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    )
 )))]
 const MAX_BATCH: usize = 8;
 
@@ -323,7 +333,12 @@ fn simd_lanes(left: usize) -> usize {
             return left.min(DEGREE);
         }
     }
-    #[cfg(all(feature = "std", target_arch = "aarch64", target_endian = "little"))]
+    #[cfg(all(
+        feature = "std",
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
     {
         use super::blake3_neon::{DEGREE, supported};
         if supported() {
@@ -374,7 +389,12 @@ fn simd_parents(cvs: &[[u32; 8]], key: &[u32; 8], flags: u32, out: &mut [[u32; 8
     }
 }
 
-#[cfg(all(feature = "std", target_arch = "aarch64", target_endian = "little"))]
+#[cfg(all(
+    feature = "std",
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
 use super::blake3_neon::{
     hash_chunks4 as simd_chunks, hash_parents4 as simd_parents, xof4 as simd_xof,
 };
@@ -382,21 +402,36 @@ use super::blake3_neon::{
 // No kernels here: `simd_lanes` is always 0, so these are never reached.
 #[cfg(not(any(
     target_arch = "x86_64",
-    all(feature = "std", target_arch = "aarch64", target_endian = "little")
+    all(
+        feature = "std",
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    )
 )))]
 fn simd_chunks(_: &[u8], _: &[u32; 8], _: u64, _: u32, _: &mut [[u32; 8]]) {
     unreachable!("blake3: no SIMD backend on this target")
 }
 #[cfg(not(any(
     target_arch = "x86_64",
-    all(feature = "std", target_arch = "aarch64", target_endian = "little")
+    all(
+        feature = "std",
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    )
 )))]
 fn simd_parents(_: &[[u32; 8]], _: &[u32; 8], _: u32, _: &mut [[u32; 8]]) {
     unreachable!("blake3: no SIMD backend on this target")
 }
 #[cfg(not(any(
     target_arch = "x86_64",
-    all(feature = "std", target_arch = "aarch64", target_endian = "little")
+    all(
+        feature = "std",
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    )
 )))]
 fn simd_xof(_: &[u32; 8], _: &[u32; 16], _: u64, _: u32, _: u32, _: &mut [u8]) {
     unreachable!("blake3: no SIMD backend on this target")
@@ -1297,10 +1332,18 @@ mod tests {
     /// The NEON XOF kernel, at every lane count from one to four and at
     /// counters that carry into the high word, must write exactly the scalar
     /// output blocks.
-    #[cfg(all(feature = "std", target_arch = "aarch64", target_endian = "little"))]
+    #[cfg(all(
+        feature = "std",
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
     #[test]
     fn neon_xof_kernel_matches_scalar() {
-        use super::super::blake3_neon::{DEGREE, xof4};
+        use super::super::blake3_neon::{DEGREE, supported, xof4};
+        if !supported() {
+            return;
+        }
         for n in 1..=DEGREE {
             for counter in [0u64, 5, (1u64 << 32) - 3, u64::MAX - 2] {
                 let (o, want) = xof_case(n as u64 ^ counter, n, counter);
@@ -1346,7 +1389,12 @@ mod tests {
 
     /// The NEON kernel, chunk and parent mode, at every lane count from one to
     /// four, must produce exactly the scalar chaining values.
-    #[cfg(all(feature = "std", target_arch = "aarch64", target_endian = "little"))]
+    #[cfg(all(
+        feature = "std",
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
     #[test]
     fn neon_kernels_match_scalar() {
         use super::super::blake3_neon::{DEGREE, hash_chunks4, hash_parents4, supported};

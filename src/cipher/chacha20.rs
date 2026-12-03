@@ -358,8 +358,10 @@ impl ChaCha20 {
         // blocks to the scalar loop below, and buffers that short — such as
         // the single-block Poly1305 OTK derivation — never enter a kernel.
         //
-        // On aarch64 NEON is part of the baseline ISA, so the 2×4-way kernel
-        // is the normal path with no runtime probe. It hands back a tail of
+        // On aarch64 the 2×4-way NEON kernel is the normal path wherever
+        // the CPU (or, without `std`, the target) has Advanced SIMD; it is
+        // not baseline on every aarch64 target (`*-softfloat` lacks it). It
+        // hands back a tail of
         // up to two blocks, where a 4-wide pass would mostly compute
         // discarded blocks (measured: slower than the scalar loop up to 128
         // bytes, faster from three blocks on).
@@ -375,13 +377,16 @@ impl ChaCha20 {
         } else {
             (0, counter)
         };
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         let (done, mut block_counter) = if buf.len() > 128 && neon::supported() {
             neon::apply_keystream(&self.key, nonce, counter, buf)
         } else {
             (0, counter)
         };
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_feature = "neon")
+        )))]
         let (done, mut block_counter) = (0, counter);
         for block in buf[done..].chunks_mut(64) {
             let mut ks = self.block(nonce, block_counter);
@@ -937,18 +942,21 @@ fn nonce_words(nonce: &[u8; 12]) -> [u32; 3] {
 ///
 /// Rotations: `<<< 16` is a `rev32.16` (swap halves), `<<< 8` a byte shuffle
 /// (`tbl`), and `<<< 12` / `<<< 7` a shift plus shift-right-insert (`sri`),
-/// two instructions instead of the shift/shift/or trio. NEON is in the
-/// aarch64 baseline, so there is no runtime feature probe and the module
-/// builds for `no_std`. Pinned byte-for-byte to the scalar path by a
+/// two instructions instead of the shift/shift/or trio. NEON is gated on
+/// [`crate::cpu::neon`] — a runtime probe with `std`, the compile-time target
+/// features without it — because it is not baseline on every aarch64 target
+/// (`aarch64-unknown-none-softfloat` has no FP/SIMD unit enabled). The
+/// module is also compiled out unless the target enables `neon` at all: on a
+/// soft-float ABI, rustc rejects `#[target_feature(enable = "neon")]`. Pinned byte-for-byte to the scalar path by a
 /// differential test over every length in `0..=1024` and beyond.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[allow(unsafe_code)]
 mod neon {
     use super::CONSTANTS;
     use core::arch::aarch64::*;
 
     pub(super) fn supported() -> bool {
-        !crate::ct::force_portable()
+        !crate::ct::force_portable() && crate::cpu::neon()
     }
 
     #[inline(always)]
@@ -1092,8 +1100,9 @@ mod neon {
         counter: u32,
         buf: &mut [u8],
     ) -> (usize, u32) {
-        // SAFETY: NEON is a baseline feature of every aarch64 target, and the
-        // kernel's pointer arithmetic stays inside `buf` and its own scratch.
+        // SAFETY: the only caller checks `supported()`, which established
+        // NEON via `crate::cpu::neon()`, and the kernel's pointer arithmetic
+        // stays inside `buf` and its own scratch.
         unsafe { apply_keystream_neon(key, nonce, counter, buf) }
     }
 
@@ -1192,10 +1201,13 @@ mod tests {
     /// The NEON 2×4-way keystream must equal the scalar block path for every
     /// length in `0..=1024` (partial blocks, partial 4- and 8-block groups)
     /// plus larger buffers, across counter values near the 32-bit boundary.
-    #[cfg(all(target_arch = "aarch64", feature = "alloc"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", feature = "alloc"))]
     #[test]
     fn neon_matches_scalar() {
         use alloc::vec::Vec;
+        if !super::neon::supported() {
+            return;
+        }
         let key: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(1));
         let nonce: [u8; 12] = core::array::from_fn(|i| (i as u8).wrapping_mul(5).wrapping_add(3));
         let c = ChaCha20::new(&key);
