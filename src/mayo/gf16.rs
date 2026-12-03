@@ -30,12 +30,23 @@ pub(super) fn bit_mask(b: u8, i: u32) -> u64 {
 }
 
 /// Multiplies all 16 nibbles of `a` by the scalar `b`.
+///
+/// The four bit masks pass through an optimisation barrier: when `a` is
+/// loop-invariant (as `ftail` is in [`mul_z`]) LLVM otherwise precomputes
+/// the `a·xⁱ` and lowers each masked term into a branch on a bit of the
+/// secret `b` — it did on aarch64, and the Valgrind harness flagged it.
 #[inline(always)]
 pub(super) fn mul_u64(a: u64, b: u8) -> u64 {
     let a1 = mul_x(a);
     let a2 = mul_x(a1);
     let a3 = mul_x(a2);
-    (a & bit_mask(b, 0)) ^ (a1 & bit_mask(b, 1)) ^ (a2 & bit_mask(b, 2)) ^ (a3 & bit_mask(b, 3))
+    let [m0, m1, m2, m3] = core::hint::black_box([
+        bit_mask(b, 0),
+        bit_mask(b, 1),
+        bit_mask(b, 2),
+        bit_mask(b, 3),
+    ]);
+    (a & m0) ^ (a1 & m1) ^ (a2 & m2) ^ (a3 & m3)
 }
 
 /// Spreads the four bits of a field element one per nibble.
