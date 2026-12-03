@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- *(sqisign)* key generation and signing now run in constant time in
+  secret data, except for one declassified verdict per trial of the
+  protocol's search loops and abort verdicts only malformed input
+  triggers (listed with their arguments in `docs/validation.md`; plan and
+  history in `docs/sqisign-constant-time.md`). Covered: the field, curve,
+  pairing, theta and lattice-reduction code; the big-integer layer
+  (comparisons, division, gcd/xgcd/inversion by Bernstein–Yang divsteps,
+  Montgomery exponentiation, Jacobi symbols, square roots, the BPSW
+  stages, secret-length PRNG draws); and the quaternion, ideal, Qlapoty
+  and ideal-to-isogeny layers. Outputs are unchanged (all 300 round-3
+  KATs byte-exact); only edge cases no caller reaches differ from the
+  reference: a remainder with a negative dividend carries the divisor's
+  bound instead of one bit more, `gcd(0, 0)` keeps the inputs' bound
+  instead of 1, and the modular square root of a non-residue returns 0.
+  The Valgrind harness runs full key generation + signing at level I on
+  every CI target and at levels III and V on x86_64 and aarch64. Cost:
+  roughly 1.7–2× the previous signing and key-generation time.
+
 ## [0.10.7](https://github.com/KarpelesLab/purecrypto/compare/v0.10.6...v0.10.7) - 2026-12-03
 
 ### Added

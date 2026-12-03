@@ -1058,26 +1058,24 @@ Every entry runs the positive control, then the full case list.
   import validates the encoding); MAYO_1 key expansion and deterministic +
   hedged signing; CROSS-RSDP(G)-128-fast keygen + sign; FAEST-128f
   deterministic + hedged signing; GOST R 34.10-2012 (256-bit) key import,
-  signing and the VKO point; and, for SQIsign, only the parts the module
-  claims constant time — `GF(p²)` arithmetic and the Montgomery ladder /
-  bi-ladder on secret scalars (level I, through `ct::hooks`); SNOVA_I_S and
+  signing and the VKO point; SQIsign `GF(p²)` arithmetic and the
+  Montgomery ladder / bi-ladder on secret scalars (level I, through
+  `ct::hooks`), and SQIsign key generation (secret seed) and signing
+  (classified private key, secret randomness) end to end — level I in
+  every job, levels III and V (opt-in cases `sqisign_lvl3_full` and
+  `sqisign_lvl5_full`, several minutes under memcheck) in a separate step
+  of the x86_64 and aarch64 jobs, with the search verdicts listed below
+  declassified (plan and history:
+  [sqisign-constant-time.md](sqisign-constant-time.md)); SNOVA_I_S and
   SNOVA_V_B_AES keygen on a secret seed and signing with the private key
   classified and a secret salt; SDitH v3 (L1-fast and L3-fast-cipherpow)
   keygen + sign.
 - **Not covered**: everything not in that list (notably the TLS/DTLS/QUIC
   handshake state machines above the record layer, the `halfagg` module,
-  which has no secret input, the hazmat surfaces, SQIsign key generation
-  and signing as a whole — the harness has an **opt-in** case,
-  `sqisign_lvl1_full`, outside the default run and CI, that runs level-I
-  key generation (secret seed) and signing (classified private key, secret
-  randomness) end to end; it reports no error since the constant-time
-  rework's step 5, with the search-loop verdicts listed below declassified
-  (plan, progress and what remains:
-  [sqisign-constant-time.md](sqisign-constant-time.md)). Run it by
-  naming it exactly (a substring filter does not select opt-in cases):
-  `valgrind --tool=memcheck --track-origins=yes --error-limit=no
-  --expensive-definedness-checks=yes <ct_valgrind binary> sqisign_lvl1_full`
-  — and the Streebog hash that
+  which has no secret input, the hazmat surfaces, SQIsign levels III and
+  V on the 32-bit targets (level I runs there), the rarely taken SQIsign
+  branches one key generation and one signature do not reach (covered by
+  unit tests against the reference instead), and the Streebog hash that
   `vko_256` / `vko_512` apply to the GOST VKO point); code paths a single
   fixed input does not reach; **variable-latency instructions** (memcheck
   flags branches and addresses, not a division or multiply whose timing
@@ -1130,6 +1128,16 @@ were secret shift *counts* memcheck flags once LLVM vectorizes them
 narrowing of an accepted sample (CROSS, on i686); they are now built from
 masked fixed shifts and plain truncation. The rest were rejection and
 public-output decisions not yet declassified (below).
+
+Making the SQIsign end-to-end cases default (the last step of its
+constant-time rework) found two more of the same kind outside x86_64
+level I: at level V LLVM split the masked modular subtraction of the
+Montgomery context (`MontCtx::sub`, inside every Miller–Rabin and Lucas
+step) into two paths on the secret borrow, and on i686 it SLP-vectorised
+the two shifts of a complex number by one secret amount in the lattice
+reduction's Lehmer-Gauss step into an SSE2 `psllq`, whose count memcheck
+requires to be defined. The mask now passes through an optimisation
+barrier, and each shift amount through its own.
 
 #### Declassification points
 

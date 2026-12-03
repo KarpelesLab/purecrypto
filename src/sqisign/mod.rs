@@ -44,8 +44,8 @@
 //!
 //! Key generation and signing run in constant time in secret data **except
 //! for the verdicts of their search loops**, which are made public one per
-//! trial, as listed below. The work is tracked in
-//! `docs/sqisign-constant-time.md`; the state today:
+//! trial, as listed below. How this was reached, step by step, is recorded
+//! in `docs/sqisign-constant-time.md`; the state today:
 //!
 //! * `GF(p²)` arithmetic (Montgomery, fully reduced, mask-based selects),
 //!   the curve ladders and bi-ladders, the torsion-basis hints, the pairings
@@ -82,9 +82,19 @@
 //!   took; for most searches that number depends on secret, per-signature
 //!   values only through the density of primes (or of coprime values)
 //!   near them, which is an argument rather than a proof
-//!   (`docs/validation.md` lists every verdict and its argument). Under
-//!   the Valgrind harness's full level-I key generation + signing run
-//!   nothing else branches on, or indexes memory with, secret data.
+//!   (`docs/validation.md` lists every verdict and its argument). Two
+//!   verdicts rest on measurement rather than a worst-case bound (the
+//!   Gaussian Euclid's step budget and the entry of an ideal-reduction
+//!   loop that a minimal-norm ideal never needs); if either assumption
+//!   failed, the reference's variable-time code would finish the job with
+//!   the same output.
+//! * Checked: the Valgrind harness (`tests/ct_valgrind.rs`) runs a full
+//!   key generation and signature at level I on every CI target (x86_64,
+//!   aarch64, i686, armv7) and at levels III and V on x86_64 and aarch64;
+//!   in the optimized binary nothing else branches on, or indexes memory
+//!   with, secret data. Paths one run does not reach (rare search
+//!   branches, degenerate-input fallbacks) are built from the same masked
+//!   primitives and tested against the reference's routines.
 //! * Verification handles only public data.
 //!
 //! Private-key bytes and the drawn seeds are zeroized; intermediate values

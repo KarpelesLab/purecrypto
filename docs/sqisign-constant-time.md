@@ -20,20 +20,23 @@ results).
 
 The Valgrind harness (`tests/ct_valgrind.rs`; see
 [validation.md](validation.md#machine-code-validation-valgrind-memcheck))
-has two SQIsign cases:
+has four SQIsign cases, all at **0 errors**:
 
-- `sqisign_lvl1_field_ladders` (default, in CI): `GF(p²)` arithmetic and the
-  ladders on secret scalars. Must stay at **0 errors**.
-- `sqisign_lvl1_full` (**opt-in**, outside the default run and CI): level-I
-  key generation from a secret seed, then signing with a classified private
+- `sqisign_lvl1_field_ladders` (default): `GF(p²)` arithmetic and the
+  ladders on secret scalars.
+- `sqisign_lvl1_full` (default, every CI job since step 6): level-I key
+  generation from a secret seed, then signing with a classified private
   key and secret randomness; only the public key and the signature are
-  declassified. It runs only when a filter names it exactly:
+  declassified.
+- `sqisign_lvl3_full`, `sqisign_lvl5_full` (opt-in, run by a CI step of
+  their own on the x86_64 and aarch64 jobs): the same at levels III and V.
+  An opt-in case runs only when a filter names it exactly:
 
   ```sh
   valgrind --tool=memcheck --error-exitcode=1 --track-origins=yes \
     --leak-check=no --errors-for-leak-kinds=none --num-callers=40 \
     --error-limit=no --expensive-definedness-checks=yes \
-    <ct_valgrind binary> sqisign_lvl1_full
+    <ct_valgrind binary> sqisign_lvl3_full sqisign_lvl5_full
   ```
 
   (the flags of `.github/workflows/ct-valgrind.yml`; build the binary as that
@@ -55,7 +58,10 @@ change inlining; compare file by file.
 | 3 | big-integer layer: public bounds (A), compare/bitsize (D), `Ibz::mul`/loop-bound leftovers (H), Montgomery context and modexp (E), and the PRNG-draw-length decision (G) | done | 202 |
 | 4 | big-integer CT algorithms: division (B), gcd/xgcd/invmod (C), primality/Jacobi/Legendre/sqrt (F) | done | 81 |
 | 5 | quaternion, ideal, Qlapoty and id2iso: constant-time bodies; declassified search and degenerate-input verdicts with written arguments | done | 0 |
-| 6 | make `sqisign_lvl1_full` a default CI case; add levels III and V and more seeds | to do | |
+| 6 | make `sqisign_lvl1_full` a default CI case; add levels III and V; the 32-bit and Arm targets | done | 0 (all levels, x86_64 and i686) |
+
+**The plan is complete.** What is left is the declassified residual listed
+under "What remains" below.
 
 ### Step 2 results
 
@@ -411,30 +417,103 @@ a third of that), then the second Qlapoty loop's extra modular inversions
 (about 2 %). With steps 3 and 4 that is roughly 1.7–2× the original
 cost.
 
-## What remains (after step 5)
+### Step 6 results
 
-No site is left in the level-I full run. The open items:
+- `sqisign_lvl1_full` left `OPT_IN_CASES` and runs in every matrix job
+  (x86_64 and aarch64, each with detected and forced-portable dispatch and
+  table-free; i686; armv7). New `sqisign_lvl3_full` and
+  `sqisign_lvl5_full` (one key generation and one signature each, seeds
+  830 and 840) run in a separate CI step on the x86_64 and aarch64
+  default jobs only.
+- Two machine-code findings, both compiler-introduced and both fixed with
+  optimisation barriers (outputs unchanged, KATs byte-exact):
+  - **x86_64, level V only**: LLVM split `MontCtx::sub` (the masked
+    modular subtraction in every Miller–Rabin and Lucas step) into two
+    paths on the secret borrow, `test; jne`. The level-I and level-III
+    instances of the same generic code were not split; the larger
+    `IBZ_NLIMBS` changed the cost model. The mask now comes from `ct_nz`
+    (a `black_box` barrier). The word-stage masks of `mp_shl_ct` /
+    `mp_shift_ct` (secret shift counts) got the same barrier
+    proactively.
+  - **i686, every level**: in the lattice reduction's Lehmer-Gauss step,
+    `ct_shift_i64c` shifts both parts of a complex number by one secret
+    amount; LLVM SLP-vectorised the pair into one SSE2 `psllq` with the
+    count in an XMM register. The instruction's timing does not depend on
+    the count, but memcheck requires a vector shift's count to be defined
+    and reports "Use of uninitialised value of size 1". Each amount now
+    passes through its own barrier (`shl64_secret`), so the two are no
+    longer provably equal and the shifts stay scalar (`shld`/`shl`); the
+    same applies to the `x`/`y` pair of `lg_gaussian_inner`'s rounding.
+    `lll.rs` was already claimed constant time; the default case
+    (`sqisign_lvl1_field_ladders`) never reached it.
+- Memcheck wall times on the development machine (Zen 5, shared and
+  heavily loaded, so upper bounds), with the CI flags: x86_64 level I
+  10 s, level III 35 s, level V 55–83 s; i686 level I 72–90 s, level III
+  240–284 s, level V 583 s. CI runners are slower, and the 32-bit memcheck
+  step already takes about 20 minutes (i686) and 11 minutes (armv7) of a
+  45-minute job timeout, so levels III and V stay off the 32-bit jobs:
+  they are the same generic code as level I with wider integers, and the
+  32-bit-specific lowering (multi-word arithmetic, vectorised shifts) is
+  exercised by level I there. The level-V finding shows a level can still
+  compile differently, so levels III and V were run on i686 locally for
+  this step: 0 errors at all three levels after the fixes (the only
+  reports were two startup-time contexts inside the development machine's
+  unsymbolised 32-bit glibc, `getenv` and `pthread_getattr_np`, before
+  any case runs; the CI image's debug glibc does not produce them).
+- **Arm was not run locally** (no Arm Valgrind or emulator on the
+  development machine). The harness was cross-built for aarch64 (linked)
+  and type-checked for armv7; the CI jobs are the first memcheck runs of
+  the full flow on Arm. What could differ there: LLVM cost models that
+  split other masked operations (the level-V `MontCtx::sub` kind; caught
+  on x86_64 only by chance of the limb count), and on armv7 the AArch32
+  flags-thunk false positive seen in CSIDH (a public early-exit loop
+  right after secret arithmetic, `orrs` then `bne`). Variable shifts by
+  secret amounts are not an issue there: memcheck propagates rather than
+  checks the amount of scalar shifts and of NEON per-lane shifts, and
+  the SSE `psllq` form above is x86-only.
 
-- **The search verdicts are the residual.** Making a search run a fixed
-  number of trials would multiply the cost many times (the representation
-  search averages 500–1,000 draws, the enumeration 100–200 trials,
-  Qlapoty's second loop 300–2,700 values of `λ`), and the first `λ` that
-  works is inherently data-dependent. The argument for each is written at its site
-  and in [validation.md](validation.md#declassification-points); the
-  ones that rest on a heuristic (acceptance rates set by prime densities
-  near ephemeral values) are marked as such there. A reviewer may want to
-  look at the ball sampler, whose acceptance rate is the share of lattice
-  points of the (secret, per-signature) product lattice in the box, and at
-  `quat_qlapoty_loop_two`, whose number of steps is a deterministic
-  function of the translated ideal.
-- **Next (step 6)**: make `sqisign_lvl1_full` a default CI case (it runs in
-  about 11 s under memcheck) and add level-III and level-V cases; extend
-  the run to more seeds or to inputs that reach the rare branches above.
-- The Gaussian gcd's budget and the inert loop's verdict rest on
-  measurements and a minimality argument rather than on a worst-case
-  proof; both fall back to the reference's variable-time code if the
-  assumption ever fails, so the output is unaffected (the fallback itself
-  would then show in the timing).
+## What remains
+
+No site is left in the full key generation + signing runs at levels I,
+III and V on x86_64, nor at levels I, III and V on i686. The residual of the
+constant-time claim, all declassified with the argument at the site and in
+[validation.md](validation.md#declassification-points):
+
+- **Search verdicts** (one per trial): the prime-norm sampler, the
+  small-equivalent enumeration, the ball sampler, the representation
+  search, the auxiliary generator's re-randomisation, both Qlapoty loops
+  (including `f`, the number of factors 5 removed, and the combined
+  pre-check per `λ`), the shortest-equivalent coprimality verdict. Making
+  a search run a fixed number of trials would multiply the cost many
+  times (the representation search averages 500–1,000 draws, the
+  enumeration 100–200 trials, Qlapoty's second loop 300–2,700 values of
+  `λ`), and the first `λ` that works is inherently data-dependent. Their
+  argument (the number of rejections depends on ephemeral values only
+  through prime or coprime densities near them) is **heuristic**, not a
+  proof. A reviewer may want to look at the ball sampler, whose acceptance
+  rate is the share of lattice points of the (secret, per-signature)
+  product lattice in the box, and at `quat_qlapoty_loop_two`, whose number
+  of steps is a deterministic function of the translated ideal.
+- **Verdicts that rest on measurement** (step 5): the Gaussian gcd's
+  `B + 8` step budget (more than 10 standard deviations above the
+  measured shrink rate) and the entry verdict of
+  `quat_ideal_create_o0_inert`'s 2-part reduction loop (never runs for a
+  minimal-norm ideal: a minimality argument, zero runs in 900 KAT calls).
+  Both fall back to the reference's variable-time code if the assumption
+  ever fails, so the output is unaffected; the fallback itself would then
+  show in the timing.
+- **Degenerate-input and fresh-randomness verdicts** (never true for a
+  well-formed key, or a rejection with a public acceptance rate), the
+  primality stages' verdicts on discarded candidates, the 128-Selfridge
+  exhaustion (≈ 2⁻⁵⁵) and the per-draw non-residue verdict of the square
+  root (probability exactly 1/2). These are public by construction rather
+  than residual leaks.
+- **Coverage**: one key generation and one signature per level do not
+  reach the rarely taken branches (Qlapoty's drawn coefficients, `f > 0`,
+  the inert fix-up, the degenerate fallbacks); they are built from the
+  same masked primitives and covered by unit tests against the
+  reference's routines. Levels III and V are not run under memcheck on
+  the 32-bit targets (time).
 
 ## Rules for declassification
 
