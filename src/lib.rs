@@ -96,6 +96,8 @@ pub mod falcon;
 
 #[cfg(feature = "frodokem")]
 pub mod frodokem;
+#[cfg(feature = "mceliece")]
+pub mod mceliece;
 
 #[cfg(feature = "mldsa")]
 pub mod mldsa;
