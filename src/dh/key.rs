@@ -193,12 +193,25 @@ impl DhPrivateKey {
     /// `q`). This is `priv_bits`-agnostic — passing a shorter or longer
     /// scalar than the group's default size is allowed, for interop with
     /// peers that demand a fixed exponent.
+    ///
+    /// Input wider than the bound (`q`, else `p`) is accepted only if the
+    /// excess leading octets are zero, and they are dropped: the
+    /// exponentiation ladder runs over the stored width, so without this a
+    /// zero-padded scalar would cost work proportional to its padding.
     pub fn from_bytes(group: DhGroup, bytes: &[u8]) -> Result<Self, Error> {
+        let bound = group.q.as_ref().unwrap_or(&group.p);
+        // Trim to the bound's octet width by *public* length. The excess
+        // prefix is OR-folded without an early exit; a non-zero prefix means
+        // `x ≥ bound`, which is rejected below anyway, so the verdict
+        // reveals nothing the `Err` does not.
+        let width = bound.bit_len().div_ceil(8);
+        let excess = bytes.len().saturating_sub(width);
+        let (prefix, bytes) = bytes.split_at(excess);
+        let prefix_nonzero = prefix.iter().fold(0u8, |acc, &b| acc | b) != 0;
         let x = BoxedUint::from_be_bytes(bytes);
         // One non-short-circuiting range verdict; it is public (the caller
         // sees it as `Ok`/`Err`).
-        let bound = group.q.as_ref().unwrap_or(&group.p);
-        let too_big = crate::ct::Choice::from(!x.lt(bound) as u8);
+        let too_big = crate::ct::Choice::from((prefix_nonzero | !x.lt(bound)) as u8);
         if (x.ct_is_zero() | too_big).declassify() {
             return Err(Error::InvalidScalar);
         }
@@ -337,7 +350,8 @@ impl DhPrivateKey {
     /// Public bound on the bit length of `x` for the exponentiation ladder:
     /// its storage width. That is fixed by how the key was made — `priv_bits`
     /// rounded up to a limb by [`generate`](Self::generate), the input length
-    /// for [`from_bytes`](Self::from_bytes) — never by the value, so a
+    /// for [`from_bytes`](Self::from_bytes) (capped at the width of `q`, else
+    /// `p`) — never by the value, so a
     /// 256-bit exponent on group14 runs a 256-bit ladder instead of being
     /// padded to the 2048-bit width of `p`.
     fn exp_bits(&self) -> usize {
@@ -629,6 +643,27 @@ mod tests {
         let mut buf = vec![0u8; 256];
         buf[255] = 1;
         assert!(DhPrivateKey::from_bytes(group14(), &buf).is_ok());
+    }
+
+    /// RSADH-4: a zero-padded scalar is trimmed to the bound's width, so the
+    /// ladder length (`exp_bits`) cannot be inflated by padding; a non-zero
+    /// byte in the excess prefix is still out of range.
+    #[test]
+    fn from_bytes_trims_zero_padding_to_bound_width() {
+        let p_len = group14().byte_size();
+        let mut padded = vec![0u8; 64 * 1024];
+        let last = padded.len() - 1;
+        padded[last] = 7;
+        let sk = DhPrivateKey::from_bytes(group14(), &padded).unwrap();
+        assert!(sk.exp_bits() <= 8 * p_len);
+        let short = DhPrivateKey::from_bytes(group14(), &[7]).unwrap();
+        assert_eq!(sk.public_key().to_bytes(), short.public_key().to_bytes());
+        // Non-zero byte in the excess prefix → out of range.
+        padded[0] = 1;
+        expect_invalid_scalar(DhPrivateKey::from_bytes(group14(), &padded));
+        // Exactly p's width (what `to_bytes` produces) still round-trips.
+        let rt = DhPrivateKey::from_bytes(group14(), &sk.to_bytes()).unwrap();
+        assert_eq!(rt.public_key().to_bytes(), short.public_key().to_bytes());
     }
 
     /// `into_bytes` must still hand back exactly the same secret it held,
