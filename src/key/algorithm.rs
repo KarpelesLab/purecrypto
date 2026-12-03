@@ -140,6 +140,8 @@ pub enum Algorithm {
     Csidh512,
     /// CSIDH-1024 key agreement.
     Csidh1024,
+    /// QR-UOV (round 3, specification v3.0), any of its 30 parameter sets.
+    QrUov,
 }
 
 /// The asymmetric operation a key was asked to perform.

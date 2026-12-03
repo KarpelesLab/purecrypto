@@ -180,6 +180,7 @@ known limitations for each row live in [docs/validation.md](docs/validation.md).
 | `sqisign` | SQIsign (NIST additional signatures, round 3) levels I/III/V, byte-exact with the official KATs |
 | `uov` | UOV (Unbalanced Oil and Vinegar, NIST additional signatures round 3, spec v3.0): uov-Is/Ip/III/V × classic / pkc / pkc+skc, byte-exact with the official KATs (opt-in) |
 | `csidh` | CSIDH-512 / CSIDH-1024 isogeny key exchange with a constant-time group action, matching the authors' reference. **Not standardized; CSIDH-512's quantum security is estimated below NIST level 1** (Peikert; Bonnetain–Schrottenloher) — research / hybrid use only (opt-in) |
+| `qruov` | QR-UOV (NIST additional signatures, round 3, spec v3.0): quotient-ring UOV over GF(7)/GF(31)/GF(127), all 15 parameter sets with the AES and SHAKE PRGs, KAT-exact (opt-in) |
 | `lms`, `xmss` | LMS/HSS and XMSS/XMSS^MT stateful hash-based signatures (SP 800-208) |
 | `ascon` | Ascon-AEAD128, Ascon-Hash256, XOF128, CXOF128 (SP 800-232) |
 | `aez` | AEZ v5 robust authenticated encryption |
@@ -205,7 +206,7 @@ The default feature set is `std` plus most modules and the CLI. Opt-in
 features are `quic`, `hpke`, `ech`, `falcon`, `ristretto255`, `bip340`, the
 `zkp-*` set, the `hazmat-*` set, the additional post-quantum schemes (`ntru`,
 `ntruprime`, `frodokem`, `hqc`, `bike`, `mceliece`, `mayo`, `uov`, `cross`,
-`faest`, `sqisign`), `dsa`, `bls`, `bn254`, `bls12-377`, `fpe`, `chunked`,
+`faest`, `sqisign`, `qruov`), `dsa`, `bls`, `bn254`, `bls12-377`, `fpe`, `chunked`,
 `legacy-ec`, `ec-custom`, `gost`, `csidh`, `legacy-ciphers`, `legacy-hashes`, `vmac`,
 `tls-legacy`, `wasi-getrandom`, `ffi`, `tokio` and `mio`. Disable the defaults
 for a `no_std` build and re-enable only what you need:

@@ -320,6 +320,10 @@ uov = ["hash", "cipher", "rng", "alloc"]
 # group action. Quantum security of CSIDH-512 is contested (see module docs).
 # Opt-in; no allocator needed.
 csidh = ["hash", "rng"]
+# QR-UOV (NIST additional signatures, round 3, spec v3.0): quotient-ring UOV
+# over GF(7)/GF(31)/GF(127), all 15 parameter sets x {AES, SHAKE} public-seed
+# PRG. Needs alloc (public keys up to 173 KB, key-generation matrices).
+qruov = ["hash", "cipher", "rng", "alloc"]
 # Ascon (NIST SP 800-232 lightweight cryptography): Ascon-AEAD128 plus
 # Ascon-Hash256 / Ascon-XOF128 / Ascon-CXOF128, all from one 320-bit
 # permutation.
@@ -551,7 +555,7 @@ required-features = ["std", "cipher", "hash", "ec", "rsa", "mlkem", "mldsa", "sl
 [[test]]
 name = "ct_valgrind"
 harness = false
-required-features = ["__ct-check", "std", "hash", "cipher", "kdf", "rng", "rsa", "ec", "mlkem", "mldsa", "slhdsa", "der", "dh", "ascon", "alloc", "mac", "hpke", "bls", "bn254", "bls12-377", "lms", "xmss", "falcon", "tls", "dtls", "quic", "bip340", "zkp", "ristretto255", "dsa", "chunked", "jose", "aez", "legacy-ciphers", "vmac", "csidh", "ntru", "ntruprime", "frodokem", "hqc", "bike", "mceliece", "mayo", "cross", "faest", "gost", "sqisign", "uov"]
+required-features = ["__ct-check", "std", "hash", "cipher", "kdf", "rng", "rsa", "ec", "mlkem", "mldsa", "slhdsa", "der", "dh", "ascon", "alloc", "mac", "hpke", "bls", "bn254", "bls12-377", "lms", "xmss", "falcon", "tls", "dtls", "quic", "bip340", "zkp", "ristretto255", "dsa", "chunked", "jose", "aez", "legacy-ciphers", "vmac", "qruov", "csidh", "ntru", "ntruprime", "frodokem", "hqc", "bike", "mceliece", "mayo", "cross", "faest", "gost", "sqisign", "uov"]
 
 [lints.rust]
 # `fullrust` is a custom, out-of-tree `target_os` (a libc-free Linux

@@ -119,6 +119,8 @@ pub mod ntru;
 #[cfg(feature = "ntruprime")]
 pub mod ntruprime;
 
+#[cfg(feature = "qruov")]
+pub mod qruov;
 #[cfg(feature = "quic")]
 pub mod quic;
 
