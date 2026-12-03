@@ -171,11 +171,13 @@ const F_ENC_LABEL: u8 = 1 << 1;
 /// Built with [`SignParams::new`] (or [`Default`]) plus chained setters. Which
 /// fields each algorithm honours:
 ///
-/// * `hash`, `prehashed` — RSA and ECDSA.
+/// * `hash` — RSA and ECDSA.
+/// * `prehashed` — RSA, ECDSA, and GOST R 34.10-2012 (whose hash is fixed:
+///   the message is then the Streebog hash code).
 /// * `padding` — RSA.
 /// * `sig_encoding` — ECDSA and SM2.
 /// * `context` — Ed448, ML-DSA, SLH-DSA, and the SM2 signer ID.
-/// * `deterministic` — ML-DSA / SLH-DSA.
+/// * `deterministic` — ML-DSA, SLH-DSA, MAYO, and FAEST.
 ///
 /// Setting a field an algorithm does not honour makes the call fail with
 /// [`Error::UnsupportedParam`](crate::key::Error::UnsupportedParam); see the
@@ -221,7 +223,7 @@ impl<'a> SignParams<'a> {
         self
     }
 
-    /// Marks the message as a prehash, already digested (RSA / ECDSA).
+    /// Marks the message as a prehash, already digested (RSA / ECDSA / GOST).
     pub fn prehashed(mut self, yes: bool) -> Self {
         self.prehashed = yes;
         self.set |= F_PREHASHED;
@@ -261,7 +263,7 @@ impl<'a> SignParams<'a> {
         self
     }
 
-    /// Selects the deterministic variant (ML-DSA / SLH-DSA).
+    /// Selects the deterministic variant (ML-DSA / SLH-DSA / MAYO / FAEST).
     pub fn deterministic(mut self, yes: bool) -> Self {
         self.deterministic = yes;
         self.set |= F_DETERMINISTIC;

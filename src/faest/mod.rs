@@ -98,6 +98,8 @@
 mod bavc;
 mod bits;
 mod field;
+#[cfg(feature = "key")]
+mod key_impl;
 mod params;
 mod prims;
 mod sign;

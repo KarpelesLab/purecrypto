@@ -26,8 +26,12 @@
 //!
 //! * **Stateful hash-based signers** (XMSS/LMS/HSS) — [`StatefulSigner`], whose
 //!   `sign` takes `&mut self` because each signature consumes a one-time key.
-//! * **KEMs** (ML-KEM) — [`Encapsulator`] / [`Decapsulator`]; encapsulate /
-//!   decapsulate is not pairwise agreement.
+//! * **KEMs** (ML-KEM, the other post-quantum KEMs, and RSA-KEM) —
+//!   [`Encapsulator`] / [`Decapsulator`]; encapsulate / decapsulate is not
+//!   pairwise agreement. The traits take no parameters, so a KEM that has
+//!   them pins them in its key: RSA-KEM is reached through
+//!   `rsa::RsaKemEncapsulationKey` / `rsa::RsaKemDecapsulationKey`, which
+//!   carry their KDF, hash and shared-secret length (`rsa::RsaKemParams`).
 //!
 //! These keys are deliberately **not** `PrivateKey`s, so `Box<dyn PrivateKey>`
 //! is a meaningful guarantee that a key can sign, decrypt, and/or agree.

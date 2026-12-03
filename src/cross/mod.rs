@@ -58,6 +58,8 @@
 //!   heap-allocated, so the module requires `alloc`.
 
 mod arith;
+#[cfg(feature = "key")]
+mod key_impl;
 mod params;
 mod sampling;
 mod scheme;

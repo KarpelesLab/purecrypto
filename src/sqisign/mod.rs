@@ -85,6 +85,8 @@
 
 use crate::rng::{CryptoRng, RngCore};
 
+#[cfg(feature = "key")]
+mod key_impl;
 #[path = "common/params_util.rs"]
 mod params_util;
 mod prng;

@@ -52,6 +52,8 @@
 //! [`crate::zeroize`] before returning.
 
 mod gf16;
+#[cfg(feature = "key")]
+mod key_impl;
 mod prf;
 mod scheme;
 #[cfg(test)]

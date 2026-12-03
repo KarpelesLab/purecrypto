@@ -107,6 +107,32 @@ pub enum Algorithm {
     /// same curve. Requires the `legacy-ec` feature.
     #[cfg(feature = "legacy-ec")]
     EcBinary,
+    /// GOST R 34.10-2012 signatures (Streebog-256) and the RFC 9367 ECDHE
+    /// shared secret on a 256-bit curve, any parameter set. Key agreement
+    /// additionally checks that both keys use the same parameter set.
+    Gost256,
+    /// GOST R 34.10-2012 signatures (Streebog-512) and the RFC 9367 ECDHE
+    /// shared secret on a 512-bit curve, any parameter set. Key agreement
+    /// additionally checks that both keys use the same parameter set.
+    Gost512,
+    /// MAYO_1 (MAYO round 3, NIST level 1).
+    Mayo1,
+    /// MAYO_2 (MAYO round 3, NIST level 1).
+    Mayo2,
+    /// MAYO_3 (MAYO round 3, NIST level 3).
+    Mayo3,
+    /// MAYO_5 (MAYO round 3, NIST level 5).
+    Mayo5,
+    /// CROSS (specification v2.2), any of its 18 parameter sets.
+    Cross,
+    /// FAEST, any of its 12 parameter sets.
+    Faest,
+    /// SQIsign (round 3), NIST level I.
+    SqisignL1,
+    /// SQIsign (round 3), NIST level III.
+    SqisignL3,
+    /// SQIsign (round 3), NIST level V.
+    SqisignL5,
 }
 
 /// The asymmetric operation a key was asked to perform.

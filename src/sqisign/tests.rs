@@ -8,6 +8,7 @@
 //! with the digest of the official file recorded in the `.kat` header.
 
 use super::*;
+#[cfg(feature = "cipher")]
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -76,7 +77,9 @@ fn kat_inputs(n: usize) -> Vec<([u8; 48], Vec<u8>)> {
 }
 
 const KAT1: &str = include_str!("../../testdata/sqisign/lvl1.kat");
+#[cfg(feature = "cipher")]
 const KAT3: &str = include_str!("../../testdata/sqisign/lvl3.kat");
+#[cfg(feature = "cipher")]
 const KAT5: &str = include_str!("../../testdata/sqisign/lvl5.kat");
 
 macro_rules! verify_kat_test {

@@ -92,6 +92,8 @@
 //! ```
 
 mod arith;
+#[cfg(feature = "key")]
+mod key_impl;
 mod params;
 #[cfg(test)]
 mod tests;

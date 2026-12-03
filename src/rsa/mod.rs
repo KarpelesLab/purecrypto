@@ -21,6 +21,8 @@ mod encoding;
 #[cfg(feature = "alloc")]
 mod kem;
 #[cfg(feature = "key")]
+mod kem_key;
+#[cfg(feature = "key")]
 mod key_impl;
 // Buffer-passing PKCS#1 / PSS / OAEP: available with or without `alloc`.
 mod nobuf;
@@ -35,6 +37,8 @@ pub(crate) mod registry;
 pub use boxed::{BoxedRsaPrivateKey, BoxedRsaPublicKey, MIN_RSA_INSECURE_BITS};
 #[cfg(feature = "alloc")]
 pub use kem::RsaKemKdf;
+#[cfg(feature = "key")]
+pub use kem_key::{RsaKemDecapsulationKey, RsaKemEncapsulationKey, RsaKemParams};
 pub use keys::{RsaPrivateKey, RsaPublicKey};
 pub use prime::{is_prime, random_prime};
 
