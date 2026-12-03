@@ -50,6 +50,24 @@
 //!   values, and the bignum operations' shapes follow the message width, not
 //!   the key. Round intermediates (the Feistel halves, the PRF input/output
 //!   blocks) are wiped when they go out of scope.
+//!
+//! # Cost
+//!
+//! Enciphering is **quadratic in the message length** `n`. Each of the ten
+//! Feistel rounds converts a half between its byte and integer forms and
+//! reduces modulo `radix^m` with multi-precision arithmetic, and
+//! the radix conversions at either end (`NUM_radix` / `STR_radix`) are
+//! digit-at-a-time multiply-adds and divisions over a bignum of
+//! `≈ n·log2(radix)` bits — all `O(n²)` word operations. The round function
+//! adds `O(t + n·log2(radix) / 128)` AES calls per round for a `t`-byte tweak.
+//! Card numbers, identifiers and other short fields cost microseconds, but
+//! ten times the length costs a hundred times the time: measured on one
+//! x86_64 core (release build, radix 10), 1 000 digits take ~0.2 ms, 10 000
+//! digits ~12 ms and 100 000 digits ~1.2 s — and the accepted range runs to
+//! `n < 2^32`. When `n` (or the tweak length) comes
+//! from untrusted input, cap it at the application's real field size before
+//! calling [`Ff1::encrypt`] / [`Ff1::decrypt`] (or the `_str` forms) so a
+//! peer cannot turn one request into a CPU-exhaustion attack.
 
 use alloc::string::String;
 use alloc::vec;
@@ -111,6 +129,10 @@ impl<C: BlockCipher> Ff1<C> {
     /// Creates an FF1 instance over `cipher` for numeral strings in `radix`
     /// (`2..=65536`), with the Rev. 1 minimum message length
     /// (`radix^minlen >= 1_000_000`).
+    ///
+    /// The instance accepts messages up to `2^32 − 1` digits; enciphering
+    /// costs `O(n²)` in the message length (see the [module-level cost
+    /// notes](self#cost)), so bound the length of untrusted input yourself.
     pub fn new(cipher: C, radix: u32) -> Result<Self, Error> {
         Self::with_min_domain(cipher, radix, MIN_DOMAIN)
     }
@@ -119,6 +141,8 @@ impl<C: BlockCipher> Ff1<C> {
     /// `radix^minlen >= 100` (so two decimal digits are enough). Rev. 1 raised
     /// the floor because such small domains are trivially enumerable; use
     /// this only to interoperate with data enciphered under the old rule.
+    /// The same `O(n²)` cost in the message length applies (see the
+    /// [module-level cost notes](self#cost)).
     pub fn new_legacy(cipher: C, radix: u32) -> Result<Self, Error> {
         Self::with_min_domain(cipher, radix, LEGACY_MIN_DOMAIN)
     }
@@ -155,17 +179,23 @@ impl<C: BlockCipher> Ff1<C> {
 
     /// Enciphers the numeral string `digits` (each `< radix`) under `tweak`.
     /// The output has the same length and radix.
+    ///
+    /// Runs in time quadratic in `digits.len()` (plus linear in
+    /// `tweak.len()`): see the [module-level cost notes](self#cost). Lengths
+    /// up to `2^32 − 1` are accepted, so cap untrusted input first.
     pub fn encrypt(&self, tweak: &[u8], digits: &[u16]) -> Result<Vec<u16>, Error> {
         self.feistel(tweak, digits, true)
     }
 
-    /// Inverse of [`encrypt`](Self::encrypt).
+    /// Inverse of [`encrypt`](Self::encrypt), with the same quadratic cost in
+    /// `digits.len()`.
     pub fn decrypt(&self, tweak: &[u8], digits: &[u16]) -> Result<Vec<u16>, Error> {
         self.feistel(tweak, digits, false)
     }
 
     /// Enciphers `text`, whose characters must all belong to `alphabet`
-    /// (whose size must equal this instance's radix).
+    /// (whose size must equal this instance's radix). Quadratic in the
+    /// character count, as [`encrypt`](Self::encrypt).
     pub fn encrypt_str(
         &self,
         alphabet: &Alphabet,
@@ -178,7 +208,8 @@ impl<C: BlockCipher> Ff1<C> {
         alphabet.decode(&out)
     }
 
-    /// Inverse of [`encrypt_str`](Self::encrypt_str).
+    /// Inverse of [`encrypt_str`](Self::encrypt_str), with the same
+    /// quadratic cost in the character count.
     pub fn decrypt_str(
         &self,
         alphabet: &Alphabet,
