@@ -2822,6 +2822,15 @@ impl<R: RngCore> ServerConnection12<R> {
                     mac.update(&[tag]);
                     mac.update(hash);
                 }
+                // Likewise a CRL added since issuance: a resumed handshake
+                // re-uses the issuing handshake's chain verification and
+                // never consults the CRL store, so a ticket minted before a
+                // revocation was published must stop opening. An empty
+                // store adds nothing (pre-existing tickets unaffected).
+                for digest in self.config.crls.digests() {
+                    mac.update(b"crl");
+                    mac.update(digest);
+                }
             }
         }
         let out = mac.finalize();
@@ -4985,6 +4994,71 @@ mod tests {
         other.alpn_negotiated = Some(b"http/1.1".to_vec());
         assert!(other.try_resume(&ticket, &[TICKET_SUITE]).is_some());
         assert_eq!(other.alpn_protocol(), Some(&b"http/1.1"[..]));
+    }
+
+    /// A one-entry CRL store (signed by a throwaway Ed25519 issuer).
+    fn ticket_test_crls(label: &[u8]) -> crate::tls::pki::CrlStore {
+        use crate::ec::Ed25519PrivateKey;
+        use crate::x509::{CertSigner, CrlBuilder, DistinguishedName, Time};
+        let mut seed = HmacDrbg::<Sha256>::new(label, b"nonce", &[]);
+        let key = Ed25519PrivateKey::generate(&mut seed);
+        let dn = DistinguishedName::common_name("ticket-crl-issuer");
+        let mut b = CrlBuilder::new(&dn, Time::utc(2025, 1, 1, 0, 0, 0), None);
+        b.revoke(&[0x42], Time::utc(2025, 1, 2, 0, 0, 0), None);
+        let crl = b.sign(&CertSigner::Ed25519(&key)).unwrap();
+        let mut store = crate::tls::pki::CrlStore::new();
+        store.add_der(crl.to_der().to_vec()).unwrap();
+        store
+    }
+
+    /// T12-1: a resumed handshake re-uses the issuing handshake's client
+    /// authentication and never consults the CRL store, so a CRL added to
+    /// the listener since the ticket was issued must invalidate the ticket
+    /// (full handshake, which checks the CRL) rather than be bypassed by it.
+    #[test]
+    fn tls12_ticket_is_bound_to_the_crl_store() {
+        use crate::x509::Time;
+        let now = Time::utc(2026, 1, 1, 0, 0, 0);
+        let leaf = ticket_test_client_leaf(
+            b"ticket-crl-root",
+            Time::utc(2024, 1, 1, 0, 0, 0),
+            Time::utc(2034, 1, 1, 0, 0, 0),
+        );
+        let cfg = |crls: Option<crate::tls::pki::CrlStore>| {
+            let mut roots = RootCertStore::new();
+            roots.add_der(leaf.clone()).unwrap();
+            let c = test_rsa_server_config()
+                .with_ticket_key([0x35u8; 32])
+                .with_client_auth(roots, true)
+                .with_verification_time(now.clone());
+            match crls {
+                Some(crls) => c.with_crls(crls),
+                None => c,
+            }
+        };
+        let mut issuer = ticket_engine(cfg(None));
+        let created = issuer.ticket_now().unwrap();
+        let ticket = seal_test_ticket(&mut issuer, Some(leaf.clone()), created);
+
+        // Unchanged (empty) CRL store: resumes.
+        let mut same = ticket_engine(cfg(None));
+        assert!(same.try_resume(&ticket, &[TICKET_SUITE]).is_some());
+
+        // A CRL published since issuance: the ticket no longer opens.
+        let mut revoked = ticket_engine(cfg(Some(ticket_test_crls(b"crl-a"))));
+        assert!(
+            revoked.try_resume(&ticket, &[TICKET_SUITE]).is_none(),
+            "a CRL added after issuance must force a full handshake"
+        );
+
+        // Tickets minted under a given CRL store resume under that store, and
+        // not under a different one.
+        let mut issuer = ticket_engine(cfg(Some(ticket_test_crls(b"crl-a"))));
+        let ticket = seal_test_ticket(&mut issuer, Some(leaf.clone()), created);
+        let mut same = ticket_engine(cfg(Some(ticket_test_crls(b"crl-a"))));
+        assert!(same.try_resume(&ticket, &[TICKET_SUITE]).is_some());
+        let mut other = ticket_engine(cfg(Some(ticket_test_crls(b"crl-b"))));
+        assert!(other.try_resume(&ticket, &[TICKET_SUITE]).is_none());
     }
 
     /// RFC 5246 §7.4.1.2: `SessionID<0..32>`. A longer one is rejected with

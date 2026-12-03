@@ -635,6 +635,7 @@ impl<R: RngCore> DtlsServerConnection12<R> {
                 .client_auth
                 .as_ref()
                 .map(|p| (&p.roots, p.required)),
+            &self.config.crls,
         ))
     }
 

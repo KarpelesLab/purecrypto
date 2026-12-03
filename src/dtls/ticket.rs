@@ -37,7 +37,7 @@ use crate::tls::Error;
 use crate::tls::codec::{CipherSuite, ClientHello, ExtensionType, extension as ext};
 use crate::tls::conn::{StoredSession, TicketPlaintext, open_ticket13};
 use crate::tls::crypto::{HashAlg, LabelPrefix, psk_binder_with};
-use crate::tls::pki::RootCertStore;
+use crate::tls::pki::{CrlStore, RootCertStore};
 use crate::x509::Time;
 use crate::zeroize::Zeroizing;
 use alloc::vec::Vec;
@@ -75,10 +75,18 @@ pub(crate) const MAX_TICKET_AGE_DEVIATION_MS: u64 = 10_000;
 /// authentication would have been accepted (a cross-listener authentication
 /// bypass otherwise). `client_auth` is the listener's `(roots, required)`
 /// client-certificate policy, `None` when it requests no certificate.
+///
+/// With client auth, the key is also bound to the roots' distrust list and
+/// to `crls` (the listener's CRL store): a resumed handshake re-uses the
+/// issuing handshake's chain verification and never consults either, so a
+/// distrust entry or CRL added since issuance must invalidate the ticket
+/// rather than be skipped by it. Empty lists add nothing, so tickets of
+/// listeners without them are unaffected.
 pub(crate) fn seal_key(
     ticket_key: &[u8; 32],
     label: &[u8],
     client_auth: Option<(&RootCertStore, bool)>,
+    crls: &CrlStore,
 ) -> Zeroizing<[u8; 32]> {
     let mut mac = Hmac::<Sha256>::new(ticket_key);
     mac.update(label);
@@ -91,6 +99,14 @@ pub(crate) fn seal_key(
                 mac.update(subject);
                 mac.update(&(spki.len() as u32).to_be_bytes());
                 mac.update(spki);
+            }
+            for (tag, hash) in roots.distrust_identities() {
+                mac.update(&[tag]);
+                mac.update(hash);
+            }
+            for digest in crls.digests() {
+                mac.update(b"crl");
+                mac.update(digest);
             }
         }
     }
@@ -482,5 +498,49 @@ mod tests {
         assert!(!same_ip(&addr(ip, 1), &[]));
         assert!(same_ip(b"opaque", b"opaque"));
         assert!(!same_ip(b"opaque1", b"opaque2"));
+    }
+
+    /// T12-1 (DTLS twin): the sealing key of a client-auth listener is
+    /// bound to its distrust list and its CRL store, so a ticket issued
+    /// before a distrust entry or a CRL was added no longer opens (a resumed
+    /// handshake would otherwise skip both). Empty lists change nothing.
+    #[test]
+    fn seal_key_binds_distrust_and_crls() {
+        use super::seal_key;
+        use crate::ec::Ed25519PrivateKey;
+        use crate::hash::Sha256;
+        use crate::rng::HmacDrbg;
+        use crate::tls::pki::{CrlStore, RootCertStore};
+        use crate::x509::{CertSigner, CrlBuilder, DistinguishedName, Time};
+
+        let mut seed = HmacDrbg::<Sha256>::new(b"dtls-seal-crl", b"nonce", &[]);
+        let key = Ed25519PrivateKey::generate(&mut seed);
+        let dn = DistinguishedName::common_name("dtls-ticket-crl");
+        let mut b = CrlBuilder::new(&dn, Time::utc(2025, 1, 1, 0, 0, 0), None);
+        b.revoke(&[0x42], Time::utc(2025, 1, 2, 0, 0, 0), None);
+        let crl = b.sign(&CertSigner::Ed25519(&key)).unwrap();
+        let mut crls = CrlStore::new();
+        crls.add_der(crl.to_der().to_vec()).unwrap();
+        let empty = CrlStore::new();
+
+        let tk = [0x24u8; 32];
+        let label = b"label";
+        let roots = RootCertStore::new();
+        let base = seal_key(&tk, label, Some((&roots, true)), &empty);
+        assert_eq!(*base, *seal_key(&tk, label, Some((&roots, true)), &empty));
+        assert_ne!(*base, *seal_key(&tk, label, Some((&roots, true)), &crls));
+
+        let mut distrusting = RootCertStore::new();
+        distrusting.distrust_spki_sha256([0x99; 32]);
+        assert_ne!(
+            *base,
+            *seal_key(&tk, label, Some((&distrusting, true)), &empty)
+        );
+
+        // Without client auth no identity is recorded: CRLs are immaterial.
+        assert_eq!(
+            *seal_key(&tk, label, None, &empty),
+            *seal_key(&tk, label, None, &crls)
+        );
     }
 }

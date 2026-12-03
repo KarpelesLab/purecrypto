@@ -31,6 +31,10 @@ use crate::x509::CertificateRevocationList;
 #[derive(Clone, Default)]
 pub struct CrlStore {
     crls: Arc<Vec<CertificateRevocationList>>,
+    /// SHA-256 of each CRL's DER, in the same order as `crls`: computed
+    /// once at insertion so session-ticket sealing keys can be bound to the
+    /// store's contents without rehashing every CRL per handshake.
+    digests: Arc<Vec<[u8; 32]>>,
 }
 
 impl CrlStore {
@@ -38,6 +42,7 @@ impl CrlStore {
     pub fn new() -> Self {
         CrlStore {
             crls: Arc::new(Vec::new()),
+            digests: Arc::new(Vec::new()),
         }
     }
 
@@ -53,7 +58,9 @@ impl CrlStore {
         // Cheap sanity: issuer must parse and entries must decode.
         crl.issuer().map_err(|_| Error::BadCertificate)?;
         crl.entries().map_err(|_| Error::BadCertificate)?;
+        let d: [u8; 32] = <crate::hash::Sha256 as crate::hash::Digest>::digest(crl.to_der());
         Arc::make_mut(&mut self.crls).push(crl);
+        Arc::make_mut(&mut self.digests).push(d);
         Ok(())
     }
 
@@ -89,6 +96,16 @@ impl CrlStore {
             .filter(move |crl| crl.issuer_der().map(|d| d == name_der).unwrap_or(false))
     }
 
+    /// SHA-256 of every CRL's DER, in insertion order. Session-ticket
+    /// sealing keys mix these in, so a CRL added to (or removed from) a
+    /// listener's store invalidates tickets minted before the change — a
+    /// resumed handshake re-uses the original client authentication and
+    /// would otherwise never consult the new CRL. An empty store yields
+    /// nothing, so tickets of CRL-less listeners are unaffected.
+    pub(crate) fn digests(&self) -> impl Iterator<Item = &[u8; 32]> + '_ {
+        self.digests.iter()
+    }
+
     /// Builds a new store containing every CRL from `self` followed by every
     /// CRL from `other`. Used to unite the connection-config CRLs with
     /// per-connection stapled CRLs at verify time.
@@ -104,8 +121,12 @@ impl CrlStore {
         let mut crls = Vec::with_capacity(self.crls.len() + other.crls.len());
         crls.extend(self.crls.iter().cloned());
         crls.extend(other.crls.iter().cloned());
+        let mut digests = Vec::with_capacity(crls.len());
+        digests.extend(self.digests.iter().copied());
+        digests.extend(other.digests.iter().copied());
         CrlStore {
             crls: Arc::new(crls),
+            digests: Arc::new(digests),
         }
     }
 }
