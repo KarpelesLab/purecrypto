@@ -201,21 +201,27 @@ fn decrypt_cipher(
                 CipherKind::Aes128Cbc => {
                     let mut k = [0u8; 16];
                     k.copy_from_slice(key);
-                    Cbc::new(Aes128::new(&k), &iv_arr)
+                    let aes = Aes128::new(&k);
+                    crate::zeroize::Zeroize::zeroize(&mut k);
+                    Cbc::new(aes, &iv_arr)
                         .decrypt(&mut buf)
                         .map_err(|_| Error::Decryption)?;
                 }
                 CipherKind::Aes192Cbc => {
                     let mut k = [0u8; 24];
                     k.copy_from_slice(key);
-                    Cbc::new(Aes192::new(&k), &iv_arr)
+                    let aes = Aes192::new(&k);
+                    crate::zeroize::Zeroize::zeroize(&mut k);
+                    Cbc::new(aes, &iv_arr)
                         .decrypt(&mut buf)
                         .map_err(|_| Error::Decryption)?;
                 }
                 CipherKind::Aes256Cbc => {
                     let mut k = [0u8; 32];
                     k.copy_from_slice(key);
-                    Cbc::new(Aes256::new(&k), &iv_arr)
+                    let aes = Aes256::new(&k);
+                    crate::zeroize::Zeroize::zeroize(&mut k);
+                    Cbc::new(aes, &iv_arr)
                         .decrypt(&mut buf)
                         .map_err(|_| Error::Decryption)?;
                 }
@@ -241,14 +247,18 @@ fn decrypt_cipher(
                 CipherKind::Aes128Gcm => {
                     let mut k = [0u8; 16];
                     k.copy_from_slice(key);
-                    Aes128Gcm::new(Aes128::new(&k))
+                    let aes = Aes128::new(&k);
+                    crate::zeroize::Zeroize::zeroize(&mut k);
+                    Aes128Gcm::new(aes)
                         .decrypt(&nonce, &[], &mut buf, &tag)
                         .map_err(|_| Error::Decryption)?;
                 }
                 CipherKind::Aes256Gcm => {
                     let mut k = [0u8; 32];
                     k.copy_from_slice(key);
-                    Aes256Gcm::new(Aes256::new(&k))
+                    let aes = Aes256::new(&k);
+                    crate::zeroize::Zeroize::zeroize(&mut k);
+                    Aes256Gcm::new(aes)
                         .decrypt(&nonce, &[], &mut buf, &tag)
                         .map_err(|_| Error::Decryption)?;
                 }

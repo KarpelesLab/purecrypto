@@ -814,7 +814,10 @@ fn pbe_sha1_rc2_decrypt(
 
     let mut buf = ciphertext.to_vec();
     let mut cbc = Cbc64::new(Rc2::with_effective_bits(key, 8 * key_len), &iv);
+    // The IV is password-derived too (RFC 7292 §B, ID=2): a confirmation
+    // value for an offline guess, so it is wiped with the key.
     crate::zeroize::Zeroize::zeroize(key);
+    crate::zeroize::Zeroize::zeroize(&mut iv);
     cbc.decrypt(&mut buf).map_err(|_| Error::Decryption)?;
 
     strip_pkcs7(buf, 8)
@@ -841,8 +844,10 @@ fn pbe_sha1_3des_decrypt(
 
     let mut buf = ciphertext.to_vec();
     let mut cbc = Cbc64::new(TdesEde3::new(&key), &iv);
-    // Wipe key material now that the cipher object owns its schedule.
+    // Wipe key material (and the password-derived IV) now that the cipher
+    // object owns its schedule and chaining state.
     crate::zeroize::Zeroize::zeroize(&mut key);
+    crate::zeroize::Zeroize::zeroize(&mut iv);
     cbc.decrypt(&mut buf).map_err(|_| Error::Decryption)?;
 
     strip_pkcs7(buf, 8)

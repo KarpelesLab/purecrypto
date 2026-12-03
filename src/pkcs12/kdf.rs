@@ -119,10 +119,12 @@ fn derive_with<D: Digest>(
 
     // Step 2: S and P padded to multiples of v, then I = S || P.
     let s = fill_blocks(salt, v);
-    let p = fill_blocks(password_bmp, v);
+    let mut p = fill_blocks(password_bmp, v);
     let mut i_buf = Vec::with_capacity(s.len() + p.len());
     i_buf.extend_from_slice(&s);
     i_buf.extend_from_slice(&p);
+    // `p` is a padded copy of the password; `i_buf` now holds its own.
+    crate::zeroize::Zeroize::zeroize(&mut p);
 
     let n = out.len();
     let mut produced = 0;
@@ -146,6 +148,8 @@ fn derive_with<D: Digest>(
         out[produced..produced + take].copy_from_slice(&a_bytes[..take]);
         produced += take;
         if produced >= n {
+            // `A` is derived key material (it is the output itself).
+            crate::zeroize::Zeroize::zeroize(a.as_mut());
             break;
         }
 
@@ -154,6 +158,7 @@ fn derive_with<D: Digest>(
         for (j, slot) in b.iter_mut().enumerate() {
             *slot = a_bytes[j % u];
         }
+        crate::zeroize::Zeroize::zeroize(a.as_mut());
 
         // Step 3c: I_j = (I_j + B + 1) mod 2^(v*8) for each v-byte block.
         let k = i_buf.len() / v;
@@ -161,6 +166,7 @@ fn derive_with<D: Digest>(
             let block = &mut i_buf[j * v..(j + 1) * v];
             add_block(block, &b);
         }
+        crate::zeroize::Zeroize::zeroize(&mut b);
     }
 
     // Best-effort wipe of the working buffer (holds password-derived state),
