@@ -1502,6 +1502,33 @@ fn mldsa65_sign_hedged() -> String {
     hex8(&sig)
 }
 
+/// QR-UOV key generation and signing, with `seed_sk` and the signing seeds
+/// (`seed_y`, `seed_r`, `seed_sol`) drawn from a [`TaintRng`]: one set per
+/// field and both ring degrees. The library itself declassifies `seed_pk`,
+/// the public key, the rank of the signing system, each salt and its
+/// consistency verdict, and the signature (all public by design).
+fn qruov_sign() -> String {
+    use purecrypto::qruov::{ParamSet as Qr, PrivateKey};
+    let mut out = Vec::new();
+    for (set, tag) in [
+        (Qr::Cat1Q127L3Aes, 610),
+        (Qr::Cat1Q31L10Shake, 611),
+        (Qr::Cat1Q7L10Aes, 612),
+    ] {
+        let (sk, pk) = PrivateKey::generate(set, &mut TaintRng::new(tag));
+        let sig = sk
+            .sign(&mut TaintRng::new(tag + 100), b"ct_valgrind message")
+            .unwrap();
+        assert!(pk.verify(public(&sig[..]), b"ct_valgrind message"));
+        out.push(format!(
+            "pk={} sig={}",
+            hex8(public(pk.to_bytes())),
+            hex8(&sig)
+        ));
+    }
+    out.join(" ")
+}
+
 fn slhdsa_case(set: ParamSet, tag: u64) -> String {
     let sk_seed = secret_bytes::<16>(tag);
     let sk_prf = secret_bytes::<16>(tag + 1);
@@ -3255,6 +3282,7 @@ const CASES: &[Case] = &[
     ("xmss_sign", xmss_sign),
     ("xmssmt_sign", xmssmt_sign),
     ("hss_l2_sign", hss_l2_sign),
+    ("qruov_sign", qruov_sign),
     // Protocols
     ("tls13_key_schedule", tls13_key_schedule),
     ("tls13_finished", tls13_finished),

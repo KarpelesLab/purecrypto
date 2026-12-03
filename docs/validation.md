@@ -1207,6 +1207,11 @@ on a secret is a bug:
   SQIsign's bi-ladder check that `P + Q` (whichever order the secret bits
   pick) has no zero coordinate, a function of the public basis only, and
   the BIKE secret-key import's weight check.
+  and whether a DSA `k` has an inverse mod the (prime) `q`.
+- **QR-UOV signing** (`qruov`): the rank of the signing system, i.e.
+  whether a vinegar assignment is abandoned and how many salts are tried
+  (specification v3.0, Appendix A, treats it as observable), each salt and
+  its consistency verdict, `seed_pk`, the public key and the signature.
 
 ### Known constant-time residuals
 
