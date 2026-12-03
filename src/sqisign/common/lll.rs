@@ -175,6 +175,18 @@ fn ct_select32(condition: bool, a: i32, b: i32) -> i32 {
     (a & mask) | (b & !mask)
 }
 
+/// `1` if `x != 0`, else `0`, as an opaque value.
+///
+/// A plain `(x != 0) as i32` fed into [`ct_select32`] lets LLVM see a
+/// 0/1 operand and lower `test & mask` into a branch on the comparison
+/// (`cmp; je`), which it did in [`select_basis`] on the secret Minkowski
+/// candidates (found by the Valgrind harness). The barrier hides the
+/// operand's range; the comparison itself stays a flag-setting `setcc`.
+#[inline]
+fn ct_is_nonzero01(x: i32) -> i32 {
+    black_box((x != 0) as i32)
+}
+
 #[inline]
 fn ct_max(a: i32, b: i32) -> i32 {
     ct_select32(a > b, a, b)
@@ -1504,7 +1516,7 @@ fn select_basis(sorted_t: &[[i8; 4]; MK_N_TOTAL]) -> [[i8; 4]; 4] {
         let t12 = m1_1 * v2 - m1_2 * v1;
         let t13 = m1_1 * v3 - m1_3 * v1;
         let t23 = m1_2 * v3 - m1_3 * v2;
-        let test1 = ((t01 | t02 | t03 | t12 | t13 | t23) != 0) as i32;
+        let test1 = ct_is_nonzero01(t01 | t02 | t03 | t12 | t13 | t23);
         let (m2_0, m2_1, m2_2, m2_3) = (
             tout[1][0] as i32,
             tout[1][1] as i32,
@@ -1521,7 +1533,7 @@ fn select_basis(sorted_t: &[[i8; 4]; MK_N_TOTAL]) -> [[i8; 4]; 4] {
         let s013 = v0 * mm13 - v1 * mm03 + v3 * mm01;
         let s023 = v0 * mm23 - v2 * mm03 + v3 * mm02;
         let s123 = v1 * mm23 - v2 * mm13 + v3 * mm12;
-        let test2 = ((s012 | s013 | s023 | s123) != 0) as i32;
+        let test2 = ct_is_nonzero01(s012 | s013 | s023 | s123);
         let (m3_0, m3_1, m3_2, m3_3) = (
             tout[2][0] as i32,
             tout[2][1] as i32,
@@ -1533,7 +1545,7 @@ fn select_basis(sorted_t: &[[i8; 4]; MK_N_TOTAL]) -> [[i8; 4]; 4] {
         let c023 = m3_0 * mm23 - m3_2 * mm03 + m3_3 * mm02;
         let c123 = m3_1 * mm23 - m3_2 * mm13 + m3_3 * mm12;
         let det4 = v3 * c012 - v2 * c013 + v1 * c023 - v0 * c123;
-        let test3 = (det4 != 0) as i32;
+        let test3 = ct_is_nonzero01(det4);
         let c_eq0 = black_box(slot_count == 0);
         let c_eq1 = black_box(slot_count == 1);
         let c_eq2 = black_box(slot_count == 2);
