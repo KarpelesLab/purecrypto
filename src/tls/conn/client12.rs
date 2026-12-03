@@ -1087,7 +1087,15 @@ impl ClientConnection12 {
         let legacy_rng = {
             let mut seed = [0u8; 32];
             rng.fill_bytes(&mut seed);
-            crate::rng::HmacDrbg::<crate::hash::Sha256>::new(&seed, b"tls12-legacy-client", &[])
+            let drbg = crate::rng::HmacDrbg::<crate::hash::Sha256>::new(
+                &seed,
+                b"tls12-legacy-client",
+                &[],
+            );
+            // The seed determines every later draw (the RSA premaster):
+            // scrub it, as `seed_reneg_rng` does.
+            super::wipe(&mut seed);
+            drbg
         };
 
         // RFC 5077 §3.4: when presenting a ticket, also send a fresh random
@@ -1274,7 +1282,15 @@ impl ClientConnection12 {
         let legacy_rng = {
             let mut seed = [0u8; 32];
             rng.fill_bytes(&mut seed);
-            crate::rng::HmacDrbg::<crate::hash::Sha256>::new(&seed, b"tls12-legacy-client", &[])
+            let drbg = crate::rng::HmacDrbg::<crate::hash::Sha256>::new(
+                &seed,
+                b"tls12-legacy-client",
+                &[],
+            );
+            // The seed determines every later draw (the RSA premaster):
+            // scrub it, as `seed_reneg_rng` does.
+            super::wipe(&mut seed);
+            drbg
         };
 
         let reneg_rng = seed_reneg_rng(&config, rng);
@@ -3774,6 +3790,8 @@ impl ClientConnection12 {
                 return Err(Error::HandshakeFailure);
             }
             self.transcript.update(raw);
+            // No more ChangeCipherSpec allowed, as on the 1.2 path.
+            self.ccs_window_open = false;
             self.state = State::Connected;
             self.handshake_completed = true;
             return Ok(());

@@ -2708,6 +2708,16 @@ impl<R: RngCore> ServerConnection12<R> {
         if self.client_crypter.is_none() {
             return Err(Error::UnexpectedMessage);
         }
+        // Defense-in-depth, as on the 1.2 path (`on_client_finished`): when
+        // client auth is REQUIRED, a validated client leaf key MUST be
+        // present before the connection is accepted, so no state-machine
+        // change can let a required-cert handshake reach `Connected`
+        // unauthenticated.
+        if self.config.client_auth.as_ref().is_some_and(|p| p.required)
+            && self.client_leaf_key.is_none()
+        {
+            return Err(Error::CertificateRequired);
+        }
         let master = self.master.expect("master set");
         // Verify the client's Finished over the transcript so far (before this
         // message is appended).
