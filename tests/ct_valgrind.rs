@@ -3086,6 +3086,35 @@ fn sqisign_lvl1_field_ladders() -> String {
     hex8(public(&out[..]))
 }
 
+/// SNOVA: key generation from a secret seed (`seed_pk ‖ seed_sk`; the
+/// library declassifies `seed_pk`, which is part of the public key), then
+/// signing with the whole private key classified (the library declassifies
+/// `seed_pk` and the public-key hash) and a secret salt from [`TaintRng`]
+/// (published in the signature, declassified by the library).
+fn snova_case(set: purecrypto::snova::ParamSet, tag: u64) -> String {
+    use purecrypto::snova::PrivateKey as SnovaKey;
+    let (_sk, pk) = SnovaKey::from_seed(set, &secret_bytes::<48>(tag));
+    let kg = hex8(public(pk.to_bytes()));
+    let (sk, pk) = SnovaKey::generate(set, &mut public_rng(tag + 1));
+    classify(sk.to_bytes());
+    let sig = sk
+        .sign(&mut TaintRng::new(tag + 2), b"ct_valgrind message")
+        .unwrap();
+    declassify(sig.as_bytes());
+    assert!(pk.verify(sig.as_bytes(), b"ct_valgrind message"));
+    format!("pk={kg} sig={}", hex8(sig.as_bytes()))
+}
+
+/// SNOVA_I_S (SHAKE128 expansion, square `l = r = 4` blocks).
+fn snova_i_s() -> String {
+    snova_case(purecrypto::snova::ParamSet::IS, 800)
+}
+
+/// SNOVA_V_B_AES (AES-128-CTR expansion, rectangular `5 × 6` blocks).
+fn snova_v_b_aes() -> String {
+    snova_case(purecrypto::snova::ParamSet::VBAes, 810)
+}
+
 // ---------------------------------------------------------------------------
 // Positive control
 // ---------------------------------------------------------------------------
@@ -3348,6 +3377,8 @@ const CASES: &[Case] = &[
     ("uov_ip_pkc_skc", uov_ip_pkc_skc),
     // CSIDH
     ("csidh512", csidh512),
+    ("snova_i_s", snova_i_s),
+    ("snova_v_b_aes", snova_v_b_aes),
 ];
 
 fn main() {

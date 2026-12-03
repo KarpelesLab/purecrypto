@@ -1060,7 +1060,9 @@ Every entry runs the positive control, then the full case list.
   deterministic + hedged signing; GOST R 34.10-2012 (256-bit) key import,
   signing and the VKO point; and, for SQIsign, only the parts the module
   claims constant time — `GF(p²)` arithmetic and the Montgomery ladder /
-  bi-ladder on secret scalars (level I, through `ct::hooks`).
+  bi-ladder on secret scalars (level I, through `ct::hooks`); SNOVA_I_S and
+  SNOVA_V_B_AES keygen on a secret seed and signing with the private key
+  classified and a secret salt.
 - **Not covered**: everything not in that list (notably the TLS/DTLS/QUIC
   handshake state machines above the record layer, the `halfagg` module,
   which has no secret input, the hazmat surfaces, SQIsign key generation
@@ -1165,7 +1167,8 @@ on a secret is a bug:
   CROSS's uniform samplers, MAYO's retry on a rank-deficient system, the
   GOST nonce retry on `s = 0`, the FAEST keygen retry on `k₀·k₁ ≠ 0`, and
   the CSIDH exponent sampler's per-nibble accept bit (as the reference
-  `csidh_private`). Only the count is observable.
+  `csidh_private`), and SNOVA's retry on a singular system. Only the count
+  is observable.
 - **Random-point events**: in the CSIDH constant-time group action, whether
   a visit's kernel point is the point at infinity (the round's Elligator
   point had no `ℓi`-component, probability `≈ 1/ℓi` whatever the private
@@ -1175,6 +1178,7 @@ on a secret is a bug:
   salt, `digest_cmt` and `digest_chall_2`, the FAEST `chall₃` candidates
   of the grinding loop (each a public hash of the proof transcript), the
   MAYO salt, signature and expanded public key, the UOV `seed_pk`, `P⁽³⁾`
+  and signature, the SNOVA `seed_pk`, public-key hash, salt, public key
   and signature, and the GOST `r`; the ML-DSA challenge `c̃`
   (SampleInBall) and, once accepted, `z` and the hint; every SLH-DSA
   signature component as it is written (the tree, leaf, FORS and WOTS+
