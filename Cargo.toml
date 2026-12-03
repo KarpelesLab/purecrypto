@@ -315,6 +315,11 @@ sqisign = ["hash", "rng"]
 # variants. Needs alloc: keys run to 3.2 MB and key generation expands the
 # public map on the heap.
 uov = ["hash", "cipher", "rng", "alloc"]
+# CSIDH (Castryck-Lange-Martindale-Panny-Renes 2018): isogeny-based
+# non-interactive key exchange, CSIDH-512 and CSIDH-1024 with a constant-time
+# group action. Quantum security of CSIDH-512 is contested (see module docs).
+# Opt-in; no allocator needed.
+csidh = ["hash", "rng"]
 # Ascon (NIST SP 800-232 lightweight cryptography): Ascon-AEAD128 plus
 # Ascon-Hash256 / Ascon-XOF128 / Ascon-CXOF128, all from one 320-bit
 # permutation.

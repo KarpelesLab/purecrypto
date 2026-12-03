@@ -136,6 +136,10 @@ pub enum Algorithm {
     /// UOV (round 3), any of its 12 instances (4 parameter sets × classic /
     /// pkc / pkc+skc keys).
     Uov,
+    /// CSIDH-512 key agreement (Castryck et al. 2018).
+    Csidh512,
+    /// CSIDH-1024 key agreement.
+    Csidh1024,
 }
 
 /// The asymmetric operation a key was asked to perform.

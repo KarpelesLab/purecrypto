@@ -1139,7 +1139,8 @@ on a secret is a bug:
   BIP340 / sign-to-contract / adaptor / whitelist key checks), the DSA
   `x` / `k` range check, the BN254 / BLS12-377 BLS secret-key zero check
   (`SecretKey::from_bytes` / `from_scalar`), the `zkp` consistency checks (an opening matches
-  its commitment, a ring key matches its secret, an index is in range) —
+  its commitment, a ring key matches its secret, an index is in range), the
+  CSIDH private-exponent range check (`Csidh*PrivateKey::from_bytes`) —
   all returned to the caller as `Ok`/`Err`. The TLS 1.3 / DTLS 1.3
   "inner plaintext is all zero" verdict (a protocol violation answered with
   an alert) belongs here too.
@@ -1162,8 +1163,13 @@ on a secret is a bug:
   rejections (non-systematic matrix, repeated support element, reducible
   Goppa polynomial) and its encapsulation's error-vector resampling,
   CROSS's uniform samplers, MAYO's retry on a rank-deficient system, the
-  GOST nonce retry on `s = 0` and the FAEST keygen retry on `k₀·k₁ ≠ 0`.
-  Only the count is observable.
+  GOST nonce retry on `s = 0`, the FAEST keygen retry on `k₀·k₁ ≠ 0`, and
+  the CSIDH exponent sampler's per-nibble accept bit (as the reference
+  `csidh_private`). Only the count is observable.
+- **Random-point events**: in the CSIDH constant-time group action, whether
+  a visit's kernel point is the point at infinity (the round's Elligator
+  point had no `ℓi`-component, probability `≈ 1/ℓi` whatever the private
+  exponents); the visit is retried in the next round.
 - **Public outputs the library itself branches on before returning them**:
   the ML-KEM and ML-DSA matrix seed `ρ`, and CROSS's `seed_pk`; the CROSS
   salt, `digest_cmt` and `digest_chall_2`, the FAEST `chall₃` candidates
