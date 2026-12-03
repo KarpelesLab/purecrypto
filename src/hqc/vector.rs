@@ -44,7 +44,9 @@ fn sample_support1<P: Params, R: XofReader>(xof: &mut R, support: &mut [u32], we
         }
         accept &= found ^ 1;
         support[i] = cand;
-        i += accept as usize;
+        // Whether this draw was kept is the documented public quantity
+        // (only the number of XOF reads depends on it, as in the reference).
+        i += crate::ct::declassify_value(accept) as usize;
     }
 }
 
@@ -68,26 +70,33 @@ fn sample_support2<P: Params, R: XofReader>(xof: &mut R, support: &mut [u32], we
     crate::zeroize::Zeroize::zeroize(&mut rnd[..]);
 }
 
+/// `1 << s` for `s < 64`, built with fixed shifts selected by masks: a
+/// secret shift *count* is avoided (memcheck rightly flags the vector
+/// shift LLVM makes of a batch of them).
+#[inline(always)]
+fn one_shl(s: u32) -> u64 {
+    let mut bit = 1u64;
+    for b in 0..6 {
+        let m = u64::from((s >> b) & 1).wrapping_neg();
+        bit ^= m & (bit ^ (bit << (1u32 << b)));
+    }
+    bit
+}
+
 /// XORs the weight-`weight` vector with the given (distinct) support into
-/// `v` (`P::W` words), touching every word of `v` the same way.
+/// `v` (`P::W` words), touching every word of `v` the same way: one masked
+/// pass over `v` per position. (An earlier form accumulated each word over
+/// all positions; LLVM turned that inner mask into a branch on the secret
+/// word index.)
 pub(crate) fn xor_support<P: Params>(v: &mut [u64], support: &[u32]) {
-    let mut index = [0u32; MAX_OMEGA];
-    let mut bit = [0u64; MAX_OMEGA];
-    let weight = support.len();
-    for j in 0..weight {
-        index[j] = support[j] >> 6;
-        bit[j] = 1u64 << (support[j] & 63);
-    }
-    for (i, word) in v[..P::W].iter_mut().enumerate() {
-        let mut val = 0u64;
-        for j in 0..weight {
-            let mask = u64::from(eq_bit(i as u32, index[j])).wrapping_neg();
-            val |= bit[j] & mask;
+    for &pos in support {
+        let index = pos >> 6;
+        let bit = one_shl(pos & 63);
+        for (i, word) in v[..P::W].iter_mut().enumerate() {
+            let mask = u64::from(eq_bit(i as u32, index)).wrapping_neg();
+            *word ^= bit & mask;
         }
-        *word ^= val;
     }
-    crate::zeroize::Zeroize::zeroize(&mut index[..weight]);
-    crate::zeroize::Zeroize::zeroize(&mut bit[..weight]);
 }
 
 /// `SampleFixedWeightVect$` into the support buffer (keygen sampler).
