@@ -1147,7 +1147,8 @@ on a secret is a bug:
   and nonce candidates (ECDSA, DSA, sign-to-contract, and the key-pair
   draw of the multi-curve `ec::boxed` ECDH / ECDSA keys that the
   NIST-curve ML-KEM hybrid key shares use), SM2 nonce retries,
-  the ML-DSA signing loop, ML-DSA `RejBoundedPoly` (ExpandS), the BN254 /
+  the ML-DSA signing loop, the UOV signing loop (whether the vinegar draw
+  gave an invertible linear system), ML-DSA `RejBoundedPoly` (ExpandS), the BN254 /
   BLS12-377 BLS `KeyGen` retry on `SK = 0` (probability ≈ 2⁻²⁵³), every RSA
   key-generation decision (a composite candidate, `p = q`, `|p − q|` too
   small, `e` not invertible, the rare `2^64 | p − 1` Miller-Rabin tail),
@@ -1167,8 +1168,8 @@ on a secret is a bug:
   the ML-KEM and ML-DSA matrix seed `ρ`, and CROSS's `seed_pk`; the CROSS
   salt, `digest_cmt` and `digest_chall_2`, the FAEST `chall₃` candidates
   of the grinding loop (each a public hash of the proof transcript), the
-  MAYO salt, signature and expanded public key, and the GOST `r`; the
-  ML-DSA challenge `c̃`
+  MAYO salt, signature and expanded public key, the UOV `seed_pk`, `P⁽³⁾`
+  and signature, and the GOST `r`; the ML-DSA challenge `c̃`
   (SampleInBall) and, once accepted, `z` and the hint; every SLH-DSA
   signature component as it is written (the tree, leaf, FORS and WOTS+
   indices are functions of the signature and public key); the XMSS

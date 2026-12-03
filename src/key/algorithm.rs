@@ -133,6 +133,9 @@ pub enum Algorithm {
     SqisignL3,
     /// SQIsign (round 3), NIST level V.
     SqisignL5,
+    /// UOV (round 3), any of its 12 instances (4 parameter sets × classic /
+    /// pkc / pkc+skc keys).
+    Uov,
 }
 
 /// The asymmetric operation a key was asked to perform.

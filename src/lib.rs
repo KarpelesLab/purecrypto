@@ -129,6 +129,8 @@ pub mod slhdsa;
 pub mod cross;
 #[cfg(feature = "sqisign")]
 pub mod sqisign;
+#[cfg(feature = "uov")]
+pub mod uov;
 
 #[cfg(feature = "ascon")]
 pub mod ascon;

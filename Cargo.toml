@@ -310,6 +310,11 @@ cross = ["hash", "rng", "alloc"]
 # keygen/sign/verify for the three parameter sets (NIST levels I/III/V).
 # Pure integer arithmetic, no allocator needed.
 sqisign = ["hash", "rng"]
+# UOV (NIST additional signatures, round 3 specification v3.0): Unbalanced
+# Oil and Vinegar, all four parameter sets x classic / pkc / pkc+skc key
+# variants. Needs alloc: keys run to 3.2 MB and key generation expands the
+# public map on the heap.
+uov = ["hash", "cipher", "rng", "alloc"]
 # Ascon (NIST SP 800-232 lightweight cryptography): Ascon-AEAD128 plus
 # Ascon-Hash256 / Ascon-XOF128 / Ascon-CXOF128, all from one 320-bit
 # permutation.
@@ -541,7 +546,7 @@ required-features = ["std", "cipher", "hash", "ec", "rsa", "mlkem", "mldsa", "sl
 [[test]]
 name = "ct_valgrind"
 harness = false
-required-features = ["__ct-check", "std", "hash", "cipher", "kdf", "rng", "rsa", "ec", "mlkem", "mldsa", "slhdsa", "der", "dh", "ascon", "alloc", "mac", "hpke", "bls", "bn254", "bls12-377", "lms", "xmss", "falcon", "tls", "dtls", "quic", "bip340", "zkp", "ristretto255", "dsa", "chunked", "jose", "aez", "legacy-ciphers", "vmac", "ntru", "ntruprime", "frodokem", "hqc", "bike", "mceliece", "mayo", "cross", "faest", "gost", "sqisign"]
+required-features = ["__ct-check", "std", "hash", "cipher", "kdf", "rng", "rsa", "ec", "mlkem", "mldsa", "slhdsa", "der", "dh", "ascon", "alloc", "mac", "hpke", "bls", "bn254", "bls12-377", "lms", "xmss", "falcon", "tls", "dtls", "quic", "bip340", "zkp", "ristretto255", "dsa", "chunked", "jose", "aez", "legacy-ciphers", "vmac", "ntru", "ntruprime", "frodokem", "hqc", "bike", "mceliece", "mayo", "cross", "faest", "gost", "sqisign", "uov"]
 
 [lints.rust]
 # `fullrust` is a custom, out-of-tree `target_os` (a libc-free Linux
