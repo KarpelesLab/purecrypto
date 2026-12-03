@@ -46,6 +46,26 @@ fn mask_from_bit(bit: u64) -> u64 {
     core::hint::black_box(bit.wrapping_neg())
 }
 
+// The carry chains go through `u128` arithmetic. Written as two
+// `overflowing_add`s with `(c1 | c2)` as the carry, LLVM compiled them on
+// aarch64 into a conditional branch per limb on the (secret) carry, which
+// the Valgrind harness flagged; the double-width form lowers to `adds`/`adcs`
+// (`subs`/`sbcs`) chains.
+
+/// `a + b + carry` as `(sum, carry_out)`, `carry ∈ {0, 1}`.
+#[inline(always)]
+const fn adc(a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let t = a as u128 + b as u128 + carry as u128;
+    (t as u64, (t >> 64) as u64)
+}
+
+/// `a − b − borrow` as `(difference, borrow_out)`, `borrow ∈ {0, 1}`.
+#[inline(always)]
+const fn sbb(a: u64, b: u64, borrow: u64) -> (u64, u64) {
+    let t = (a as u128).wrapping_sub(b as u128 + borrow as u128);
+    (t as u64, ((t >> 64) as u64) & 1)
+}
+
 impl<const N: usize, const L: usize> Params<N, L> {
     /// `x − p` if `x ≥ p`, else `x`, for `x < 2p`.
     #[inline(always)]
@@ -53,10 +73,7 @@ impl<const N: usize, const L: usize> Params<N, L> {
         let mut d = [0u64; N];
         let mut borrow = 0u64;
         for i in 0..N {
-            let (t, b1) = x[i].overflowing_sub(self.p[i]);
-            let (t, b2) = t.overflowing_sub(borrow);
-            d[i] = t;
-            borrow = (b1 | b2) as u64;
+            (d[i], borrow) = sbb(x[i], self.p[i], borrow);
         }
         // borrow == 1 means x < p: keep x.
         let keep = mask_from_bit(borrow);
@@ -73,10 +90,7 @@ impl<const N: usize, const L: usize> Params<N, L> {
         let mut s = [0u64; N];
         let mut carry = 0u64;
         for i in 0..N {
-            let (t, c1) = a[i].overflowing_add(b[i]);
-            let (t, c2) = t.overflowing_add(carry);
-            s[i] = t;
-            carry = (c1 | c2) as u64;
+            (s[i], carry) = adc(a[i], b[i], carry);
         }
         // a + b < 2p < 2^(64N): no carry out.
         self.reduce_once(&s)
@@ -88,18 +102,12 @@ impl<const N: usize, const L: usize> Params<N, L> {
         let mut d = [0u64; N];
         let mut borrow = 0u64;
         for i in 0..N {
-            let (t, b1) = a[i].overflowing_sub(b[i]);
-            let (t, b2) = t.overflowing_sub(borrow);
-            d[i] = t;
-            borrow = (b1 | b2) as u64;
+            (d[i], borrow) = sbb(a[i], b[i], borrow);
         }
         let m = mask_from_bit(borrow);
         let mut carry = 0u64;
         for i in 0..N {
-            let (t, c1) = d[i].overflowing_add(self.p[i] & m);
-            let (t, c2) = t.overflowing_add(carry);
-            d[i] = t;
-            carry = (c1 | c2) as u64;
+            (d[i], carry) = adc(d[i], self.p[i] & m, carry);
         }
         d
     }
