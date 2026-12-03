@@ -353,6 +353,18 @@ macro_rules! sntrup_set {
                 kem::sntrup_decap::<$p, $q, $w>(&ct.0, &self.0)
             }
 
+            /// Marks the secret fields (`f`, `1/g`, `rho`) secret for the
+            /// Valgrind harness; the embedded public key and its hash stay
+            /// public.
+            #[cfg(feature = "__ct-check")]
+            #[allow(dead_code)]
+            pub(crate) fn ct_classify_secrets(&self) {
+                let sb = arith::small_bytes($p);
+                let rho = 2 * sb + $ek::BYTES;
+                crate::ct::classify(&self.0[..2 * sb]);
+                crate::ct::classify(&self.0[rho..rho + sb]);
+            }
+
             fn small_fields_canonical(&self) -> bool {
                 let sb = arith::small_bytes($p);
                 arith::small_is_canonical(&self.0[..sb])
@@ -429,6 +441,17 @@ macro_rules! ntrulpr_set {
             /// rejection), never an error.
             pub fn decapsulate(&self, ct: &$ct) -> [u8; SHARED_SECRET_BYTES] {
                 kem::lpr_decap::<$p, $q, $w, $tau0, $tau1, $tau2, $tau3>(&ct.0, &self.0)
+            }
+
+            /// Marks the secret fields (`a`, `rho`) secret for the Valgrind
+            /// harness; the embedded public key and its hash stay public.
+            #[cfg(feature = "__ct-check")]
+            #[allow(dead_code)]
+            pub(crate) fn ct_classify_secrets(&self) {
+                let sb = arith::small_bytes($p);
+                let rho = sb + $ek::BYTES;
+                crate::ct::classify(&self.0[..sb]);
+                crate::ct::classify(&self.0[rho..Self::DECAPS_KEY_BYTES - 32]);
             }
 
             fn small_fields_canonical(&self) -> bool {

@@ -177,8 +177,8 @@ pub(crate) fn sntrup_keygen<const P: usize, const Q: i32, const W: usize, R: Rng
     loop {
         small_random(rng, &mut g);
         // Retry on a non-invertible g: reveals only that a discarded
-        // candidate was rejected.
-        if r3_recip::<P>(&mut ginv, &g) == 0 {
+        // candidate was rejected, so the verdict is declassified.
+        if crate::ct::declassify_value(r3_recip::<P>(&mut ginv, &g)) == 0 {
             break;
         }
     }

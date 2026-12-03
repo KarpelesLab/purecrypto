@@ -668,3 +668,44 @@ pub mod kex {
 pub fn falcon_classify_private_key(key: &crate::falcon::FalconPrivateKey) {
     key.ct_classify_secrets();
 }
+
+/// Marks the secret fields of a Streamlined NTRU Prime 761 decapsulation key
+/// (`f`, `1/g`, `rho`) secret. Key import validates the encoding (a public
+/// verdict), so the harness imports a public key and classifies after.
+#[cfg(feature = "ntruprime")]
+pub fn sntrup761_classify_decaps_key(key: &crate::ntruprime::Sntrup761DecapsKey) {
+    key.ct_classify_secrets();
+}
+
+/// Marks the secret fields of an NTRU LPRime 761 decapsulation key (`a`,
+/// `rho`) secret, as [`sntrup761_classify_decaps_key`].
+#[cfg(feature = "ntruprime")]
+pub fn ntrulpr761_classify_decaps_key(key: &crate::ntruprime::Ntrulpr761DecapsKey) {
+    key.ct_classify_secrets();
+}
+
+/// Marks the seed of an HQC-1 decapsulation key secret, leaving the cached
+/// encapsulation key public.
+#[cfg(feature = "hqc")]
+pub fn hqc1_classify_decaps_key(key: &crate::hqc::Hqc1DecapsKey) {
+    key.ct_classify_secrets();
+}
+
+/// Marks the secret parts of a BIKE-L1 decapsulation key (`h0`, `h1`, `σ`
+/// and their cached supports) secret; `μ` is a prefix of the public key.
+/// Key import checks the weight of `h0`, `h1` (a public verdict), so the
+/// harness imports a public key and classifies after.
+#[cfg(feature = "bike")]
+pub fn bike_l1_classify_decaps_key(key: &crate::bike::BikeL1DecapsKey) {
+    key.ct_classify_secrets();
+}
+
+/// SQIsign level I: the `GF(p²)` arithmetic and the curve ladders the
+/// module documents as constant time, on a secret input of two 48-byte
+/// scalars and an 82-byte field element (see `sqisign::ct_check_lvl1`).
+/// Key generation and signing as a whole are documented as variable time
+/// (the quaternion layer), so the harness checks only these parts.
+#[cfg(feature = "sqisign")]
+pub fn sqisign_lvl1_field_and_ladders(secret: &[u8; 178]) -> [u8; 246] {
+    crate::sqisign::ct_check_lvl1(secret)
+}

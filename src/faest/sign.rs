@@ -225,6 +225,11 @@ pub(crate) fn sign(
     loop {
         let mut chall3 = [0u8; MAX_LAMBDA_BYTES];
         hash_chall3(p, &pre, ctr, &mut chall3);
+        // Public: the accepted `chall₃` and `ctr` are in the signature, and
+        // every rejected candidate is the same public hash of the proof
+        // transcript with a smaller `ctr`. Grinding and the opening below
+        // branch and index on it.
+        crate::ct::declassify(&chall3);
         if chall3_ground(p, &chall3) {
             let i_delta = decode_chall3(p, &chall3);
             if bavc::open(p, &vc.bavc, &i_delta[..p.tau], &mut sig[l.decom..l.chall3]) {

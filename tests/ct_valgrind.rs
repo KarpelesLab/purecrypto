@@ -36,7 +36,9 @@
 //! hedged signing see secret randomness exactly as they would from `OsRng` —
 //! or by classifying the secret parts of an imported key (RSA limbs, a JWK's
 //! private fields, a Falcon key's expanded buffers through
-//! `ct::hooks::falcon_classify_private_key`). Public halves of a key (an
+//! `ct::hooks::falcon_classify_private_key`, and the in-place classifiers of
+//! the NTRU Prime, HQC and BIKE decapsulation keys, whose import validates
+//! the encoding). Public halves of a key (an
 //! ML-DSA `rho`/`tr`, an SLH-DSA `PK.root`, an XMSS `PUB_SEED`) are
 //! declassified by the harness, because they *are* the public key, and
 //! randomness that is published (a PSS salt, an LM-OTS randomizer, a Falcon
@@ -56,6 +58,9 @@
 //! * DES/3DES and Blowfish / `bcrypt_pbkdf` (key-dependent S-box tables), and
 //!   the table-driven hashes (Streebog, Whirlpool, MD2, ...);
 //! * Falcon key generation and secret-key import (variable-time NTRU solve);
+//! * SQIsign key generation and signing as a whole (the quaternion layer is
+//!   variable time, as in the reference): only its constant-time `GF(p²)`
+//!   arithmetic and curve ladders are checked, through `ct::hooks`;
 //! * Argon2d/Argon2id data-dependent addressing and scrypt's `Integerify`;
 //! * FF1's radix arithmetic on the digits (data-dependent by construction).
 //!
@@ -2696,6 +2701,323 @@ fn jose_jws_sign() -> String {
 }
 
 // ---------------------------------------------------------------------------
+// 2026-11/12 additions: NTRU, NTRU Prime, FrodoKEM, HQC, BIKE, Classic
+// McEliece, MAYO, CROSS, FAEST, GOST R 34.10-2012, SQIsign
+// ---------------------------------------------------------------------------
+
+/// Decapsulates an honest ciphertext and the same ciphertext with one bit
+/// flipped (the implicit-rejection path), the decapsulation key having been
+/// classified by the caller. Both shared secrets are declassified only once
+/// the call has returned.
+fn kem_decaps_pair<const SS: usize>(
+    ct: &[u8],
+    ss: &[u8; SS],
+    decaps: impl Fn(&[u8]) -> [u8; SS],
+) -> String {
+    let got = decaps(ct);
+    declassify(&got);
+    assert_eq!(&got, ss);
+    let mut bad = ct.to_vec();
+    bad[ct.len() / 2] ^= 0x04;
+    let rej = decaps(&bad);
+    declassify(&rej);
+    assert_ne!(&rej, ss);
+    format!("ss={} rej={}", hex8(&got), hex8(&rej))
+}
+
+fn ntru_keygen_encaps() -> String {
+    use purecrypto::ntru::NtruHps2048677DecapsKey as Dk;
+    let (_dk, ek) = Dk::generate(&mut TaintRng::new(700));
+    let kg = hex8(public(&ek.to_bytes()[..]));
+    let (_dk, ek) = Dk::generate(&mut public_rng(701));
+    let (ct, ss) = ek.encapsulate(&mut TaintRng::new(702));
+    format!(
+        "pk={kg} ct={} ss={}",
+        hex8(public(&ct.to_bytes()[..])),
+        hex8(public(&ss))
+    )
+}
+
+/// NTRU decapsulation keys (`f ‖ f⁻¹ mod 3 ‖ h⁻¹ mod q ‖ prf_key`, all
+/// secret) for an HPS and the HRSS set; import does not inspect the bytes.
+fn ntru_decaps() -> String {
+    use purecrypto::ntru::{
+        NtruHps2048677Ciphertext, NtruHps2048677DecapsKey, NtruHrss701Ciphertext,
+        NtruHrss701DecapsKey,
+    };
+    let (dk, ek) = NtruHps2048677DecapsKey::generate(&mut public_rng(703));
+    let raw = dk.to_bytes();
+    classify(&raw);
+    let dk = NtruHps2048677DecapsKey::from_bytes(raw);
+    let (ct, ss) = ek.encapsulate(&mut public_rng(704));
+    let hps = kem_decaps_pair(&ct.to_bytes(), &ss, |c| {
+        dk.decapsulate(&NtruHps2048677Ciphertext::from_slice(c).unwrap())
+    });
+    let (dk, ek) = NtruHrss701DecapsKey::generate(&mut public_rng(705));
+    let raw = dk.to_bytes();
+    classify(&raw);
+    let dk = NtruHrss701DecapsKey::from_bytes(raw);
+    let (ct, ss) = ek.encapsulate(&mut public_rng(706));
+    let hrss = kem_decaps_pair(&ct.to_bytes(), &ss, |c| {
+        dk.decapsulate(&NtruHrss701Ciphertext::from_slice(c).unwrap())
+    });
+    format!("hps677 {hps} hrss701 {hrss}")
+}
+
+fn ntruprime_keygen_encaps() -> String {
+    use purecrypto::ntruprime::{Ntrulpr761DecapsKey, Sntrup761DecapsKey};
+    let (_dk, ek) = Sntrup761DecapsKey::generate(&mut TaintRng::new(710));
+    let s_pk = hex8(public(&ek.to_bytes()[..]));
+    let (_dk, ek) = Ntrulpr761DecapsKey::generate(&mut TaintRng::new(711));
+    let l_pk = hex8(public(&ek.to_bytes()[..]));
+    let (_dk, ek) = Sntrup761DecapsKey::generate(&mut public_rng(712));
+    let (ct, ss) = ek.encapsulate(&mut TaintRng::new(713));
+    let s_enc = format!(
+        "ct={} ss={}",
+        hex8(public(&ct.to_bytes()[..])),
+        hex8(public(&ss))
+    );
+    let (_dk, ek) = Ntrulpr761DecapsKey::generate(&mut public_rng(714));
+    let (ct, ss) = ek.encapsulate(&mut TaintRng::new(715));
+    let l_enc = format!(
+        "ct={} ss={}",
+        hex8(public(&ct.to_bytes()[..])),
+        hex8(public(&ss))
+    );
+    format!("sntrup761 pk={s_pk} {s_enc} ntrulpr761 pk={l_pk} {l_enc}")
+}
+
+/// NTRU Prime decapsulation. Key import validates the encoding (a public
+/// verdict), so the keys are imported public and their secret fields
+/// classified in place through `ct::hooks`.
+fn ntruprime_decaps() -> String {
+    use purecrypto::ntruprime::{
+        Ntrulpr761Ciphertext, Ntrulpr761DecapsKey, Sntrup761Ciphertext, Sntrup761DecapsKey,
+    };
+    let (dk, ek) = Sntrup761DecapsKey::generate(&mut public_rng(716));
+    hooks::sntrup761_classify_decaps_key(&dk);
+    let (ct, ss) = ek.encapsulate(&mut public_rng(717));
+    let s = kem_decaps_pair(&ct.to_bytes(), &ss, |c| {
+        dk.decapsulate(&Sntrup761Ciphertext::from_bytes(c).unwrap())
+    });
+    let (dk, ek) = Ntrulpr761DecapsKey::generate(&mut public_rng(718));
+    hooks::ntrulpr761_classify_decaps_key(&dk);
+    let (ct, ss) = ek.encapsulate(&mut public_rng(719));
+    let l = kem_decaps_pair(&ct.to_bytes(), &ss, |c| {
+        dk.decapsulate(&Ntrulpr761Ciphertext::from_bytes(c).unwrap())
+    });
+    format!("sntrup761 {s} ntrulpr761 {l}")
+}
+
+/// One FrodoKEM set: key generation from secret `s ‖ seedSE ‖ z`,
+/// encapsulation with secret `μ ‖ salt`, and decapsulation with the secret
+/// parts of the key (`s`, `Sᵀ`) classified in place — the embedded `pk` and
+/// `pkh` are public.
+macro_rules! frodo_case {
+    ($dk:ident, $ct:ident, $tag:expr) => {{
+        use purecrypto::frodokem::{$ct, $dk};
+        let (_dk, ek) = $dk::generate(&mut TaintRng::new($tag));
+        let pk = hex8(public(&ek.to_bytes()[..]));
+        let (dk, ek) = $dk::generate(&mut public_rng($tag + 1));
+        let (ct, ss) = ek.encapsulate(&mut TaintRng::new($tag + 2));
+        let enc = format!(
+            "ct={} ss={}",
+            hex8(public(&ct.to_bytes()[..])),
+            hex8(public(&ss))
+        );
+        let sec = $dk::SHARED_SECRET_BYTES;
+        let raw = dk.as_bytes();
+        classify(&raw[..sec]);
+        classify(&raw[sec + $dk::ENCAPS_KEY_BYTES..$dk::DECAPS_KEY_BYTES - sec]);
+        let (ct, ss) = ek.encapsulate(&mut public_rng($tag + 3));
+        let dec = kem_decaps_pair(&ct.to_bytes(), &ss, |c| {
+            dk.decapsulate(&$ct::try_from_slice(c).unwrap())
+        });
+        format!("pk={pk} {enc} {dec}")
+    }};
+}
+
+fn frodokem640_aes() -> String {
+    frodo_case!(FrodoKem640AesDecapsKey, FrodoKem640AesCiphertext, 720)
+}
+
+fn frodokem640_shake() -> String {
+    frodo_case!(FrodoKem640ShakeDecapsKey, FrodoKem640ShakeCiphertext, 724)
+}
+
+/// HQC-1: key generation from a secret seed, encapsulation with secret
+/// `m ‖ salt`, and decapsulation with the seed classified (the cached
+/// encapsulation key stays public).
+fn hqc1() -> String {
+    use purecrypto::hqc::{Hqc1Ciphertext, Hqc1DecapsKey};
+    let (_dk, ek) = Hqc1DecapsKey::from_seed(&secret_bytes::<32>(730));
+    let pk = hex8(public(&ek.to_bytes()[..]));
+    let (dk, ek) = Hqc1DecapsKey::from_seed(&fixed_bytes::<32>(731));
+    let (ct, ss) = ek.encapsulate(&mut TaintRng::new(732));
+    let enc = format!(
+        "ct={} ss={}",
+        hex8(public(&ct.to_bytes()[..])),
+        hex8(public(&ss))
+    );
+    hooks::hqc1_classify_decaps_key(&dk);
+    let (ct, ss) = ek.encapsulate(&mut public_rng(733));
+    let dec = kem_decaps_pair(&ct.to_bytes(), &ss, |c| {
+        dk.decapsulate(&Hqc1Ciphertext::from_slice(c).unwrap())
+    });
+    format!("pk={pk} {enc} {dec}")
+}
+
+/// BIKE-L1: key generation from secret seeds (the key sampler's rejection
+/// verdicts are declassified in the library, as the specification allows),
+/// encapsulation with a secret `m`, and decapsulation — with the decoder —
+/// on a key whose `h0`, `h1`, `σ` are classified in place.
+fn bike_l1() -> String {
+    use purecrypto::bike::{BikeL1Ciphertext, BikeL1DecapsKey};
+    let (_dk, ek) = BikeL1DecapsKey::from_seeds(&secret_bytes::<32>(740), &secret_bytes::<32>(741));
+    let pk = hex8(public(&ek.to_bytes()[..]));
+    let (dk, ek) = BikeL1DecapsKey::from_seeds(&fixed_bytes::<32>(742), &fixed_bytes::<32>(743));
+    let (ct, ss) = ek.encapsulate(&mut TaintRng::new(744));
+    let enc = format!(
+        "ct={} ss={}",
+        hex8(public(&ct.to_bytes()[..])),
+        hex8(public(&ss))
+    );
+    hooks::bike_l1_classify_decaps_key(&dk);
+    let (ct, ss) = ek.encapsulate(&mut public_rng(745));
+    let dec = kem_decaps_pair(&ct.to_bytes(), &ss, |c| {
+        dk.decapsulate(&BikeL1Ciphertext::from_bytes(c.try_into().unwrap()).unwrap())
+    });
+    format!("pk={pk} {enc} {dec}")
+}
+
+/// Classic McEliece 348864 encapsulation and decapsulation. The key comes
+/// from a public seed (key generation is `mceliece348864_keygen`); its
+/// secret part `δ ‖ c ‖ g ‖ α ‖ s` is classified in place, all but the
+/// pivot word `c` (the constant `2³² − 1` of the non-`f` sets).
+fn mceliece348864_kem() -> String {
+    use purecrypto::mceliece::{McEliece348864Ciphertext, McEliece348864SecretKey};
+    let (sk, pk) = McEliece348864SecretKey::from_seed(&fixed_bytes::<32>(750));
+    let (ct, ss) = pk.encapsulate(&mut TaintRng::new(751));
+    let enc = format!(
+        "ct={} ss={}",
+        hex8(public(&ct.to_bytes()[..])),
+        hex8(public(&ss))
+    );
+    let raw = sk.as_bytes();
+    classify(&raw[..32]);
+    classify(&raw[40..]);
+    let (ct, ss) = pk.encapsulate(&mut public_rng(752));
+    let dec = kem_decaps_pair(&ct.to_bytes(), &ss, |c| {
+        sk.decapsulate(&McEliece348864Ciphertext::from_bytes(c).unwrap())
+    });
+    format!("{enc} {dec}")
+}
+
+/// Classic McEliece 348864 key generation from a secret seed (the
+/// rejection verdicts — a non-systematic matrix, a repeated support
+/// element, a reducible Goppa polynomial — are declassified in the
+/// library: the caller resamples).
+fn mceliece348864_keygen() -> String {
+    use purecrypto::mceliece::McEliece348864SecretKey;
+    let (_sk, pk) = McEliece348864SecretKey::from_seed(&secret_bytes::<32>(753));
+    hex8(public(pk.as_bytes()))
+}
+
+/// MAYO_1: key expansion from a secret seed, then deterministic and hedged
+/// signing with the seed classified.
+fn mayo1() -> String {
+    use purecrypto::mayo::Mayo1PrivateKey;
+    let (_sk, pk) = Mayo1PrivateKey::from_seed(&secret_bytes::<24>(760));
+    let kg = hex8(public(pk.to_bytes()));
+    let (sk, pk) = Mayo1PrivateKey::from_seed(&fixed_bytes::<24>(761));
+    classify(sk.to_bytes());
+    let sig = sk.sign_deterministic(b"ct_valgrind message").unwrap();
+    declassify(&sig);
+    assert!(pk.verify(&sig, b"ct_valgrind message"));
+    let sig2 = sk
+        .sign(&mut TaintRng::new(762), b"ct_valgrind message")
+        .unwrap();
+    declassify(&sig2);
+    assert!(pk.verify(&sig2, b"ct_valgrind message"));
+    format!("pk={kg} sig={} hedged={}", hex8(&sig), hex8(&sig2))
+}
+
+/// CROSS-RSDP(G)-128-fast: key generation from a secret seed, and signing
+/// with the seed classified and secret root seed and salt.
+fn cross_rsdpg128f() -> String {
+    use purecrypto::cross::{ParamSet as CrossSet, PrivateKey as CrossKey};
+    let set = CrossSet::RsdpG128Fast;
+    let seed = secret_bytes::<32>(770);
+    let (_sk, pk) = CrossKey::from_seed(set, &seed[..set.private_key_size()]).unwrap();
+    let kg = hex8(public(pk.to_bytes()));
+    let (sk, pk) = CrossKey::generate(set, &mut public_rng(771));
+    classify(sk.to_bytes());
+    let sig = sk.sign(&mut TaintRng::new(772), b"ct_valgrind message");
+    declassify(&sig);
+    assert!(pk.verify(&sig, b"ct_valgrind message"));
+    format!("pk={kg} sig={}", hex8(&sig))
+}
+
+/// FAEST-128f: key generation on secret randomness (the OWF evaluation
+/// under the secret AES key), then deterministic and hedged signing. The
+/// private key is `x ‖ k`; the OWF input `x` is part of the public key, the
+/// AES key `k` is the secret.
+fn faest128f() -> String {
+    use purecrypto::faest::{ParamSet as FaestSet, PrivateKey as FaestKey};
+    let set = FaestSet::Faest128f;
+    let (_sk, pk) = FaestKey::generate(set, &mut TaintRng::new(782));
+    let kg = hex8(public(pk.to_bytes()));
+    let (sk, pk) = FaestKey::generate(set, &mut public_rng(780));
+    classify(&sk.to_bytes()[set.private_key_size() - 16..]);
+    let sig = sk.sign_deterministic(b"ct_valgrind message");
+    declassify(&sig);
+    assert!(pk.verify(b"ct_valgrind message", &sig));
+    let sig2 = sk.sign(&mut TaintRng::new(781), b"ct_valgrind message");
+    declassify(&sig2);
+    assert!(pk.verify(b"ct_valgrind message", &sig2));
+    format!("pk={kg} sig={} hedged={}", hex8(&sig), hex8(&sig2))
+}
+
+/// GOST R 34.10-2012, 256-bit paramSetA: key import and public-key
+/// derivation, signing with a secret nonce, and the VKO point. The Streebog
+/// hash `vko_256` applies to that point is table-driven (an accepted
+/// residual, see the header), so the check stops at the raw point.
+fn gost256() -> String {
+    use purecrypto::ec::gost::{
+        Gost256PrivateKey, Gost256PublicKey, Gost256Signature, ParamSet256,
+    };
+    let params = ParamSet256::A;
+    // Little-endian `d`, cleared to below the 254-bit subgroup order.
+    let mut d = fixed_bytes::<32>(790);
+    d[31] &= 0x0f;
+    classify(&d);
+    let sk = Gost256PrivateKey::from_bytes(params, &d).unwrap();
+    let pkb = sk.public_key().to_bytes();
+    declassify(&pkb);
+    let pk = Gost256PublicKey::from_bytes(params, &pkb).unwrap();
+    let sig = sk
+        .sign(b"ct_valgrind message", &mut TaintRng::new(791))
+        .unwrap();
+    let sigb = sig.to_bytes();
+    declassify(&sigb);
+    let sig = Gost256Signature::from_bytes(&sigb);
+    assert!(pk.verify(b"ct_valgrind message", &sig).is_ok());
+    let peer = Gost256PrivateKey::generate(params, &mut public_rng(792)).public_key();
+    let k = sk.vko_point(&peer, &fixed_bytes::<8>(793)).unwrap();
+    declassify(&k[..]);
+    format!("pk={} sig={} vko={}", hex8(&pkb), hex8(&sigb), hex8(&k[..]))
+}
+
+/// SQIsign: key generation and signing are documented as variable time (the
+/// quaternion layer, as in the reference), so only what the module claims
+/// constant time is checked, through `ct::hooks`: `GF(p²)` arithmetic and
+/// the curve ladders on secret scalars.
+fn sqisign_lvl1_field_ladders() -> String {
+    let out = hooks::sqisign_lvl1_field_and_ladders(&secret_bytes::<178>(795));
+    hex8(public(&out[..]))
+}
+
+// ---------------------------------------------------------------------------
 // Positive control
 // ---------------------------------------------------------------------------
 
@@ -2905,6 +3227,22 @@ const CASES: &[Case] = &[
     ("jose_jws_sign", jose_jws_sign),
     // 2026-10 symmetric fast paths
     ("symmetric_fast_paths_2026_10", symmetric_fast_paths_2026_10),
+    // 2026-11/12 additions
+    ("ntru_keygen_encaps", ntru_keygen_encaps),
+    ("ntru_decaps", ntru_decaps),
+    ("ntruprime_keygen_encaps", ntruprime_keygen_encaps),
+    ("ntruprime_decaps", ntruprime_decaps),
+    ("frodokem640_aes", frodokem640_aes),
+    ("frodokem640_shake", frodokem640_shake),
+    ("hqc1", hqc1),
+    ("bike_l1", bike_l1),
+    ("mceliece348864_kem", mceliece348864_kem),
+    ("mceliece348864_keygen", mceliece348864_keygen),
+    ("mayo1", mayo1),
+    ("cross_rsdpg128f", cross_rsdpg128f),
+    ("faest128f", faest128f),
+    ("gost256", gost256),
+    ("sqisign_lvl1_field_ladders", sqisign_lvl1_field_ladders),
 ];
 
 fn main() {

@@ -98,6 +98,66 @@ pub(crate) mod lvl5;
 #[cfg(all(test, feature = "alloc"))]
 mod tests;
 
+/// Byte length of the secret input of [`ct_check_lvl1`]: two 48-byte
+/// scalars and one encoded `GF(p²)` element.
+#[cfg(feature = "__ct-check")]
+pub(crate) const CT_CHECK_LVL1_INPUT: usize = 2 * 8 * lvl1::params::NWORDS_ORDER + 82;
+
+/// Byte length of the output of [`ct_check_lvl1`].
+#[cfg(feature = "__ct-check")]
+pub(crate) const CT_CHECK_LVL1_OUTPUT: usize = 3 * lvl1::params::FP2_ENCODED_BYTES;
+
+/// Runs the level-I building blocks this module documents as constant time
+/// on secret inputs, for the Valgrind harness (`ct::hooks`): `GF(p²)`
+/// multiplication, squaring, inversion, square root and quadratic-residue
+/// test, the Montgomery ladder `[k]P` and the bi-ladder `[a]P + [b]Q` on the
+/// public `E0[2^f]` basis, and point normalisation. The quaternion layer is
+/// documented as variable time and is not reached from here.
+#[cfg(feature = "__ct-check")]
+pub(crate) fn ct_check_lvl1(secret: &[u8; CT_CHECK_LVL1_INPUT]) -> [u8; CT_CHECK_LVL1_OUTPUT] {
+    use lvl1::consts::BASIS_EVEN;
+    use lvl1::ec::{ec_biscalar_mul, ec_mul, ec_normalize_point};
+    use lvl1::fp2::Fp2;
+    use lvl1::id2iso::CURVE_E0;
+    use lvl1::params::{FP2_ENCODED_BYTES, NWORDS_ORDER, TORSION_EVEN_POWER};
+
+    let mut a = [0u64; NWORDS_ORDER];
+    let mut b = [0u64; NWORDS_ORDER];
+    for (i, chunk) in secret[..16 * NWORDS_ORDER].chunks_exact(8).enumerate() {
+        let w = u64::from_le_bytes(chunk.try_into().expect("8 bytes"));
+        if i < NWORDS_ORDER {
+            a[i] = w;
+        } else {
+            b[i - NWORDS_ORDER] = w;
+        }
+    }
+    // Clear the top bits of both halves so the element decodes canonically
+    // (a non-canonical encoding decodes to zero).
+    let mut enc = [0u8; FP2_ENCODED_BYTES];
+    enc.copy_from_slice(&secret[16 * NWORDS_ORDER..]);
+    enc[FP2_ENCODED_BYTES / 2 - 1] &= 0x0f;
+    enc[FP2_ENCODED_BYTES - 1] &= 0x0f;
+    let (x, _) = Fp2::decode(&enc);
+    let y = x.mul(&BASIS_EVEN.p.x).sqr().add(&Fp2::ONE);
+    let inv = y.inv();
+    let root = y.sqr().sqrt();
+    let flag = root.is_square();
+    let field = Fp2::select(&inv, &root, flag);
+
+    let mut curve = CURVE_E0;
+    let mut k = ec_mul(&BASIS_EVEN.p, &a, TORSION_EVEN_POWER, &mut curve);
+    ec_normalize_point(&mut k);
+    let mut r = ec_biscalar_mul(&a, &b, TORSION_EVEN_POWER, &BASIS_EVEN, &CURVE_E0)
+        .expect("the E0 basis is valid");
+    ec_normalize_point(&mut r);
+
+    let mut out = [0u8; CT_CHECK_LVL1_OUTPUT];
+    field.encode(&mut out[..FP2_ENCODED_BYTES]);
+    k.x.encode(&mut out[FP2_ENCODED_BYTES..2 * FP2_ENCODED_BYTES]);
+    r.x.encode(&mut out[2 * FP2_ENCODED_BYTES..]);
+    out
+}
+
 /// Errors returned by SQIsign key and signature handling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

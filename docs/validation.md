@@ -995,7 +995,7 @@ Every entry runs the positive control, then the full case list.
   really is the one under test (`cpu dispatch: forced portable`, `tables:
   none`). Under `cargo test --all-features` the client requests are no-ops
   and the same binary is a plain smoke test.
-- **Covered** (one fixed-seed instance each, 107 cases): the `ct`
+- **Covered** (one fixed-seed instance each, 146 cases): the `ct`
   primitives; AES-128/192/256, Camellia, ARIA, SM4, SEED, TEA, XTEA,
   XXTEA and IDEA block encryption; AES-GCM, AES-GCM-SIV, AES-CCM, AES-EAX, ChaCha20-Poly1305,
   XChaCha20-Poly1305, AEGIS-128L, AEGIS-128, MORUS-640/1280, Ascon-AEAD128,
@@ -1047,10 +1047,26 @@ Every entry runs the positive control, then the full case list.
   SLH-DSA-SHA2-128f, SHAKE-128f and SHA2-128s keygen + sign; Falcon-512
   signing (the key generated on public randomness, then its expanded
   buffers classified); LMS (H5) keygen + sign, HSS (two H5 levels), XMSS
-  (SHA2_10_256) and XMSS^MT (SHA2_20/2_256) keygen + sign.
+  (SHA2_10_256) and XMSS^MT (SHA2_20/2_256) keygen + sign; the other
+  post-quantum KEMs — NTRU (HPS-2048-677 keygen, encapsulation and
+  decapsulation; HRSS-701 decapsulation), sntrup761 and ntrulpr761,
+  FrodoKEM-640-AES and -SHAKE, HQC-1, BIKE-L1 (with the decoder) and
+  Classic McEliece 348864 — each with keygen on a secret seed,
+  encapsulation with secret randomness, and decapsulation of an honest and
+  of a tampered ciphertext (the implicit-rejection path) with the secret
+  parts of the key classified (in place, through `ct::hooks`, where key
+  import validates the encoding); MAYO_1 key expansion and deterministic +
+  hedged signing; CROSS-RSDP(G)-128-fast keygen + sign; FAEST-128f
+  deterministic + hedged signing; GOST R 34.10-2012 (256-bit) key import,
+  signing and the VKO point; and, for SQIsign, only the parts the module
+  claims constant time — `GF(p²)` arithmetic and the Montgomery ladder /
+  bi-ladder on secret scalars (level I, through `ct::hooks`).
 - **Not covered**: everything not in that list (notably the TLS/DTLS/QUIC
   handshake state machines above the record layer, the `halfagg` module,
-  which has no secret input, and the hazmat surfaces); code paths a single
+  which has no secret input, the hazmat surfaces, SQIsign key generation
+  and signing as a whole — its quaternion layer is variable time, as in the
+  reference, and documented so — and the Streebog hash that
+  `vko_256` / `vko_512` apply to the GOST VKO point); code paths a single
   fixed input does not reach; **variable-latency instructions** (memcheck
   flags branches and addresses, not a division or multiply whose timing
   depends on its operands); other compilers, LLVM versions, targets and
@@ -1084,6 +1100,24 @@ code-generation variants) found one more: the DTLS 1.3 record layer
 stripped the inner-plaintext padding with a backward `rposition` scan —
 time proportional to the padding, the very leak the TLS 1.3 record layer's
 constant-time scan exists to prevent — and now shares that scan.
+
+The third pass (the 2026-11/12 KEMs and signatures) found LLVM undoing
+masked code in five modules, each now fixed and pinned by this harness:
+Classic McEliece's `GF(2^m)` multiplication (the masked shift-and-xor
+loop became a branch per bit of an operand, throughout decapsulation's
+additive FFT and key generation — now integer multiplications "with
+holes"), its Berlekamp–Massey update (a branch and a `memcpy` on the
+secret length-change mask) and its key-generation row elimination (a
+branch skipping each row on a zero mask); HQC's support-to-vector
+expansion (a branch on the secret word index); MAYO's echelon form (a
+branch on the secret pivot row) and its scalar `GF(16)` product; and
+SQIsign's `GF(p)` conditional subtraction and select (branches on the
+secret carry / selector), which the module claims constant time. Three
+were secret shift *counts* memcheck flags once LLVM vectorizes them
+(BIKE's sub-word rotation, HQC's position-to-bit expansion) or a checked
+narrowing of an accepted sample (CROSS, on i686); they are now built from
+masked fixed shifts and plain truncation. The rest were rejection and
+public-output decisions not yet declassified (below).
 
 #### Declassification points
 
@@ -1120,10 +1154,21 @@ on a secret is a bug:
   the Falcon signature norm bound, the Falcon sampler's loop controls (see
   the residual below), the VMAC L3 key-derivation window (a candidate is
   rejected with probability 2⁻⁵⁶, whatever the key), and the range-proof
-  exponent search (the accepted parameters are the proof header). Only the
-  count is observable.
+  exponent search (the accepted parameters are the proof header); among the
+  post-quantum KEMs and signatures, HQC's `SampleSupport1` (keygen
+  sampler, re-run by decapsulation from the seed), BIKE's key sampler, the
+  NTRU Prime keygen retry on a non-invertible `g`, Classic McEliece's key
+  rejections (non-systematic matrix, repeated support element, reducible
+  Goppa polynomial) and its encapsulation's error-vector resampling,
+  CROSS's uniform samplers, MAYO's retry on a rank-deficient system, the
+  GOST nonce retry on `s = 0` and the FAEST keygen retry on `k₀·k₁ ≠ 0`.
+  Only the count is observable.
 - **Public outputs the library itself branches on before returning them**:
-  the ML-KEM and ML-DSA matrix seed `ρ`; the ML-DSA challenge `c̃`
+  the ML-KEM and ML-DSA matrix seed `ρ`, and CROSS's `seed_pk`; the CROSS
+  salt, `digest_cmt` and `digest_chall_2`, the FAEST `chall₃` candidates
+  of the grinding loop (each a public hash of the proof transcript), the
+  MAYO salt, signature and expanded public key, and the GOST `r`; the
+  ML-DSA challenge `c̃`
   (SampleInBall) and, once accepted, `z` and the hint; every SLH-DSA
   signature component as it is written (the tree, leaf, FORS and WOTS+
   indices are functions of the signature and public key); the XMSS
@@ -1151,7 +1196,10 @@ on a secret is a bug:
   primes are present, distinct and usable (it selects the CRT or
   full-width path), the identity check of an affine conversion on a
   prime-order curve (`[k]P` is the identity iff `k ≡ 0 mod n` or `P` is),
-  and whether a DSA `k` has an inverse mod the (prime) `q`.
+  and whether a DSA `k` has an inverse mod the (prime) `q`; likewise
+  SQIsign's bi-ladder check that `P + Q` (whichever order the secret bits
+  pick) has no zero coordinate, a function of the public basis only, and
+  the BIKE secret-key import's weight check.
 
 ### Known constant-time residuals
 

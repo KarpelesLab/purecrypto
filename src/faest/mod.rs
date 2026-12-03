@@ -247,9 +247,13 @@ impl core::fmt::Debug for PrivateKey {
 }
 
 /// Whether the two lowest key bits are not both set (`k₀ · k₁ = 0`).
+///
+/// The verdict is public (declassified): key generation resamples on it,
+/// revealing only that a discarded candidate was rejected, and key import
+/// returns it as `Ok` / `Err`.
 #[inline]
 fn key_bits_ok(key: &[u8]) -> bool {
-    key[0] & 3 != 3
+    crate::ct::declassify_value(key[0] & 3 != 3)
 }
 
 impl PrivateKey {

@@ -291,6 +291,18 @@ macro_rules! bike_set {
             pub fn to_bytes(&self) -> [u8; $sk_size] {
                 self.0
             }
+
+            /// Marks `h0`, `h1`, `σ` and the cached supports of `h0`, `h1`
+            /// secret for the Valgrind harness; `μ` (a prefix of the public
+            /// key) stays public.
+            #[cfg(feature = "__ct-check")]
+            #[allow(dead_code)]
+            pub(crate) fn ct_classify_secrets(&self) {
+                let rb = $params.rb;
+                crate::ct::classify(&self.0[..2 * rb]);
+                crate::ct::classify(&self.0[$sk_size - 32..]);
+                crate::ct::classify_val(&self.1);
+            }
         }
 
         impl Drop for $dk_name {

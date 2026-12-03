@@ -286,6 +286,14 @@ macro_rules! hqc_set {
             pub fn to_bytes(&self) -> [u8; SEED_BYTES] {
                 self.seed
             }
+
+            /// Marks the seed `seed_kem` secret for the Valgrind harness; the
+            /// cached encapsulation key stays public.
+            #[cfg(feature = "__ct-check")]
+            #[allow(dead_code)]
+            pub(crate) fn ct_classify_secrets(&self) {
+                crate::ct::classify(&self.seed);
+            }
         }
 
         impl Drop for $dk_name {

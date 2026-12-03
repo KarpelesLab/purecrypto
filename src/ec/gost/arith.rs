@@ -84,8 +84,9 @@ pub(super) fn sign_with_nonce<const L: usize>(
     // Bit-serial and constant time; `q` may be below or above `p`.
     let r = xc.reduce(q);
     xc.zeroize();
-    // `r` is published as half of the signature, so testing it is fine.
-    if bool::from(r.is_zero()) {
+    // `r` is published as half of the signature, so testing it is fine
+    // (declassified: it is computed from the secret nonce).
+    if r.is_zero().declassify() {
         return None;
     }
     let mut rd = eng.mul_mod_n(&r, d);
