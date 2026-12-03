@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - *(tls/pki)* a v3 trust anchor without `basicConstraints` no longer issues certificates unless its `keyUsage` asserts `keyCertSign` (OpenSSL `check_ca`). **Behaviour change:** such an anchor — typically a self-signed, SAN-only server certificate added to `RootCertStore` as a pin — now anchors only itself (with the existing pinned-identity rules); before, it could vouch for a leaf it signed for any host name. v1/v2 roots keep the legacy CA allowance.
+- *(x509)* a dNSName SAN whose last label is all-numeric or `0x`-hex (every IPv4 spelling `inet_aton` accepts: `10.1`, `2130706433`, `0x7f.1`, octal) or that has an empty label (`victim.com..`, `a..b`) now makes the SAN malformed, and such names never match as DNS hosts (they used to dodge iPAddress / excluded dNSName name constraints).
 
 ## [0.10.6](https://github.com/KarpelesLab/purecrypto/compare/v0.10.5...v0.10.6) - 2026-11-11
 

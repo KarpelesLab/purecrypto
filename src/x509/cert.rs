@@ -1530,14 +1530,16 @@ impl Certificate {
 ///   "MUST NOT seek a match for a reference identifier of CN-ID or DNS-ID
 ///   if the presented identifiers include an IP address". The cheapest way
 ///   to enforce that is at parse time: dNSName entries shaped like an IPv4
-///   dotted-quad or containing a colon (any IPv6 form) are rejected here
-///   so they can never reach the hostname matcher. IPs belong in the
-///   iPAddress (`[7]`) slot — see [`Certificate::subject_alt_ips`].
+///   address `inet_aton` accepts ([`looks_like_ip_literal`]) or containing
+///   a colon (any IPv6 form) are rejected here so they can never reach the
+///   hostname matcher. IPs belong in the iPAddress (`[7]`) slot — see
+///   [`Certificate::subject_alt_ips`];
+/// * have no empty label ([`has_empty_dns_label`]): `a..b`, `.a`, `a..`.
 pub(super) fn parse_dns_names(der: &[u8], out: &mut Vec<String>) -> Result<(), Error> {
     walk_general_names(der, |t, value| {
         if t == 0x82 {
             let s = ia5_san_name(value)?;
-            if looks_like_ip_literal(s) {
+            if looks_like_ip_literal(s) || has_empty_dns_label(s) {
                 return Err(Error::Malformed);
             }
             out.push(String::from(s));
@@ -1635,29 +1637,44 @@ fn parse_ip_addresses(der: &[u8], out: &mut Vec<SanIp>) -> Result<(), Error> {
     Ok(())
 }
 
-/// True if `s` is shaped like an IP literal — either an IPv4 dotted-quad
-/// of 1-3-digit labels, or any string containing a colon (IPv6 in any
-/// form). Used at both parse time (defense-in-depth: dNSName entries that
-/// look like IPs are rejected outright) and at SAN-build time (route a
-/// caller-supplied IP-shaped string into the iPAddress slot).
+/// True if `s` is shaped like an IP literal: any string containing a colon
+/// (IPv6 in any form), or one whose last label (after a single trailing dot)
+/// is all decimal digits or `0x`/`0X` followed by hex digits. The latter
+/// covers every form libc's `inet_aton` (and so `getaddrinfo`, `ping`,
+/// `curl`, ...) resolves as an IPv4 address without DNS: the dotted quad,
+/// but also `10.1`, `2130706433`, `0x7f.1` and octal `010.0.0.1`. A strict
+/// dotted-quad test missed those, so such a dNSName SAN reached an IP while
+/// dodging iPAddress name constraints. No real top-level domain is
+/// all-numeric (RFC 3696 §2), so names such as `1password.com` or
+/// `123.example` are unaffected. Used at parse time (dNSName entries that
+/// look like IPs are rejected outright) and by the hostname matcher (an
+/// IP-shaped host or pattern matches no dNSName).
 pub(crate) fn looks_like_ip_literal(s: &str) -> bool {
     if s.bytes().any(|b| b == b':') {
         return true;
     }
-    let mut count = 0usize;
-    for label in s.split('.') {
-        count += 1;
-        if count > 4 {
-            return false;
-        }
-        if label.is_empty() || label.len() > 3 {
-            return false;
-        }
-        if !label.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
+    let s = s.strip_suffix('.').unwrap_or(s);
+    let last = s.rsplit('.').next().unwrap_or(s);
+    if last.is_empty() {
+        return false;
     }
-    count == 4
+    if last.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    match last.strip_prefix("0x").or_else(|| last.strip_prefix("0X")) {
+        Some(hex) => hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        None => false,
+    }
+}
+
+/// True if the DNS name `s` has an empty label: a leading dot, `..`, or
+/// more than one trailing dot (a single trailing dot, the explicit-FQDN
+/// form, is not an empty label). Such a name is no valid host name, and
+/// stripping only one trailing dot left `victim.com..` distinct from (and so
+/// outside an excluded subtree for) `victim.com`.
+pub(crate) fn has_empty_dns_label(s: &str) -> bool {
+    let s = s.strip_suffix('.').unwrap_or(s);
+    s.split('.').any(str::is_empty)
 }
 
 /// Parses an IPv4 dotted-quad string into 4 bytes. Returns `None` for
@@ -3130,6 +3147,43 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         }
     }
 
+    /// Regression: every IPv4 spelling `inet_aton` accepts (short forms, a
+    /// bare 32-bit number, hex, octal) is IP-shaped, not only the strict
+    /// dotted quad — such a dNSName reached an IP while dodging iPAddress
+    /// name constraints. Empty labels are refused too (`victim.com..`
+    /// escaped an excluded `victim.com`).
+    #[test]
+    fn san_dns_parser_rejects_inet_aton_forms_and_empty_labels() {
+        for bad in [
+            b"10.1".as_slice(),
+            b"127.1".as_slice(),
+            b"2130706433".as_slice(),
+            b"0x7f.1".as_slice(),
+            b"0x7f000001".as_slice(),
+            b"0X7F000001".as_slice(),
+            b"017700000001".as_slice(),
+            b"10.0.0.1.".as_slice(),
+            b"1.2.3.4.5".as_slice(),
+            b"victim.com..".as_slice(),
+            b"a..victim.com".as_slice(),
+            b".victim.com".as_slice(),
+        ] {
+            let der = san_with_dns(bad);
+            let mut out = alloc::vec::Vec::new();
+            assert!(
+                super::parse_dns_names(&der, &mut out).is_err(),
+                "should reject {bad:?}"
+            );
+        }
+        assert!(!super::looks_like_ip_literal("1password.com"));
+        assert!(!super::looks_like_ip_literal("123.example"));
+        assert!(!super::looks_like_ip_literal("example.com."));
+        assert!(!super::looks_like_ip_literal("0xg"));
+        assert!(!super::has_empty_dns_label("example.com."));
+        assert!(super::has_empty_dns_label("example.com.."));
+        assert!(super::has_empty_dns_label(""));
+    }
+
     #[test]
     fn san_dns_parser_rejects_ipv6_literal() {
         for bad in [
@@ -3157,7 +3211,11 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
             // Numeric-looking labels are fine as long as they're not a full
             // IPv4 dotted-quad (e.g. AS-number-style labels).
             b"v6.example.com".as_slice(),
-            b"10.example".as_slice(), // not 4 dotted labels → not IP
+            b"10.example".as_slice(), // last label not numeric → not IP
+            b"1password.com".as_slice(),
+            b"123.example".as_slice(),
+            b"0x7f.example".as_slice(),
+            b"a.b.c.d.example.com.".as_slice(), // single trailing dot is fine
         ] {
             let der = san_with_dns(ok);
             let mut out = alloc::vec::Vec::new();

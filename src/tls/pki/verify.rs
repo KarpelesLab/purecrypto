@@ -1759,6 +1759,15 @@ fn strip_trailing_dot(name: &str) -> &str {
 /// trailing dot on either side is normalized away first
 /// ([`strip_trailing_dot`]).
 fn dns_name_matches(pattern: &str, host: &str) -> bool {
+    // A name with an empty label (`victim.com..`, `a..b`) is no host name;
+    // matching it would let a peer present a spelling that escapes a
+    // dNSName constraint on the name it resolves to. Checked before the
+    // single trailing dot is stripped below.
+    if crate::x509::cert::has_empty_dns_label(pattern)
+        || crate::x509::cert::has_empty_dns_label(host)
+    {
+        return false;
+    }
     let pattern = strip_trailing_dot(pattern);
     let host = strip_trailing_dot(host);
     // RFC 6125 §6.5.2: dNSName / CN-fallback matching MUST NOT be used
@@ -1795,34 +1804,24 @@ fn dns_name_matches(pattern: &str, host: &str) -> bool {
 /// Whether a subject commonName is plausible as a DNS name, applying the same
 /// syntax checks `parse_dns_names` (the SAN parser in `x509::cert`) applies
 /// to SAN dNSName entries: non-empty, printable ASCII only (`0x20..=0x7E` — no
-/// control characters, NUL, or DEL), and not an IP literal in disguise. Only
+/// control characters, NUL, or DEL), not an IP literal in disguise, and no
+/// empty label (such a CN matches no host either, [`dns_name_matches`]). Only
 /// such CNs take part in the dNSName name-constraint evaluation (the
 /// CN-fallback path of [`enforce_constraints_on_cert`]).
 fn cn_is_plausible_dns_name(cn: &str) -> bool {
-    !cn.is_empty() && cn.bytes().all(|b| (0x20..=0x7E).contains(&b)) && !looks_like_ip(cn)
+    !cn.is_empty()
+        && cn.bytes().all(|b| (0x20..=0x7E).contains(&b))
+        && !looks_like_ip(cn)
+        && !crate::x509::cert::has_empty_dns_label(cn)
 }
 
-/// Coarse IP-literal heuristic; defense-in-depth against bytes that
-/// slipped past [`parse_dns_names`] (e.g. via CN-fallback). Matches the
-/// same shape: any colon, or an IPv4 dotted-quad of 1-3-digit labels.
+/// IP-literal heuristic; defense-in-depth against bytes that slipped past
+/// the SAN parser (`x509::cert::parse_dns_names`), e.g. via
+/// CN-fallback. The same test the SAN parser applies: any colon, or a last
+/// label `inet_aton` would read as a number
+/// ([`looks_like_ip_literal`](crate::x509::cert::looks_like_ip_literal)).
 fn looks_like_ip(s: &str) -> bool {
-    if s.bytes().any(|b| b == b':') {
-        return true;
-    }
-    let mut count = 0usize;
-    for label in s.split('.') {
-        count += 1;
-        if count > 4 {
-            return false;
-        }
-        if label.is_empty() || label.len() > 3 {
-            return false;
-        }
-        if !label.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-    }
-    count == 4
+    crate::x509::cert::looks_like_ip_literal(s)
 }
 
 #[cfg(test)]
@@ -2347,6 +2346,41 @@ mod tests {
         assert!(is_ip_literal("010.0.0.1"));
         assert!(is_ip_literal("::1"));
         assert!(!is_ip_literal("ip.example"));
+    }
+
+    /// Regression: `inet_aton` short forms (`10.1`, `2130706433`, `0x7f.1`)
+    /// were matched as DNS names, and a name with an empty label
+    /// (`victim.com..`) as a different host from `victim.com`. Both are now
+    /// refused by the dNSName / CN matcher on either side.
+    #[test]
+    fn dns_matcher_refuses_inet_aton_forms_and_empty_labels() {
+        for host in ["10.1", "2130706433", "0x7f.1", "0x7f000001", "127.0.1"] {
+            assert!(is_ip_literal(host), "{host:?}");
+            assert!(!dns_name_matches(host, host), "{host:?}");
+        }
+        assert!(!is_ip_literal("1password.com"));
+        assert!(!is_ip_literal("123.example"));
+        assert!(dns_name_matches("1password.com", "1password.com"));
+        assert!(dns_name_matches("123.example", "123.example"));
+        assert!(dns_name_matches("victim.com", "victim.com."));
+        assert!(!dns_name_matches("victim.com..", "victim.com.."));
+        assert!(!dns_name_matches("victim.com", "victim.com.."));
+        assert!(!dns_name_matches("a..victim.com", "a..victim.com"));
+        assert!(!cn_is_plausible_dns_name("victim.com.."));
+        assert!(!cn_is_plausible_dns_name("10.1"));
+
+        // A CN-only leaf (no SAN) whose CN is an IP short form authenticates
+        // neither the short form nor any IP.
+        let cn_leaf = Certificate::self_signed(
+            &rsa_test_key_a(),
+            &DistinguishedName::common_name("10.1"),
+            &validity(),
+            3,
+            false,
+        )
+        .unwrap();
+        assert!(verify_hostname(&cn_leaf, "10.1").is_err());
+        assert!(verify_hostname(&cn_leaf, "10.0.0.1").is_err());
     }
 
     /// MEDIUM: an excluded dNSName subtree must not be escapable with a
