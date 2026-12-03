@@ -203,7 +203,8 @@ impl BlindingCache {
     }
 }
 
-#[cfg(test)]
+// Used only by the `boxed` tests, which share their `der` gate.
+#[cfg(all(test, feature = "der"))]
 impl BlindingCache {
     /// Holds (or releases) the try-lock, as a concurrent user would.
     pub(super) fn set_busy(&self, busy: bool) {

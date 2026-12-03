@@ -230,7 +230,8 @@ impl<const LIMBS: usize> RsaPrivateKey<LIMBS> {
     }
 }
 
-#[cfg(test)]
+// The tests run on the embedded test keys, parsed from PEM fixtures.
+#[cfg(all(test, feature = "der"))]
 mod tests {
     use super::*;
     use crate::hash::{Sha1, Sha224, Sha256};

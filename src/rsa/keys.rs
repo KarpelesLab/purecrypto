@@ -831,10 +831,10 @@ impl<const LIMBS: usize> RsaPrivateKey<LIMBS> {
     }
 
     /// [`from_components_with_primes`](Self::from_components_with_primes),
-    /// as key deserialization calls it (which is `alloc`-gated along with
-    /// the DER codecs — hence the cfg, which keeps allocator-free builds
+    /// as key deserialization calls it (the DER codecs, which need both
+    /// `der` and `alloc` — hence the cfg, which keeps builds without them
     /// free of a dead-code warning).
-    #[cfg(feature = "alloc")]
+    #[cfg(all(feature = "der", feature = "alloc"))]
     pub(crate) fn from_raw_parts(
         n: Uint<LIMBS>,
         e: Uint<LIMBS>,
@@ -1037,7 +1037,7 @@ mod tests {
     /// converted key verifies under both the converted and the *original*
     /// public key — proving n/e/d converted consistently — without a DER
     /// round-trip, and (since p/q are carried over) base-blinding stays on.
-    #[cfg(feature = "der")]
+    #[cfg(all(feature = "alloc", feature = "der"))]
     #[test]
     fn to_boxed_preserves_the_key() {
         let fixed = crate::test_util::rsa_test_key_a();

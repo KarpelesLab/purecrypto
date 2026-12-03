@@ -1373,10 +1373,16 @@ mod tests {
     // F4: RSAVP1 step 1 (`s < n`) + strict PSS leading-octet check.
     // ----------------------------------------------------------------------
 
+    // These run on the embedded test key, parsed from a PEM fixture (`der`).
+    #[cfg(feature = "der")]
     use crate::bignum::Uint;
-    use crate::rsa::{Error, RsaPrivateKey};
+    use crate::rsa::Error;
+    #[cfg(feature = "der")]
+    use crate::rsa::RsaPrivateKey;
+    #[cfg(feature = "der")]
     use crate::test_util::rsa_test_key_a;
 
+    #[cfg(feature = "der")]
     /// A const-generic private key holding the embedded 2048-bit test key but
     /// carried in **33 limbs** (`k = 264` octets) instead of the minimal 32.
     ///
@@ -1408,6 +1414,7 @@ mod tests {
         )
     }
 
+    #[cfg(feature = "der")]
     /// Re-serializes `s + n` to exactly `k` big-endian octets. Asserts the sum
     /// still fits in `k` octets (requires a non-full-width modulus).
     fn sig_plus_modulus(sig: &[u8], n: &Uint<33>) -> alloc::vec::Vec<u8> {
@@ -1426,6 +1433,7 @@ mod tests {
         sum.to_be_bytes(k)
     }
 
+    #[cfg(feature = "der")]
     /// (a) A genuine signature still verifies, and (b) `s + n` (re-serialized to
     /// the `k`-octet key width) is rejected, for PKCS#1 v1.5 on the
     /// **const-generic** verify path.
@@ -1471,6 +1479,7 @@ mod tests {
         panic!("no message yielded a representable s + n in 256 tries");
     }
 
+    #[cfg(feature = "der")]
     /// (a) A genuine PSS signature still verifies, and (b) `s + n` is rejected.
     /// The widened modulus also drives `verify_pss` through the leading-octet
     /// drop (`k - em_len = 8 > 0`), so part (a) doubles as the strict
@@ -1507,6 +1516,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "der")]
     /// The boxed verify path (minimal-width modulus) also rejects `s + n`.
     /// A full-width 2048-bit modulus has the top bit set, so `s + n` overflows
     /// `k` octets for roughly half of all signatures; we scan messages until we
