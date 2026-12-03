@@ -109,51 +109,75 @@ const SHAKE_256F: SetOid = SetOid::new(ParamSet::Shake_256f, &[OID_SHAKE_256F]);
 
 slhdsa_entry!(
     /// SLH-DSA-SHA2-128s — small signatures (≈7.9 KB) at NIST level 1.
-    SlhDsaSha2128s, "slh-dsa-sha2-128s", SHA2_128S
+    SlhDsaSha2128s,
+    "slh-dsa-sha2-128s",
+    SHA2_128S
 );
 slhdsa_entry!(
     /// SLH-DSA-SHA2-128f — fast signing at NIST level 1.
-    SlhDsaSha2128f, "slh-dsa-sha2-128f", SHA2_128F
+    SlhDsaSha2128f,
+    "slh-dsa-sha2-128f",
+    SHA2_128F
 );
 slhdsa_entry!(
     /// SLH-DSA-SHA2-192s — NIST level 3.
-    SlhDsaSha2192s, "slh-dsa-sha2-192s", SHA2_192S
+    SlhDsaSha2192s,
+    "slh-dsa-sha2-192s",
+    SHA2_192S
 );
 slhdsa_entry!(
     /// SLH-DSA-SHA2-192f — NIST level 3.
-    SlhDsaSha2192f, "slh-dsa-sha2-192f", SHA2_192F
+    SlhDsaSha2192f,
+    "slh-dsa-sha2-192f",
+    SHA2_192F
 );
 slhdsa_entry!(
     /// SLH-DSA-SHA2-256s — NIST level 5.
-    SlhDsaSha2256s, "slh-dsa-sha2-256s", SHA2_256S
+    SlhDsaSha2256s,
+    "slh-dsa-sha2-256s",
+    SHA2_256S
 );
 slhdsa_entry!(
     /// SLH-DSA-SHA2-256f — NIST level 5.
-    SlhDsaSha2256f, "slh-dsa-sha2-256f", SHA2_256F
+    SlhDsaSha2256f,
+    "slh-dsa-sha2-256f",
+    SHA2_256F
 );
 slhdsa_entry!(
     /// SLH-DSA-SHAKE-128s — NIST level 1.
-    SlhDsaShake128s, "slh-dsa-shake-128s", SHAKE_128S
+    SlhDsaShake128s,
+    "slh-dsa-shake-128s",
+    SHAKE_128S
 );
 slhdsa_entry!(
     /// SLH-DSA-SHAKE-128f — NIST level 1.
-    SlhDsaShake128f, "slh-dsa-shake-128f", SHAKE_128F
+    SlhDsaShake128f,
+    "slh-dsa-shake-128f",
+    SHAKE_128F
 );
 slhdsa_entry!(
     /// SLH-DSA-SHAKE-192s — NIST level 3.
-    SlhDsaShake192s, "slh-dsa-shake-192s", SHAKE_192S
+    SlhDsaShake192s,
+    "slh-dsa-shake-192s",
+    SHAKE_192S
 );
 slhdsa_entry!(
     /// SLH-DSA-SHAKE-192f — NIST level 3.
-    SlhDsaShake192f, "slh-dsa-shake-192f", SHAKE_192F
+    SlhDsaShake192f,
+    "slh-dsa-shake-192f",
+    SHAKE_192F
 );
 slhdsa_entry!(
     /// SLH-DSA-SHAKE-256s — NIST level 5.
-    SlhDsaShake256s, "slh-dsa-shake-256s", SHAKE_256S
+    SlhDsaShake256s,
+    "slh-dsa-shake-256s",
+    SHAKE_256S
 );
 slhdsa_entry!(
     /// SLH-DSA-SHAKE-256f — NIST level 5.
-    SlhDsaShake256f, "slh-dsa-shake-256f", SHAKE_256F
+    SlhDsaShake256f,
+    "slh-dsa-shake-256f",
+    SHAKE_256F
 );
 
 #[cfg(test)]

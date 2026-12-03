@@ -547,10 +547,7 @@ mod policy {
             {
                 return false;
             }
-            if !self.allow_binary_curves && algo.ec_binary_curve(spki) {
-                return false;
-            }
-            true
+            self.allow_binary_curves || !algo.ec_binary_curve(spki)
         }
     }
 

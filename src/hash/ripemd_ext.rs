@@ -242,21 +242,32 @@ macro_rules! ripemd {
 
 ripemd!(
     /// The RIPEMD-128 hash function (128-bit output; legacy).
-    Ripemd128, ripemd128, 4, 16,
+    Ripemd128,
+    ripemd128,
+    4,
+    16,
     [IV_L[0], IV_L[1], IV_L[2], IV_L[3]],
     compress128
 );
 ripemd!(
     /// The RIPEMD-256 hash function: RIPEMD-128's two lines kept apart for a
     /// 256-bit output, with RIPEMD-128's security level (legacy).
-    Ripemd256, ripemd256, 8, 32,
-    [IV_L[0], IV_L[1], IV_L[2], IV_L[3], IV_R[0], IV_R[1], IV_R[2], IV_R[3]],
+    Ripemd256,
+    ripemd256,
+    8,
+    32,
+    [
+        IV_L[0], IV_L[1], IV_L[2], IV_L[3], IV_R[0], IV_R[1], IV_R[2], IV_R[3]
+    ],
     compress256
 );
 ripemd!(
     /// The RIPEMD-320 hash function: RIPEMD-160's two lines kept apart for a
     /// 320-bit output, with RIPEMD-160's security level (legacy).
-    Ripemd320, ripemd320, 10, 40,
+    Ripemd320,
+    ripemd320,
+    10,
+    40,
     [
         IV_L[0], IV_L[1], IV_L[2], IV_L[3], IV_L[4], IV_R[0], IV_R[1], IV_R[2], IV_R[3], IV_R[4],
     ],

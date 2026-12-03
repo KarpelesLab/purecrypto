@@ -421,56 +421,104 @@ macro_rules! strict_ecdsa_entry {
 
 strict_ecdsa_entry!(
     /// `ecdsa_secp256r1_sha256` — P-256 + SHA-256. TLS scheme `0x0403`.
-    EcdsaP256Sha256, "ecdsa-secp256r1-sha256", CurveId::P256, Sha256, &[0x0403]
+    EcdsaP256Sha256,
+    "ecdsa-secp256r1-sha256",
+    CurveId::P256,
+    Sha256,
+    &[0x0403]
 );
 strict_ecdsa_entry!(
     /// `ecdsa_secp384r1_sha384` — P-384 + SHA-384. TLS scheme `0x0503`.
-    EcdsaP384Sha384, "ecdsa-secp384r1-sha384", CurveId::P384, Sha384, &[0x0503]
+    EcdsaP384Sha384,
+    "ecdsa-secp384r1-sha384",
+    CurveId::P384,
+    Sha384,
+    &[0x0503]
 );
 strict_ecdsa_entry!(
     /// `ecdsa_secp521r1_sha512` — P-521 + SHA-512. TLS scheme `0x0603`.
-    EcdsaP521Sha512, "ecdsa-secp521r1-sha512", CurveId::P521, Sha512, &[0x0603]
+    EcdsaP521Sha512,
+    "ecdsa-secp521r1-sha512",
+    CurveId::P521,
+    Sha512,
+    &[0x0603]
 );
 
 // Cross-hash pairs — no TLS scheme; opt-in via policy.
 strict_ecdsa_entry!(
     /// P-256 with SHA-384. No IANA TLS scheme; registered for policy
     /// whitelisting only.
-    EcdsaP256Sha384, "ecdsa-secp256r1-sha384", CurveId::P256, Sha384, &[]
+    EcdsaP256Sha384,
+    "ecdsa-secp256r1-sha384",
+    CurveId::P256,
+    Sha384,
+    &[]
 );
 strict_ecdsa_entry!(
     /// P-256 with SHA-512. Policy-only.
-    EcdsaP256Sha512, "ecdsa-secp256r1-sha512", CurveId::P256, Sha512, &[]
+    EcdsaP256Sha512,
+    "ecdsa-secp256r1-sha512",
+    CurveId::P256,
+    Sha512,
+    &[]
 );
 strict_ecdsa_entry!(
     /// P-384 with SHA-256. Policy-only.
-    EcdsaP384Sha256, "ecdsa-secp384r1-sha256", CurveId::P384, Sha256, &[]
+    EcdsaP384Sha256,
+    "ecdsa-secp384r1-sha256",
+    CurveId::P384,
+    Sha256,
+    &[]
 );
 strict_ecdsa_entry!(
     /// P-384 with SHA-512. Policy-only.
-    EcdsaP384Sha512, "ecdsa-secp384r1-sha512", CurveId::P384, Sha512, &[]
+    EcdsaP384Sha512,
+    "ecdsa-secp384r1-sha512",
+    CurveId::P384,
+    Sha512,
+    &[]
 );
 strict_ecdsa_entry!(
     /// P-521 with SHA-256. Policy-only.
-    EcdsaP521Sha256, "ecdsa-secp521r1-sha256", CurveId::P521, Sha256, &[]
+    EcdsaP521Sha256,
+    "ecdsa-secp521r1-sha256",
+    CurveId::P521,
+    Sha256,
+    &[]
 );
 strict_ecdsa_entry!(
     /// P-521 with SHA-384. Policy-only.
-    EcdsaP521Sha384, "ecdsa-secp521r1-sha384", CurveId::P521, Sha384, &[]
+    EcdsaP521Sha384,
+    "ecdsa-secp521r1-sha384",
+    CurveId::P521,
+    Sha384,
+    &[]
 );
 
 // secp256k1 — no TLS scheme; opt-in for X.509 chains carrying secp256k1.
 strict_ecdsa_entry!(
     /// secp256k1 with SHA-256. Policy-only.
-    EcdsaSecp256k1Sha256, "ecdsa-secp256k1-sha256", CurveId::Secp256k1, Sha256, &[]
+    EcdsaSecp256k1Sha256,
+    "ecdsa-secp256k1-sha256",
+    CurveId::Secp256k1,
+    Sha256,
+    &[]
 );
 strict_ecdsa_entry!(
     /// secp256k1 with SHA-384. Policy-only.
-    EcdsaSecp256k1Sha384, "ecdsa-secp256k1-sha384", CurveId::Secp256k1, Sha384, &[]
+    EcdsaSecp256k1Sha384,
+    "ecdsa-secp256k1-sha384",
+    CurveId::Secp256k1,
+    Sha384,
+    &[]
 );
 strict_ecdsa_entry!(
     /// secp256k1 with SHA-512. Policy-only.
-    EcdsaSecp256k1Sha512, "ecdsa-secp256k1-sha512", CurveId::Secp256k1, Sha512, &[]
+    EcdsaSecp256k1Sha512,
+    "ecdsa-secp256k1-sha512",
+    CurveId::Secp256k1,
+    Sha512,
+    &[]
 );
 
 // Brainpool (RFC 5639) — matched curve/hash pairs. RFC 8734 allocates TLS

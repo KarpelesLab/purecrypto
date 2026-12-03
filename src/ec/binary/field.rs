@@ -500,11 +500,11 @@ mod tests {
         let mut acc = [0u64; 2 * MAX_LIMBS];
         for i in 0..64 * f.limbs {
             if (b.0[i / 64] >> (i % 64)) & 1 == 1 {
-                for j in 0..f.limbs {
+                for (j, &aj) in a.0[..f.limbs].iter().enumerate() {
                     let (w, s) = ((i + 64 * j) / 64, i % 64);
-                    acc[w] ^= a.0[j] << s;
+                    acc[w] ^= aj << s;
                     if s != 0 {
-                        acc[w + 1] ^= a.0[j] >> (64 - s);
+                        acc[w + 1] ^= aj >> (64 - s);
                     }
                 }
             }

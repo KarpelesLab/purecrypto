@@ -222,8 +222,8 @@ impl State128 {
     /// 128-bit tag: `S0 ^ S1 ^ S2 ^ S3 ^ S4`.
     fn tag128(&self) -> [u8; 16] {
         let mut t = self.s[0];
-        for i in 1..5 {
-            t = xor(t, self.s[i]);
+        for si in &self.s[1..5] {
+            t = xor(t, *si);
         }
         t
     }
@@ -478,8 +478,8 @@ impl State128L {
     /// 128-bit tag: `S0 ^ S1 ^ S2 ^ S3 ^ S4 ^ S5 ^ S6`.
     fn tag128(&self) -> [u8; 16] {
         let mut t = self.s[0];
-        for i in 1..7 {
-            t = xor(t, self.s[i]);
+        for si in &self.s[1..7] {
+            t = xor(t, *si);
         }
         t
     }
@@ -810,8 +810,8 @@ impl State256 {
     /// 128-bit tag: `S0 ^ S1 ^ S2 ^ S3 ^ S4 ^ S5`.
     fn tag128(&self) -> [u8; 16] {
         let mut t = self.s[0];
-        for i in 1..6 {
-            t = xor(t, self.s[i]);
+        for si in &self.s[1..6] {
+            t = xor(t, *si);
         }
         t
     }

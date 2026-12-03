@@ -2606,15 +2606,11 @@ impl QuicConnection {
         // RFC 9002 §6.2.4 — a PTO probe still owed in this level's space
         // (a PING if need be). Never in a 0-RTT packet: 0-RTT shares the
         // Application space with 1-RTT, which carries the probe.
-        if !matches!(level, Level::EarlyData)
+        !matches!(level, Level::EarlyData)
             && self
                 .endpoint
                 .loss
                 .probe_needs_ping(pn_space_of_level(level))
-        {
-            return true;
-        }
-        false
     }
 
     /// True once both Initial and Handshake levels have completed (the

@@ -538,8 +538,8 @@ mod tests {
     /// A fixed, deterministic-ish polynomial with all coefficients in `[0, q)`.
     fn sample_poly() -> Poly {
         let mut p = Poly::zero();
-        for i in 0..N {
-            p.c[i] = ((i as u32).wrapping_mul(2_654_435_761)) % Q;
+        for (i, c) in p.c.iter_mut().enumerate() {
+            *c = ((i as u32).wrapping_mul(2_654_435_761)) % Q;
         }
         p
     }
@@ -576,8 +576,8 @@ mod tests {
     fn ntt_multiply_matches_schoolbook() {
         let a = sample_poly();
         let mut b = Poly::zero();
-        for i in 0..N {
-            b.c[i] = ((i as u32).wrapping_mul(40_503).wrapping_add(7)) % Q;
+        for (i, c) in b.c.iter_mut().enumerate() {
+            *c = ((i as u32).wrapping_mul(40_503).wrapping_add(7)) % Q;
         }
         let want = negacyclic_mul(&a, &b);
 
@@ -598,8 +598,8 @@ mod tests {
         let mut a = sample_poly();
         a.ntt();
         let mut b = Poly::zero();
-        for i in 0..N {
-            b.c[i] = ((i as u32).wrapping_mul(40_503).wrapping_add(7)) % Q;
+        for (i, c) in b.c.iter_mut().enumerate() {
+            *c = ((i as u32).wrapping_mul(40_503).wrapping_add(7)) % Q;
         }
         b.ntt();
         assert_eq!(
@@ -613,8 +613,8 @@ mod tests {
     #[test]
     fn pack_unpack_t1_roundtrip() {
         let mut p = Poly::zero();
-        for i in 0..N {
-            p.c[i] = (i as u32) & 0x3ff;
+        for (i, c) in p.c.iter_mut().enumerate() {
+            *c = (i as u32) & 0x3ff;
         }
         let bytes = pack_t1(&p);
         assert_eq!(bytes.len(), N * 10 / 8);
@@ -625,16 +625,16 @@ mod tests {
     #[test]
     fn pack_unpack_z_roundtrip() {
         let mut p = Poly::zero();
-        for i in 0..N {
+        for (i, c) in p.c.iter_mut().enumerate() {
             // Centered values within [-γ₁, γ₁]; sub(γ₁, k) maps into [0, q).
-            p.c[i] = sub(ML_DSA_44.params.gamma1, (i as u32) % 7);
+            *c = sub(ML_DSA_44.params.gamma1, (i as u32) % 7);
         }
         let b44 = pack_z(&p, &ML_DSA_44.params);
         assert_eq!(unpack_z(&b44, &ML_DSA_44.params), Some(p));
 
         let mut p2 = Poly::zero();
-        for i in 0..N {
-            p2.c[i] = sub(ML_DSA_65.params.gamma1, (i as u32) % 11);
+        for (i, c) in p2.c.iter_mut().enumerate() {
+            *c = sub(ML_DSA_65.params.gamma1, (i as u32) % 11);
         }
         let b65 = pack_z(&p2, &ML_DSA_65.params);
         assert_eq!(unpack_z(&b65, &ML_DSA_65.params), Some(p2));
@@ -717,6 +717,7 @@ mod tests {
 
         // Exactly `omega` set bits, spread over the k polynomials: accepted.
         let mut hints = alloc::vec![Poly::zero(); k];
+        #[allow(clippy::needless_range_loop)] // `i` indexes two arrays differently.
         for i in 0..omega {
             hints[i % k].c[i] = 1;
         }
@@ -727,6 +728,7 @@ mod tests {
 
         // One more: refused instead of corrupting the buffer.
         let mut over = alloc::vec![Poly::zero(); k];
+        #[allow(clippy::needless_range_loop)] // `i` indexes two arrays differently.
         for i in 0..=omega {
             over[i % k].c[i] = 1;
         }

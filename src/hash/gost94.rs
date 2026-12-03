@@ -377,12 +377,18 @@ macro_rules! gost94 {
 
 gost94!(
     /// GOST R 34.11-94 with the test parameter S-boxes (PHP `gost`).
-    Gost94, gost94, TABLES_TEST, GOST94
+    Gost94,
+    gost94,
+    TABLES_TEST,
+    GOST94
 );
 gost94!(
     /// GOST R 34.11-94 with the CryptoPro S-boxes of RFC 4357 (PHP
     /// `gost-crypto`).
-    Gost94CryptoPro, gost94_cryptopro, TABLES_CRYPTOPRO, GOST94_CRYPTOPRO
+    Gost94CryptoPro,
+    gost94_cryptopro,
+    TABLES_CRYPTOPRO,
+    GOST94_CRYPTOPRO
 );
 
 #[cfg(test)]

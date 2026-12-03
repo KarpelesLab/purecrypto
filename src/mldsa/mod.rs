@@ -1367,15 +1367,33 @@ const OID_87: &[u64] = &[];
 
 ml_dsa_level!(
     /// An ML-DSA-44 private (signing) key.
-    MlDsa44, MlDsa44PrivateKey, MlDsa44PublicKey, 4, 4, P44, OID_44
+    MlDsa44,
+    MlDsa44PrivateKey,
+    MlDsa44PublicKey,
+    4,
+    4,
+    P44,
+    OID_44
 );
 ml_dsa_level!(
     /// An ML-DSA-65 private (signing) key.
-    MlDsa65, MlDsa65PrivateKey, MlDsa65PublicKey, 6, 5, P65, OID_65
+    MlDsa65,
+    MlDsa65PrivateKey,
+    MlDsa65PublicKey,
+    6,
+    5,
+    P65,
+    OID_65
 );
 ml_dsa_level!(
     /// An ML-DSA-87 private (signing) key.
-    MlDsa87, MlDsa87PrivateKey, MlDsa87PublicKey, 8, 7, P87, OID_87
+    MlDsa87,
+    MlDsa87PrivateKey,
+    MlDsa87PublicKey,
+    8,
+    7,
+    P87,
+    OID_87
 );
 
 // The ACVP vector suite decodes hex into `Vec`s; `nobuf_tests` covers the
@@ -1939,8 +1957,8 @@ mod tests {
         // Mixed across multiple polynomials.
         let mut a = Poly::zero();
         let mut b = Poly::zero();
-        for i in 0..5 {
-            a.c[i] = 1;
+        for c in &mut a.c[..5] {
+            *c = 1;
         }
         for i in 0..3 {
             b.c[N - 1 - i] = 7;

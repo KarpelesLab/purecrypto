@@ -76,8 +76,8 @@ impl Poly {
 
     /// Barrett-reduces every coefficient toward the centered range.
     pub(crate) fn reduce(&mut self) {
-        for i in 0..N {
-            self.c[i] = barrett_reduce(self.c[i]);
+        for c in self.c.iter_mut() {
+            *c = barrett_reduce(*c);
         }
     }
 
@@ -86,8 +86,8 @@ impl Poly {
     #[allow(clippy::wrong_self_convention)]
     pub(crate) fn to_mont(&mut self) {
         const F: i16 = 1353; // 2³² mod q
-        for i in 0..N {
-            self.c[i] = montgomery_reduce(self.c[i] as i32 * F as i32);
+        for c in self.c.iter_mut() {
+            *c = montgomery_reduce(*c as i32 * F as i32);
         }
     }
 
@@ -395,8 +395,8 @@ mod tests {
     #[test]
     fn bytes_roundtrip() {
         let mut p = Poly::zero();
-        for i in 0..N {
-            p.c[i] = (i % Q as usize) as i16;
+        for (i, c) in p.c.iter_mut().enumerate() {
+            *c = (i % Q as usize) as i16;
         }
         let q = from_bytes(&to_bytes(&p));
         for i in 0..N {
@@ -459,8 +459,8 @@ mod tests {
     #[test]
     fn compress_roundtrip_is_close() {
         let mut p = Poly::zero();
-        for i in 0..N {
-            p.c[i] = (i % Q as usize) as i16;
+        for (i, c) in p.c.iter_mut().enumerate() {
+            *c = (i % Q as usize) as i16;
         }
         // Validate each FIPS 203-used D against its expected error bound.
         let cases: &[(usize, i16)] = &[(4, 120), (5, 60), (10, 2), (11, 1)];

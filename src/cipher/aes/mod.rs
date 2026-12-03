@@ -716,15 +716,27 @@ macro_rules! aes_variant {
 
 aes_variant!(
     /// AES with a 128-bit key (10 rounds).
-    Aes128, 16, 4, 10, 176
+    Aes128,
+    16,
+    4,
+    10,
+    176
 );
 aes_variant!(
     /// AES with a 192-bit key (12 rounds).
-    Aes192, 24, 6, 12, 208
+    Aes192,
+    24,
+    6,
+    12,
+    208
 );
 aes_variant!(
     /// AES with a 256-bit key (14 rounds).
-    Aes256, 32, 8, 14, 240
+    Aes256,
+    32,
+    8,
+    14,
+    240
 );
 
 #[cfg(test)]

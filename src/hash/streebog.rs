@@ -282,8 +282,8 @@ impl Core {
         let mut carry = false;
         // `len` never exceeds the 64-byte block size, so `8 * len` cannot overflow.
         adc(&mut self.n[0], 8 * len, &mut carry);
-        for i in 1..8 {
-            adc(&mut self.n[i], 0, &mut carry);
+        for ni in &mut self.n[1..8] {
+            adc(ni, 0, &mut carry);
         }
     }
 

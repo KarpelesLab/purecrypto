@@ -857,19 +857,39 @@ macro_rules! sha512_variant {
 
 sha512_variant!(
     /// The SHA-512 hash function.
-    Sha512, H512, 64, sha512, "Computes the SHA-512 digest of `data`.", SHA512
+    Sha512,
+    H512,
+    64,
+    sha512,
+    "Computes the SHA-512 digest of `data`.",
+    SHA512
 );
 sha512_variant!(
     /// The SHA-384 hash function (SHA-512 with a different IV, truncated to 384 bits).
-    Sha384, H384, 48, sha384, "Computes the SHA-384 digest of `data`.", SHA384
+    Sha384,
+    H384,
+    48,
+    sha384,
+    "Computes the SHA-384 digest of `data`.",
+    SHA384
 );
 sha512_variant!(
     /// The SHA-512/256 hash function.
-    Sha512_256, H512_256, 32, sha512_256, "Computes the SHA-512/256 digest of `data`.", SHA512_256
+    Sha512_256,
+    H512_256,
+    32,
+    sha512_256,
+    "Computes the SHA-512/256 digest of `data`.",
+    SHA512_256
 );
 sha512_variant!(
     /// The SHA-512/224 hash function.
-    Sha512_224, H512_224, 28, sha512_224, "Computes the SHA-512/224 digest of `data`.", SHA512_224
+    Sha512_224,
+    H512_224,
+    28,
+    sha512_224,
+    "Computes the SHA-512/224 digest of `data`.",
+    SHA512_224
 );
 
 #[cfg(test)]
