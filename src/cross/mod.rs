@@ -53,6 +53,11 @@
 //!   ineffective (an operator-precedence slip); this implementation applies
 //!   the check as specified. No honestly generated key or signature is
 //!   affected.
+//! * Signing is hedged: the root seed and salt are derived from the RNG
+//!   output together with the secret key and the message (see
+//!   [`PrivateKey::sign`]), so a repeated RNG output across two messages
+//!   does not reveal the key. The KAT tests drive the unhedged
+//!   specification core directly and still match byte for byte.
 //! * The working memory of signing and verification (trees, commitments,
 //!   matrices — up to a few hundred KiB for the category-5 small sets) is
 //!   heap-allocated, so the module requires `alloc`.
@@ -291,10 +296,18 @@ impl PrivateKey {
         self.set.signature_size()
     }
 
-    /// Signs `msg`. `rng` supplies the root seed (`λ/8` bytes) and the salt
-    /// (`2λ/8` bytes), in two calls, as in the reference implementation; it
-    /// should be a CSPRNG — a repeated (root seed, salt) pair across two
-    /// different messages reveals the secret key.
+    /// Signs `msg`.
+    ///
+    /// Signing is *hedged*: `rng` supplies `λ/8 + 2λ/8` fresh bytes (in two
+    /// calls, root-seed then salt sized, as in the reference
+    /// implementation), and the actual root seed and salt are derived as
+    /// `SHAKE256("purecrypto/CROSS/hedge/v1" ‖ set ‖ sk_seed ‖ rnd ‖ msg)`.
+    /// A repeated or predictable RNG output (a forked process, a restored
+    /// VM snapshot) therefore no longer reveals the secret key when two
+    /// different messages are signed: the per-signature secrets still
+    /// differ, because they depend on the message and the secret key. With
+    /// a healthy RNG the output distribution is that of the specification,
+    /// and the signatures verify under any CROSS verifier.
     pub fn sign<R: RngCore + CryptoRng>(&self, rng: &mut R, msg: &[u8]) -> Vec<u8> {
         let mut out = alloc::vec![0u8; self.signature_len()];
         self.sign_into(rng, msg, &mut out)
@@ -304,6 +317,7 @@ impl PrivateKey {
 
     /// Signs `msg` into `out`, which must be exactly
     /// [`signature_len`](Self::signature_len) bytes; returns that length.
+    /// Hedged as described on [`sign`](Self::sign).
     pub fn sign_into<R: RngCore + CryptoRng>(
         &self,
         rng: &mut R,
@@ -314,17 +328,50 @@ impl PrivateKey {
         if out.len() != p.sig_len() {
             return Err(Error::InvalidLength);
         }
+        let (sl, hl) = (p.seed_len(), p.hash_len());
+        let mut rnd = [0u8; MAX_SEED + MAX_HASH];
+        rng.fill_bytes(&mut rnd[..sl]);
+        rng.fill_bytes(&mut rnd[sl..sl + hl]);
         let mut root_seed = [0u8; MAX_SEED];
         let mut salt = [0u8; MAX_HASH];
-        rng.fill_bytes(&mut root_seed[..p.seed_len()]);
-        rng.fill_bytes(&mut salt[..p.hash_len()]);
-        let seed = self.to_bytes();
-        let (rs, sa) = (&root_seed[..p.seed_len()], &salt[..p.hash_len()]);
-        match p.problem {
-            Problem::Rsdp => scheme::sign::<Rsdp>(p, seed, msg, rs, sa, out),
-            Problem::RsdpG => scheme::sign::<RsdpG>(p, seed, msg, rs, sa, out),
+        {
+            use crate::hash::{ExtendableOutput, Shake256, XofReader};
+            let mut x = Shake256::new();
+            x.update(b"purecrypto/CROSS/hedge/v1");
+            x.update(&[self.set as u8]);
+            x.update(self.to_bytes());
+            x.update(&rnd[..sl + hl]);
+            x.update(msg);
+            let mut r = x.finalize_xof();
+            r.read(&mut root_seed[..sl]);
+            r.read(&mut salt[..hl]);
         }
+        let res = self.sign_with_randomness(&root_seed[..sl], &salt[..hl], msg, out);
+        crate::zeroize::Zeroize::zeroize(&mut rnd);
         crate::zeroize::Zeroize::zeroize(&mut root_seed);
+        res
+    }
+
+    /// The specification's deterministic signing core: `root_seed` (`λ/8`
+    /// bytes) and `salt` (`2λ/8` bytes) used verbatim, as the reference
+    /// `crypto_sign` draws them. Used by the KAT tests.
+    fn sign_with_randomness(
+        &self,
+        root_seed: &[u8],
+        salt: &[u8],
+        msg: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        let p = self.set.params();
+        if out.len() != p.sig_len() || root_seed.len() != p.seed_len() || salt.len() != p.hash_len()
+        {
+            return Err(Error::InvalidLength);
+        }
+        let seed = self.to_bytes();
+        match p.problem {
+            Problem::Rsdp => scheme::sign::<Rsdp>(p, seed, msg, root_seed, salt, out),
+            Problem::RsdpG => scheme::sign::<RsdpG>(p, seed, msg, root_seed, salt, out),
+        }
         Ok(out.len())
     }
 }

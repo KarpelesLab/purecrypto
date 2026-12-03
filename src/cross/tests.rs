@@ -142,6 +142,46 @@ fn rejects_noncanonical_responses() {
     assert!(!pk.verify(&bad, b"m"));
 }
 
+/// An RNG that always returns the same bytes (a forked / snapshot-restored
+/// generator).
+struct StuckRng;
+
+impl RngCore for StuckRng {
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        dest.fill(0x5a);
+    }
+}
+
+impl CryptoRng for StuckRng {}
+
+#[test]
+fn signing_is_hedged_against_rng_repeats() {
+    let set = ParamSet::RsdpG128Fast;
+    let (sk, pk) = PrivateKey::generate(set, &mut TestRng::new(b"hedge"));
+    let hl = set.params().hash_len();
+    let s1 = sk.sign(&mut StuckRng, b"message one");
+    let s2 = sk.sign(&mut StuckRng, b"message two");
+    assert!(pk.verify(&s1, b"message one"));
+    assert!(pk.verify(&s2, b"message two"));
+    // The salt (first field) and everything derived from the secret root
+    // seed differ although the RNG output was identical.
+    assert_ne!(s1[..hl], s2[..hl]);
+    assert_ne!(s1[hl..], s2[hl..]);
+    // Same message, same RNG output: deterministic.
+    assert_eq!(s1, sk.sign(&mut StuckRng, b"message one"));
+    // The unhedged core with the raw RNG bytes gives a different signature.
+    let p = set.params();
+    let mut raw = alloc::vec![0u8; set.signature_size()];
+    sk.sign_with_randomness(
+        &alloc::vec![0x5a; p.seed_len()],
+        &alloc::vec![0x5a; hl],
+        b"message one",
+        &mut raw,
+    )
+    .unwrap();
+    assert_ne!(raw, s1);
+}
+
 #[cfg(feature = "cipher")]
 mod kat {
     use alloc::vec::Vec;
@@ -173,7 +213,15 @@ mod kat {
     fn entry(set: ParamSet, seed: &[u8; 48], msg: &[u8]) -> (Vec<u8>, PublicKey) {
         let mut drbg = NistKatDrbg::new(seed);
         let (sk, pk) = PrivateKey::generate(set, &mut drbg);
-        let sig = sk.sign(&mut drbg, msg);
+        // `crypto_sign` draws the root seed then the salt and uses them
+        // verbatim (the public API hedges them).
+        let p = set.params();
+        let mut rs = alloc::vec![0u8; p.seed_len()];
+        let mut salt = alloc::vec![0u8; p.hash_len()];
+        drbg.fill_bytes(&mut rs);
+        drbg.fill_bytes(&mut salt);
+        let mut sig = alloc::vec![0u8; set.signature_size()];
+        sk.sign_with_randomness(&rs, &salt, msg, &mut sig).unwrap();
         assert!(pk.verify(&sig, msg), "{} self-verify", set.name());
         let mut out = Vec::new();
         out.extend_from_slice(pk.to_bytes());
