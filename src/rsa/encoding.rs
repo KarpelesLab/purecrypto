@@ -154,7 +154,8 @@ fn validate_private_exponent<const LIMBS: usize>(
 }
 
 /// Validates that the parsed PKCS#1 / PKCS#8 private-key components are
-/// internally consistent: each prime is `> 1`, `p ≠ q`, and `p · q = n`
+/// internally consistent: each prime is `≥ 5` (odd follows from `n` odd),
+/// `p ≠ q`, and `p · q = n`
 /// (RFC 8017 §3.2). Without this check a corrupted (or maliciously crafted)
 /// key file with mismatched primes silently slips through and produces wrong
 /// signatures, leaks information through the CRT recombination path, and
@@ -166,10 +167,11 @@ fn validate_private_components<const LIMBS: usize>(
     p: &Uint<LIMBS>,
     q: &Uint<LIMBS>,
 ) -> Result<(), Error> {
-    let one = Uint::<LIMBS>::ONE;
-    let p_gt_1 = !bool::from(p.ct_lt(&one)) && !bool::from(p.ct_eq(&one));
-    let q_gt_1 = !bool::from(q.ct_lt(&one)) && !bool::from(q.ct_eq(&one));
-    if !(p_gt_1 && q_gt_1) {
+    // `≥ 4`, i.e. `≥ 5` for the odd factors of an odd `n`: rejects 0, 1 and
+    // `3`, the prime the boxed CRT precomputation cannot use (a key carrying
+    // it converted via `to_boxed` would re-export `qInv = 0`).
+    let four = Uint::<LIMBS>::from_u64(4);
+    if bool::from(p.ct_lt(&four)) || bool::from(q.ct_lt(&four)) {
         return Err(Error::Malformed);
     }
     if bool::from(p.ct_eq(q)) {
@@ -757,6 +759,22 @@ mod tests {
         let e_bytes = uint_be(&Uint::<32>::from_u64(65537));
         let der = encode_sequence(&[encode_integer(&n_bytes), encode_integer(&e_bytes)].concat());
         assert!(RsaPublicKey::<32>::from_pkcs1_der(&der).is_err());
+    }
+
+    /// RSADH-3: the const-generic validator refuses the CRT-unusable prime
+    /// `3` (and `1`), mirroring the boxed validator; `5` passes.
+    #[test]
+    fn const_generic_validate_private_components_rejects_tiny_primes() {
+        let big = Uint::<4>::from_u64(0xffff_ffff_ffff_ffc5);
+        for tiny in [1u64, 3] {
+            let t = Uint::<4>::from_u64(tiny);
+            let (n, _) = t.mul_wide(&big);
+            assert!(validate_private_components(&n, &t, &big).is_err());
+            assert!(validate_private_components(&n, &big, &t).is_err());
+        }
+        let five = Uint::<4>::from_u64(5);
+        let (n, _) = five.mul_wide(&big);
+        assert!(validate_private_components(&n, &five, &big).is_ok());
     }
 
     /// A modulus below `MIN_RSA_BITS` must be rejected by the const-generic

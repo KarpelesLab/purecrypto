@@ -801,7 +801,7 @@ fn validate_private_exponent(n: &BoxedUint, d: &BoxedUint) -> Result<(), Error> 
 }
 
 /// Validates that the parsed PKCS#1 / PKCS#8 private-key components are
-/// internally consistent: each prime is `> 1` and odd, the primes are
+/// internally consistent: each prime is odd and at least `5`, the primes are
 /// pairwise distinct, and their product is `n` (RFC 8017 §3.2; `primes` is
 /// `p`, `q`, then the extra primes of a multi-prime key). Without this check
 /// a corrupted (or maliciously crafted) key file with mismatched primes
@@ -817,6 +817,11 @@ fn validate_private_exponent(n: &BoxedUint, d: &BoxedUint) -> Result<(), Error> 
 /// this, an attacker-supplied blob with megabyte-sized "primes" drove the
 /// schoolbook product quadratically (a 2 MB key file cost ~12 s of CPU)
 /// before the final comparison rejected it.
+///
+/// The `≥ 5` floor (bit length ≥ 3) matches what `derive_crt_boxed` needs:
+/// a prime of `3` is accepted by nothing else on the CRT path, so a key
+/// carrying one used to import with no CRT parameters and re-export with
+/// `qInv = 0`. No real RSA factor is anywhere near that small.
 fn validate_private_components(n: &BoxedUint, primes: &[&BoxedUint]) -> Result<(), Error> {
     let n_bits = n.bit_len();
     let max_sum = n_bits + primes.len().saturating_sub(1);
@@ -834,7 +839,9 @@ fn validate_private_components(n: &BoxedUint, primes: &[&BoxedUint]) -> Result<(
     let one = BoxedUint::from_u64(1);
     let mut prod = one.clone();
     for (i, r) in primes.iter().enumerate() {
-        if !one.lt(r) {
+        // `r ≥ 4` (with the odd check below, `r ≥ 5`): rejects 0, 1 and the
+        // CRT-unusable `3`. The bit length is already public above.
+        if r.bit_len() < 3 {
             return Err(Error::InvalidKey);
         }
         // An even prime is invalid for RSA (the only even prime is 2, far
@@ -1334,8 +1341,8 @@ impl BoxedRsaPrivateKey {
         let key = Self::from_components_with_primes(n, e, d, p, q);
         // `derive_crt_boxed` recomputed the three values on the
         // constant-time ladder. Of the primes the checks above let through
-        // it declines only `3` (below its 3-bit floor), which leaves nothing
-        // to compare against.
+        // it declines none (`validate_private_components` already enforces
+        // its 3-bit floor); the `else` arm is defensive.
         let Some(crt) = key.crt.as_deref() else {
             return Err(Error::InvalidKey);
         };
@@ -2098,10 +2105,13 @@ impl BoxedRsaPrivateKey {
     /// # Panics
     /// Panics if the prime factors are not retained (i.e. the key was built via
     /// [`from_components`](Self::from_components) or imported, not generated).
-    /// Panics if `gcd(q, p) ≠ 1` — `q⁻¹ mod p` (`qInv`) cannot exist for a
-    /// well-formed two-prime RSA key, so reaching this branch means the key
-    /// is structurally broken and re-exporting would emit a CRT parameter
-    /// silently set to zero. We refuse to round-trip a corrupted key.
+    ///
+    /// The validating importers and [`from_crt_components`](Self::from_crt_components)
+    /// reject primes the CRT precomputation cannot use (even, equal, or
+    /// below `5`), so every key they return re-exports a real `qInv`. Only a
+    /// key assembled through the unvalidated `from_components_with_*`
+    /// constructors from degenerate primes can reach the fallback that
+    /// writes `qInv = 0`.
     pub fn to_pkcs1_der(&self) -> Vec<u8> {
         use super::encoding::{into_plain, secret_concat, secret_integer, secret_tlv};
         use crate::der::{encode_integer, tag};
@@ -3278,6 +3288,28 @@ mod tests {
         );
         #[cfg(feature = "std")]
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    /// RSADH-3: a prime too small for the CRT path (`3`) is rejected at
+    /// import instead of producing a key that re-exports `qInv = 0`; `5`,
+    /// the smallest odd value with bit length ≥ 3, passes the structural
+    /// check.
+    #[test]
+    fn validate_private_components_rejects_tiny_primes() {
+        let sk = gen_small_key(b"rsa-tiny-prime");
+        for tiny in [1u64, 3] {
+            let t = BoxedUint::from_u64(tiny);
+            let n = t.mul(&sk.p);
+            assert!(validate_private_components(&n, &[&t, &sk.p]).is_err());
+            assert!(validate_private_components(&n, &[&sk.p, &t]).is_err());
+        }
+        let five = BoxedUint::from_u64(5);
+        let n = five.mul(&sk.p);
+        assert!(validate_private_components(&n, &[&five, &sk.p]).is_ok());
+        // Multi-prime: a tiny extra prime is rejected too.
+        let three = BoxedUint::from_u64(3);
+        let n = sk.p.mul(&sk.q).mul(&three);
+        assert!(validate_private_components(&n, &[&sk.p, &sk.q, &three]).is_err());
     }
 
     /// `p == q` is rejected — the resulting `n = p²` shares only one prime
