@@ -1019,10 +1019,13 @@ pub unsafe extern "C" fn pc_quic_stream_finish(q: *mut PcQuic, id: u64) -> PcSta
 /// the buffer capacity; on return it is the number of bytes copied.
 /// `*fin_seen = 1` once every byte through FIN has been delivered.
 ///
-/// On every non-`Ok` return both out-parameters are defined: `*fin_seen = 0`
-/// always, and `*out_len = 0` — except for [`PcStatus::BufferTooSmall`],
-/// where it is the capacity ceiling the call will accept. A read on an
-/// unknown stream id (or one whose receive side is gone) is `Internal`.
+/// At most 1 MiB is delivered per call: a larger capacity is clamped to that
+/// ceiling (an ordinary short read — call again for the rest), never
+/// answered with an allocation of the caller-supplied size.
+///
+/// On every non-`Ok` return both out-parameters are defined and zero:
+/// `*fin_seen = 0` and `*out_len = 0`. A read on an unknown stream id (or
+/// one whose receive side is gone) is `Internal`.
 ///
 /// # Safety
 /// All pointers valid for their declared lengths.
@@ -1041,21 +1044,16 @@ pub unsafe extern "C" fn pc_quic_stream_read(
         if q.is_null() || out_len.is_null() || fin_seen.is_null() {
             return PcStatus::NullPointer;
         }
-        let cap = unsafe { *out_len };
-        // Cap the caller-controlled capacity to defend against a
-        // pathological / hostile `*out_len`. 1 MiB matches the largest
-        // legitimate single QUIC stream-read flow-control window
-        // realistic callers configure. Larger requests are answered
-        // with `BufferTooSmall` (the standard signal that the caller
-        // should retry with the documented maximum), not by silently
-        // attempting a multi-GiB allocation. We check this BEFORE the
-        // out-pointer null-check so an oversized `*out_len` is rejected
-        // even when paired with a null buffer.
+        // Clamp the caller-controlled capacity so a pathological / hostile
+        // `*out_len` (e.g. `SIZE_MAX`) cannot drive a multi-GiB scratch
+        // allocation. 1 MiB matches the largest legitimate single QUIC
+        // stream-read flow-control window realistic callers configure; a
+        // larger buffer just gets a short read, which stream readers must
+        // handle anyway. (This used to return `BufferTooSmall` with a
+        // "required" length *smaller* than the capacity offered, the one
+        // exception to the in/out-length contract.)
         const PC_QUIC_STREAM_READ_MAX: usize = 1 << 20; // 1 MiB
-        if cap > PC_QUIC_STREAM_READ_MAX {
-            unsafe { *out_len = PC_QUIC_STREAM_READ_MAX };
-            return PcStatus::BufferTooSmall;
-        }
+        let cap = unsafe { *out_len }.min(PC_QUIC_STREAM_READ_MAX);
         if cap > 0 && out.is_null() {
             return PcStatus::NullPointer;
         }

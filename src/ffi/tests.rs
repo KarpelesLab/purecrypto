@@ -179,6 +179,50 @@ fn tls_cfg_set_groups_accepts_unaligned_codepoints() {
     assert_eq!(st, PcStatus::Ok);
 }
 
+/// A `pc_quic_stream_read` capacity above the 1 MiB per-call ceiling is a
+/// short read returning `Ok`, not a `BufferTooSmall` whose "required" length
+/// is smaller than the capacity offered.
+#[test]
+fn quic_stream_read_oversized_capacity_is_a_short_read() {
+    let (client, server) = quic_loopback_pair();
+    let payload = b"ping";
+    let mut sid = u64::MAX;
+    assert_eq!(
+        unsafe { quic::pc_quic_open_bidi(client, &mut sid) },
+        PcStatus::Ok
+    );
+    let mut written = 0usize;
+    assert_eq!(
+        unsafe {
+            quic::pc_quic_stream_write(client, sid, payload.as_ptr(), payload.len(), &mut written)
+        },
+        PcStatus::Ok
+    );
+    assert_eq!(
+        unsafe { quic::pc_quic_stream_finish(client, sid) },
+        PcStatus::Ok
+    );
+    for _ in 0..8 {
+        let a = unsafe { pump_quic(client, server) };
+        let b = unsafe { pump_quic(server, client) };
+        if a == 0 && b == 0 {
+            break;
+        }
+    }
+    let mut buf = vec![0u8; (1 << 20) + 64];
+    let mut out_len = buf.len();
+    let mut fin = 0i32;
+    let st =
+        unsafe { quic::pc_quic_stream_read(server, sid, buf.as_mut_ptr(), &mut out_len, &mut fin) };
+    assert_eq!(st, PcStatus::Ok);
+    assert_eq!(&buf[..out_len], &payload[..]);
+    assert_eq!(fin, 1);
+    unsafe {
+        quic::pc_quic_free(client);
+        quic::pc_quic_free(server);
+    }
+}
+
 /// The KDF entry points surface a parameter the KDF itself rejects — a zero
 /// PBKDF2 iteration count, an HKDF output past `255 * HashLen` — as
 /// `PC_UNSUPPORTED` with nothing written, rather than as a caught panic
@@ -638,13 +682,14 @@ fn pc_mlkem_encaps_accepts_der() {
     unsafe { mlkem::pc_mlkem_free(k) };
 }
 
-/// `pc_quic_stream_read` caps the caller-controlled `*out_len` so a
-/// hostile / pathological value (e.g. `SIZE_MAX`) cannot trigger a
-/// multi-GiB allocation inside the FFI. Above the cap, the call
-/// returns `BufferTooSmall` and rewrites `*out_len` to the documented
-/// maximum.
+/// `pc_quic_stream_read` clamps the caller-controlled `*out_len` to 1 MiB so
+/// a hostile / pathological value (e.g. `SIZE_MAX`) cannot trigger a
+/// multi-GiB allocation inside the FFI. The clamp happens before the
+/// NULL-buffer check, which still rejects a NULL `out` (with `*out_len`
+/// zeroed per the out-parameter contract) rather than aborting on the
+/// allocation.
 #[test]
-fn quic_stream_read_rejects_oversized_out_len() {
+fn quic_stream_read_clamps_oversized_out_len() {
     use core::ffi::c_char;
     // QuicRole::Client == 0 per the enum.
     let cfg = quic::pc_quic_cfg_new(0);
@@ -665,8 +710,8 @@ fn quic_stream_read_rejects_oversized_out_len() {
     let mut fin: i32 = 0;
     let st =
         unsafe { quic::pc_quic_stream_read(q, 0, core::ptr::null_mut(), &mut out_len, &mut fin) };
-    assert_eq!(st, PcStatus::BufferTooSmall);
-    assert_eq!(out_len, 1 << 20, "out_len must report the 1 MiB cap");
+    assert_eq!(st, PcStatus::NullPointer);
+    assert_eq!(out_len, 0);
 
     unsafe { quic::pc_quic_free(q) };
     unsafe { quic::pc_quic_cfg_free(cfg) };
@@ -2805,13 +2850,14 @@ fn quic_stream_read_defines_out_params_on_error() {
     assert_eq!(out_len, 0, "*out_len must be 0, not the capacity passed in");
     assert_eq!(fin, 0);
 
-    // Oversized capacity: BufferTooSmall reports the ceiling, fin is 0.
-    let mut out_len = usize::MAX;
+    // Capacity above the 1 MiB ceiling is clamped, not an error of its own:
+    // the unknown stream still answers Internal with both zeroed.
+    let mut big = vec![0u8; (1 << 20) + 16];
+    let mut out_len = big.len();
     let mut fin = 7i32;
-    let st =
-        unsafe { quic::pc_quic_stream_read(q, 4, core::ptr::null_mut(), &mut out_len, &mut fin) };
-    assert_eq!(st, PcStatus::BufferTooSmall);
-    assert_eq!(out_len, 1 << 20);
+    let st = unsafe { quic::pc_quic_stream_read(q, 4, big.as_mut_ptr(), &mut out_len, &mut fin) };
+    assert_eq!(st, PcStatus::Internal);
+    assert_eq!(out_len, 0);
     assert_eq!(fin, 0);
 
     // Non-zero capacity with a NULL buffer: NullPointer, both zeroed.
