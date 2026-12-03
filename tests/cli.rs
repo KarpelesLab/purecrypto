@@ -4194,6 +4194,17 @@ fn enc_roundtrip(tag: &str, alg: &str, key: &str, nonce: &str, pt: &[u8]) {
     );
     let rt = std::fs::read(dir.join("rt.bin")).unwrap();
     assert_eq!(rt, pt);
+    // Decrypted plaintext is the protected secret: written 0600, never 0644.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.join("rt.bin"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "{alg}: decrypted output mode {mode:o}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

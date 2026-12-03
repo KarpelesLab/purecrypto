@@ -162,8 +162,11 @@ fn print_chain(chain: &[Vec<u8>], showcerts: bool) {
 fn load_client_identity(cert_path: &str, key_path: &str) -> (Vec<Vec<u8>>, SigningKey) {
     let chain = load_cert_chain(cert_path);
     crate::util::warn_if_world_readable_key(key_path);
-    let key_pem = std::fs::read_to_string(key_path)
-        .unwrap_or_else(|e| die(format!("cannot read key file {key_path}: {e}")));
+    // Plaintext private key: wiped when it goes out of scope.
+    let key_pem = purecrypto::zeroize::Zeroizing::new(
+        std::fs::read_to_string(key_path)
+            .unwrap_or_else(|e| die(format!("cannot read key file {key_path}: {e}"))),
+    );
     let key = crate::util::signing_key_from_pem(&key_pem).unwrap_or_else(|| {
         die(format!(
             "{key_path}: client cert key must be RSA (PKCS#1 or PKCS#8), ECDSA (SEC1 or PKCS#8), \

@@ -229,7 +229,8 @@ fn load_root_key(ca: &CaDir) -> RootKey {
     if let Some(s) = ca.root_key().to_str() {
         crate::util::warn_if_world_readable_key(s);
     }
-    let raw = read_bytes(&ca.root_key());
+    // Plaintext root key: wiped when it goes out of scope.
+    let raw = Zeroizing::new(read_bytes(&ca.root_key()));
     let pem = core::str::from_utf8(&raw)
         .unwrap_or_else(|_| die(format!("{} is not PEM", ca.root_key().display())));
     if let Ok(k) = BoxedRsaPrivateKey::from_pkcs1_pem(pem) {

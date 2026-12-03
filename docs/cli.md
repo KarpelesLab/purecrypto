@@ -120,6 +120,10 @@ Algorithms: `AES-128-GCM`, `AES-256-GCM`, `CHACHA20-POLY1305`,
 `AES-256-KW`, `AES-128-KWP`, `AES-256-KWP`. On a tag failure nothing is
 written.
 
+Decrypted output (`-d`) is treated as a secret, like an unwrapped key: an
+`-out` file is created with mode `0600` and never overwrites an existing
+file, and raw plaintext is refused on a terminal (redirect stdout or use `-out`).
+
 `-aad` / `-aadfile` are authenticated by every AEAD above. AES key wrap
 (`-KW` / `-KWP`) has no associated-data input, so the flags are refused
 there rather than ignored.
@@ -967,5 +971,5 @@ purecrypto kdf argon2 -variant 2id -password-file - -salt "$(xxd -p salt.bin)" \
                       -t-cost 3 -m-cost 65536 -len 32 -binary -out k.bin
 purecrypto rand 12 -out nonce.bin
 purecrypto enc -alg AES-256-GCM -keyfile k.bin -nonce "$(xxd -p nonce.bin)" -in secret.txt -out secret.enc
-purecrypto enc -alg AES-256-GCM -keyfile k.bin -nonce "$(xxd -p nonce.bin)" -d -in secret.enc
+purecrypto enc -alg AES-256-GCM -keyfile k.bin -nonce "$(xxd -p nonce.bin)" -d -in secret.enc -out secret.dec.txt
 ```

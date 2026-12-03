@@ -89,7 +89,7 @@ enum PrivKey {
 }
 
 fn load_priv(path: &str) -> PrivKey {
-    load_priv_bytes(&read_secret_file(path))
+    load_priv_bytes(&Zeroizing::new(read_secret_file(path)))
 }
 
 /// [`load_priv`] over key bytes already read (so `-inkey -` is read once).
@@ -118,7 +118,7 @@ fn load_priv_bytes(raw: &[u8]) -> PrivKey {
 /// generic decoder then covers Ed25519/Ed448/ML-DSA/SLH-DSA and PKCS#8
 /// RSA/ECDSA.
 fn load_priv_dyn(path: &str) -> Box<dyn KeyPriv> {
-    let raw = read_secret_file(path);
+    let raw = Zeroizing::new(read_secret_file(path));
     let pem = core::str::from_utf8(&raw).unwrap_or_else(|_| die("key file is not UTF-8 PEM"));
     if let Ok(k) = BoxedRsaPrivateKey::from_pkcs1_pem(pem) {
         return Box::new(k);
@@ -461,11 +461,12 @@ fn run_encrypt(args: Args) {
     // Read the key once (it may be stdin): `-pubin` names public material,
     // anything else is treated as a private key and gets the permission
     // warning.
-    let raw_key = if pubin {
+    // May be a plaintext private key: wiped when it goes out of scope.
+    let raw_key = Zeroizing::new(if pubin {
         read_input(Some(inkey))
     } else {
         read_secret_file(inkey)
-    };
+    });
 
     // SM2 hybrid PKE (GB/T 32918.4 / RFC 8998): detect an SM2 key and route
     // before the RSA-only padding logic.
@@ -663,11 +664,12 @@ fn run_verify(args: Args) {
     // key file (the public key is derived from it), so it is read with the
     // group/world-readable warning the other secret-key readers apply.
     let pubin = args.flag("-pubin") || args.flag("--pubin");
-    let raw_key = if pubin {
+    // May be a plaintext private key: wiped when it goes out of scope.
+    let raw_key = Zeroizing::new(if pubin {
         read_input(Some(inkey))
     } else {
         read_secret_file(inkey)
-    };
+    });
     let key_pem = core::str::from_utf8(&raw_key).ok();
     if pubin && !key_pem.is_some_and(|pem| purecrypto::der::pem_decode(pem, "PUBLIC KEY").is_ok()) {
         die("-pubin requires a `-----BEGIN PUBLIC KEY-----` (SPKI) PEM in -inkey");

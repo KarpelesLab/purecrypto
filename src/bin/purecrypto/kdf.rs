@@ -12,6 +12,7 @@ use purecrypto::kdf::{
     CmacAes128Prf, CmacAes256Prf, HmacSha256Prf, HmacSha384Prf, HmacSha512Prf, Prf, kbkdf_counter,
     kbkdf_feedback, try_hkdf, try_pbkdf2,
 };
+use purecrypto::zeroize::Zeroizing;
 
 /// Cap on a single KDF output length: 1 GiB. Above this we refuse rather
 /// than `vec![0u8; len]` and OOM-abort on a garbage `-len`. Mirrors the
@@ -121,7 +122,8 @@ fn emit(args: &Args, out: &[u8]) {
         // `-out -`) stays allowed — printing hex to a terminal is the
         // intended interactive use.
         let private = matches!(dest, Some(p) if p != "-");
-        write_output_with_mode(dest, to_hex_line(out).as_bytes(), private);
+        let hex = Zeroizing::new(to_hex_line(out));
+        write_output_with_mode(dest, hex.as_bytes(), private);
     }
 }
 
@@ -157,7 +159,8 @@ fn run_hkdf(args: Args) {
     };
     let len = parse_len_capped(&args);
 
-    let mut out = vec![0u8; len];
+    // Derived key material: wiped when it goes out of scope.
+    let mut out = Zeroizing::new(vec![0u8; len]);
     // RFC 5869 caps HKDF output at `255 * HashLen`; the fallible entry point
     // reports an oversize `-len` as an error, which we turn into a clean die.
     let res = dispatch_digest!(alg, |D| { try_hkdf::<D>(&salt, &ikm, &info, &mut out) },
@@ -196,7 +199,8 @@ fn run_pbkdf2(args: Args) {
         die(format!("unsupported -hash for pbkdf2: {hash}"))
     };
 
-    let mut out = vec![0u8; len];
+    // Derived key material: wiped when it goes out of scope.
+    let mut out = Zeroizing::new(vec![0u8; len]);
     // A zero `-iter` is reported by the fallible KDF; the password is
     // scrubbed before the CLI dies on it.
     let res = dispatch_digest!(alg, |D| { try_pbkdf2::<D>(&pw, &salt, iter, &mut out) },
@@ -241,7 +245,8 @@ fn run_scrypt(args: Args) {
     }
     let log_n = n.trailing_zeros() as u8;
 
-    let mut out = vec![0u8; len];
+    // Derived key material: wiped when it goes out of scope.
+    let mut out = Zeroizing::new(vec![0u8; len]);
     scrypt(&pw, &salt, log_n, r, p, &mut out)
         .unwrap_or_else(|e| die(format!("scrypt failed: {e}")));
     zero_buf(&mut pw);
@@ -302,7 +307,8 @@ fn run_argon2(args: Args) {
         variant,
         version: 0x13,
     };
-    let mut out = vec![0u8; len];
+    // Derived key material: wiped when it goes out of scope.
+    let mut out = Zeroizing::new(vec![0u8; len]);
     argon2(&params, &pw, &salt, &[], &[], &mut out)
         .unwrap_or_else(|e| die(format!("argon2 failed: {e}")));
     zero_buf(&mut pw);
@@ -391,7 +397,8 @@ fn run_kbkdf(args: Args) {
         res.unwrap_or_else(|e| die(format!("kbkdf failed: {e}")));
     }
 
-    let mut out = vec![0u8; len];
+    // Derived key material: wiped when it goes out of scope.
+    let mut out = Zeroizing::new(vec![0u8; len]);
     match prf.as_str() {
         "hmac-sha256" => derive::<HmacSha256Prf>(&mode, &ki, &iv, &label, &context, &mut out),
         "hmac-sha384" => derive::<HmacSha384Prf>(&mode, &ki, &iv, &label, &context, &mut out),

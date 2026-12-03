@@ -147,7 +147,7 @@ fn run_decaps(args: Args) {
 
     // The decapsulation key is private-key material: warn if the file is
     // group/world-readable (same convention as the other `-key` readers).
-    let key_pem = read_secret_file(key_path);
+    let key_pem = purecrypto::zeroize::Zeroizing::new(read_secret_file(key_path));
     let key_pem = core::str::from_utf8(&key_pem).unwrap_or_else(|_| die("key is not valid PEM"));
     let ct_bytes = read_input(Some(ct_path));
 

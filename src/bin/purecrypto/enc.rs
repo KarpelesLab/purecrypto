@@ -7,7 +7,7 @@
 
 use crate::util::{
     Args, die, parse_hex_flag, read_input, read_secret_file, reject_extra_positionals,
-    write_output, write_output_with_mode, zero_buf,
+    write_output_with_mode, zero_buf,
 };
 use purecrypto::ascon::AsconAead128;
 use purecrypto::cipher::{
@@ -15,6 +15,7 @@ use purecrypto::cipher::{
     Aes256, Aes256Ccm, Aes256Ccm8, Aes256Gcm, Aes256Kw, Aes256Kwp, AesGcmSiv, AesSiv,
     ChaCha20Poly1305, XChaCha20Poly1305,
 };
+use purecrypto::zeroize::Zeroizing;
 
 #[derive(Clone, Copy)]
 enum Algo {
@@ -590,5 +591,9 @@ pub(crate) fn run(args: Args) {
     };
 
     zero_buf(&mut key);
-    write_output(dest, &result);
+    // Decrypted plaintext is exactly what the encryption protected: write it
+    // like other secrets (0600 + create_new for a file, no raw bytes to a
+    // terminal without `-out -`) and wipe the buffer afterwards.
+    let result = Zeroizing::new(result);
+    write_output_with_mode(dest, &result, /* private = */ decrypt);
 }

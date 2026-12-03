@@ -91,7 +91,8 @@ pub(crate) fn run(args: Args) {
     {
         warn_if_world_readable_key(p);
     }
-    let raw = read_input(in_path);
+    // Plaintext private key: wiped when it goes out of scope.
+    let raw = purecrypto::zeroize::Zeroizing::new(read_input(in_path));
     let pem = core::str::from_utf8(&raw).unwrap_or_else(|_| die("input is not valid UTF-8 PEM"));
 
     let key = if let Ok(k) = BoxedRsaPrivateKey::from_pkcs1_pem(pem) {

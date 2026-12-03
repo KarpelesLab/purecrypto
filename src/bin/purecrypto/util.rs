@@ -577,7 +577,8 @@ pub(crate) fn write_output_with_mode(path: Option<&str>, data: &[u8], private: b
         _ => {
             if private && std::io::IsTerminal::is_terminal(&std::io::stdout()) {
                 die(
-                    "refusing to write private key bytes to a terminal — pass `-out PATH` \
+                    "refusing to write secret bytes (key material or decrypted plaintext) \
+                     to a terminal — pass `-out PATH` \
                      to a file or `-out -` to confirm",
                 );
             }
