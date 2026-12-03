@@ -178,7 +178,7 @@ known limitations for each row live in [docs/validation.md](docs/validation.md).
 | `mayo` | MAYO_1/2/3/5 multivariate signatures (NIST additional signatures, Round 3 spec), allocation-free (opt-in) |
 | `faest` | FAEST v3 (NIST additional signatures, round 3): VOLE-in-the-head signatures over AES and Even–Mansour Rijndael, all 12 parameter sets (opt-in) |
 | `mqom` | MQOM v3 (NIST additional signatures, round 3): MQ-based MPC-in-the-head signatures, all 18 parameter sets (GF(2)/GF(16), L1/L3/L5, `-ct`/`-ot`), KAT-exact (opt-in) |
-| `sqisign` | SQIsign (NIST additional signatures, round 3) levels I/III/V, byte-exact with the official KATs |
+| `sqisign` | SQIsign (NIST additional signatures, round 3) levels I/III/V, byte-exact with the official KATs. Signatures are malleable (EUF-CMA, **not** SUF-CMA): do not use signature bytes as unique identifiers |
 | `uov` | UOV (Unbalanced Oil and Vinegar, NIST additional signatures round 3, spec v3.0): uov-Is/Ip/III/V × classic / pkc / pkc+skc, byte-exact with the official KATs (opt-in) |
 | `csidh` | CSIDH-512 / CSIDH-1024 isogeny key exchange with a constant-time group action, matching the authors' reference. **Not standardized; CSIDH-512's quantum security is estimated below NIST level 1** (Peikert; Bonnetain–Schrottenloher) — research / hybrid use only (opt-in) |
 | `qruov` | QR-UOV (NIST additional signatures, round 3, spec v3.0): quotient-ring UOV over GF(7)/GF(31)/GF(127), all 15 parameter sets with the AES and SHAKE PRGs, KAT-exact (opt-in) |

@@ -256,6 +256,37 @@ fn rejects_bad_lengths_and_noncanonical() {
     assert_eq!(sk.public_key(), pk);
 }
 
+/// Documents a known property, not a bug to be "fixed" silently: SQIsign
+/// signatures are **not strongly unforgeable**. In each basis-change matrix
+/// entry the top bit (`2^(f−1)`, `f = RESPONSE_BITS + HD_EXTRA_TORSION`) is
+/// unconstrained once the first nonzero entry is fixed; setting it shifts
+/// the kernel generator by a 2-torsion point, leaving the kernel, and so the
+/// recovered commitment and challenge, unchanged. The reference verifier
+/// accepts these encodings too and honest reference signers emit arbitrary
+/// values in that bit, so rejecting them would break interoperability. If
+/// this test starts failing, verification acceptance changed: make sure that
+/// was deliberate and update the module docs.
+#[cfg(feature = "cipher")]
+#[test]
+fn signatures_are_malleable() {
+    use lvl1::params::{FP2_ENCODED_BYTES, HD_EXTRA_TORSION, RESPONSE_BITS, RESPONSE_BYTES};
+    let recs = parse_kat(KAT1);
+    let inputs = kat_inputs(1);
+    let msg = &inputs[0].1;
+    let pk = SqisignL1PublicKey::from_bytes(&recs[0].sk[..SqisignL1PublicKey::LEN]).unwrap();
+    assert!(pk.verify(msg, &recs[0].sig));
+    let top = RESPONSE_BITS + HD_EXTRA_TORSION - 1;
+    let mut sig = recs[0].sig.clone();
+    for e in 1..4 {
+        sig[FP2_ENCODED_BYTES + RESPONSE_BYTES * e + top / 8] ^= 1 << (top % 8);
+    }
+    assert_ne!(sig, recs[0].sig);
+    assert!(
+        pk.verify(msg, &sig),
+        "a second encoding of the same signature verifies (not SUF-CMA)"
+    );
+}
+
 /// Every official secret key passes the structural checks of `from_bytes`.
 #[test]
 fn kat_secret_keys_are_well_formed() {

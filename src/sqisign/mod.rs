@@ -65,13 +65,31 @@
 //!
 //! Non-canonical field-element encodings in public keys and signatures
 //! (values `≥ p`) are rejected; the reference silently maps them to zero,
-//! which makes signatures malleable. Every honestly generated key and
-//! signature is unaffected.
+//! which would add yet another way to re-encode a signature. Every honestly
+//! generated key and signature is unaffected.
 //!
 //! Private keys are checked for structural validity on import (see
 //! [`SqisignL1PrivateKey::from_bytes`]), and the randomised searches of
 //! signing are capped, so a corrupted private key makes signing return
 //! [`Error::SigningFailed`] instead of panicking or looping forever.
+//!
+//! # Signatures are malleable (not SUF-CMA)
+//!
+//! SQIsign signatures are **not strongly unforgeable**: one signature has
+//! several distinct encodings that all verify. In the basis-change matrix
+//! the top bit (`2^(RESPONSE_BITS + 1)`) of every entry after the first
+//! nonzero one is unconstrained; flipping it moves the kernel generator by a
+//! point of order 2 without changing the kernel, so the recovered commitment
+//! and challenge are identical. The reference verifier accepts these
+//! encodings and honest reference signers emit either value of that bit, so
+//! this implementation accepts them too (rejecting them would break
+//! interoperability with the official KATs and with reference signers).
+//!
+//! Anyone holding a valid signature can therefore produce a different valid
+//! signature on the same message without the key. Do **not** use SQIsign
+//! signature bytes as unique identifiers (transaction IDs, replay-protection
+//! or deduplication keys, …); bind such identifiers to the signed message
+//! instead. Plain existential unforgeability (EUF-CMA) is unaffected.
 //!
 //! No allocator is needed. Key generation and signing work on large
 //! fixed-width integers on the stack (as the reference does); they run
