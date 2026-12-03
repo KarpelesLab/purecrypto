@@ -1940,33 +1940,33 @@ fn strong_lucas(n: &Ibz, ctx: &MontCtx) -> bool {
         let half = n.add(&Ibz::ONE).div_2exp(1);
         ctx.to_mont(&half)
     };
-    // binary Lucas chain on U, V, Q^k
+    // Binary Lucas chain on U, V, Q^k over the public bound of `d`. It
+    // starts from k = 0, (U, V, Q^k) = (0, 2, 1), which doubling leaves
+    // unchanged and one step turns into (1, P, Q): so leading zero bits
+    // and the first set bit need no special case, and every bit costs a
+    // doubling plus a step kept or dropped with a mask.
     let mut u = ctx.zero();
     let mut v = to_m(2);
     let mut qk = ctx.one;
-    let nb = d.bitsize();
-    let mut started = false;
-    for i in (0..nb).rev() {
-        if started {
-            // double
-            u = ctx.mul(&u, &v);
-            v = ctx.sub(&ctx.mul(&v, &v), &ctx.add(&qk, &qk));
-            qk = ctx.mul(&qk, &qk);
-        }
-        if (d.limbs[(i / 64) as usize] >> (i % 64)) & 1 == 1 {
-            if !started {
-                u = ctx.one;
-                v = pm;
-                qk = qm;
-                started = true;
-                continue;
-            }
-            // k -> k+1: U' = (P U + V)/2, V' = (D U + P V)/2
-            let nu = ctx.mul(&ctx.add(&ctx.mul(&pm, &u), &v), &inv2);
-            let nv = ctx.mul(&ctx.add(&ctx.mul(&dm, &u), &ctx.mul(&pm, &v)), &inv2);
-            u = nu;
-            v = nv;
-            qk = ctx.mul(&qk, &qm);
+    for i in (0..d.bitlen.max(1)).rev() {
+        u = ctx.mul(&u, &v);
+        v = ctx.sub(&ctx.mul(&v, &v), &ctx.add(&qk, &qk));
+        qk = ctx.mul(&qk, &qk);
+        // k -> k+1: U' = (P U + V)/2, V' = (D U + P V)/2
+        let nu = ctx.mul(&ctx.add(&ctx.mul(&pm, &u), &v), &inv2);
+        let nv = ctx.mul(&ctx.add(&ctx.mul(&dm, &u), &ctx.mul(&pm, &v)), &inv2);
+        let nq = ctx.mul(&qk, &qm);
+        let li = (i / 64) as usize;
+        let bit = if li < nlimbs(d.bitlen) {
+            (d.limbs[li] >> (i % 64)) & 1
+        } else {
+            0
+        };
+        let m = core::hint::black_box(bit.wrapping_neg());
+        for j in 0..ctx.nl {
+            u[j] = ct_sel(m, nu[j], u[j]);
+            v[j] = ct_sel(m, nv[j], v[j]);
+            qk[j] = ct_sel(m, nq[j], qk[j]);
         }
     }
     if ctx.eq(&u, &ctx.zero()) || ctx.eq(&v, &ctx.zero()) {
