@@ -1834,6 +1834,11 @@ impl<R: RngCore> ServerConnection12<R> {
         self.ems_session_hash = None;
         self.peer_offered_server_cert_type = false;
         self.peer_offered_client_cert_type = false;
+        // The certificate types are re-negotiated from the new hello (RFC
+        // 7250 §4.1): one that omits the extensions is back on X.509, not
+        // on whatever the previous handshake settled.
+        self.negotiated_server_cert_type = cert_type::X509;
+        self.negotiated_client_cert_type = cert_type::X509;
         self.on_client_hello(hs_type::CLIENT_HELLO, body, raw)
     }
 
