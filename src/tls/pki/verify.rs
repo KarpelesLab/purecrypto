@@ -1205,7 +1205,7 @@ fn enforce_constraints_on_cert(
                 .any(|n| ex.email.iter().any(|b| email_in_subtree(n, b)))
             || uris
                 .iter()
-                .any(|n| ex.uri.iter().any(|b| uri_in_subtree(n, b)))
+                .any(|n| ex.uri.iter().any(|b| uri_excluded_hit(n, b)))
             || dir_names
                 .iter()
                 .any(|n| ex.directory.iter().any(|b| dn_in_subtree(n, b, true)))
@@ -1363,7 +1363,14 @@ fn email_in_subtree(mailbox: &str, base: &str) -> bool {
 /// host, or an IP-literal host (`[::1]`, `10.0.0.1`). RFC 5280 §4.2.1.10:
 /// "The constraint MUST be specified as a fully qualified domain name"; a
 /// URI whose host is an IP address can therefore match no host-name subtree.
-fn uri_host(uri: &str) -> Option<&str> {
+///
+/// `backslash_ends_authority` picks how a `\` in the authority is read:
+/// RFC 3986 does not allow it there (so a lenient parser keeps it in the
+/// userinfo/host), while WHATWG URL parsing treats it as `/` for the special
+/// schemes (`https://evil.example\@victim.example/` is a request to
+/// `evil.example`). Name-constraint checks evaluate both readings
+/// ([`uri_in_subtree`], [`uri_excluded_hit`]).
+fn uri_host(uri: &str, backslash_ends_authority: bool) -> Option<&str> {
     let (scheme, rest) = uri.split_once(':')?;
     // RFC 3986 §3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
     let mut scheme_bytes = scheme.bytes();
@@ -1373,7 +1380,12 @@ fn uri_host(uri: &str) -> Option<&str> {
         return None;
     }
     let rest = rest.strip_prefix("//")?;
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let end = if backslash_ends_authority {
+        rest.find(['/', '?', '#', '\\'])
+    } else {
+        rest.find(['/', '?', '#'])
+    }
+    .unwrap_or(rest.len());
     let authority = &rest[..end];
     let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     // `[…]` is an IP-literal (IPv6 or IPvFuture); a bare host never contains
@@ -1390,9 +1402,21 @@ fn uri_host(uri: &str) -> Option<&str> {
 
 /// True if the host component of `uri` falls within the URI subtree `base`
 /// (a host or leading-dot domain, [`host_in_subtree`]). A URI with no host
-/// name component ([`uri_host`]) matches no subtree.
+/// name component ([`uri_host`]) matches no subtree. Used for `permitted`
+/// subtrees, so it fails closed: when a `\` makes the host ambiguous, both
+/// readings must fall within `base`.
 fn uri_in_subtree(uri: &str, base: &str) -> bool {
-    uri_host(uri).is_some_and(|host| host_in_subtree(host, base))
+    uri_host(uri, true).is_some_and(|host| host_in_subtree(host, base))
+        && uri_host(uri, false).is_some_and(|host| host_in_subtree(host, base))
+}
+
+/// Whether `uri` falls within the `excluded` URI subtree `base`. Fails
+/// closed: it is a hit when *either* reading of an ambiguous (`\`-bearing)
+/// authority falls within `base` (see [`uri_host`]); without a backslash the
+/// two readings coincide and this is [`uri_in_subtree`].
+fn uri_excluded_hit(uri: &str, base: &str) -> bool {
+    uri_host(uri, true).is_some_and(|host| host_in_subtree(host, base))
+        || uri_host(uri, false).is_some_and(|host| host_in_subtree(host, base))
 }
 
 /// One `AttributeTypeAndValue` of an RDN: the type OID body, and the value's
@@ -6484,39 +6508,80 @@ mod tests {
     #[test]
     fn uri_host_extraction() {
         assert_eq!(
-            super::uri_host("https://example.com/p"),
-            Some("example.com")
-        );
-        assert_eq!(super::uri_host("https://example.com"), Some("example.com"));
-        assert_eq!(
-            super::uri_host("https://example.com?x"),
+            super::uri_host("https://example.com/p", true),
             Some("example.com")
         );
         assert_eq!(
-            super::uri_host("https://example.com#x"),
+            super::uri_host("https://example.com", true),
             Some("example.com")
         );
         assert_eq!(
-            super::uri_host("https://u:p@example.com:8443/"),
+            super::uri_host("https://example.com?x", true),
             Some("example.com")
         );
         assert_eq!(
-            super::uri_host("ldap://Example.COM:389/dc=x"),
+            super::uri_host("https://example.com#x", true),
+            Some("example.com")
+        );
+        assert_eq!(
+            super::uri_host("https://u:p@example.com:8443/", true),
+            Some("example.com")
+        );
+        assert_eq!(
+            super::uri_host("ldap://Example.COM:389/dc=x", true),
             Some("Example.COM")
         );
-        assert_eq!(super::uri_host("https://10.0.0.1/"), None);
-        assert_eq!(super::uri_host("https://[::1]/"), None);
-        assert_eq!(super::uri_host("https://[::1]:8443/"), None);
-        assert_eq!(super::uri_host("mailto:a@example.com"), None);
-        assert_eq!(super::uri_host("urn:isbn:123"), None);
-        assert_eq!(super::uri_host("https:///path"), None);
-        assert_eq!(super::uri_host("//example.com/"), None);
-        assert_eq!(super::uri_host("example.com"), None);
-        assert_eq!(super::uri_host("1http://example.com/"), None);
+        assert_eq!(super::uri_host("https://10.0.0.1/", true), None);
+        assert_eq!(super::uri_host("https://[::1]/", true), None);
+        assert_eq!(super::uri_host("https://[::1]:8443/", true), None);
+        assert_eq!(super::uri_host("mailto:a@example.com", true), None);
+        assert_eq!(super::uri_host("urn:isbn:123", true), None);
+        assert_eq!(super::uri_host("https:///path", true), None);
+        assert_eq!(super::uri_host("//example.com/", true), None);
+        assert_eq!(super::uri_host("example.com", true), None);
+        assert_eq!(super::uri_host("1http://example.com/", true), None);
         assert_eq!(
-            super::uri_host("https://example.com@evil.example/"),
+            super::uri_host("https://example.com@evil.example/", true),
             Some("evil.example")
         );
+        // A backslash ends the authority under WHATWG, not under RFC 3986.
+        let ambiguous = "https://evil.example\\@victim.example/";
+        assert_eq!(super::uri_host(ambiguous, true), Some("evil.example"));
+        assert_eq!(super::uri_host(ambiguous, false), Some("victim.example"));
+    }
+
+    /// Regression: `https://evil.example\@victim.example/` was read with
+    /// host `victim.example` only, while WHATWG clients connect to
+    /// `evil.example`. Both readings are now evaluated, failing closed: an
+    /// excluded subtree for either host is hit, and a permitted subtree must
+    /// cover both.
+    #[test]
+    fn nc_uri_backslash_authority_fails_closed() {
+        use crate::x509::GeneralName::Uri;
+        let cn = DistinguishedName::common_name("uri");
+        let ambiguous = || [Uri("https://evil.example\\@victim.example/".into())];
+        for excluded in ["evil.example", "victim.example"] {
+            let nc = nc_ext(&[], &[Uri(excluded.into())], true);
+            assert!(
+                matches!(
+                    leaf_under(nc, &cn, &ambiguous()),
+                    Err(Error::BadCertificate)
+                ),
+                "excluded {excluded}"
+            );
+        }
+        for permitted in ["evil.example", "victim.example"] {
+            let nc = nc_ext(&[Uri(permitted.into())], &[], true);
+            assert!(
+                matches!(
+                    leaf_under(nc, &cn, &ambiguous()),
+                    Err(Error::BadCertificate)
+                ),
+                "permitted {permitted}"
+            );
+        }
+        let nc = nc_ext(&[Uri(".example".into())], &[], true);
+        leaf_under(nc, &cn, &ambiguous()).unwrap();
     }
 
     #[test]
