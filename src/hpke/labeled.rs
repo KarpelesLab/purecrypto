@@ -100,6 +100,7 @@ pub(crate) fn labeled_extract(
 ///
 /// Returns `false` (leaving `out` untouched) if `prk` is not `Nh` bytes or
 /// `out` is longer than HKDF can emit; see [`HpkeKdf::expand_parts`].
+#[must_use = "a `false` result means `out` was left unwritten"]
 pub(crate) fn labeled_expand(
     kdf: HpkeKdf,
     prk: &[u8],

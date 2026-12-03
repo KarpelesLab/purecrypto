@@ -318,7 +318,8 @@ impl HpkeKem {
         let mut pk_buf = [0u8; Self::MAX_N_ENC];
         if self == HpkeKem::DhkemX25519HkdfSha256 {
             let mut sk = [0u8; 32];
-            labeled_expand(kdf, dkp_prk.as_slice(), &suite_id, b"sk", &[], &mut sk);
+            let expanded = labeled_expand(kdf, dkp_prk.as_slice(), &suite_id, b"sk", &[], &mut sk);
+            debug_assert!(expanded, "LabeledExpand: PRK is Nh bytes and L is in range");
             let res = self.try_pk_from_sk(&sk, &mut pk_buf);
             match res {
                 Some(len) => {
@@ -339,7 +340,7 @@ impl HpkeKem {
                 // `counter` bound to a local: an inline temporary would be
                 // dropped while still borrowed (E0716) under the MSRV.
                 let counter_byte = [counter as u8];
-                labeled_expand(
+                let expanded = labeled_expand(
                     kdf,
                     dkp_prk.as_slice(),
                     &suite_id,
@@ -347,6 +348,7 @@ impl HpkeKem {
                     &[&counter_byte],
                     &mut bytes[..n_sk],
                 );
+                debug_assert!(expanded, "LabeledExpand: PRK is Nh bytes and L is in range");
                 bytes[0] &= bitmask;
                 // `try_pk_from_sk` enforces `1 <= sk < n`; anything outside the
                 // valid scalar range is rejected here and the loop retries with
@@ -426,7 +428,7 @@ impl HpkeKem {
         let suite_id = kem_suite_id(self.id());
         let kdf = self.kdf();
         let eae_prk = labeled_extract(kdf, b"", &suite_id, b"eae_prk", dh);
-        labeled_expand(
+        let expanded = labeled_expand(
             kdf,
             eae_prk.as_slice(),
             &suite_id,
@@ -434,6 +436,7 @@ impl HpkeKem {
             kem_context,
             shared,
         );
+        debug_assert!(expanded, "LabeledExpand: PRK is Nh bytes and L is in range");
     }
 
     /// `Encap(pkR)`: generates an ephemeral DH key, derives the shared

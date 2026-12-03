@@ -151,7 +151,7 @@ fn key_schedule(
 
     let nk = suite.aead.key_len();
     if nk != 0 {
-        labeled_expand(
+        let expanded = labeled_expand(
             kdf,
             secret.as_slice(),
             &suite_id,
@@ -159,10 +159,11 @@ fn key_schedule(
             &ks_context,
             &mut out.key[..nk],
         );
+        debug_assert!(expanded, "LabeledExpand: PRK is Nh bytes and L is in range");
     }
     let nn = suite.aead.nonce_len();
     if nn != 0 {
-        labeled_expand(
+        let expanded = labeled_expand(
             kdf,
             secret.as_slice(),
             &suite_id,
@@ -170,8 +171,9 @@ fn key_schedule(
             &ks_context,
             &mut out.base_nonce[..nn],
         );
+        debug_assert!(expanded, "LabeledExpand: PRK is Nh bytes and L is in range");
     }
-    labeled_expand(
+    let expanded = labeled_expand(
         kdf,
         secret.as_slice(),
         &suite_id,
@@ -179,6 +181,7 @@ fn key_schedule(
         &ks_context,
         &mut out.exporter_secret[..kdf.output_len()],
     );
+    debug_assert!(expanded, "LabeledExpand: PRK is Nh bytes and L is in range");
 
     Ok(())
 }
@@ -466,14 +469,16 @@ fn export_into(
         return Err(Error::ExportLengthExceeded);
     }
     let suite_id = suite.suite_id();
-    labeled_expand(
+    if !labeled_expand(
         suite.kdf,
         &exporter_secret[..nh],
         &suite_id,
         b"sec",
         &[exporter_context],
         out,
-    );
+    ) {
+        return Err(Error::ExportLengthExceeded);
+    }
     Ok(())
 }
 
