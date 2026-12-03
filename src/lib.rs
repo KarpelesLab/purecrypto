@@ -105,6 +105,8 @@ pub mod mlkem;
 
 #[cfg(feature = "ntru")]
 pub mod ntru;
+#[cfg(feature = "ntruprime")]
+pub mod ntruprime;
 
 #[cfg(feature = "quic")]
 pub mod quic;

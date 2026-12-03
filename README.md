@@ -166,6 +166,7 @@ known limitations for each row live in [docs/validation.md](docs/validation.md).
 | `mlkem` | ML-KEM-512/768/1024 (FIPS 203), no allocator needed |
 | `ntru` | NTRU KEM (NIST round-3 finalist): ntruhps2048509/2048677/4096821, ntruhrss701, no allocator needed (opt-in) |
 | `frodokem` | FrodoKEM and ephemeral eFrodoKEM, 640/976/1344 × AES/SHAKE (ISO/IEC 18033-2 Amd 2), no allocator needed (opt-in) |
+| `ntruprime` | NTRU Prime round 3: Streamlined NTRU Prime sntrup653–1277 (sntrup761 is OpenSSH's) and NTRU LPRime ntrulpr653–1277, no allocator needed (opt-in) |
 | `mldsa` | ML-DSA-44/65/87 (FIPS 204), hedged and deterministic |
 | `slhdsa` | SLH-DSA, all 12 parameter sets (FIPS 205) |
 | `falcon` | Falcon-512/1024 (FN-DSA, FIPS 206 draft) with a constant-time emulated-float sampler |
@@ -192,7 +193,7 @@ known limitations for each row live in [docs/validation.md](docs/validation.md).
 
 The default feature set is `std` plus most modules and the CLI. Opt-in
 features are `quic`, `hpke`, `ech`, `falcon`, `ristretto255`, `bip340`, the
-`zkp-*` set, the `hazmat-*` set, `dsa`, `bls`, `bn254`, `bls12-377`, `fpe`, `chunked`,
+`zkp-*` set, the `hazmat-*` set, `ntruprime`, `dsa`, `bls`, `bn254`, `bls12-377`, `fpe`, `chunked`,
 `legacy-ec`, `ec-custom`, `legacy-ciphers`, `legacy-hashes`, `vmac`, `tls-legacy`, `wasi-getrandom`,
 `ffi`, `tokio` and `mio`. Disable the defaults for a `no_std` build and re-enable
 only what you need:

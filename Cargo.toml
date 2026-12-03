@@ -258,6 +258,10 @@ ntru = ["hash", "rng"]
 # plain-LWE KEM. no_std + no-alloc: `A` is regenerated row by row; `cipher`
 # supplies AES-128 for the AES sets.
 frodokem = ["hash", "cipher", "rng"]
+# NTRU Prime (round 3): Streamlined NTRU Prime sntrup653/761/857/953/1013/1277
+# (sntrup761 is OpenSSH's) and NTRU LPRime ntrulpr*. no_std + no-alloc: SHA-512
+# hashing, AES-256-CTR (ntrulpr's Expand) and the RNG trait. Opt-in.
+ntruprime = ["hash", "cipher", "rng"]
 # Falcon / FN-DSA (FIPS 206 draft) — Falcon-512 and Falcon-1024: key
 # generation, signing, and verification. Signing uses an emulated constant-time
 # IEEE-754 double (FPEMU) for the FFT, LDL tree, and Gaussian sampler, so no
