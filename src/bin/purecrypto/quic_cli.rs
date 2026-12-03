@@ -226,7 +226,8 @@ fn close_info_line(info: Option<&CloseInfo>) -> String {
             };
             format!(
                 "closed: {kind} error {:#x} ({}) by {who}",
-                info.error_code, info.reason
+                info.error_code,
+                crate::util::terminal_safe(&info.reason)
             )
         }
     }

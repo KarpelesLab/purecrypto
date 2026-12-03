@@ -5558,6 +5558,95 @@ fn q_client_q_server_roundtrip() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// CLI-3: the CONNECTION_CLOSE reason phrase is peer-supplied (decoded
+/// UTF-8-lossy, which keeps control characters) and `q_server` logs it; it
+/// must be escaped, not written raw to the operator's terminal.
+#[test]
+fn q_server_escapes_peer_close_reason() {
+    use purecrypto::ec::Ed25519PrivateKey;
+    use purecrypto::rng::OsRng;
+    use purecrypto::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
+
+    let dir = std::env::temp_dir().join(format!("pc_quic_reason_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    let key = Ed25519PrivateKey::generate(&mut OsRng);
+    let validity = Validity::new(
+        Time::utc(2024, 1, 1, 0, 0, 0),
+        Time::utc(2034, 1, 1, 0, 0, 0),
+    );
+    let cert = Certificate::self_signed_general(
+        &CertSigner::Ed25519(&key),
+        &DistinguishedName::common_name("127.0.0.1"),
+        &validity,
+        1,
+        false,
+        &["127.0.0.1"],
+    )
+    .unwrap();
+    std::fs::write(&cert_path, cert.to_pem()).unwrap();
+    std::fs::write(&key_path, key.to_pkcs8_pem()).unwrap();
+
+    let server_proc = spawn_server_wait_listening(&[
+        "q_server",
+        "-accept",
+        "127.0.0.1:0",
+        "-cert",
+        cert_path.to_str().unwrap(),
+        "-key",
+        key_path.to_str().unwrap(),
+        "-alpn",
+        "h3",
+        "-www",
+    ]);
+    let port = server_proc.port;
+    let mut out = String::new();
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let (o, _ok) = run(
+            &[
+                "q_client",
+                "-connect",
+                &format!("127.0.0.1:{port}"),
+                "-insecure",
+                "-alpn",
+                "h3",
+                "-quiet",
+                "-close-code",
+                "7",
+                "-close-reason",
+                "bye\x1b[31m\nfake line",
+            ],
+            b"",
+        );
+        out = o;
+        if out.contains("hello from purecrypto q_server") {
+            break;
+        }
+    }
+    let stderr = server_proc.finish_with_stderr();
+    assert!(
+        out.contains("hello from purecrypto q_server"),
+        "no -www body: {out:?}"
+    );
+    assert!(
+        stderr.contains("closed: application error 0x7"),
+        "peer close not reported: {stderr}"
+    );
+    assert!(
+        !stderr.contains('\x1b'),
+        "raw ESC reached the terminal: {stderr:?}"
+    );
+    assert!(
+        !stderr.lines().any(|l| l.starts_with("fake line")),
+        "close reason forged a log line: {stderr:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The QUIC demo protocol beyond the single bidi echo, over a real UDP
 /// loopback: unidirectional streams, DATAGRAM frames, a client-initiated key
 /// update and connection-ID switch, and a second connection resuming the
