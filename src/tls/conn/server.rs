@@ -4188,6 +4188,15 @@ impl<R: RngCore> ServerConnection<R> {
                     mac.update(&[tag]);
                     mac.update(hash);
                 }
+                // Likewise a CRL added since issuance: a resumed handshake
+                // re-uses the issuing handshake's chain verification and
+                // never consults the CRL store, so a ticket minted before a
+                // revocation was published must stop opening. An empty
+                // store adds nothing (pre-existing tickets unaffected).
+                for digest in self.config.crls.digests() {
+                    mac.update(b"crl");
+                    mac.update(digest);
+                }
             }
         }
         if let Some(hooks) = self.hooks.as_ref() {
@@ -6599,6 +6608,64 @@ mod tests {
                 Err(Error::IllegalParameter)
             );
         }
+    }
+
+    /// A resumed TLS 1.3 handshake re-uses the issuing handshake's client
+    /// authentication and never consults the CRL store, so the ticket
+    /// sealing key is bound to the store: a CRL added since issuance makes
+    /// older tickets fail to open (full handshake, which checks the CRL).
+    #[test]
+    fn ticket_seal_key_is_bound_to_the_crl_store() {
+        use crate::ec::Ed25519PrivateKey;
+        use crate::rng::HmacDrbg;
+        use crate::x509::{CertSigner, CrlBuilder, DistinguishedName, Time};
+        let crls = |label: &[u8]| {
+            let mut seed = HmacDrbg::<Sha256>::new(label, b"nonce", &[]);
+            let key = Ed25519PrivateKey::generate(&mut seed);
+            let dn = DistinguishedName::common_name("ticket-crl-issuer");
+            let mut b = CrlBuilder::new(&dn, Time::utc(2025, 1, 1, 0, 0, 0), None);
+            b.revoke(&[0x42], Time::utc(2025, 1, 2, 0, 0, 0), None);
+            let crl = b.sign(&CertSigner::Ed25519(&key)).unwrap();
+            let mut store = crate::tls::pki::CrlStore::new();
+            store.add_der(crl.to_der().to_vec()).unwrap();
+            store
+        };
+        let (_, root_der) = {
+            let mut rng = HmacDrbg::<Sha256>::new(b"crl-bind-root", b"nonce", &[]);
+            let key = Ed25519PrivateKey::generate(&mut rng);
+            let cert = crate::x509::Certificate::self_signed_general(
+                &CertSigner::Ed25519(&key),
+                &DistinguishedName::common_name("crl-bind-root"),
+                &crate::x509::Validity::new(
+                    Time::utc(2024, 1, 1, 0, 0, 0),
+                    Time::utc(2034, 1, 1, 0, 0, 0),
+                ),
+                1,
+                true,
+                &[],
+            )
+            .unwrap();
+            (key, cert.to_der().to_vec())
+        };
+        let seal_key = |store: Option<crate::tls::pki::CrlStore>| {
+            let mut roots = crate::tls::RootCertStore::new();
+            roots.add_der(root_der.clone()).unwrap();
+            let mut cfg = test_server_config()
+                .with_ticket_key([0x36u8; 32])
+                .with_client_auth(roots, true);
+            if let Some(store) = store {
+                cfg = cfg.with_crls(store);
+            }
+            ServerConnection::new(cfg, HmacDrbg::<Sha256>::new(b"crl-bind-s", b"n", &[]))
+                .ticket_seal_key()
+                .unwrap()
+        };
+        let none = seal_key(None);
+        assert_eq!(none, seal_key(None));
+        let a = seal_key(Some(crls(b"crl-a")));
+        assert_ne!(none, a, "a CRL added after issuance must change the key");
+        assert_eq!(a, seal_key(Some(crls(b"crl-a"))));
+        assert_ne!(a, seal_key(Some(crls(b"crl-b"))));
     }
 
     /// `with_preferred_key_exchange_group` cannot widen
