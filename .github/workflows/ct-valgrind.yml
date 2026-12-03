@@ -231,9 +231,14 @@ jobs:
           if [ -n "${{ matrix.suppressions }}" ]; then
             supp=(--suppressions="${{ matrix.suppressions }}")
           fi
+          # Smaller superblocks: level V's fully unrolled field code
+          # otherwise overflows the arm64 JIT's spill area ("genSpill_ARM64:
+          # offsetB < 4096", a Valgrind crash, not a finding). Translation
+          # granularity only; memcheck's definedness tracking is unchanged.
           CT_REQUIRE_VALGRIND=1 valgrind --tool=memcheck --error-exitcode=1 \
             --track-origins=yes --leak-check=no --errors-for-leak-kinds=none \
             --num-callers=40 --error-limit=no --expensive-definedness-checks=yes \
+            --vex-guest-max-insns=25 \
             "${supp[@]}" "$CT_BIN" sqisign_lvl3_full sqisign_lvl5_full 2>&1 | tee memcheck-sqisign.log
           exit "${PIPESTATUS[0]}"
 
