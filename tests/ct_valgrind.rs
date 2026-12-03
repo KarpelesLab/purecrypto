@@ -124,6 +124,7 @@ use purecrypto::mlkem::{
 };
 use purecrypto::rsa::{BoxedRsaPrivateKey, RsaPrivateKey};
 use purecrypto::slhdsa::{self, ParamSet};
+use purecrypto::uov::{self, ParamSet as UovParamSet};
 use purecrypto::xmss::{XmssMtParamSet, XmssMtPrivateKey, XmssParamSet, XmssPrivateKey};
 use purecrypto::zkp::pedersen::{Commitment, Generator};
 use purecrypto::zkp::sign_to_contract as s2c;
@@ -198,6 +199,45 @@ fn secret_uint(v: &BoxedUint) -> BoxedUint {
     let out = BoxedUint::from_be_bytes(&v.to_be_bytes(v.bit_len().div_ceil(8)));
     ct::classify_val(out.as_limbs());
     out
+}
+
+// ---------------------------------------------------------------------------
+// UOV
+// ---------------------------------------------------------------------------
+
+/// UOV key generation from a secret `seed_sk` (via [`TaintRng`]) and signing
+/// with a public salt: `O`, `S`, the vinegar vector and the linear system are
+/// secret; `seed_pk`, the public key, the per-attempt accept bit and the
+/// signature are declassified (library-side for the first three).
+fn uov_case(set: UovParamSet, tag: u64) -> String {
+    let (sk, pk) = uov::PrivateKey::generate(set, &mut TaintRng::new(tag));
+    declassify(pk.to_bytes());
+    let sig = sk
+        .sign(&mut public_rng(tag + 1), b"ct_valgrind message")
+        .expect("signing");
+    declassify(&sig);
+    // A restored key: the whole encoding (`esk` or `csk`) classified.
+    let sk2 = uov::PrivateKey::from_bytes(set, sk.to_bytes()).expect("length");
+    classify(sk2.to_bytes());
+    let sig2 = sk2
+        .sign(&mut public_rng(tag + 2), b"ct_valgrind message 2")
+        .expect("signing");
+    declassify(&sig2);
+    assert!(pk.verify(&sig, b"ct_valgrind message"));
+    assert!(pk.verify(&sig2, b"ct_valgrind message 2"));
+    format!("pk={} sig={}", hex8(pk.to_bytes()), hex8(&sig))
+}
+
+fn uov_is_pkc_skc() -> String {
+    uov_case(UovParamSet::IsPkcSkc, 9300)
+}
+
+fn uov_ip_pkc() -> String {
+    uov_case(UovParamSet::IpPkc, 9310)
+}
+
+fn uov_ip_pkc_skc() -> String {
+    uov_case(UovParamSet::IpPkcSkc, 9320)
 }
 
 // ---------------------------------------------------------------------------
@@ -3243,6 +3283,9 @@ const CASES: &[Case] = &[
     ("faest128f", faest128f),
     ("gost256", gost256),
     ("sqisign_lvl1_field_ladders", sqisign_lvl1_field_ladders),
+    ("uov_is_pkc_skc", uov_is_pkc_skc),
+    ("uov_ip_pkc", uov_ip_pkc),
+    ("uov_ip_pkc_skc", uov_ip_pkc_skc),
 ];
 
 fn main() {
