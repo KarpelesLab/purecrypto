@@ -3752,8 +3752,9 @@ mod tests {
             "keyUsage without keyCertSign must not issue"
         );
 
-        // Case 3: neither extension present — unconstrained, exactly as
-        // before (v1-style roots must keep working).
+        // Case 3: neither extension present. A v3 certificate without
+        // `basicConstraints` or a `keyCertSign` keyUsage is a pin (OpenSSL
+        // `check_ca`), while a genuine v1 root keeps the legacy CA allowance.
         let bare = Certificate::self_signed_with_extensions(
             &pinned_signer,
             &pinned_name,
@@ -3762,10 +3763,40 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert_eq!(check(&bare, alloc::vec![victim.to_der().to_vec()]), Ok(()));
+        assert_eq!(check(&bare, alloc::vec![bare.to_der().to_vec()]), Ok(()));
+        assert_eq!(
+            check(&bare, alloc::vec![victim.to_der().to_vec()]),
+            Err(Error::BadCertificate),
+            "a bare v3 anchor must not issue"
+        );
+        // Strip the `[0] version` field (v3) to get the same body as v1.
+        let v1 = {
+            let tbs = bare.tbs_der().unwrap();
+            let hdr = match tbs[1] {
+                l if l < 0x80 => 2,
+                0x81 => 3,
+                0x82 => 4,
+                _ => unreachable!(),
+            };
+            let body = &tbs[hdr..];
+            assert_eq!(&body[..5], &[0xa0, 0x03, 0x02, 0x01, 0x02]);
+            let tbs = crate::der::encode_sequence(&body[5..]);
+            let sig = pinned_signer.sign(&tbs).unwrap();
+            let der = crate::der::encode_sequence(
+                &[
+                    tbs,
+                    pinned_signer.algorithm_identifier(),
+                    crate::der::encode_bit_string(&sig),
+                ]
+                .concat(),
+            );
+            Certificate::from_der(der).unwrap()
+        };
+        assert_eq!(v1.version(), Ok(1));
+        assert_eq!(check(&v1, alloc::vec![victim.to_der().to_vec()]), Ok(()));
         assert_eq!(
             check(
-                &bare,
+                &v1,
                 alloc::vec![deep.to_der().to_vec(), sub_ca.to_der().to_vec()]
             ),
             Ok(())
@@ -3784,6 +3815,79 @@ mod tests {
         )
         .unwrap();
         assert_eq!(check(&ca, alloc::vec![victim.to_der().to_vec()]), Ok(()));
+    }
+
+    /// Regression: a self-signed v3 certificate with no `basicConstraints`
+    /// (just a SAN — what many tools mint for a pinned server) used as a
+    /// trust anchor was given the legacy "no basicConstraints ⇒ maybe CA"
+    /// allowance and could issue a leaf for any host name. As OpenSSL's
+    /// `check_ca`, that allowance is now kept only for v1/v2 certificates or
+    /// a v3 one asserting `keyCertSign`; otherwise the anchor is a pin.
+    #[test]
+    fn v3_anchor_without_basic_constraints_is_a_pin() {
+        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
+        use crate::rng::HmacDrbg;
+        use crate::x509::{
+            CertSigner, DistinguishedName, GeneralName, KeyUsageBits,
+            extension::{key_usage, subject_alt_name},
+        };
+
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"v3-no-bc-anchor", b"n", &[]);
+        let pinned_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let other_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let pinned_signer = CertSigner::Ecdsa(&pinned_key);
+        let pinned_name = DistinguishedName::common_name("pinned.example");
+        let other_pub = crate::x509::AnyPublicKey::Ecdsa(other_key.public_key());
+        let now = Time::utc(2026, 1, 1, 0, 0, 0);
+        let check = |anchor: &Certificate, leaf: &Certificate| {
+            let mut store = RootCertStore::new();
+            store.add_der(anchor.to_der().to_vec()).unwrap();
+            verify_chain(&store, &[leaf.to_der().to_vec()], Some(&now), &policy()).map(|_| ())
+        };
+        let victim = Certificate::issue_with_extensions(
+            &pinned_signer,
+            &pinned_name,
+            &DistinguishedName::common_name("victim.example"),
+            &other_pub,
+            &validity(),
+            7,
+            &[subject_alt_name(&[GeneralName::Dns(
+                "victim.example".into(),
+            )])],
+        )
+        .unwrap();
+
+        // SAN-only v3 anchor: anchors itself, issues nothing.
+        let san_only = Certificate::self_signed_with_extensions(
+            &pinned_signer,
+            &pinned_name,
+            &validity(),
+            1,
+            &[subject_alt_name(&[GeneralName::Dns(
+                "pinned.example".into(),
+            )])],
+        )
+        .unwrap();
+        assert_eq!(check(&san_only, &san_only), Ok(()));
+        assert_eq!(
+            check(&san_only, &victim),
+            Err(Error::BadCertificate),
+            "a v3 anchor without basicConstraints or keyCertSign must not issue"
+        );
+
+        // A v3 anchor without basicConstraints but asserting keyCertSign
+        // keeps the legacy CA allowance.
+        let ku_ca = Certificate::self_signed_with_extensions(
+            &pinned_signer,
+            &pinned_name,
+            &validity(),
+            2,
+            &[key_usage(
+                KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN,
+            )],
+        )
+        .unwrap();
+        assert_eq!(check(&ku_ca, &victim), Ok(()));
     }
 
     /// Regression: a SAN dNSName with a trailing dot used to slip past an

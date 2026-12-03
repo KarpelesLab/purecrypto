@@ -39,9 +39,11 @@ pub(crate) struct TrustAnchor {
     /// carries — and OpenSSL does. Enforced only when actually present, so
     /// anchors without the field behave exactly as before.
     pub(crate) path_len_constraint: Option<u32>,
-    /// The anchor's own `basicConstraints.cA` flag, `None` when the
-    /// certificate carries no `basicConstraints` extension (v1 roots, and a
-    /// few old v3 ones). A trust anchor is normally "a name and a key" (RFC
+    /// The anchor's own `basicConstraints.cA` flag. `None` when the
+    /// certificate carries no `basicConstraints` extension and is either a
+    /// v1/v2 root or a v3 one whose `keyUsage` asserts `keyCertSign` (the
+    /// legacy-CA allowance, as OpenSSL's `check_ca`); a v3 certificate with
+    /// neither is recorded as `Some(false)`. A trust anchor is normally "a name and a key" (RFC
     /// 5280 §6.1), but the pinning pattern — adding a server's own
     /// *end-entity* certificate to the store so it anchors itself — puts
     /// `CA:FALSE` certificates in here too. Such an anchor must be able to
@@ -190,8 +192,20 @@ impl RootCertStore {
         // Whether the anchor may issue certificates at all (see
         // [`TrustAnchor::is_ca`] / [`TrustAnchor::key_usage`]): a pinned
         // end-entity certificate anchors itself and nothing else.
-        let is_ca = basic_constraints.map(|(is_ca, _)| is_ca);
         let key_usage = cert.key_usage().map_err(|_| Error::BadCertificate)?;
+        // A certificate without `basicConstraints` is a CA only by legacy
+        // allowance, and that allowance is scoped the way OpenSSL's
+        // `check_ca` scopes it: a v1/v2 certificate (which cannot carry
+        // extensions at all) keeps it, while a v3 certificate must at least
+        // assert `keyCertSign` in a `keyUsage` extension. A self-signed v3
+        // end-entity certificate with only a SAN — the typical pin — would
+        // otherwise anchor any certificate its key signs, for any name.
+        let is_ca = match basic_constraints {
+            Some((is_ca, _)) => Some(is_ca),
+            None if cert.version().map_err(|_| Error::BadCertificate)? < 3 => None,
+            None if key_usage.is_some_and(|ku| (ku & super::verify::KU_KEY_CERT_SIGN) != 0) => None,
+            None => Some(false),
+        };
         let extended_key_usages = cert
             .extended_key_usages()
             .map_err(|_| Error::BadCertificate)?;

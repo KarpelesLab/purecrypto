@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - *(dh)* lower `DhGroup::MAX_CUSTOM_GROUP_BITS` from 16384 to 8192 (the largest named group, ffdhe8192/group18): `from_custom`, `from_custom_unchecked` and `from_params` now reject wider peer-supplied primes, which could cost 30-60 s of CPU to validate
 
+### Fixed
+
+- *(tls/pki)* a v3 trust anchor without `basicConstraints` no longer issues certificates unless its `keyUsage` asserts `keyCertSign` (OpenSSL `check_ca`). **Behaviour change:** such an anchor — typically a self-signed, SAN-only server certificate added to `RootCertStore` as a pin — now anchors only itself (with the existing pinned-identity rules); before, it could vouch for a leaf it signed for any host name. v1/v2 roots keep the legacy CA allowance.
+
 ## [0.10.6](https://github.com/KarpelesLab/purecrypto/compare/v0.10.5...v0.10.6) - 2026-11-11
 
 ### Other

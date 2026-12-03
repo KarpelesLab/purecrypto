@@ -1369,6 +1369,30 @@ impl Certificate {
         Ok(out)
     }
 
+    /// The certificate's X.509 version as a number (1, 2 or 3), read from the
+    /// TBSCertificate `version` field (absent means v1, RFC 5280 §4.1.2.1).
+    pub(crate) fn version(&self) -> Result<u8, Error> {
+        let tbs_bytes = self.parts()?.tbs;
+        let mut outer = Reader::new(tbs_bytes);
+        let mut seq = outer.read_sequence()?;
+        if seq.peek_tag() == Some(tag::context(0)) {
+            let body = seq.read_tlv(tag::context(0))?;
+            let mut vr = Reader::new(body);
+            let v = vr.read_integer_bytes()?;
+            vr.finish()?;
+            // INTEGER 0 ⇒ v1, INTEGER 1 ⇒ v2, INTEGER 2 ⇒ v3.
+            match v {
+                [0] => Ok(1),
+                [1] => Ok(2),
+                [2] => Ok(3),
+                _ => Err(Error::Malformed),
+            }
+        } else {
+            // Default is v1 when the version field is absent.
+            Ok(1)
+        }
+    }
+
     /// Walks the certificate's `extensions` field, calling `f(oid, critical,
     /// value)` for each entry. Returns `Ok(())` if the certificate has no
     /// extensions block at all.
@@ -1380,27 +1404,7 @@ impl Certificate {
         // version is v3 (`INTEGER 2`). Re-parse the version field from the
         // raw TBSCertificate so we can enforce this constraint regardless
         // of what `tbs_after_algid` chose to skip.
-        let tbs_bytes = self.parts()?.tbs;
-        let version = {
-            let mut outer = Reader::new(tbs_bytes);
-            let mut seq = outer.read_sequence()?;
-            if seq.peek_tag() == Some(tag::context(0)) {
-                let body = seq.read_tlv(tag::context(0))?;
-                let mut vr = Reader::new(body);
-                let v = vr.read_integer_bytes()?;
-                vr.finish()?;
-                // INTEGER 0 ⇒ v1, INTEGER 1 ⇒ v2, INTEGER 2 ⇒ v3.
-                match v {
-                    [0] => 1u8,
-                    [1] => 2u8,
-                    [2] => 3u8,
-                    _ => return Err(Error::Malformed),
-                }
-            } else {
-                // Default is v1 when the version field is absent.
-                1u8
-            }
-        };
+        let version = self.version()?;
 
         let mut seq = self.tbs_after_algid()?;
         // The names are validated exactly as `DistinguishedName::decode`
