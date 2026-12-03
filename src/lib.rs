@@ -108,12 +108,12 @@ pub mod hqc;
 #[cfg(feature = "mlkem")]
 pub mod mlkem;
 
+#[cfg(feature = "bike")]
+pub mod bike;
 #[cfg(feature = "ntru")]
 pub mod ntru;
 #[cfg(feature = "ntruprime")]
 pub mod ntruprime;
-#[cfg(feature = "bike")]
-pub mod bike;
 
 #[cfg(feature = "quic")]
 pub mod quic;

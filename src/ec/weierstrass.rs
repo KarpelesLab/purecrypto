@@ -594,12 +594,14 @@ impl<const L: usize> Engine<L> {
     // --- scalar (mod n) arithmetic, plain residues --------------------------
 
     /// The field prime `p`.
+    #[cfg(feature = "gost")]
     #[inline]
     pub(crate) fn field_prime(&self) -> &Uint<L> {
         &self.p
     }
 
     /// The subgroup order `n`.
+    #[cfg(feature = "gost")]
     #[inline]
     pub(crate) fn subgroup_order(&self) -> &Uint<L> {
         &self.n
