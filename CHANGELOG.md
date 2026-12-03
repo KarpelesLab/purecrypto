@@ -7,6 +7,152 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.7](https://github.com/KarpelesLab/purecrypto/compare/v0.10.6...v0.10.7) - 2026-12-03
+
+### Added
+
+- *(bike)* add the BIKE specification v5.1 sets (bike::v51)
+- *(mqom)* MQOM v3 signatures, all 18 round-3 parameter sets
+- *(sdith)* SDitH v3 signatures, all twelve round-3 parameter sets
+- *(snova)* SNOVA v3.1 (round 3) signatures, all 18 recommended sets
+- *(qruov)* QR-UOV round-3 signatures, all 30 official variants
+- *(csidh)* CSIDH-512/1024 key exchange with a constant-time group action
+- *(uov)* UOV round-3 signatures, all 12 instances, KAT-exact
+- *(key)* wire GOST, MAYO, CROSS, FAEST, SQIsign and RSA-KEM into the key facade
+- *(sqisign)* key generation and signing, byte-exact with the round-3 KATs
+- *(sqisign)* SQIsign round-3 verification for NIST levels I/III/V
+- *(faest)* add FAEST v3 signatures (all 12 parameter sets)
+- *(rsa)* add RSA-KEM (ISO/IEC 18033-2 11.5, RFC 9690)
+- *(ffi)* name the FFDHE groups in purecrypto.h
+- *(tls)* negotiate the RFC 7919 FFDHE groups in TLS 1.3 and DTLS 1.3
+- *(dh)* add the RFC 7919 FFDHE groups ffdhe2048 through ffdhe8192
+- *(mayo)* MAYO_1/2/3/5 signatures (Round 3 specification)
+- *(gost)* GOST R 34.10-2012 signatures and VKO key agreement
+- *(hqc)* add HQC-1/3/5 KEM (specification v5.1)
+- *(bike)* add BIKE Level 1/3/5 KEM (round-4 spec v5.2)
+- *(mceliece)* additive-FFT decoder, README and CI lean-feature entry
+- *(mceliece)* Classic McEliece KEM, all ten round-4 parameter sets
+- *(cross)* CROSS signatures (spec v2.2), all 18 parameter sets
+- *(ntruprime)* add Streamlined NTRU Prime and NTRU LPRime KEMs
+- *(frodokem)* add FrodoKEM and eFrodoKEM (640/976/1344 x AES/SHAKE)
+- *(ntru)* add the NTRU round-3 KEM (HPS-2048-509/677, HPS-4096-821, HRSS-701)
+
+### Fixed
+
+- *(sqisign)* select the A = 0 doubling in the bi-ladder without a branch
+- *(sqisign)* declassify the published curves before the hint searches
+- *(sqisign)* act on degenerate-point verdicts once, after the work
+- *(sqisign)* run the 2^e pairing dlog without secret-dependent exits
+- *(sqisign)* keep select_basis's independence tests opaque
+- *(sqisign)* drop the zero-limb shortcut from Ibz::mul
+- *(csidh)* compare public integers with a borrow chain (armv7 memcheck)
+- *(csidh)* carry chains in GF(p) add/sub without secret branches
+- *(ntru)* keep the sorting-network swap mask opaque
+- *(mayo)* keep the scalar GF(16) masks opaque in mul_u64
+- *(sqisign)* reject malformed private keys and stop signing from panicking or hanging
+- *(tls)* bind TLS 1.3 session tickets to the listener's CRL store
+- *(tls)* check QUIC handshake messages against their encryption level
+- *(tls)* bind TLS 1.3 session tickets to the issuing SNI
+- *(tls)* drop the TLS 1.3 client's ephemeral key-exchange secrets after ServerHello
+- *(tls)* abort when ECH acceptance flips between HRR and ServerHello
+- *(tls)* abort on a malformed outer ECH extension instead of ignoring it
+- *(tls)* reject compressed P-256/P-384 key shares in TLS 1.3
+- *(tls)* keep the preferred key-exchange group inside ServerConfig::groups
+- *(tls)* refuse the TLS 1.3 exporter until the handshake completes
+- *(sdith)* validate the witness and syndrome on private-key import
+- *(uov)* check expanded private keys against their seed on import
+- *(qruov)* hedge the signing seeds with the key and message
+- *(mqom)* hedge the signing master seed and salt with the key and message
+- *(sdith)* bounds-check the multi-key batch in release builds
+- *(sdith)* hedge the signing salt and root seed with the key and message
+- *(cross)* hedge the signing root seed and salt with the key and message
+- *(dtls)* wipe the DTLS 1.3 client's ephemeral key-exchange secrets
+- *(dtls)* bound the DTLS 1.3 server's post-cookie reassembly memory
+- *(dtls)* drop plaintext Finished messages on the epoch-0 path
+- *(tls-legacy)* wipe the legacy RNG seed, re-check client auth, close CCS window
+- *(tls12,dtls)* accept only uncompressed EC points in ECDHE key exchange
+- *(tls12)* reset negotiated certificate types on renegotiation
+- *(tls-legacy)* refuse a non-empty renegotiation_info on legacy hellos
+- *(tls12)* bind TLS 1.2 session tickets to the SNI they were issued for
+- *(tls12,dtls)* bind session tickets to the listener's CRL store
+- *(zkp)* require clear exponent bits in an exact-value rangeproof header
+- *(zkp)* reject a whitelist ring key at infinity in verify
+- *(ec)* debug-assert CPU support in the safe curve25519 IFMA wrappers
+- *(ec)* reject bytes after the SPKI in the signature registry parsers
+- *(ec)* tighten RFC 8410 PKCS#8 header parsing
+- *(ec)* bound random scalar draws where the caller can fail
+- *(sm2)* build the encryption shared secret without reallocating
+- *(ec)* size the RFC 6979 candidate buffer to whole HMAC blocks
+- *(tls/pki)* read a backslash in a URI authority both ways for name constraints
+- *(tls/pki)* apply the store's distrust list to a delegated OCSP responder
+- *(pkcs12)* wipe password-derived KDF temporaries, AES key copies and PBE IVs
+- *(x509)* treat every inet_aton IPv4 spelling as IP-shaped; refuse empty DNS labels
+- *(tls/pki)* a v3 anchor without basicConstraints is a CA only with keyCertSign
+- *(hpke)* stop ignoring LabeledExpand's success flag
+- *(jose)* verify RSA JWK dp, dq and qi against d, p and q at import
+- *(jose)* reject non-minimal Base64urlUInt members in RSA JWKs
+- *(dh)* bound the private-key ladder by the group width in from_bytes
+- *(rsa)* reject private-key primes too small for the CRT path
+- *(dh)* cap peer-supplied custom groups at 8192 bits
+- *(cli)* refuse non-UTF-8 arguments instead of panicking
+- *(cli)* drop truncated UDP datagrams in the QUIC socket reader
+- *(cli)* wipe loaded private keys, derived keys and decrypted plaintext
+- *(cli)* cap the reply q_client buffers at 64 MiB
+- *(cli)* check CRL freshness, issuer and cRLSign in crl -verify
+- *(cli)* escape the peer's QUIC close reason before logging it
+- *(cli)* escape the client's SNI before printing it in s_server
+- *(cli)* serialize CA ledger appends under the CA lock
+- *(cli)* fail closed on a lost or corrupt CA revocation ledger
+- *(mceliece)* wipe the Goppa polynomial copy in pk_gen
+- *(csidh)* wipe the secret intermediates of the group action
+- *(quic)* bound the handshake of address-validated server connections
+- *(hash)* wipe the padded input block in KeccakXn::new
+- *(rng,kdf)* skip raw syscalls on 32-bit-pointer x86_64/aarch64 ABIs
+- *(aead)* fallible try_encrypt/try_decrypt for GCM-SIV and (X)ChaCha20-Poly1305; HPKE uses them
+- *(simd)* gate the aarch64 NEON ChaCha20 and BLAKE3 kernels on NEON
+- *(dtls)* checked CID range end in peek_connection_id
+- *(ffi)* report malformed AEAD/KW/OAEP inputs as PC_BAD_ENCODING
+- *(ffi)* clamp pc_quic_stream_read capacity; document pc_tls_feed consumed
+- *(ffi)* read caller element arrays with read_unaligned
+- *(ffi)* wipe pc_aead_decrypt's working buffer on every exit path
+- *(key)* wipe the stack copy of KEM / ECDH shared secrets in facade impls
+- *(test)* check testdata out without CRLF conversion
+- *(rng)* silence the unused test import on architectures without a getrandom syscall path
+- *(rsa)* build the tests in lean rsa / der / alloc combinations
+- *(cross)* branch-free sample conversion and declassified public values
+- *(sqisign)* keep GF(p) masks opaque so they stay branch-free
+- *(mayo)* remove compiler-introduced secret branches in signing
+- *(bike)* rotate the syndrome without a secret shift count
+- *(hqc)* constant-time support expansion and declassified sampler verdict
+- *(mceliece)* remove compiler-introduced secret branches
+- rustfmt module order and gate GOST-only Weierstrass accessors
+
+### Other
+
+- *(sqisign)* record the constant-time rework plan and step-2 state
+- *(ct-valgrind)* opt-in full SQIsign level-I keygen + sign case
+- *(ct-valgrind)* suppress a Valgrind AArch32 false positive in SDitH
+- *(sqisign)* document that signatures are malleable (not SUF-CMA)
+- *(fuzz)* route CompressedCertificate decoding through the handshake-message dispatcher
+- *(jose)* merge each JWE recipient's header once at parse time
+- *(rsa)* note that an RSA-KEM key pair must not be reused elsewhere
+- *(rng)* move the CTR_DRBG comment onto the nist_kat module
+- *(fpe)* document FF1's quadratic cost in the message length
+- *(falcon)* match verify's documented error contract to its behaviour
+- *(lms,xmss)* warn that seeded stateful-key constructors restart at index 0
+- *(ct)* MQOM key generation, key import and signing under memcheck
+- *(ct)* SDitH key generation and signing under Valgrind memcheck
+- *(ct)* cover SNOVA keygen and signing under Valgrind
+- *(ct)* cover QR-UOV key generation and signing
+- *(ct)* check the CSIDH-512 group action under Valgrind memcheck
+- *(readme)* repair the opt-in feature list garbled by concurrent merges
+- *(ct)* UOV keygen and signing under memcheck
+- *(ct)* cover the new post-quantum KEMs, signatures and GOST under Valgrind
+- *(interop)* run the RFC 7919 FFDHE groups against the peers that have them
+- *(cli)* -groups / -key-shares parse the FFDHE group names
+- clean up for Rust 1.100 rustfmt and clippy
+- *(rng)* add the NIST PQCgenKAT AES-256 CTR_DRBG for reproducing PQC .rsp KATs
+
 ### Changed
 
 - *(dh)* lower `DhGroup::MAX_CUSTOM_GROUP_BITS` from 16384 to 8192 (the largest named group, ffdhe8192/group18): `from_custom`, `from_custom_unchecked` and `from_params` now reject wider peer-supplied primes, which could cost 30-60 s of CPU to validate
