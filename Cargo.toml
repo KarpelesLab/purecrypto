@@ -324,6 +324,10 @@ csidh = ["hash", "rng"]
 # over GF(7)/GF(31)/GF(127), all 15 parameter sets x {AES, SHAKE} public-seed
 # PRG. Needs alloc (public keys up to 173 KB, key-generation matrices).
 qruov = ["hash", "cipher", "rng", "alloc"]
+# SNOVA (NIST additional signatures, round 3, spec v3.1): multivariate UOV
+# signatures over a noncommutative matrix ring, all 18 recommended parameter
+# sets (SHAKE and AES public-key expansion). Opt-in; allocation-free.
+snova = ["hash", "cipher", "rng"]
 # Ascon (NIST SP 800-232 lightweight cryptography): Ascon-AEAD128 plus
 # Ascon-Hash256 / Ascon-XOF128 / Ascon-CXOF128, all from one 320-bit
 # permutation.

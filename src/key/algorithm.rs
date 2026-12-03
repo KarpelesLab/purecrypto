@@ -142,6 +142,8 @@ pub enum Algorithm {
     Csidh1024,
     /// QR-UOV (round 3, specification v3.0), any of its 30 parameter sets.
     QrUov,
+    /// SNOVA (round 3, specification v3.1), any of its 18 parameter sets.
+    Snova,
 }
 
 /// The asymmetric operation a key was asked to perform.
