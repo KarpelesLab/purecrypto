@@ -39,6 +39,8 @@ mod imp {
     const IPV6_RECVTCLASS: i32 = 66;
     const AF_INET: u16 = 2;
     const AF_INET6: u16 = 10;
+    /// `msg_flags` bit: the datagram was longer than the buffer.
+    const MSG_TRUNC: i32 = 0x20;
 
     // Linux LP64 layouts (identical on x86_64 and aarch64).
     #[repr(C)]
@@ -202,6 +204,10 @@ mod imp {
 
     /// `recvmsg(2)` returning the bytes received, the source address, and the
     /// datagram's IP ECN codepoint.
+    ///
+    /// A datagram longer than `buf` comes back truncated (`MSG_TRUNC`); it is
+    /// dropped — reported as 0 bytes, which every caller ignores — rather
+    /// than handed on as if the prefix were the whole datagram.
     pub(crate) fn recv_ecn(
         sock: &impl AsRawFd,
         buf: &mut [u8],
@@ -235,6 +241,9 @@ mod imp {
         let addr = parse_addr(&name).ok_or_else(|| io::Error::other("unknown address family"))?;
         let ctrl_len = msg.controllen.min(control.len());
         let ecn = parse_ecn(&control[..ctrl_len]);
+        if msg.flags & MSG_TRUNC != 0 {
+            return Ok((0, addr, ecn));
+        }
         Ok((n as usize, addr, ecn))
     }
 }
@@ -288,5 +297,20 @@ mod tests {
         let (n, _from, ecn) = recv_ecn(&rx, &mut buf).unwrap();
         assert_eq!(&buf[..n], b"ecn-ping");
         assert_eq!(ecn, EcnCodepoint::Ect0, "received codepoint is ECT(0)");
+    }
+
+    /// A datagram larger than the receive buffer is dropped (0 bytes), not
+    /// delivered as a truncated prefix.
+    #[test]
+    fn truncated_datagram_is_dropped() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.send_to(&[0x5a; 200], rx.local_addr().unwrap()).unwrap();
+        tx.send_to(b"fits", rx.local_addr().unwrap()).unwrap();
+        let mut buf = [0u8; 64];
+        let (n, _from, _ecn) = recv_ecn(&rx, &mut buf).unwrap();
+        assert_eq!(n, 0, "truncated datagram was delivered");
+        let (n, _from, _ecn) = recv_ecn(&rx, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"fits");
     }
 }
