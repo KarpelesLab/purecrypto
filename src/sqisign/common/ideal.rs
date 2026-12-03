@@ -2,12 +2,16 @@
 //! sampling (reference `quaternion/ref/lvlx/{ideal,lll_applications,protocol}.c`
 //! and `quat_lattice_sample_from_ball` of `lattice.c`).
 //!
-//! Variable time, like the reference's quaternion layer.
+//! Constant time in the values except for declassified verdicts: case
+//! splits on secret parities and norms are masked selects, and the
+//! searches (prime-norm sampling, small-equivalent enumeration, ball
+//! sampling) declassify one verdict per trial, each with its argument at
+//! the site (see `docs/sqisign-constant-time.md` and `docs/validation.md`).
 
 #![allow(dead_code)]
 
 use super::consts::{QUAT_PRIME_COFACTOR, QUATALG_PINFTY_P};
-use super::ibz::Ibz;
+use super::ibz::{Ibz, ct_mask};
 use super::lll::{quat_lll_dual_reduce_ideal, quat_lll_reduce_o0_ideal};
 use super::params::{QUAT_EQUIV_BOUND_COEFF, QUAT_PRIMALITY_NUM_ITER};
 use super::quat::*;
@@ -74,6 +78,13 @@ fn vec2(a: &Ibz, b: &Ibz) -> IbzVec2 {
 
 /// `quat_ideal_create_O0_inert_odd`; leaves `ideal` untouched when the
 /// generator does not give an inert ideal.
+///
+/// The reference's fix-up for a generator whose `j`-part norm `s` shares a
+/// factor with `norm` (multiply by `q + j`, `q` the largest divisor of
+/// `norm` prime to `s`) is computed in every case and selected with a
+/// mask. Its loop dividing `norm` by `gcd(q, s)` until they are coprime is
+/// replaced by one gcd: `q = norm / gcd(norm, s^(2^t) mod norm)` with
+/// `2^t` at least the largest exponent of a prime in the odd `norm`.
 pub(crate) fn quat_ideal_create_o0_inert_odd(
     ideal: &mut QuatIdeal,
     gn: &QuatAlgElem,
@@ -86,27 +97,35 @@ pub(crate) fn quat_ideal_create_o0_inert_odd(
     let mut tmp = tmp_gen.coord.v[2].mul(&tmp_gen.coord.v[2]);
     let r = tmp_gen.coord.v[3].mul(&tmp_gen.coord.v[3]);
     tmp = tmp.add(&r);
-    let mut s = Ibz::modulo(&tmp, norm);
-    tmp = Ibz::gcd(norm, &s);
-    if !tmp.is_one() {
-        let mut q = *norm;
-        while !tmp.is_one() {
-            q = Ibz::div(&q, &tmp).0;
-            tmp = Ibz::gcd(&q, &s);
-        }
-        let mut mul_helper = QuatAlgElem::set(1, 0, 0, 1, 0);
-        mul_helper.coord.v[0] = q;
-        tmp_gen = quat_alg_mul(&mul_helper, &tmp_gen);
-        for i in 0..4 {
-            tmp_gen.coord.v[i] = Ibz::modulo(&tmp_gen.coord.v[i], norm);
-        }
-        quat_alg_normalize(&mut tmp_gen);
-        let t2 = tmp_gen.coord.v[2].mul(&tmp_gen.coord.v[2]);
-        let r = tmp_gen.coord.v[3].mul(&tmp_gen.coord.v[3]);
-        s = t2.add(&r);
-        tmp = Ibz::gcd(&s, norm);
+    let s0 = Ibz::modulo(&tmp, norm);
+    let g0 = Ibz::gcd(norm, &s0);
+    let fix = !g0.one_mask();
+    // An odd `norm < 2^B` has prime exponents below `B`.
+    let rounds = 32 - (norm.get_bound().max(1) as u32).leading_zeros();
+    let mut pw = s0;
+    for _ in 0..rounds {
+        pw = Ibz::modulo(&pw.mul(&pw), norm);
     }
-    if tmp.is_one() {
+    let q = Ibz::div(norm, &Ibz::gcd(norm, &pw)).0;
+    let mut mul_helper = QuatAlgElem::set(1, 0, 0, 1, 0);
+    mul_helper.coord.v[0] = q;
+    let mut fixed = quat_alg_mul(&mul_helper, &tmp_gen);
+    for i in 0..4 {
+        fixed.coord.v[i] = Ibz::modulo(&fixed.coord.v[i], norm);
+    }
+    quat_alg_normalize(&mut fixed);
+    let t2 = fixed.coord.v[2].mul(&fixed.coord.v[2]);
+    let r = fixed.coord.v[3].mul(&fixed.coord.v[3]);
+    let s1 = t2.add(&r);
+    let g1 = Ibz::gcd(&s1, norm);
+    tmp_gen = quat_alg_elem_select(fix, &fixed, &tmp_gen);
+    let s = Ibz::ct_select(fix, &s1, &s0);
+    let tmp = Ibz::ct_select(fix, &g1, &g0);
+    // Declassified: after the fix-up `s` is prime to `norm` for every
+    // generator this layer produces (true in every one of the ~2,200 calls
+    // of the 300 official KAT runs); the reference leaves `ideal` as it is
+    // otherwise.
+    if crate::ct::declassify_value(tmp.one_mask()) != 0 {
         let tmp = s.add(&s);
         let (t, _) = Ibz::invmod(&tmp, norm);
         let d_neg = tmp_gen.coord.v[3].neg();
@@ -145,9 +164,13 @@ pub(crate) fn quat_ideal_create_o0_odd(
     let mut setter = QuatAlgElem::set(1, 0, 0, 0, 0);
     setter.coord.v[0] = *norm;
     uv = ibz_vec_2_gaussian_gcd(&uv, &vec2(&setter.coord.v[0], &setter.coord.v[1]));
+    // The unit `±i` becomes 1 (a masked select; the selected pair carries
+    // the larger bounds of the two, the same values).
     let tmp = uv.v[1].neg();
-    if uv.v[0].is_zero() && (tmp.is_one() || uv.v[1].is_one()) {
-        uv = ibz_vec_2_set(1, 0);
+    let unit_i = uv.v[0].zero_mask() & (tmp.one_mask() | uv.v[1].one_mask());
+    let one = ibz_vec_2_set(1, 0);
+    for i in 0..2 {
+        uv.v[i] = Ibz::ct_select(unit_i, &one.v[i], &uv.v[i]);
     }
     let n2 = ibz_sum_two_squares(&uv.v[0], &uv.v[1]);
     let n = Ibz::div(norm, &n2).0;
@@ -165,37 +188,42 @@ pub(crate) fn quat_ideal_create_o0_odd(
     split_gen
 }
 
-/// `quat_ideal_create_O0_pow_two`.
+/// `quat_ideal_create_O0_pow_two`, for a norm `2^k` whose exponent may be
+/// secret (its bound is public).
+///
+/// Both of the reference's generator fix-ups are computed and selected
+/// with masks, and so is its special ideal for `norm = 1` (with the general
+/// ideal's bounds, the same values). The only verdict is whether the
+/// generator is cyclic at 2, declassified: see the site.
 pub(crate) fn quat_ideal_create_o0_pow_two(gn: &QuatAlgElem, norm: &Ibz) -> Option<QuatIdeal> {
-    if norm.is_one() {
-        return Some(QuatIdeal {
-            norm: Ibz::set(1, 2),
-            x: Ibz::set(0, 0),
-            y: Ibz::set(1, 2),
-        });
-    }
+    let is_one = norm.one_mask();
     let mut tmp_gen = *gn;
     quat_alg_normalize(&mut tmp_gen);
     tmp_gen = quat_mod_o0(&tmp_gen, norm);
-    let mut abcd = quat_change_to_o0_basis(&tmp_gen);
-    if abcd.v[2].is_even() == abcd.v[3].is_even() {
-        if abcd.v[2].is_odd() && abcd.v[3].is_odd() && (abcd.v[1].is_even() != abcd.v[0].is_even())
-        {
-            let setter = QuatAlgElem::set(2, 0, 1, 1, 0);
-            tmp_gen = quat_alg_mul(&setter, &tmp_gen);
-            quat_alg_normalize(&mut tmp_gen);
-            tmp_gen = quat_mod_o0(&tmp_gen, norm);
-            abcd = quat_change_to_o0_basis(&tmp_gen);
-        } else {
-            return None;
-        }
+    let abcd = quat_change_to_o0_basis(&tmp_gen);
+    let same = ct_mask(abcd.v[2].is_even() == abcd.v[3].is_even());
+    let fixable = abcd.v[2].odd_mask()
+        & abcd.v[3].odd_mask()
+        & ct_mask(abcd.v[1].is_even() != abcd.v[0].is_even());
+    // Declassified: a generator that is not cyclic at 2 (the only failure)
+    // never reaches this function. The challenge ideal comes from the
+    // kernel of a cyclic 2^f-isogeny, and `quat_ideal_create_o0_inert`
+    // first strips the non-cyclic part of its 2-part; neither failed in the
+    // 300 official KAT runs. A failure aborts the signature or restarts the
+    // key-generation attempt.
+    if crate::ct::declassify_value(!is_one & same & !fixable) != 0 {
+        return None;
     }
-    if abcd.v[2].is_odd() {
-        let setter = QuatAlgElem::set(1, 0, 1, 0, 0);
-        tmp_gen = quat_alg_mul(&setter, &tmp_gen);
-        tmp_gen = quat_mod_o0(&tmp_gen, norm);
-        abcd = quat_change_to_o0_basis(&tmp_gen);
-    }
+    let setter = QuatAlgElem::set(2, 0, 1, 1, 0);
+    let mut fixed = quat_alg_mul(&setter, &tmp_gen);
+    quat_alg_normalize(&mut fixed);
+    fixed = quat_mod_o0(&fixed, norm);
+    tmp_gen = quat_alg_elem_select(same, &fixed, &tmp_gen);
+    let abcd = quat_change_to_o0_basis(&tmp_gen);
+    let setter = QuatAlgElem::set(1, 0, 1, 0, 0);
+    let turned = quat_mod_o0(&quat_alg_mul(&setter, &tmp_gen), norm);
+    tmp_gen = quat_alg_elem_select(abcd.v[2].odd_mask(), &turned, &tmp_gen);
+    let abcd = quat_change_to_o0_basis(&tmp_gen);
     let mut s = abcd.v[2].mul(&abcd.v[2]);
     let d2 = abcd.v[3].mul(&abcd.v[3]);
     s = s.add(&d2);
@@ -215,7 +243,12 @@ pub(crate) fn quat_ideal_create_o0_pow_two(gn: &QuatAlgElem, norm: &Ibz) -> Opti
     y = Ibz::modulo(&y, norm);
     y = y.mul(&t);
     y = Ibz::modulo(&y, norm);
-    Some(quat_xyn_to_inert_ideal(&x, &y, norm))
+    let general = quat_xyn_to_inert_ideal(&x, &y, norm);
+    Some(QuatIdeal {
+        norm: Ibz::ct_select(is_one, &Ibz::set(1, 2), &general.norm),
+        x: Ibz::ct_select(is_one, &Ibz::set(0, 0), &general.x),
+        y: Ibz::ct_select(is_one, &Ibz::set(1, 2), &general.y),
+    })
 }
 
 /// `quat_random_ideal_O0_given_prime_norm`.
@@ -240,7 +273,13 @@ pub(crate) fn quat_random_ideal_o0_given_prime_norm(
         tmp = tmp.neg();
         tmp = Ibz::modulo(&tmp, &n4);
         rp = Ibz::modulo(&tmp, norm);
-        if Ibz::legendre(&rp, norm) == 1 && (tmp.get() & 3) < 2 {
+        // Declassified per-draw verdict: `x` is a fresh uniform draw and
+        // the norm is public (the fixed key or commitment degree), so the
+        // acceptance probability depends on public values only (`tmp mod 4`
+        // is `−p mod 4`, a constant, and `−(p + x²)` is a square modulo the
+        // norm about half the time); a rejected draw is discarded.
+        let ok = ct_mask(Ibz::legendre(&rp, norm) == 1) & ct_mask((tmp.get() & 3) < 2);
+        if crate::ct::declassify_value(ok) != 0 {
             break;
         }
     }
@@ -250,9 +289,7 @@ pub(crate) fn quat_random_ideal_o0_given_prime_norm(
     let mut y = Ibz::crt(&r4, &rp, &y, norm);
     let r4 = Ibz::rand_interval(prng, &Ibz::ZERO, &Ibz::ONE);
     let bit = r4.get() & 1;
-    if bit & 1 == 1 {
-        y = y.neg();
-    }
+    y = y.cneg(((bit & 1) as u64).wrapping_neg());
     y = Ibz::modulo(&y, &n2);
     y = y.sub(&Ibz::ONE);
     y = y.div_2exp(1);
@@ -272,7 +309,9 @@ pub(crate) fn quat_random_ideal_o0_given_arbitrary_odd_norm(
     gen_rerand.denom = Ibz::set(1, 2);
     let n_temp = QUAT_PRIME_COFACTOR.mul(norm);
     let mut gn = quat_represent_integer(prng_default, &n_temp, prng)?;
-    if quat_alg_elem_is_zero(&gn) {
+    // Declassified: never true (a representation found by Cornacchia has
+    // nonzero `j` and `ij` coordinates).
+    if crate::ct::declassify_value(ibz_vec_4_zero_mask(&gn.coord)) != 0 {
         return None;
     }
     let mut iterations = 0u32;
@@ -286,7 +325,14 @@ pub(crate) fn quat_random_ideal_o0_given_arbitrary_odd_norm(
         }
         let (n_temp, _) = quat_alg_norm(&gen_rerand);
         let disc = Ibz::gcd(&n_temp, norm);
-        if disc.is_one() && !quat_alg_elem_is_zero(&gen_rerand) {
+        // Declassified per-draw verdict: four fresh uniform coordinates in
+        // `[1, norm]` (fixed-length draws, so the stream advances alike),
+        // rejected when their norm shares a factor with `norm` (the
+        // coordinates are never all zero). A rejected draw is discarded;
+        // the rejection rate depends only on the small prime factors of
+        // the per-signature auxiliary norm.
+        let ok = disc.one_mask() & !ibz_vec_4_zero_mask(&gen_rerand.coord);
+        if crate::ct::declassify_value(ok) != 0 {
             break;
         }
     }
@@ -309,7 +355,7 @@ pub(crate) fn quat_ideal_intersect_o0(
     // A zero norm only arises from a corrupted secret key; return the
     // (zero-norm) degenerate ideal instead of dividing by zero, for the
     // callers to reject.
-    if a.norm.is_zero() || b.norm.is_zero() {
+    if crate::ct::declassify_value(a.norm.zero_mask() | b.norm.zero_mask()) != 0 {
         return QuatIdeal::new();
     }
     let (x, y);
@@ -465,26 +511,37 @@ pub(crate) fn quat_ideal_create_o0_inert(gn: &QuatAlgElem, norm: &Ibz) -> (QuatI
     let mut odd = QuatIdeal::new();
     let split = quat_ideal_create_o0_odd(&mut odd, &elem, &n_odd);
     let (n_odd, _) = quat_alg_norm(&split);
-    let inert_odd = n_odd.is_one();
+    let inert_odd = n_odd.one_mask();
     let mut n_even = Ibz::ONE.ct_shl(val, norm.bitlen, norm.bitlen);
-    if n_even.two_adic() > 0 {
+    // The reduction modulo `2^val` happens only for an even norm; it is
+    // computed in every case and selected (an odd norm keeps `gn`, with
+    // the larger bounds of the two).
+    let reduced = quat_mod_o0(&elem, &n_even);
+    elem = quat_alg_elem_select(ct_mask(val > 0), &reduced, &elem);
+    let mut coeffs = quat_change_to_o0_basis(&elem);
+    let split = QuatAlgElem::set(2, 1, -1, 0, 0);
+    // Declassified loop verdict: never true. The loop strips a factor of
+    // the norm-2 ideal `O0·(1 + i)` from the 2-part of the ideal of `gn`,
+    // and the callers pass a generator of an ideal of minimal norm in its
+    // class up to the LLL factor (a shortest-vector element; at most 1.5
+    // times the minimum in dimension 4 with the package's parameters):
+    // one with such a factor would have an equivalent ideal of half its
+    // norm. It ran zero times in the 300 official KAT runs.
+    while crate::ct::declassify_value(
+        !n_even.one_mask()
+            & ct_mask(coeffs.v[2].is_odd() == coeffs.v[3].is_odd())
+            & (ct_mask(coeffs.v[1].is_even() == coeffs.v[0].is_even()) | !coeffs.v[3].odd_mask()),
+    ) != 0
+    {
+        inert_two = false;
+        elem = quat_alg_mul(&split, &elem);
         elem = quat_mod_o0(&elem, &n_even);
-        let mut coeffs = quat_change_to_o0_basis(&elem);
-        let split = QuatAlgElem::set(2, 1, -1, 0, 0);
-        while !n_even.is_one()
-            && (coeffs.v[2].is_odd() == coeffs.v[3].is_odd())
-            && ((coeffs.v[1].is_even() == coeffs.v[0].is_even()) || coeffs.v[3].is_even())
-        {
-            inert_two = false;
-            elem = quat_alg_mul(&split, &elem);
-            elem = quat_mod_o0(&elem, &n_even);
-            coeffs = quat_change_to_o0_basis(&elem);
-            n_even = n_even.div_2exp(1);
-        }
+        coeffs = quat_change_to_o0_basis(&elem);
+        n_even = n_even.div_2exp(1);
     }
     let even = quat_ideal_create_o0_pow_two(&elem, &n_even).unwrap_or_else(QuatIdeal::new);
     let ideal = quat_ideal_intersect_o0(&odd, &even, None);
-    (ideal, inert_odd && inert_two)
+    (ideal, (inert_odd != 0) & inert_two)
 }
 
 /// `quat_ideal_reduce_basis` (lll_applications.c).
@@ -556,8 +613,19 @@ pub(crate) fn quat_lattice_sample_from_ball(
     let g = quat_ideal_product_gram_matrix(&lat);
     let rad = radius.mul_2exp(1);
     let (ok, bx, u, bx_bitlen) = quat_lattice_bound_parallelogram(&lat, &rad);
-    if !ok {
-        return None;
+    // Declassified: never true. The radius is 2^RESPONSE_BITS while the
+    // lattice is the product of two ideals of about half of p's size, so
+    // every side of the box is large (no side was zero in the 300 official
+    // KAT runs). A zero side means a degenerate lattice from a corrupted
+    // key: the reference does not draw for it, so keep its loop then.
+    let any_zero = bx.v.iter().fold(0u64, |m, b| m | b.zero_mask());
+    if crate::ct::declassify_value(!ct_mask(ok) | any_zero) != 0 {
+        if !ok {
+            return None;
+        }
+        return quat_lattice_sample_from_ball_degenerate(
+            &lat, radius, prng, &g, &rad, &bx, &u, &bx_bitlen,
+        );
     }
     let mut x = IbzVec4::new();
     let mut tmp;
@@ -568,25 +636,80 @@ pub(crate) fn quat_lattice_sample_from_ball(
             return None;
         }
         for i in 0..4 {
-            if bx.v[i].is_zero() {
+            // `2·box` has the reference bound `bx_bitlen + 1` (secret).
+            let t = bx.v[i].mul_2exp(1);
+            x.v[i] = Ibz::rand_interval_secret_bound(prng, &Ibz::ZERO, &t, bx_bitlen[i] + 1, 3);
+            x.v[i] = x.v[i].sub(&bx.v[i]);
+            x.v[i].set_bound(bx.v[i].get_bound());
+        }
+        x = ibz_mat_4x4_eval_t(&x, &u);
+        tmp = quat_qf_eval(&g, &x);
+        // Declassified per-draw verdict of the rejection sampler: the draw
+        // is fresh and uniform in the box, a rejected one is discarded, and
+        // the accepted element is uniform among the box's lattice points of
+        // norm below the radius whatever the number of rejections. The
+        // acceptance rate is the share of such points in the box, set by
+        // the shape of the (secret, per-signature) product lattice; see
+        // docs/validation.md for why that is accepted.
+        let reject = ct_mask(tmp.get() % 4 == 0) | ct_mask(tmp.cmp(&rad) > 0);
+        if crate::ct::declassify_value(reject) == 0 {
+            break;
+        }
+    }
+    Some(quat_lattice_sample_finish(&lat, radius, &x, &tmp))
+}
+
+/// The reference's ball sampler, for a box with a zero side (only from a
+/// corrupted key; see [`quat_lattice_sample_from_ball`]).
+#[allow(clippy::too_many_arguments)]
+fn quat_lattice_sample_from_ball_degenerate(
+    lat: &QuatLattice,
+    radius: &Ibz,
+    prng: &mut PrngDomain,
+    g: &IbzMat4x4,
+    rad: &Ibz,
+    bx: &IbzVec4,
+    u: &IbzMat4x4,
+    bx_bitlen: &[i32; 4],
+) -> Option<(QuatAlgElem, Ibz)> {
+    let mut x = IbzVec4::new();
+    let mut tmp;
+    let mut iterations = 0u32;
+    loop {
+        iterations += 1;
+        if iterations > BALL_SAMPLE_CAP {
+            return None;
+        }
+        for i in 0..4 {
+            if crate::ct::declassify_value(bx.v[i].zero_mask()) != 0 {
                 x.v[i] = Ibz::ZERO;
             } else {
-                // `2·box` has the reference bound `bx_bitlen + 1` (secret).
                 let t = bx.v[i].mul_2exp(1);
                 x.v[i] = Ibz::rand_interval_secret_bound(prng, &Ibz::ZERO, &t, bx_bitlen[i] + 1, 3);
                 x.v[i] = x.v[i].sub(&bx.v[i]);
                 x.v[i].set_bound(bx.v[i].get_bound());
             }
         }
-        x = ibz_mat_4x4_eval_t(&x, &u);
-        tmp = quat_qf_eval(&g, &x);
-        if !(tmp.get() % 4 == 0 || tmp.cmp(&rad) > 0) {
+        x = ibz_mat_4x4_eval_t(&x, u);
+        tmp = quat_qf_eval(g, &x);
+        let reject = ct_mask(tmp.get() % 4 == 0) | ct_mask(tmp.cmp(rad) > 0);
+        if crate::ct::declassify_value(reject) == 0 {
             break;
         }
     }
+    Some(quat_lattice_sample_finish(lat, radius, &x, &tmp))
+}
+
+/// The accepted draw of the ball sampler as an element and its norm.
+fn quat_lattice_sample_finish(
+    lat: &QuatLattice,
+    radius: &Ibz,
+    x: &IbzVec4,
+    tmp: &Ibz,
+) -> (QuatAlgElem, Ibz) {
     let mut res_norm = tmp.div_2exp(1);
     let mut res = QuatAlgElem {
-        coord: ibz_mat_4x4_eval(&lat.basis, &x),
+        coord: ibz_mat_4x4_eval(&lat.basis, x),
         denom: lat.denom,
     };
     quat_alg_normalize(&mut res);
@@ -596,7 +719,7 @@ pub(crate) fn quat_lattice_sample_from_ball(
         res.coord.v[i].set_bound(b);
     }
     res_norm.set_bound(radius.get_bound());
-    Some((res, res_norm))
+    (res, res_norm)
 }
 
 /// `quat_ideal_shortest_equivalent`: returns `(gn, equiv, red)`, or `None`
@@ -606,7 +729,9 @@ pub(crate) fn quat_ideal_shortest_equivalent(
     prng_default: &mut PrngDomain,
     ideal: &QuatIdeal,
 ) -> Option<(QuatAlgElem, QuatAlgElem, QuatIdeal)> {
-    if ideal.norm.is_zero() {
+    // Declassified degenerate-input verdicts here and below (a zero norm or
+    // a zero shortest vector come only from a corrupted secret key).
+    if crate::ct::declassify_value(ideal.norm.zero_mask()) != 0 {
         return None;
     }
     let pbits = QUATALG_PINFTY_P.bitsize();
@@ -631,7 +756,7 @@ pub(crate) fn quat_ideal_shortest_equivalent(
     let mut equiv = elem;
     let (n, _) = quat_alg_norm(&elem);
     let mut n = Ibz::div(&n, &ideal.norm).0;
-    if n.is_zero() {
+    if crate::ct::declassify_value(n.zero_mask()) != 0 {
         return None;
     }
     n.set_bound(pbits + 1);
@@ -639,7 +764,13 @@ pub(crate) fn quat_ideal_shortest_equivalent(
     let mut tmp = QuatAlgElem::new();
     tmp.denom = lat.denom;
     elem = quat_alg_conj(&elem);
-    if !gcd.is_one() {
+    // Declassified: whether the shortest equivalent norm shares a factor
+    // with the ideal's norm, which decides whether the coprime enumeration
+    // (and its draws from the default stream) runs. See docs/validation.md:
+    // the input of the Qlapoty translation is a per-signature (or
+    // per-key-generation-attempt) ideal, and the verdict concerns the small
+    // factors of its norm (in signing, mostly the random auxiliary norm's).
+    if crate::ct::declassify_value(!gcd.one_mask()) != 0 {
         let prod = n.mul(&ideal.norm);
         let mut intermediary = QuatIdeal::new();
         let (_, g) = quat_ideal_small_equivalent_coprime_enumeration(
@@ -658,19 +789,20 @@ pub(crate) fn quat_ideal_shortest_equivalent(
         elem = quat_mod_o0(&elem, &n);
     }
     let (mut red, _) = quat_ideal_create_o0_inert(&elem, &n);
-    if red.norm.is_zero() {
+    if crate::ct::declassify_value(red.norm.zero_mask()) != 0 {
         return None;
     }
-    let mut gn = elem;
+    // The `2x > N` normalisation as a masked select (both outcomes carry
+    // the larger bounds, the same values).
     let d = red.x.mul_2exp(1);
-    if d.cmp(&red.norm) > 0 {
-        red.x = red.norm.sub(&red.x);
-        red.y = red.norm.sub(&red.y);
-        red.y = red.y.sub(&Ibz::ONE);
-        let e = QuatAlgElem::set(1, 0, 1, 0, 0);
-        equiv = quat_alg_mul(&e, &equiv);
-        gn = quat_alg_mul(&gn, &e);
-    }
+    let flip = ct_mask(d.cmp(&red.norm) > 0);
+    let x2 = red.norm.sub(&red.x);
+    let y2 = red.norm.sub(&red.y).sub(&Ibz::ONE);
+    red.x = Ibz::ct_select(flip, &x2, &red.x);
+    red.y = Ibz::ct_select(flip, &y2, &red.y);
+    let e = QuatAlgElem::set(1, 0, 1, 0, 0);
+    equiv = quat_alg_elem_select(flip, &quat_alg_mul(&e, &equiv), &equiv);
+    let gn = quat_alg_elem_select(flip, &quat_alg_mul(&elem, &e), &elem);
     Some((gn, equiv, red))
 }
 
@@ -686,8 +818,13 @@ pub(crate) fn quat_ideal_small_equivalent_coprime_enumeration(
     coprime_to: Option<&Ibz>,
     mut prng: Option<&mut PrngDomain>,
 ) -> (bool, Option<QuatAlgElem>) {
-    let prime = coprime_to.is_none_or(|c| c.is_zero());
-    let add_check = coprime_to.is_none_or(|c| c.cmp(&Ibz::TWO) != 0);
+    // Which test applies is fixed by the caller: 0 (prime norm) and 2 (odd
+    // norm) are constants, and the coprimality target of
+    // `quat_ideal_shortest_equivalent` (an odd norm times a nonzero one) is
+    // never 0 or 2, so these verdicts are public (declassified).
+    let prime = coprime_to.is_none_or(|c| crate::ct::declassify_value(c.zero_mask()) != 0);
+    let add_check = coprime_to.is_none_or(|c| crate::ct::declassify_value(c.cmp(&Ibz::TWO)) != 0);
+
     let pbits = QUATALG_PINFTY_P.bitsize();
     let mut elem = QuatAlgElem::new();
     elem.denom = ideal.denom;
@@ -702,7 +839,9 @@ pub(crate) fn quat_ideal_small_equivalent_coprime_enumeration(
                 None => Ibz::rand_interval_minm_m(prng_default, QUAT_EQUIV_BOUND_COEFF),
             };
         }
-        if ibz_vec_4_is_zero(&coeffs) {
+        // Declassified: fresh uniform coefficients, all zero with
+        // probability (2m + 1)^−4 whatever the secret is; discarded.
+        if crate::ct::declassify_value(ibz_vec_4_zero_mask(&coeffs)) != 0 {
             continue;
         }
         let n = ibz_vec_4_content(&coeffs);
@@ -721,15 +860,20 @@ pub(crate) fn quat_ideal_small_equivalent_coprime_enumeration(
         // the much looser bound of the division (constant-time code pays
         // for the bound, not for the value).
         n.set_bound(bound * 2 + pbits + 2);
-        let mut found = n.is_odd();
-        if found && add_check {
-            if prime {
-                found = Ibz::probab_prime(prng_default, &n, QUAT_PRIMALITY_NUM_ITER);
-            } else {
-                let gcd = Ibz::gcd(&n, coprime_to.unwrap());
-                found = gcd.is_one();
-            }
-        }
+        // Declassified per-trial verdicts (the norm's parity, then its
+        // primality or its coprimality, where the reference tests them).
+        // Each trial draws fresh coefficients and a rejected one is
+        // discarded; the accepted ideal is distributed alike whatever the
+        // number of rejections, which depends on the density of odd primes
+        // (or of norms coprime to a public or per-signature value) among
+        // the values of the ideal's norm form; see docs/validation.md.
+        let found = if add_check && !prime {
+            let gcd = Ibz::gcd(&n, coprime_to.unwrap());
+            crate::ct::declassify_value(n.odd_mask() & gcd.one_mask()) != 0
+        } else {
+            let odd = crate::ct::declassify_value(n.odd_mask()) != 0;
+            odd && (!add_check || Ibz::probab_prime(prng_default, &n, QUAT_PRIMALITY_NUM_ITER))
+        };
         if found {
             let gen_copy = elem;
             elem = quat_alg_conj(&elem);
@@ -793,15 +937,20 @@ pub(crate) fn quat_response_element(
     prng: &mut PrngDomain,
     e: i32,
 ) -> Option<(QuatIdeal, QuatAlgElem, Ibz, QuatAlgElem)> {
-    if ideal_chall_two.norm.is_zero() || sk_ideal.norm.is_zero() {
+    // Declassified degenerate-input verdicts (a zero norm only from a
+    // corrupted secret key or a failed challenge ideal; both abort).
+    if crate::ct::declassify_value(ideal_chall_two.norm.zero_mask() | sk_ideal.norm.zero_mask())
+        != 0
+    {
         return None;
     }
     let sk_chall_ideal = quat_ideal_intersect_o0(ideal_chall_two, sk_ideal, Some(chall_split));
     let (found, sk_chall_quat, sk_chall_ideal) =
         quat_ideal_small_equivalent_coprime(prng_default, true, &sk_chall_ideal, &Ibz::ZERO, None);
-    if !found || sk_chall_ideal.norm.is_zero() {
+    if !found || crate::ct::declassify_value(sk_chall_ideal.norm.zero_mask()) != 0 {
         return None;
     }
+
     let sk_chall_quat = quat_alg_conj(&sk_chall_quat?);
     let prod = quat_ideal_mul_o0(&sk_chall_ideal, ideal_commit);
     let mut bound = Ibz::ONE.mul_2exp(e as u32);
@@ -810,4 +959,328 @@ pub(crate) fn quat_response_element(
     let (resp_quat, mut norm) = quat_lattice_sample_from_ball(&prod, &bound, prng)?;
     norm.set_bound(e + 1);
     Some((sk_chall_ideal, resp_quat, norm, sk_chall_quat))
+}
+
+#[cfg(test)]
+mod tests {
+    //! The constant-time rewrites against the reference's branches (kept
+    //! in [`reference`]).
+    use super::reference;
+    use super::*;
+
+    /// xorshift64*, deterministic.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        fn ibz(&mut self, bits: i32, bound: i32) -> Ibz {
+            let mut x = Ibz::ZERO.with_bound(bound);
+            let mut b = 0;
+            while b < bits {
+                let take = (bits - b).min(60);
+                let w = self.next() >> (64 - take);
+                x = x
+                    .mul_2exp(take as u32)
+                    .add(&Ibz::copy_bits(&[w], 64).with_bound(66));
+                b += take;
+            }
+            if self.next() & 1 == 1 {
+                x = x.neg();
+            }
+            x.with_bound(bound)
+        }
+        fn elem(&mut self, bits: i32) -> QuatAlgElem {
+            let mut g = QuatAlgElem::new();
+            for c in g.coord.v.iter_mut() {
+                let b = 1 + (self.next() % bits as u64) as i32;
+                *c = self.ibz(b, bits + 2);
+            }
+            g.denom = Ibz::set(1 + (self.next() & 1) as i64, 3);
+            g
+        }
+        /// An odd norm, often with repeated small prime factors.
+        fn odd_norm(&mut self, bits: i32) -> Ibz {
+            let mut n = Ibz::set(1, 2);
+            for p in [3i64, 5, 7, 11, 13] {
+                for _ in 0..(self.next() % 3) {
+                    n = n.mul(&Ibz::set(p, 5));
+                }
+            }
+            let big = self.ibz(bits, bits + 1).abs();
+            let big = big.add(&big).add(&Ibz::ONE);
+            n.mul(&big).with_bound(bits + 30)
+        }
+    }
+
+    fn same_ideal(a: &QuatIdeal, b: &QuatIdeal) -> bool {
+        a.norm.cmp(&b.norm) == 0 && a.x.cmp(&b.x) == 0 && a.y.cmp(&b.y) == 0
+    }
+
+    #[test]
+    fn create_o0_inert_odd_matches_reference() {
+        let mut r = Rng(0x1dea_0001);
+        let mut fixed = 0;
+        for _ in 0..400 {
+            let bits = 8 + (r.next() % 120) as i32;
+            let norm = r.odd_norm(bits);
+            let gn = r.elem(bits + 4);
+            let start = QuatIdeal {
+                norm: Ibz::set(7, 5),
+                x: Ibz::set(3, 5),
+                y: Ibz::set(2, 5),
+            };
+            let (mut want, mut got) = (start, start);
+            reference::quat_ideal_create_o0_inert_odd(&mut want, &gn, &norm);
+            quat_ideal_create_o0_inert_odd(&mut got, &gn, &norm);
+            assert!(same_ideal(&got, &want), "{gn:?} {norm:?}");
+            assert_eq!(got.x.get_bound(), want.x.get_bound());
+            let mut t = gn;
+            quat_alg_normalize(&mut t);
+            let t = quat_mod_o0(&t, &norm);
+            let s = t.coord.v[2]
+                .mul(&t.coord.v[2])
+                .add(&t.coord.v[3].mul(&t.coord.v[3]));
+            fixed += !Ibz::gcd(&norm, &Ibz::modulo(&s, &norm)).is_one() as u32;
+        }
+        assert!(fixed > 50, "the fix-up path ran {fixed} times");
+    }
+
+    #[test]
+    fn create_o0_odd_matches_reference() {
+        let mut r = Rng(0x1dea_0004);
+        let mut unit_i = 0;
+        for _ in 0..300 {
+            let bits = 8 + (r.next() % 100) as i32;
+            let norm = r.odd_norm(bits);
+            let gn = r.elem(bits + 4);
+            let (mut want, mut got) = (QuatIdeal::new(), QuatIdeal::new());
+            let ws = reference::quat_ideal_create_o0_odd(&mut want, &gn, &norm);
+            let gs = quat_ideal_create_o0_odd(&mut got, &gn, &norm);
+            assert!(same_ideal(&got, &want), "{gn:?} {norm:?}");
+            for i in 0..4 {
+                assert_eq!(gs.coord.v[i].cmp(&ws.coord.v[i]), 0);
+            }
+            unit_i += (ws.coord.v[0].is_one() && ws.coord.v[1].is_zero()) as u32;
+        }
+        assert!(unit_i > 30);
+    }
+
+    #[test]
+    fn create_o0_pow_two_matches_reference() {
+        let mut r = Rng(0x1dea_0002);
+        let mut none = 0;
+        for i in 0..600 {
+            let k = (i % 24) as u32;
+            let norm = Ibz::ONE.mul_2exp(k).with_bound(30 + (r.next() % 40) as i32);
+            let b = 10 + (r.next() % 60) as i32;
+            let gn = r.elem(b);
+            let want = reference::quat_ideal_create_o0_pow_two(&gn, &norm);
+            let got = quat_ideal_create_o0_pow_two(&gn, &norm);
+            assert_eq!(want.is_some(), got.is_some(), "{gn:?} {k}");
+            none += want.is_none() as u32;
+            if let (Some(w), Some(g)) = (want, got) {
+                assert!(same_ideal(&g, &w), "{gn:?} {k}");
+            }
+        }
+        assert!(none > 20);
+    }
+
+    #[test]
+    fn create_o0_inert_matches_reference() {
+        let mut r = Rng(0x1dea_0003);
+        for i in 0..300 {
+            let bits = 8 + (r.next() % 100) as i32;
+            let odd = r.odd_norm(bits);
+            let norm = odd.mul_2exp((i % 7) as u32).with_bound(bits + 40);
+            let gn = r.elem(bits + 4);
+            let (want, wi) = reference::quat_ideal_create_o0_inert(&gn, &norm);
+            let (got, gi) = quat_ideal_create_o0_inert(&gn, &norm);
+            assert_eq!(wi, gi);
+            assert!(same_ideal(&got, &want), "{gn:?} {norm:?}");
+        }
+    }
+}
+
+/// The reference's variable-time routines that this module replaced, kept
+/// to test the constant-time versions against.
+#[cfg(test)]
+mod reference {
+    use super::*;
+
+    pub(super) fn quat_ideal_create_o0_inert_odd(
+        ideal: &mut QuatIdeal,
+        gn: &QuatAlgElem,
+        norm: &Ibz,
+    ) -> bool {
+        let mut tmp_gen = *gn;
+        quat_alg_normalize(&mut tmp_gen);
+        tmp_gen = quat_mod_o0(&tmp_gen, norm);
+        tmp_gen.denom = Ibz::set(1, 2);
+        let mut tmp = tmp_gen.coord.v[2].mul(&tmp_gen.coord.v[2]);
+        let r = tmp_gen.coord.v[3].mul(&tmp_gen.coord.v[3]);
+        tmp = tmp.add(&r);
+        let mut s = Ibz::modulo(&tmp, norm);
+        tmp = Ibz::gcd(norm, &s);
+        if !tmp.is_one() {
+            let mut q = *norm;
+            while !tmp.is_one() {
+                q = Ibz::div(&q, &tmp).0;
+                tmp = Ibz::gcd(&q, &s);
+            }
+            let mut mul_helper = QuatAlgElem::set(1, 0, 0, 1, 0);
+            mul_helper.coord.v[0] = q;
+            tmp_gen = quat_alg_mul(&mul_helper, &tmp_gen);
+            for i in 0..4 {
+                tmp_gen.coord.v[i] = Ibz::modulo(&tmp_gen.coord.v[i], norm);
+            }
+            quat_alg_normalize(&mut tmp_gen);
+            let t2 = tmp_gen.coord.v[2].mul(&tmp_gen.coord.v[2]);
+            let r = tmp_gen.coord.v[3].mul(&tmp_gen.coord.v[3]);
+            s = t2.add(&r);
+            tmp = Ibz::gcd(&s, norm);
+        }
+        if tmp.is_one() {
+            let tmp = s.add(&s);
+            let (t, _) = Ibz::invmod(&tmp, norm);
+            let d_neg = tmp_gen.coord.v[3].neg();
+            let mut tmp_g = ibz_vec_2_gaussian_mul(
+                &vec2(&tmp_gen.coord.v[0], &tmp_gen.coord.v[1]),
+                &vec2(&tmp_gen.coord.v[2], &d_neg),
+            );
+            tmp_g.v[0] = Ibz::modulo(&tmp_g.v[0], norm);
+            tmp_g.v[1] = Ibz::modulo(&tmp_g.v[1], norm);
+            let x = Ibz::modulo(&tmp_g.v[0].mul(&t), norm);
+            let mut tmp = tmp_g.v[1].sub(&s);
+            tmp = Ibz::modulo(&tmp, norm);
+            tmp = tmp.mul(&t);
+            let y = Ibz::modulo(&tmp, norm);
+            *ideal = quat_xyn_to_inert_ideal(&x, &y, norm);
+        }
+        true
+    }
+
+    pub(super) fn quat_ideal_create_o0_odd(
+        ideal: &mut QuatIdeal,
+        gn: &QuatAlgElem,
+        norm: &Ibz,
+    ) -> QuatAlgElem {
+        let mut tmp_gen = *gn;
+        tmp_gen = quat_mod_o0(&tmp_gen, norm);
+        quat_alg_normalize(&mut tmp_gen);
+        tmp_gen.denom = Ibz::set(1, 2);
+        let d_neg = tmp_gen.coord.v[3].neg();
+        let mut uv = ibz_vec_2_gaussian_gcd(
+            &vec2(&tmp_gen.coord.v[0], &tmp_gen.coord.v[1]),
+            &vec2(&tmp_gen.coord.v[2], &d_neg),
+        );
+        let mut setter = QuatAlgElem::set(1, 0, 0, 0, 0);
+        setter.coord.v[0] = *norm;
+        uv = ibz_vec_2_gaussian_gcd(&uv, &vec2(&setter.coord.v[0], &setter.coord.v[1]));
+        let tmp = uv.v[1].neg();
+        if uv.v[0].is_zero() && (tmp.is_one() || uv.v[1].is_one()) {
+            uv = ibz_vec_2_set(1, 0);
+        }
+        let n2 = ibz_sum_two_squares(&uv.v[0], &uv.v[1]);
+        let n = Ibz::div(norm, &n2).0;
+        let mut setter = QuatAlgElem::set(1, 0, 0, 0, 0);
+        setter.coord.v[0] = uv.v[0];
+        setter.coord.v[1] = uv.v[1].neg();
+        setter.denom = n2;
+        tmp_gen = quat_alg_mul(&tmp_gen, &setter);
+        tmp_gen = quat_mod_o0(&tmp_gen, norm);
+        quat_alg_normalize(&mut tmp_gen);
+        quat_ideal_create_o0_inert_odd(ideal, &tmp_gen, &n);
+        let mut split_gen = QuatAlgElem::set(1, 1, 0, 0, 0);
+        split_gen.coord.v[0] = uv.v[0];
+        split_gen.coord.v[1] = uv.v[1];
+        split_gen
+    }
+
+    pub(super) fn quat_ideal_create_o0_pow_two(gn: &QuatAlgElem, norm: &Ibz) -> Option<QuatIdeal> {
+        if norm.is_one() {
+            return Some(QuatIdeal {
+                norm: Ibz::set(1, 2),
+                x: Ibz::set(0, 0),
+                y: Ibz::set(1, 2),
+            });
+        }
+        let mut tmp_gen = *gn;
+        quat_alg_normalize(&mut tmp_gen);
+        tmp_gen = quat_mod_o0(&tmp_gen, norm);
+        let mut abcd = quat_change_to_o0_basis(&tmp_gen);
+        if abcd.v[2].is_even() == abcd.v[3].is_even() {
+            if abcd.v[2].is_odd()
+                && abcd.v[3].is_odd()
+                && (abcd.v[1].is_even() != abcd.v[0].is_even())
+            {
+                let setter = QuatAlgElem::set(2, 0, 1, 1, 0);
+                tmp_gen = quat_alg_mul(&setter, &tmp_gen);
+                quat_alg_normalize(&mut tmp_gen);
+                tmp_gen = quat_mod_o0(&tmp_gen, norm);
+                abcd = quat_change_to_o0_basis(&tmp_gen);
+            } else {
+                return None;
+            }
+        }
+        if abcd.v[2].is_odd() {
+            let setter = QuatAlgElem::set(1, 0, 1, 0, 0);
+            tmp_gen = quat_alg_mul(&setter, &tmp_gen);
+            tmp_gen = quat_mod_o0(&tmp_gen, norm);
+            abcd = quat_change_to_o0_basis(&tmp_gen);
+        }
+        let mut s = abcd.v[2].mul(&abcd.v[2]);
+        let d2 = abcd.v[3].mul(&abcd.v[3]);
+        s = s.add(&d2);
+        let (t, _) = Ibz::invmod(&s, norm);
+        let mut x = abcd.v[0].mul(&abcd.v[2]);
+        let mut y = abcd.v[1].mul(&abcd.v[3]);
+        x = x.add(&y);
+        y = abcd.v[2].mul(&abcd.v[3]);
+        x = x.add(&y);
+        x = Ibz::modulo(&x, norm);
+        x = t.mul(&x);
+        x = Ibz::modulo(&x, norm);
+        y = abcd.v[1].mul(&abcd.v[2]);
+        let tmp = abcd.v[0].mul(&abcd.v[3]);
+        y = y.sub(&tmp);
+        y = y.sub(&d2);
+        y = Ibz::modulo(&y, norm);
+        y = y.mul(&t);
+        y = Ibz::modulo(&y, norm);
+        Some(quat_xyn_to_inert_ideal(&x, &y, norm))
+    }
+
+    pub(super) fn quat_ideal_create_o0_inert(gn: &QuatAlgElem, norm: &Ibz) -> (QuatIdeal, bool) {
+        let mut inert_two = true;
+        let val = norm.two_adic();
+        let n_odd = norm.ct_shift(-val, norm.bitlen, norm.bitlen);
+        let mut elem = *gn;
+        let mut odd = QuatIdeal::new();
+        let split = quat_ideal_create_o0_odd(&mut odd, &elem, &n_odd);
+        let (n_odd, _) = quat_alg_norm(&split);
+        let inert_odd = n_odd.is_one();
+        let mut n_even = Ibz::ONE.ct_shl(val, norm.bitlen, norm.bitlen);
+        if n_even.two_adic() > 0 {
+            elem = quat_mod_o0(&elem, &n_even);
+            let mut coeffs = quat_change_to_o0_basis(&elem);
+            let split = QuatAlgElem::set(2, 1, -1, 0, 0);
+            while !n_even.is_one()
+                && (coeffs.v[2].is_odd() == coeffs.v[3].is_odd())
+                && ((coeffs.v[1].is_even() == coeffs.v[0].is_even()) || coeffs.v[3].is_even())
+            {
+                inert_two = false;
+                elem = quat_alg_mul(&split, &elem);
+                elem = quat_mod_o0(&elem, &n_even);
+                coeffs = quat_change_to_o0_basis(&elem);
+                n_even = n_even.div_2exp(1);
+            }
+        }
+        let even = quat_ideal_create_o0_pow_two(&elem, &n_even).unwrap_or_else(QuatIdeal::new);
+        let ideal = quat_ideal_intersect_o0(&odd, &even, None);
+        (ideal, inert_odd && inert_two)
+    }
 }
