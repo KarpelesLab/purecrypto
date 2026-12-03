@@ -244,14 +244,10 @@ impl X448PrivateKey {
 
     /// Parses a PKCS#8 `OneAsymmetricKey` DER structure.
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, crate::der::Error> {
-        use crate::der::{Error, Reader, parse_oid, tag};
+        use crate::der::{Error, Reader, tag};
         let mut r = Reader::new(der);
         let mut seq = r.read_sequence()?;
-        seq.read_integer_bytes()?; // version (v1 = 0, v2 = 1)
-        let mut algid = seq.read_sequence()?;
-        if parse_oid(algid.read_oid()?)?.as_slice() != X448_OID {
-            return Err(Error::Malformed);
-        }
+        let v2 = super::ed25519::read_pkcs8_header(&mut seq, X448_OID)?;
         // privateKey OCTET STRING wraps `CurvePrivateKey ::= OCTET STRING`
         // (RFC 8410 §7) and nothing else.
         let inner = seq.read_octet_string()?;
@@ -272,7 +268,7 @@ impl X448PrivateKey {
         if seq.peek_tag() == Some(tag::context(0)) {
             seq.read_any()?;
         }
-        super::ed25519::check_pkcs8_public_key(&mut seq, &key.public_key())?;
+        super::ed25519::check_pkcs8_public_key(&mut seq, &key.public_key(), v2)?;
         seq.finish()?;
         r.finish()?;
         Ok(key)

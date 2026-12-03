@@ -272,6 +272,33 @@ fn wipe(buf: &mut [u8]) {
     crate::zeroize::Zeroize::zeroize(buf);
 }
 
+/// Reads the `version` and `privateKeyAlgorithm` fields of an RFC 8410 §7
+/// PKCS#8 `OneAsymmetricKey` for the parameterless algorithm `oid`.
+///
+/// `version` must be 0 (v1) or 1 (v2, RFC 5958); the `AlgorithmIdentifier`
+/// must hold exactly the OID, since RFC 8410 §3 says the parameters MUST be
+/// absent. Returns whether the structure is v2 (only v2 may carry the
+/// `[1] publicKey`, see [`check_pkcs8_public_key`]). Shared by the Ed25519,
+/// Ed448, X25519 and X448 parsers.
+#[cfg(all(feature = "der", feature = "alloc"))]
+pub(crate) fn read_pkcs8_header(
+    seq: &mut crate::der::Reader<'_>,
+    oid: &[u64],
+) -> Result<bool, crate::der::Error> {
+    use crate::der::{Error, parse_oid};
+    let v2 = match seq.read_integer_bytes()? {
+        [0] => false,
+        [1] => true,
+        _ => return Err(Error::Malformed),
+    };
+    let mut algid = seq.read_sequence()?;
+    if parse_oid(algid.read_oid()?)?.as_slice() != oid {
+        return Err(Error::Malformed);
+    }
+    algid.finish()?;
+    Ok(v2)
+}
+
 /// Checks the OPTIONAL `[1] publicKey` of a PKCS#8 v2 `OneAsymmetricKey`
 /// (RFC 5958 §2) against `expected`, the public key derived from the private
 /// half just read, consuming the field when present.
@@ -284,12 +311,20 @@ fn wipe(buf: &mut [u8]) {
 /// is rejected at parse time rather than surfacing as unverifiable
 /// signatures or a failed key agreement later. Shared by the Ed448, X25519
 /// and X448 parsers.
+///
+/// `v2` is whether the structure declared `version = 1` (v2): the field only
+/// exists in v2, so a v1 (`version = 0`) key carrying one is rejected.
 #[cfg(all(feature = "der", feature = "alloc"))]
 pub(crate) fn check_pkcs8_public_key(
     seq: &mut crate::der::Reader<'_>,
     expected: &[u8],
+    v2: bool,
 ) -> Result<(), crate::der::Error> {
     use crate::der::{Error, Reader, tag};
+    let present = matches!(seq.peek_tag(), Some(t) if t == 0x81 || t == tag::context(1));
+    if present && !v2 {
+        return Err(Error::Malformed);
+    }
     let bits = match seq.peek_tag() {
         Some(0x81) => {
             let content = seq.read_tlv(0x81)?;
@@ -355,14 +390,10 @@ impl Ed25519PrivateKey {
 
     /// Parses a PKCS#8 `OneAsymmetricKey` DER structure.
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, crate::der::Error> {
-        use crate::der::{Error, Reader, parse_oid, tag};
+        use crate::der::{Error, Reader, tag};
         let mut r = Reader::new(der);
         let mut seq = r.read_sequence()?;
-        seq.read_integer_bytes()?; // version (v1 = 0, v2 = 1)
-        let mut algid = seq.read_sequence()?;
-        if parse_oid(algid.read_oid()?)?.as_slice() != ED25519_OID {
-            return Err(Error::Malformed);
-        }
+        let v2 = read_pkcs8_header(&mut seq, ED25519_OID)?;
         // privateKey OCTET STRING wraps `CurvePrivateKey ::= OCTET STRING`
         // (RFC 8410 §7) and nothing else.
         let inner = seq.read_octet_string()?;
@@ -384,7 +415,7 @@ impl Ed25519PrivateKey {
         if seq.peek_tag() == Some(tag::context(0)) {
             seq.read_any()?;
         }
-        check_pkcs8_public_key(&mut seq, &key.public_key().to_bytes())?;
+        check_pkcs8_public_key(&mut seq, &key.public_key().to_bytes(), v2)?;
         seq.finish()?;
         r.finish()?;
         Ok(key)
@@ -1005,6 +1036,70 @@ mod tests {
         let mut other = pub_enc;
         other[0] ^= 0x01;
         assert!(Ed25519PrivateKey::from_pkcs8_der(&explicit(&other)).is_err());
+    }
+
+    /// The RFC 8410 PKCS#8 parsers (Ed25519, Ed448, X25519, X448) accept only
+    /// `version` 0 or 1, reject `AlgorithmIdentifier` parameters (RFC 8410 §3:
+    /// MUST be absent), and accept the `[1] publicKey` only in a v2
+    /// (`version = 1`) structure.
+    #[cfg(all(feature = "der", feature = "alloc"))]
+    #[test]
+    fn pkcs8_header_strictness_all_rfc8410_parsers() {
+        use crate::der::{
+            encode_bit_string, encode_context, encode_integer, encode_null, encode_octet_string,
+            encode_sequence, oid_tlv,
+        };
+        use crate::ec::{ed448, x448, x25519};
+
+        fn check(oid: &[u64], secret: &[u8], public: &[u8], parse: &dyn Fn(&[u8]) -> bool) {
+            let build = |version: u8, params: bool, pk: bool| {
+                let mut alg = oid_tlv(oid);
+                if params {
+                    alg.extend_from_slice(&encode_null());
+                }
+                let mut body = [
+                    encode_integer(&[version]),
+                    encode_sequence(&alg),
+                    encode_octet_string(&encode_octet_string(secret)),
+                ]
+                .concat();
+                if pk {
+                    body.extend_from_slice(&encode_context(1, &encode_bit_string(public)));
+                }
+                encode_sequence(&body)
+            };
+            assert!(parse(&build(0, false, false)), "v1 baseline");
+            assert!(parse(&build(1, false, false)), "v2 without publicKey");
+            assert!(parse(&build(1, false, true)), "v2 with publicKey");
+            assert!(!parse(&build(2, false, false)), "version 2");
+            assert!(!parse(&build(0x7f, false, false)), "version 127");
+            assert!(!parse(&build(0, true, false)), "AlgorithmIdentifier params");
+            assert!(!parse(&build(0, false, true)), "publicKey under v1");
+        }
+
+        let seed = [0x42u8; 32];
+        let sk = Ed25519PrivateKey::from_bytes(seed);
+        check(ED25519_OID, &seed, &sk.public_key().to_bytes(), &|d| {
+            Ed25519PrivateKey::from_pkcs8_der(d).is_ok()
+        });
+
+        let seed = [0x43u8; 57];
+        let sk = ed448::Ed448PrivateKey::from_bytes(seed);
+        check(ed448::ED448_OID, &seed, &sk.public_key().to_bytes(), &|d| {
+            ed448::Ed448PrivateKey::from_pkcs8_der(d).is_ok()
+        });
+
+        let scalar = [0x44u8; 32];
+        let sk = x25519::X25519PrivateKey::from_bytes(scalar);
+        check(x25519::X25519_OID, &scalar, &sk.public_key(), &|d| {
+            x25519::X25519PrivateKey::from_pkcs8_der(d).is_ok()
+        });
+
+        let scalar = [0x45u8; 56];
+        let sk = x448::X448PrivateKey::from_bytes(scalar);
+        check(x448::X448_OID, &scalar, &sk.public_key(), &|d| {
+            x448::X448PrivateKey::from_pkcs8_der(d).is_ok()
+        });
     }
 
     /// F7: the privateKey OCTET STRING holds exactly the CurvePrivateKey
