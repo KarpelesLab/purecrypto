@@ -498,7 +498,16 @@ impl<const L: usize> KeccakXn<L> {
             rate <= MAX_RATE && rate.is_multiple_of(8),
             "Keccak rate must be a multiple of 8 and at most MAX_RATE"
         );
-        let mut state = [0u64; MAX_STATE];
+        // Absorb straight into `me.state` (rather than a local array moved
+        // in afterwards) so no stray copy of the un-permuted, secret-bearing
+        // state is left behind on the stack; `me` is wiped on drop.
+        let mut me = KeccakXn {
+            state: [0u64; MAX_STATE],
+            rate,
+            fresh: true,
+        };
+        // `block` holds the last padded input in the clear (e.g. ML-KEM's
+        // `sigma || nonce`): wiped before returning.
         let mut block = [0u8; MAX_RATE];
         for (l, msg) in msgs.iter().enumerate() {
             assert!(
@@ -510,14 +519,10 @@ impl<const L: usize> KeccakXn<L> {
             block[msg.len()] ^= pad;
             block[rate - 1] ^= 0x80;
             for (i, chunk) in block[..rate].chunks_exact(8).enumerate() {
-                state[L * i + l] = u64::from_le_bytes(chunk.try_into().unwrap());
+                me.state[L * i + l] = u64::from_le_bytes(chunk.try_into().unwrap());
             }
         }
-        let mut me = KeccakXn {
-            state,
-            rate,
-            fresh: true,
-        };
+        super::zeroize::zero_bytes(&mut block);
         me.permute();
         me
     }
