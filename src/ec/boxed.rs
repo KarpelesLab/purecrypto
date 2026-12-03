@@ -187,7 +187,11 @@ pub(super) fn generate_k<D: Digest>(
     }
 
     let candidate = loop {
-        let mut t = Vec::with_capacity(order_len);
+        // T = leftmost `order_len` bytes of successive HMAC blocks. The
+        // buffer is sized to a whole number of blocks up front so appending a
+        // block never reallocates: a reallocation would hand the old,
+        // unwiped buffer (most of the nonce) back to the allocator.
+        let mut t = Vec::with_capacity(order_len.div_ceil(D::OUTPUT_LEN) * D::OUTPUT_LEN);
         while t.len() < order_len {
             v = Hmac::<D>::mac(k.as_ref(), v.as_ref());
             t.extend_from_slice(v.as_ref());
