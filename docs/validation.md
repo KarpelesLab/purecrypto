@@ -1068,7 +1068,15 @@ Every entry runs the positive control, then the full case list.
   handshake state machines above the record layer, the `halfagg` module,
   which has no secret input, the hazmat surfaces, SQIsign key generation
   and signing as a whole — its quaternion layer is variable time, as in the
-  reference, and documented so — and the Streebog hash that
+  reference, and documented so; the harness has an **opt-in** case,
+  `sqisign_lvl1_full`, outside the default run and CI, that runs level-I
+  key generation (secret seed) and signing (classified private key, secret
+  randomness) end to end and is expected to be flagged: it measures the
+  remaining variable-time surface for the constant-time rework. Run it by
+  naming it exactly (a substring filter does not select opt-in cases):
+  `valgrind --tool=memcheck --track-origins=yes --error-limit=no
+  --expensive-definedness-checks=yes <ct_valgrind binary> sqisign_lvl1_full`
+  — and the Streebog hash that
   `vko_256` / `vko_512` apply to the GOST VKO point); code paths a single
   fixed input does not reach; **variable-latency instructions** (memcheck
   flags branches and addresses, not a division or multiply whose timing

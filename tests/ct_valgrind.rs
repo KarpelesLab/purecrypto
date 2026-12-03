@@ -23,7 +23,10 @@
 //! Ed25519 / P-256 base-point tables.
 //!
 //! Usage: `ct_valgrind [--positive-control] [--list] [FILTER...]`. With
-//! filters, only cases whose name contains one of them run. With
+//! filters, only cases whose name contains one of them run. A few opt-in
+//! cases (`OPT_IN_CASES`, e.g. `sqisign_lvl1_full`) cover code documented as
+//! variable time; they are excluded from the default run and run only when a
+//! filter names them exactly. With
 //! `--positive-control`, runs a deliberately variable-time function instead,
 //! which memcheck MUST flag — CI asserts that it does, which is what makes a
 //! clean run of the real cases meaningful. With `CT_REQUIRE_VALGRIND=1` in
@@ -60,7 +63,9 @@
 //! * Falcon key generation and secret-key import (variable-time NTRU solve);
 //! * SQIsign key generation and signing as a whole (the quaternion layer is
 //!   variable time, as in the reference): only its constant-time `GF(p²)`
-//!   arithmetic and curve ladders are checked, through `ct::hooks`;
+//!   arithmetic and curve ladders are checked by default, through
+//!   `ct::hooks`; the opt-in case `sqisign_lvl1_full` runs the whole of
+//!   level-I keygen + sign to measure what is left;
 //! * Argon2d/Argon2id data-dependent addressing and scrypt's `Integerify`;
 //! * FF1's radix arithmetic on the digits (data-dependent by construction).
 //!
@@ -3134,6 +3139,32 @@ fn sqisign_lvl1_field_ladders() -> String {
     hex8(public(&out[..]))
 }
 
+/// SQIsign level I, key generation and signing as a whole — **opt-in**
+/// (see [`OPT_IN_CASES`]): the quaternion layer and parts of the
+/// ideal-to-isogeny translation are documented as variable time, so this
+/// case is expected to be flagged today. It measures the remaining
+/// variable-time surface for the constant-time rework.
+///
+/// Key generation draws its 48-byte seed from [`TaintRng`]; only the public
+/// key is declassified. Signing uses a key generated on public randomness
+/// whose secret part (everything after the embedded public key) is then
+/// classified, with secret signing randomness from [`TaintRng`]; only the
+/// final signature is declassified.
+fn sqisign_lvl1_full() -> String {
+    use purecrypto::sqisign::{SqisignL1PrivateKey, SqisignL1PublicKey};
+    let pk_len = SqisignL1PublicKey::LEN;
+    let (_sk, pk) = SqisignL1PrivateKey::generate(&mut TaintRng::new(820));
+    let kg = hex8(public(pk.to_bytes()));
+    let (sk, pk) = SqisignL1PrivateKey::generate(&mut public_rng(821));
+    classify(&sk.to_bytes()[pk_len..]);
+    let sig = sk
+        .sign(&mut TaintRng::new(822), b"ct_valgrind message")
+        .unwrap();
+    declassify(&sig);
+    assert!(pk.verify(b"ct_valgrind message", &sig));
+    format!("pk={kg} sig={}", hex8(&sig))
+}
+
 /// SNOVA: key generation from a secret seed (`seed_pk ‖ seed_sk`; the
 /// library declassifies `seed_pk`, which is part of the public key), then
 /// signing with the whole private key classified (the library declassifies
@@ -3466,6 +3497,18 @@ const CASES: &[Case] = &[
     ("mqom_sign", mqom_sign),
 ];
 
+/// Cases that are NOT part of the default run (and so not of CI): they
+/// cover code documented as variable time and are expected to be flagged.
+/// One runs only when a command-line filter names it *exactly*, e.g.
+///
+/// ```text
+/// valgrind --tool=memcheck --track-origins=yes --error-limit=no \
+///   --expensive-definedness-checks=yes ct_valgrind sqisign_lvl1_full
+/// ```
+///
+/// (a substring filter such as `sqisign` selects only the default cases).
+const OPT_IN_CASES: &[Case] = &[("sqisign_lvl1_full", sqisign_lvl1_full)];
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let on_valgrind = ct::running_on_valgrind();
@@ -3513,6 +3556,9 @@ fn main() {
         for (name, _) in CASES {
             println!("{name}");
         }
+        for (name, _) in OPT_IN_CASES {
+            println!("{name} (opt-in: name it exactly)");
+        }
         return;
     }
     if args.iter().any(|a| a == "--positive-control") {
@@ -3525,10 +3571,15 @@ fn main() {
     let filters: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
     let total = Instant::now();
     let mut ran = 0;
-    for (name, case) in CASES {
-        if !filters.is_empty() && !filters.iter().any(|f| name.contains(f.as_str())) {
-            continue;
-        }
+    let selected = CASES
+        .iter()
+        .filter(|(name, _)| filters.is_empty() || filters.iter().any(|f| name.contains(f.as_str())))
+        .chain(
+            OPT_IN_CASES
+                .iter()
+                .filter(|(name, _)| filters.iter().any(|f| f.as_str() == *name)),
+        );
+    for (name, case) in selected {
         // Marks where each case starts in the interleaved memcheck log.
         println!("-- {name}");
         let t = Instant::now();
