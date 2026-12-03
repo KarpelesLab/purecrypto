@@ -248,6 +248,9 @@ unsafe fn getrandom_syscall(buf: *mut u8, len: usize, flags: u32) -> isize {
 
 #[cfg(test)]
 mod tests {
+    // Every test below is gated to the architectures with a raw-syscall path;
+    // on the others (e.g. i686) nothing uses the import.
+    #[allow(unused_imports)]
     use super::*;
 
     /// On the test runner (any supported Linux arch), `getrandom(2)` should
