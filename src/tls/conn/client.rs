@@ -865,6 +865,16 @@ pub(crate) fn select_offered_groups(restriction: &[NamedGroup]) -> Result<Vec<Na
     Ok(out)
 }
 
+/// The client's ephemeral (EC)DHE private keys, one per curve, drawn up
+/// front so a HelloRetryRequest needs no RNG. X25519 and P-256 / P-384 are
+/// shared with the hybrid groups that embed them.
+struct EcEphemerals {
+    x25519: X25519PrivateKey,
+    p256: BoxedEcdhPrivateKey,
+    p384: BoxedEcdhPrivateKey,
+    p521: BoxedEcdhPrivateKey,
+}
+
 /// A TLS 1.3 client connection.
 pub struct ClientConnection {
     core: ConnectionCore,
@@ -884,11 +894,10 @@ pub struct ClientConnection {
     /// `!is_handshaking()` — never set by a pre-completion failure or alert.
     handshake_completed: bool,
 
-    x25519: X25519PrivateKey,
-    p256: BoxedEcdhPrivateKey,
-    p384: BoxedEcdhPrivateKey,
-    /// Ephemeral P-521 key, for secp521r1.
-    p521: BoxedEcdhPrivateKey,
+    /// Ephemeral (EC)DHE private keys for the hello's key shares. Dropped
+    /// (and zeroized) once the ServerHello's key agreement is done; `None`
+    /// from then on.
+    ec_eph: Option<EcEphemerals>,
     /// Ephemeral ML-KEM-768 key, shared by the X25519MLKEM768 and
     /// SecP256r1MLKEM768 shares (as `x25519` and `p256` are shared with
     /// the plain groups): RFC 9954 §3.2 lets the same `key_exchange` value
@@ -1918,10 +1927,12 @@ impl ClientConnection {
             pending_flight: None,
             received_close_notify: false,
             handshake_completed: false,
-            x25519,
-            p256,
-            p384,
-            p521,
+            ec_eph: Some(EcEphemerals {
+                x25519,
+                p256,
+                p384,
+                p521,
+            }),
             mlkem: None,
             mlkem1024: None,
             mlkem_seeds,
@@ -3166,6 +3177,19 @@ impl ClientConnection {
             }
             None => None,
         };
+        // The key exchange is complete (or, under `psk_ke`, not used): drop
+        // every ephemeral key-exchange secret — the (EC)DHE and ML-KEM
+        // private keys (zeroized on drop), the FFDHE keys, and the seeds
+        // they were derived from. No later message needs them, and keeping
+        // them for the connection's lifetime only widens the window in
+        // which a memory disclosure could recover the handshake secret.
+        // (Field by field: `selected_psk` still borrows `psk_offered`.)
+        self.ec_eph = None;
+        self.mlkem = None;
+        self.mlkem1024 = None;
+        super::wipe(&mut self.mlkem_seeds[..]);
+        super::wipe(&mut self.ffdhe_seed[..]);
+        self.ffdhe.clear();
 
         let mut ks = match selected_psk {
             Some(offered) => {
@@ -3775,11 +3799,12 @@ impl ClientConnection {
 
     /// [`Self::key_agreement`] for the (EC)DHE and hybrid groups.
     fn ec_key_agreement(&self, group: NamedGroup, server_pub: &[u8]) -> Result<Secret, Error> {
+        let eph = self.ec_eph.as_ref().ok_or(Error::InappropriateState)?;
         match group {
             NamedGroup::X25519 => {
                 let peer: [u8; 32] = server_pub.try_into().map_err(|_| Error::Decode)?;
                 // RFC 8446 §7.4.2: reject the all-zero (small-order) DH output.
-                let mut shared = self
+                let mut shared = eph
                     .x25519
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::IllegalParameter)?;
@@ -3792,7 +3817,7 @@ impl ClientConnection {
             NamedGroup::SECP256R1 => {
                 // Uncompressed form only (RFC 8446 §4.2.8.2).
                 let peer = kex::peer_point(CurveId::P256, server_pub)?;
-                let mut shared = self
+                let mut shared = eph
                     .p256
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::PeerMisbehaved)?;
@@ -3803,7 +3828,7 @@ impl ClientConnection {
             NamedGroup::SECP384R1 => {
                 // Uncompressed form only (RFC 8446 §4.2.8.2).
                 let peer = kex::peer_point(CurveId::P384, server_pub)?;
-                let mut shared = self
+                let mut shared = eph
                     .p384
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::PeerMisbehaved)?;
@@ -3826,7 +3851,7 @@ impl ClientConnection {
                 // RFC 8446 §7.4.2: reject the all-zero X25519 contribution.
                 // The ML-KEM contribution remains pristine even if X25519 is
                 // small-order, but TLS 1.3 mandates aborting either way.
-                let mut x_ss = self
+                let mut x_ss = eph
                     .x25519
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::IllegalParameter)?;
@@ -3842,20 +3867,39 @@ impl ClientConnection {
                 super::wipe(&mut x_ss);
                 Ok(secret)
             }
-            NamedGroup::SECP521R1 => kex::ecdhe_client(&self.p521, server_pub),
+            NamedGroup::SECP521R1 => kex::ecdhe_client(&eph.p521, server_pub),
             // A hybrid the hello never shared (so whose key was never
             // derived) is a server picking a group without a share, which
             // the ServerHello check already refused as `illegal_parameter`.
             NamedGroup::SECP256R1MLKEM768 => {
                 let dk = self.mlkem.as_ref().ok_or(Error::IllegalParameter)?;
-                kex::p256_mlkem768_client(&self.p256, dk, server_pub)
+                kex::p256_mlkem768_client(&eph.p256, dk, server_pub)
             }
             NamedGroup::SECP384R1MLKEM1024 => {
                 let dk = self.mlkem1024.as_ref().ok_or(Error::IllegalParameter)?;
-                kex::p384_mlkem1024_client(&self.p384, dk, server_pub)
+                kex::p384_mlkem1024_client(&eph.p384, dk, server_pub)
             }
             _ => Err(Error::HandshakeFailure),
         }
+    }
+
+    /// Whether any ephemeral key-exchange secret is still held (tests).
+    #[cfg(test)]
+    pub(crate) fn holds_ephemeral_keys(&self) -> bool {
+        self.ec_eph.is_some()
+            || self.mlkem.is_some()
+            || self.mlkem1024.is_some()
+            || !self.ffdhe.is_empty()
+            || self.mlkem_seeds.iter().any(|&b| b != 0)
+            || self.ffdhe_seed.iter().any(|&b| b != 0)
+    }
+
+    /// The ephemeral (EC)DHE keys; only called while building a hello,
+    /// before the ServerHello drops them (checked by the caller).
+    fn eph(&self) -> &EcEphemerals {
+        self.ec_eph
+            .as_ref()
+            .expect("ephemeral keys live until the ServerHello")
     }
 
     /// The ML-KEM-768 key, derived from its seeds on first use (and the
@@ -3896,6 +3940,11 @@ impl ClientConnection {
     /// hybrids (share-less by default) go through the `kex` helpers that
     /// own the RFC 10024 layout.
     fn prepare_key_shares(&mut self, groups: &[NamedGroup], share_only: &[NamedGroup]) {
+        // Hellos are only built before the ServerHello, while the keys
+        // still exist.
+        if self.ec_eph.is_none() {
+            return;
+        }
         let mut x25519_pub: Option<[u8; 32]> = None;
         for &g in groups {
             if (!share_only.is_empty() && !share_only.contains(&g))
@@ -3905,15 +3954,15 @@ impl ClientConnection {
             }
             let share = match g {
                 NamedGroup::X25519 => x25519_pub
-                    .get_or_insert_with(|| self.x25519.public_key())
+                    .get_or_insert_with(|| self.eph().x25519.public_key())
                     .to_vec(),
-                NamedGroup::SECP256R1 => self.p256.public_key().to_sec1(),
-                NamedGroup::SECP384R1 => self.p384.public_key().to_sec1(),
-                NamedGroup::SECP521R1 => self.p521.public_key().to_sec1(),
+                NamedGroup::SECP256R1 => self.eph().p256.public_key().to_sec1(),
+                NamedGroup::SECP384R1 => self.eph().p384.public_key().to_sec1(),
+                NamedGroup::SECP521R1 => self.eph().p521.public_key().to_sec1(),
                 NamedGroup::X25519MLKEM768 => {
                     // RFC 9954 §3.1: ML-KEM-768 encapsulation key ‖ X25519
                     // key.
-                    let x = *x25519_pub.get_or_insert_with(|| self.x25519.public_key());
+                    let x = *x25519_pub.get_or_insert_with(|| self.eph().x25519.public_key());
                     let mut share = self.mlkem768().encapsulation_key().to_bytes().to_vec();
                     share.extend_from_slice(&x);
                     share
@@ -3921,12 +3970,12 @@ impl ClientConnection {
                 NamedGroup::SECP256R1MLKEM768 => {
                     self.mlkem768();
                     let dk = self.mlkem.as_ref().expect("derived above");
-                    kex::p256_mlkem768_client_share(&self.p256, dk)
+                    kex::p256_mlkem768_client_share(&self.eph().p256, dk)
                 }
                 NamedGroup::SECP384R1MLKEM1024 => {
                     self.mlkem1024();
                     let dk = self.mlkem1024.as_ref().expect("derived above");
-                    kex::p384_mlkem1024_client_share(&self.p384, dk)
+                    kex::p384_mlkem1024_client_share(&self.eph().p384, dk)
                 }
                 g if kex::is_ffdhe(g) => {
                     let Some(sk) = kex::ffdhe_key(g, &self.ffdhe_seed) else {

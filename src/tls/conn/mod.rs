@@ -2279,6 +2279,35 @@ mod loopback_tests {
         assert_eq!(record_count(&client.write_tls()), 1);
     }
 
+    /// The client drops its ephemeral key-exchange secrets (EC keys,
+    /// ML-KEM keys, FFDHE keys and their seeds) once the ServerHello's key
+    /// agreement is done, rather than holding them for the connection's
+    /// lifetime.
+    #[test]
+    fn client_discards_ephemeral_keys_after_server_hello() {
+        let (server_config, cert_der) = rsa_server();
+        let mut roots = RootCertStore::new();
+        roots.add_der(cert_der).unwrap();
+        let mut crng = HmacDrbg::<Sha256>::new(b"eph-drop-c", b"nonce", &[]);
+        let srng = HmacDrbg::<Sha256>::new(b"eph-drop-s", b"nonce", &[]);
+        let mut cfg = client_config(roots);
+        // Offer an FFDHE group too so its seed is drawn.
+        cfg.groups = alloc::vec![
+            NamedGroup::X25519MLKEM768,
+            NamedGroup::X25519,
+            NamedGroup::FFDHE2048
+        ];
+        let mut client = ClientConnection::new(cfg, "loopback.example", &mut crng).unwrap();
+        let mut server = ServerConnection::new(server_config, srng);
+        assert!(client.holds_ephemeral_keys());
+        server.read_tls(&client.write_tls());
+        server.process_new_packets().unwrap();
+        client.read_tls(&server.write_tls());
+        client.process_new_packets().unwrap();
+        assert!(client.is_handshake_complete());
+        assert!(!client.holds_ephemeral_keys());
+    }
+
     /// The exporter refuses until the handshake has completed: the server
     /// derives `exporter_master_secret` when it sends its flight, before
     /// the client's Finished is verified, and must not export then.
