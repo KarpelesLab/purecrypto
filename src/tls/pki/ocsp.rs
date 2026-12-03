@@ -33,7 +33,10 @@ use alloc::vec::Vec;
 /// clients: a `good` status returns `Ok(())`; `revoked` returns
 /// [`Error::CertificateRevoked`]; `unknown`, a response that fails to parse,
 /// whose signature does not verify under the issuer (or a properly delegated
-/// responder), that carries no row for the leaf, or that is stale, all return
+/// responder), that carries no row for the leaf, or that is stale, or whose
+/// delegated responder certificate is distrusted by `store`
+/// ([`RootCertStore::distrust_spki_sha256`] /
+/// [`RootCertStore::distrust_cert_sha256`]), all return
 /// [`Error::OcspResponseInvalid`]. A chain whose leaf cannot be linked to an
 /// issuer returns [`Error::BadCertificate`].
 pub(crate) fn check_stapled_ocsp(
@@ -46,15 +49,32 @@ pub(crate) fn check_stapled_ocsp(
 ) -> Result<(), Error> {
     let issuer = leaf_issuer(store, chain, policy)?;
     let resp = OcspResponse::from_der(ocsp_der.to_vec()).map_err(|_| Error::OcspResponseInvalid)?;
-    match resp
+    let status = resp
         .check_for_cert_with_issuer_info(
             leaf,
             &issuer.name_der,
             &issuer.spki_der,
             &OcspCheckOptions::new(policy).with_time(now),
         )
-        .map_err(|_| Error::OcspResponseInvalid)?
+        .map_err(|_| Error::OcspResponseInvalid)?;
+    // A delegated responder certificate is a CA-issued end-entity
+    // certificate that never passes through the chain validator, so the
+    // store's distrust list (fingerprints and public keys) was never
+    // applied to it: a distrusted responder key could keep vouching for
+    // revoked leaves. The x509 check above verified the response either
+    // with the issuer key or, failing that, with the embedded responder's;
+    // when the responder is distrusted, accept the response only if the
+    // issuer key signed it itself (the embedded certificate then played
+    // no part).
+    if let Some(responder) = resp.delegated_responder_cert().ok().flatten()
+        && store.check_distrust(&responder).is_err()
     {
+        let issuer_key = crate::x509::AnyPublicKey::from_spki_der(&issuer.spki_der)
+            .map_err(|_| Error::OcspResponseInvalid)?;
+        resp.verify_signature_with_policy(&issuer_key, policy)
+            .map_err(|_| Error::OcspResponseInvalid)?;
+    }
+    match status {
         OcspCertStatus::Good => Ok(()),
         OcspCertStatus::Revoked { .. } => Err(Error::CertificateRevoked),
         OcspCertStatus::Unknown => Err(Error::OcspResponseInvalid),
@@ -291,6 +311,66 @@ mod tests {
         let staple = good_staple(&leaf, &p.root, &CertSigner::Rsa(&p.root_key));
         let r = check_stapled_ocsp(&p.store, &chain, &leaf, &staple, &policy, Some(&now()));
         assert_eq!(r, Err(Error::OcspResponseInvalid));
+    }
+
+    /// Regression: a delegated OCSP responder certificate never went through
+    /// the store's distrust list, so a distrusted responder key could keep
+    /// vouching for revoked leaves. It is now refused by fingerprint and by
+    /// public key; a staple the issuer signed itself is unaffected by a
+    /// distrusted certificate merely embedded in it.
+    #[test]
+    fn distrusted_delegated_responder_is_refused() {
+        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
+        use crate::rng::HmacDrbg;
+        let p = pki();
+        let policy = SignaturePolicy::modern();
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"ocsp-responder", b"n", &[]);
+        let responder_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let responder = Certificate::issue_with_extensions(
+            &CertSigner::Rsa(&p.root_key),
+            &DistinguishedName::common_name("Stapling Root"),
+            &DistinguishedName::common_name("OCSP Responder"),
+            &AnyPublicKey::Ecdsa(responder_key.public_key()),
+            &validity(),
+            11,
+            &[
+                extension::basic_constraints(false, None),
+                extension::extended_key_usage(&[crate::x509::oid::ID_KP_OCSP_SIGNING]),
+            ],
+        )
+        .unwrap();
+        let staple = |signer: &CertSigner<'_>| {
+            OcspResponseBuilder::good(
+                &p.leaf,
+                &p.root,
+                Time::utc(2026, 4, 1, 0, 0, 0),
+                Some(Time::utc(2026, 6, 1, 0, 0, 0)),
+            )
+            .unwrap()
+            .delegated_responder_cert(der(&responder))
+            .sign(signer)
+            .unwrap()
+            .to_der()
+            .to_vec()
+        };
+        let delegated = staple(&CertSigner::Ecdsa(&responder_key));
+        let direct = staple(&CertSigner::Rsa(&p.root_key));
+        let chain = vec![der(&p.leaf)];
+        let run = |store: &RootCertStore, ocsp: &[u8]| {
+            check_stapled_ocsp(store, &chain, &p.leaf, ocsp, &policy, Some(&now()))
+        };
+        run(&p.store, &delegated).unwrap();
+        run(&p.store, &direct).unwrap();
+
+        let mut by_cert = p.store.clone();
+        by_cert.distrust_cert_sha256(crate::hash::sha256(responder.to_der()));
+        assert_eq!(run(&by_cert, &delegated), Err(Error::OcspResponseInvalid));
+        run(&by_cert, &direct).unwrap();
+
+        let mut by_key = p.store.clone();
+        by_key.distrust_spki_sha256(crate::hash::sha256(responder.spki_der().unwrap()));
+        assert_eq!(run(&by_key, &delegated), Err(Error::OcspResponseInvalid));
+        run(&by_key, &direct).unwrap();
     }
 
     /// The standalone resolver agrees with what the verifier recorded, for
