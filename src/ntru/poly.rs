@@ -464,12 +464,17 @@ pub(crate) const fn sample_ft_bytes(n: usize) -> usize {
 }
 
 /// Constant-time `min/max` exchange (djbsort `int32_MINMAX`).
+///
+/// The all-zero / all-one swap mask passes through an optimisation barrier:
+/// without it LLVM lowered `c & ab` into a branch on the mask's sign bit on
+/// aarch64 (the Valgrind harness flagged it in fixed-type sampling, whose
+/// sort keys are secret).
 #[inline(always)]
 fn minmax(a: &mut i32, b: &mut i32) {
     let ab = *b ^ *a;
     let mut c = b.wrapping_sub(*a);
     c ^= ab & (c ^ *b);
-    c >>= 31;
+    c = core::hint::black_box(c >> 31);
     c &= ab;
     *a ^= c;
     *b ^= c;
