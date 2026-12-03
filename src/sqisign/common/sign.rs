@@ -3,7 +3,7 @@
 
 #![allow(dead_code)]
 
-use super::consts::{COM_DEGREE, SEC_DEGREE};
+use super::consts::{COM_DEGREE, QUATALG_PINFTY_P, SEC_DEGREE};
 use super::ec::{
     EcBasis, EcCurve, EcPoint, ec_curve_to_basis_2f_to_hint, ec_dbl_iter_basis, ec_mul,
     ec_normalize_curve,
@@ -81,7 +81,36 @@ pub(crate) fn secret_key_to_bytes(enc: &mut [u8], sk: &SecretKey, pk: &PublicKey
     debug_assert_eq!(off, SECRETKEY_BYTES);
 }
 
-/// `secret_key_from_bytes`; `None` if the embedded public key is malformed.
+/// Cheap structural checks on a decoded secret key (not in the reference,
+/// which trusts its secret-key encoding).
+///
+/// The secret ideal must be a well-formed inert `O0`-ideal: odd norm
+/// `N > 1`, coordinates `0 ≤ x, y < N`, and `N | nrd((2x + (2y+1)i + j)/2)`,
+/// i.e. `4N | (2x)² + (2y+1)² + p`. The basis-change matrix must be
+/// invertible modulo `2^CHALLENGE_BITS` (odd determinant). Every honestly
+/// generated key passes; a corrupted key that fails would otherwise feed
+/// zero moduli and degenerate ideals into the signing arithmetic.
+fn secret_key_is_well_formed(sk: &SecretKey) -> bool {
+    let id = &sk.secret_ideal;
+    let n = &id.norm;
+    if !n.is_odd() || n.cmp(&Ibz::ONE) <= 0 {
+        return false;
+    }
+    if !id.x.is_positive() || !id.y.is_positive() || id.x.cmp(n) >= 0 || id.y.cmp(n) >= 0 {
+        return false;
+    }
+    let x2 = id.x.add(&id.x);
+    let y2 = id.y.add(&id.y).add(&Ibz::ONE);
+    let t = x2.mul(&x2).add(&y2.mul(&y2)).add(&QUATALG_PINFTY_P);
+    if !Ibz::modulo(&t, &n.mul_2exp(2)).is_zero() {
+        return false;
+    }
+    let m = &sk.mat_bacan_to_ba0_two.m;
+    (m[0][0].is_odd() && m[1][1].is_odd()) != (m[0][1].is_odd() && m[1][0].is_odd())
+}
+
+/// `secret_key_from_bytes`; `None` if the embedded public key is malformed
+/// or the secret part fails [`secret_key_is_well_formed`].
 pub(crate) fn secret_key_from_bytes(enc: &[u8]) -> Option<(SecretKey, PublicKey)> {
     let pk = public_key_from_bytes(&enc[..PUBLICKEY_BYTES])?;
     let mut off = PUBLICKEY_BYTES;
@@ -106,6 +135,9 @@ pub(crate) fn secret_key_from_bytes(enc: &[u8]) -> Option<(SecretKey, PublicKey)
             m: [[m[0], m[1]], [m[2], m[3]]],
         },
     };
+    if !secret_key_is_well_formed(&sk) {
+        return None;
+    }
     Some((sk, pk))
 }
 
@@ -310,9 +342,12 @@ pub(crate) fn sign(
     };
     vec = ibz_mat_2x2_eval(&sk.mat_bacan_to_ba0_two, &vec);
     let (ideal_chall_two, chall_split) = id2iso_kernel_dlogs_to_ideal_even(&vec, CHALLENGE_BITS);
+    if ideal_chall_two.norm.is_zero() {
+        return false;
+    }
 
     let mut resp_domain = prng.domain(DS_RESPONSE_DOMAIN);
-    let (ideal_skchall, resp_quat, deg_odd, sk_chall_quat) = quat_response_element(
+    let (ideal_skchall, resp_quat, deg_odd, sk_chall_quat) = match quat_response_element(
         &mut prng.default,
         &sk.secret_ideal,
         &ideal_chall_two,
@@ -320,11 +355,21 @@ pub(crate) fn sign(
         &ideal_commit,
         &mut resp_domain,
         RESPONSE_BITS as i32 - 1,
-    );
+    ) {
+        Some(x) => x,
+        None => return false,
+    };
     if !Ibz::gcd(&ideal_skchall.norm, &ideal_commit.norm).is_one() {
         return false;
     }
     let mut remain = Ibz::ONE.mul_2exp(RESPONSE_BITS as u32);
+    // The response norm is sampled below 2^(RESPONSE_BITS−1); anything else
+    // (only from a corrupted secret key) would make the auxiliary norm
+    // non-positive or huge and the representation search below run for
+    // practically ever.
+    if deg_odd.is_zero() || !deg_odd.is_positive() || deg_odd.cmp(&remain) >= 0 {
+        return false;
+    }
     let mut random_aux_norm = remain.sub(&deg_odd);
     random_aux_norm.set_bound(RESPONSE_BITS as i32 + 1);
     remain = remain.mul_2exp(HD_EXTRA_TORSION as u32);

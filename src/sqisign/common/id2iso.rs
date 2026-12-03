@@ -219,6 +219,11 @@ pub(crate) fn dim2id2iso_ideal_to_isogeny_qlapoty(
     ideal: &QuatIdeal,
 ) -> Option<(QuatAlgElem, Ibz, EcCurve, EcBasis)> {
     let (beta1, d1, theta) = quat_qlapoty(prng_default, ideal)?;
+    // Only a degenerate input ideal (a corrupted secret key) yields these;
+    // applying such an endomorphism would divide by zero.
+    if beta1.denom.is_zero() || theta.denom.is_zero() {
+        return None;
+    }
     let two_e = Ibz::ONE.mul_2exp(TORSION_EVEN_POWER as u32);
     let (d1_inv, _) = Ibz::invmod(&d1, &two_e);
     let apply = quat_alg_elem_scalar_mul(&d1_inv, &theta);

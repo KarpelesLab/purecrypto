@@ -255,3 +255,73 @@ fn rejects_bad_lengths_and_noncanonical() {
     let sk = SqisignL1PrivateKey::from_bytes(&recs[0].sk).unwrap();
     assert_eq!(sk.public_key(), pk);
 }
+
+/// Every official secret key passes the structural checks of `from_bytes`.
+#[test]
+fn kat_secret_keys_are_well_formed() {
+    for rec in parse_kat(KAT1) {
+        SqisignL1PrivateKey::from_bytes(&rec.sk).unwrap();
+    }
+    #[cfg(feature = "cipher")]
+    {
+        for rec in parse_kat(KAT3) {
+            SqisignL3PrivateKey::from_bytes(&rec.sk).unwrap();
+        }
+        for rec in parse_kat(KAT5) {
+            SqisignL5PrivateKey::from_bytes(&rec.sk).unwrap();
+        }
+    }
+}
+
+/// Corrupted secret keys are rejected on import, and signing from their raw
+/// bytes fails cleanly (it used to divide by zero or loop forever).
+#[test]
+fn corrupted_secret_keys_fail_cleanly() {
+    use lvl1::params::{FP_ENCODED_BYTES, PUBLICKEY_BYTES, SIGNATURE_BYTES};
+    let recs = parse_kat(KAT1);
+    let mat = PUBLICKEY_BYTES + 3 * FP_ENCODED_BYTES;
+    for n in 0..5 {
+        let mut skb = recs[0].sk.clone();
+        match n {
+            // zeroed basis-change matrix
+            0 => skb[mat..].fill(0),
+            // zero ideal norm
+            1 => skb[PUBLICKEY_BYTES..PUBLICKEY_BYTES + FP_ENCODED_BYTES].fill(0),
+            // even ideal norm
+            2 => skb[PUBLICKEY_BYTES] &= 0xfe,
+            // whole secret ideal zeroed
+            3 => skb[PUBLICKEY_BYTES..mat].fill(0),
+            // ideal coordinate no longer matching the norm
+            _ => skb[PUBLICKEY_BYTES + FP_ENCODED_BYTES] ^= 1,
+        }
+        assert_eq!(
+            SqisignL1PrivateKey::from_bytes(&skb).unwrap_err(),
+            Error::Malformed,
+            "corruption {n}"
+        );
+        let mut sig = [0u8; SIGNATURE_BYTES];
+        assert!(
+            !lvl1::sign::sign(&[n as u8; SEED_SIZE], &skb, b"m", &mut sig),
+            "corruption {n}"
+        );
+    }
+}
+
+/// A structurally valid secret key that does not match its public key
+/// (secret ideal of norm 3) signs without panicking; any signature it
+/// produces does not verify.
+#[test]
+fn mismatched_secret_key_does_not_panic() {
+    use crate::hash::Sha256;
+    use crate::rng::HmacDrbg;
+    use lvl1::params::{FP_ENCODED_BYTES, PUBLICKEY_BYTES};
+    let recs = parse_kat(KAT1);
+    let mut skb = recs[0].sk.clone();
+    skb[PUBLICKEY_BYTES..PUBLICKEY_BYTES + 3 * FP_ENCODED_BYTES].fill(0);
+    skb[PUBLICKEY_BYTES] = 3;
+    let sk = SqisignL1PrivateKey::from_bytes(&skb).unwrap();
+    let mut rng = HmacDrbg::<Sha256>::new(b"sqisign mismatched key", &[], &[]);
+    if let Ok(sig) = sk.sign(&mut rng, b"m") {
+        assert!(!sk.public_key().verify(b"m", &sig));
+    }
+}

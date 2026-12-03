@@ -7,7 +7,7 @@
 
 use super::consts::QUATALG_PINFTY_P;
 use super::ibz::Ibz;
-use super::ideal::{quat_ideal_odd_inert_gen, quat_ideal_shortest_equivalent};
+use super::ideal::{SHORT_SEARCH_CAP, quat_ideal_odd_inert_gen, quat_ideal_shortest_equivalent};
 use super::lll::quat_lll_dim2_short_basis;
 use super::params::{QUAT_PRIMALITY_NUM_ITER, QUAT_QLAPOTY_USED_POWER_OF_TWO};
 use super::quat::*;
@@ -201,7 +201,7 @@ fn quat_qlapoty_loop_one(
     omega: &IbzVec2,
     f: u32,
     big_interval: bool,
-) -> (QuatAlgElem, IbzVec2) {
+) -> Option<(QuatAlgElem, IbzVec2)> {
     let p = &QUATALG_PINFTY_P;
     let gcdomega = Ibz::gcd(&omega.v[0], &omega.v[1]);
     let mut onebounds = IbzVec2::new();
@@ -234,7 +234,14 @@ fn quat_qlapoty_loop_one(
         need_random_sampling = false;
     }
     let mut work;
+    // Capped (the reference loops forever): with the fixed small `k` of the
+    // non-sampling branch a failing check would otherwise never change.
+    let mut iterations = 0u32;
     loop {
+        iterations += 1;
+        if iterations > SHORT_SEARCH_CAP {
+            return None;
+        }
         if need_random_sampling {
             k.v[0] = Ibz::rand_interval(prng_default, &onebounds.v[0], &onebounds.v[1]);
             let ksq = k.v[0].mul(&k.v[0]);
@@ -321,7 +328,7 @@ fn quat_qlapoty_loop_one(
         break;
     }
     let st = ibz_vec_2_gaussian_mul(&k, omega);
-    (work, st)
+    Some((work, st))
 }
 
 /// Returns `Some((l, s, t, sc, tc))` on success.
@@ -424,7 +431,7 @@ fn quat_qlapoty_normeq(
     ideal: &QuatIdeal,
 ) -> Option<(QuatAlgElem, QuatAlgElem, QuatAlgElem, QuatAlgElem)> {
     let p = &QUATALG_PINFTY_P;
-    let (_g, smallest, mut small) = quat_ideal_shortest_equivalent(prng_default, ideal);
+    let (_g, smallest, mut small) = quat_ideal_shortest_equivalent(prng_default, ideal)?;
     small.norm.set_bound(p.bitsize() / 2 + 10);
     let mut gn = quat_ideal_odd_inert_gen(&small);
     gn.coord.v[0].set_bound(small.norm.get_bound());
@@ -445,7 +452,7 @@ fn quat_qlapoty_normeq(
         &omega,
         fbi[0],
         fbi[1] != 0,
-    );
+    )?;
     let (r, _) = quat_alg_norm(&alpha0);
     let r = Ibz::div(&r, &small.norm).0;
     let (lambda, s, t, mut sc, mut tc) =

@@ -68,6 +68,11 @@
 //! which makes signatures malleable. Every honestly generated key and
 //! signature is unaffected.
 //!
+//! Private keys are checked for structural validity on import (see
+//! [`SqisignL1PrivateKey::from_bytes`]), and the randomised searches of
+//! signing are capped, so a corrupted private key makes signing return
+//! [`Error::SigningFailed`] instead of panicking or looping forever.
+//!
 //! No allocator is needed. Key generation and signing work on large
 //! fixed-width integers on the stack (as the reference does); they run
 //! within Rust's default 2 MiB thread stack but are not suited to small
@@ -256,15 +261,16 @@ macro_rules! sqisign_level {
                 &self.0
             }
 
-            /// Parses an encoded private key. The length and the embedded
-            /// public key's canonicity are checked; like the reference, the
-            /// secret part is not otherwise validated.
+            /// Parses an encoded private key. The length, the embedded
+            /// public key's canonicity and the secret part's structure (a
+            /// well-formed secret ideal of odd norm and an invertible
+            /// basis-change matrix) are checked; whether the secret matches
+            /// the public key is not.
             pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
                 if bytes.len() != Self::LEN {
                     return Err(Error::InvalidLength);
                 }
-                $lvl::verify::public_key_from_bytes(&bytes[..$lvl::params::PUBLICKEY_BYTES])
-                    .ok_or(Error::Malformed)?;
+                $lvl::sign::secret_key_from_bytes(bytes).ok_or(Error::Malformed)?;
                 let mut b = [0u8; $lvl::params::SECRETKEY_BYTES];
                 b.copy_from_slice(bytes);
                 Ok($sk(b))

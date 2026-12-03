@@ -13,6 +13,22 @@ use super::params::{QUAT_EQUIV_BOUND_COEFF, QUAT_PRIMALITY_NUM_ITER};
 use super::quat::*;
 use crate::sqisign::prng::PrngDomain;
 
+// Iteration caps for the randomised searches on the signing path (not in
+// the reference, whose loops are unbounded). Each is over a hundred times
+// the largest count observed across all 300 official KAT key generations
+// and signatures (and about a thousand times the mean), so for well-formed
+// inputs the chance of reaching one is astronomically small; they only stop
+// a corrupted secret key from looping forever. Reaching a cap makes signing
+// fail with the usual "retry" error.
+
+/// Equivalent-ideal enumeration (KAT maximum 2156).
+pub(crate) const EQUIV_SEARCH_CAP: u32 = 1 << 18;
+/// Lattice ball sampling (KAT maximum 41).
+pub(crate) const BALL_SAMPLE_CAP: u32 = 1 << 14;
+/// Short loops: generator re-randomisation (KAT maximum 9) and the first
+/// Qlapoty loop (KAT maximum 4).
+pub(crate) const SHORT_SEARCH_CAP: u32 = 1 << 12;
+
 /// `quat_to_lattice`: the HNF basis of an inert ideal.
 pub(crate) fn quat_to_lattice(ideal: &QuatIdeal) -> QuatLattice {
     let mut lattice = quat_lattice_o0_set();
@@ -259,7 +275,12 @@ pub(crate) fn quat_random_ideal_o0_given_arbitrary_odd_norm(
     if quat_alg_elem_is_zero(&gn) {
         return None;
     }
+    let mut iterations = 0u32;
     loop {
+        iterations += 1;
+        if iterations > SHORT_SEARCH_CAP {
+            return None;
+        }
         for i in 0..4 {
             gen_rerand.coord.v[i] = Ibz::rand_interval(prng, &Ibz::ONE, norm);
         }
@@ -285,6 +306,12 @@ pub(crate) fn quat_ideal_intersect_o0(
     b: &QuatIdeal,
     split_a: Option<&QuatAlgElem>,
 ) -> QuatIdeal {
+    // A zero norm only arises from a corrupted secret key; return the
+    // (zero-norm) degenerate ideal instead of dividing by zero, for the
+    // callers to reject.
+    if a.norm.is_zero() || b.norm.is_zero() {
+        return QuatIdeal::new();
+    }
     let (x, y);
     match split_a {
         None => {
@@ -537,7 +564,12 @@ pub(crate) fn quat_lattice_sample_from_ball(
     }
     let mut x = IbzVec4::new();
     let mut tmp;
+    let mut iterations = 0u32;
     loop {
+        iterations += 1;
+        if iterations > BALL_SAMPLE_CAP {
+            return None;
+        }
         for i in 0..4 {
             if bx.v[i].is_zero() {
                 x.v[i] = Ibz::ZERO;
@@ -569,11 +601,16 @@ pub(crate) fn quat_lattice_sample_from_ball(
     Some((res, res_norm))
 }
 
-/// `quat_ideal_shortest_equivalent`: returns `(gn, equiv, red)`.
+/// `quat_ideal_shortest_equivalent`: returns `(gn, equiv, red)`, or `None`
+/// for a degenerate input ideal (zero norm or zero shortest vector, only
+/// reachable from a corrupted secret key).
 pub(crate) fn quat_ideal_shortest_equivalent(
     prng_default: &mut PrngDomain,
     ideal: &QuatIdeal,
-) -> (QuatAlgElem, QuatAlgElem, QuatIdeal) {
+) -> Option<(QuatAlgElem, QuatAlgElem, QuatIdeal)> {
+    if ideal.norm.is_zero() {
+        return None;
+    }
     let pbits = QUATALG_PINFTY_P.bitsize();
     let lat = quat_ideal_reduce_basis(ideal);
     let coeffs = ibz_vec_4_set(1, 0, 0, 0);
@@ -596,6 +633,9 @@ pub(crate) fn quat_ideal_shortest_equivalent(
     let mut equiv = elem;
     let (n, _) = quat_alg_norm(&elem);
     let mut n = Ibz::div(&n, &ideal.norm).0;
+    if n.is_zero() {
+        return None;
+    }
     n.set_bound(pbits + 1);
     let gcd = Ibz::gcd(&n, &ideal.norm);
     let mut tmp = QuatAlgElem::new();
@@ -620,6 +660,9 @@ pub(crate) fn quat_ideal_shortest_equivalent(
         elem = quat_mod_o0(&elem, &n);
     }
     let (mut red, _) = quat_ideal_create_o0_inert(&elem, &n);
+    if red.norm.is_zero() {
+        return None;
+    }
     let mut gn = elem;
     let d = red.x.mul_2exp(1);
     if d.cmp(&red.norm) > 0 {
@@ -630,7 +673,7 @@ pub(crate) fn quat_ideal_shortest_equivalent(
         equiv = quat_alg_mul(&e, &equiv);
         gn = quat_alg_mul(&gn, &e);
     }
-    (gn, equiv, red)
+    Some((gn, equiv, red))
 }
 
 /// `quat_ideal_small_equivalent_coprime_enumeration`. Writes `equiv`;
@@ -654,7 +697,7 @@ pub(crate) fn quat_ideal_small_equivalent_coprime_enumeration(
     let bound = 32 - (QUAT_EQUIV_BOUND_COEFF as u32).leading_zeros() as i32;
     let nb = ideal_norm.get_bound();
     let mut gen_out = None;
-    loop {
+    for _ in 0..EQUIV_SEARCH_CAP {
         for i in 0..4 {
             coeffs.v[i] = match prng.as_deref_mut() {
                 Some(p) => Ibz::rand_interval_minm_m(p, QUAT_EQUIV_BOUND_COEFF),
@@ -697,6 +740,7 @@ pub(crate) fn quat_ideal_small_equivalent_coprime_enumeration(
             return (true, gen_out);
         }
     }
+    (false, None)
 }
 
 /// `quat_ideal_small_equivalent_coprime`: returns `(found, gn, equiv)`.
@@ -733,6 +777,8 @@ pub(crate) fn quat_ideal_small_equivalent_coprime(
 
 /// `quat_response_element` (protocol.c): returns
 /// `(sk_chall_ideal, resp_quat, norm, sk_chall_quat)`.
+/// `None` when a step fails, which only happens for a corrupted secret key
+/// (the reference carries on with zero values).
 #[allow(clippy::type_complexity)]
 pub(crate) fn quat_response_element(
     prng_default: &mut PrngDomain,
@@ -742,17 +788,22 @@ pub(crate) fn quat_response_element(
     ideal_commit: &QuatIdeal,
     prng: &mut PrngDomain,
     e: i32,
-) -> (QuatIdeal, QuatAlgElem, Ibz, QuatAlgElem) {
+) -> Option<(QuatIdeal, QuatAlgElem, Ibz, QuatAlgElem)> {
+    if ideal_chall_two.norm.is_zero() || sk_ideal.norm.is_zero() {
+        return None;
+    }
     let sk_chall_ideal = quat_ideal_intersect_o0(ideal_chall_two, sk_ideal, Some(chall_split));
-    let (_, sk_chall_quat, sk_chall_ideal) =
+    let (found, sk_chall_quat, sk_chall_ideal) =
         quat_ideal_small_equivalent_coprime(prng_default, true, &sk_chall_ideal, &Ibz::ZERO, None);
-    let sk_chall_quat = quat_alg_conj(&sk_chall_quat.unwrap_or_else(QuatAlgElem::new));
+    if !found || sk_chall_ideal.norm.is_zero() {
+        return None;
+    }
+    let sk_chall_quat = quat_alg_conj(&sk_chall_quat?);
     let prod = quat_ideal_mul_o0(&sk_chall_ideal, ideal_commit);
     let mut bound = Ibz::ONE.mul_2exp(e as u32);
     bound = bound.sub(&Ibz::ONE);
     bound.set_bound(e + 1);
-    let (resp_quat, mut norm) = quat_lattice_sample_from_ball(&prod, &bound, prng)
-        .unwrap_or((QuatAlgElem::new(), Ibz::new()));
+    let (resp_quat, mut norm) = quat_lattice_sample_from_ball(&prod, &bound, prng)?;
     norm.set_bound(e + 1);
-    (sk_chall_ideal, resp_quat, norm, sk_chall_quat)
+    Some((sk_chall_ideal, resp_quat, norm, sk_chall_quat))
 }
