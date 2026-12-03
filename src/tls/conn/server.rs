@@ -19,8 +19,7 @@ use super::common::{ConnectionCore, Incoming};
 use crate::cipher::{Aes256, Gcm};
 use crate::ec::x25519::X25519PrivateKey;
 use crate::ec::{
-    BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, BoxedEcdsaPublicKey, CurveId, Ed448PrivateKey,
-    Ed25519PrivateKey,
+    BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, CurveId, Ed448PrivateKey, Ed25519PrivateKey,
 };
 use crate::hash::{Hmac, Sha256, Sha384};
 use crate::mlkem::{ENCAPS_KEY_BYTES, MlKem768EncapsKey};
@@ -3242,8 +3241,8 @@ impl<R: RngCore> ServerConnection<R> {
             }
             NamedGroup::SECP256R1 => {
                 let sk = BoxedEcdhPrivateKey::generate(CurveId::P256, &mut self.rng);
-                let peer = BoxedEcdsaPublicKey::from_sec1(CurveId::P256, client_pub)
-                    .map_err(|_| Error::Decode)?;
+                // Uncompressed form only (RFC 8446 §4.2.8.2).
+                let peer = kex::peer_point(CurveId::P256, client_pub)?;
                 let mut shared = sk
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::PeerMisbehaved)?;
@@ -3253,8 +3252,8 @@ impl<R: RngCore> ServerConnection<R> {
             }
             NamedGroup::SECP384R1 => {
                 let sk = BoxedEcdhPrivateKey::generate(CurveId::P384, &mut self.rng);
-                let peer = BoxedEcdsaPublicKey::from_sec1(CurveId::P384, client_pub)
-                    .map_err(|_| Error::Decode)?;
+                // Uncompressed form only (RFC 8446 §4.2.8.2).
+                let peer = kex::peer_point(CurveId::P384, client_pub)?;
                 let mut shared = sk
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::PeerMisbehaved)?;
@@ -6381,6 +6380,46 @@ mod tests {
         assert!(super::decrypt_ticket(&seal, &t, TEST_TICKET_NOW, lifetime).is_none());
         let t = synth_authenticated_ticket(&seal, TEST_TICKET_NOW, &leaf, 0);
         assert!(super::decrypt_ticket(&seal, &t, TEST_TICKET_NOW, lifetime).is_none());
+    }
+
+    /// RFC 8446 §4.2.8.2: P-256/P-384 key shares must be uncompressed
+    /// points. A compressed (`0x02`/`0x03`) share of an otherwise valid
+    /// point is `illegal_parameter`.
+    #[test]
+    fn compressed_ec_key_share_is_rejected() {
+        use crate::rng::HmacDrbg;
+        for (curve, group) in [
+            (CurveId::P256, NamedGroup::SECP256R1),
+            (CurveId::P384, NamedGroup::SECP384R1),
+        ] {
+            let cfg = test_server_config().with_groups(alloc::vec![group]);
+            let mut server =
+                ServerConnection::new(cfg, HmacDrbg::<Sha256>::new(b"cmp-s", b"nonce", &[]));
+            let mut crng = HmacDrbg::<Sha256>::new(b"cmp-c", b"nonce", &[]);
+            let full = BoxedEcdhPrivateKey::generate(curve, &mut crng)
+                .public_key()
+                .to_sec1();
+            let flen = (full.len() - 1) / 2;
+            let mut compressed = alloc::vec![0x02 | (full[full.len() - 1] & 1)];
+            compressed.extend_from_slice(&full[1..1 + flen]);
+            let ch1 = ClientHello {
+                legacy_version: 0x0303,
+                random: [0x55; 32],
+                session_id: Vec::new(),
+                cipher_suites: alloc::vec![CipherSuite::AES_128_GCM_SHA256],
+                extensions: alloc::vec![
+                    ext::client_supported_versions(),
+                    ext::supported_groups_list(&[group]),
+                    ext::signature_algorithms(),
+                    ext::client_key_shares(&[(group, compressed)]),
+                ],
+            }
+            .encode();
+            assert_eq!(
+                server.on_client_hello(hs_type::CLIENT_HELLO, &ch1[4..], &ch1),
+                Err(Error::IllegalParameter)
+            );
+        }
     }
 
     /// `with_preferred_key_exchange_group` cannot widen

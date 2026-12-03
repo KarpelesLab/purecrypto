@@ -16,8 +16,7 @@ use super::common::{ConnectionCore, Incoming};
 use crate::dh::DhPrivateKey;
 use crate::ec::x25519::X25519PrivateKey;
 use crate::ec::{
-    BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, BoxedEcdsaPublicKey, CurveId, Ed448PrivateKey,
-    Ed25519PrivateKey,
+    BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, CurveId, Ed448PrivateKey, Ed25519PrivateKey,
 };
 use crate::hash::{Hmac, Sha256, Sha384};
 use crate::mlkem::{CIPHERTEXT_BYTES, MlKem768Ciphertext, MlKem768DecapsKey, MlKem1024DecapsKey};
@@ -3784,8 +3783,8 @@ impl ClientConnection {
                 Ok(secret)
             }
             NamedGroup::SECP256R1 => {
-                let peer = BoxedEcdsaPublicKey::from_sec1(CurveId::P256, server_pub)
-                    .map_err(|_| Error::Decode)?;
+                // Uncompressed form only (RFC 8446 §4.2.8.2).
+                let peer = kex::peer_point(CurveId::P256, server_pub)?;
                 let mut shared = self
                     .p256
                     .diffie_hellman(&peer)
@@ -3795,8 +3794,8 @@ impl ClientConnection {
                 Ok(secret)
             }
             NamedGroup::SECP384R1 => {
-                let peer = BoxedEcdsaPublicKey::from_sec1(CurveId::P384, server_pub)
-                    .map_err(|_| Error::Decode)?;
+                // Uncompressed form only (RFC 8446 §4.2.8.2).
+                let peer = kex::peer_point(CurveId::P384, server_pub)?;
                 let mut shared = self
                     .p384
                     .diffie_hellman(&peer)
