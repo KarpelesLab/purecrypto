@@ -438,6 +438,22 @@ impl Jwk {
                                 return Err(Error::InvalidKey);
                             }
                         }
+                        // The CRT values are re-exported verbatim, so they
+                        // must be the ones RFC 7518 §6.3.2 defines:
+                        // dp = d mod (p−1), dq = d mod (q−1), qi·q ≡ 1
+                        // (mod p) with qi < p. `reduce`, `mul` and the
+                        // `uint_eq` borrow compare all run on a schedule
+                        // fixed by the operand widths, like the checks
+                        // above; only the single verdict is public.
+                        let dp = uint(&parts[2]);
+                        let dq = uint(&parts[3]);
+                        let qi = uint(&parts[4]);
+                        let dp_ok = uint_eq(&d_int.reduce(&p.sub(&one)), &dp);
+                        let dq_ok = uint_eq(&d_int.reduce(&q.sub(&one)), &dq);
+                        let qi_ok = qi.lt(&p) && uint_eq(&q.mul(&qi).reduce(&p), &one);
+                        if !(dp_ok & dq_ok & qi_ok) {
+                            return Err(Error::InvalidKey);
+                        }
                         let arr: [Zeroizing<Vec<u8>>; 5] =
                             parts.try_into().expect("five CRT parts");
                         Some(arr)
@@ -1546,6 +1562,42 @@ mod tests {
         }
         let r = Jwk::from_object(&rsa_with_members(&["p", "q"], 128 * 1024));
         assert!(matches!(r, Err(Error::InvalidKey)));
+    }
+
+    /// JH-3: `dp`, `dq` and `qi` must match `d`, `p` and `q` (RFC 7518
+    /// §6.3.2); an inconsistent value used to be stored and re-exported
+    /// verbatim. Each is replaced by a well-formed but wrong value.
+    #[test]
+    fn rsa_inconsistent_crt_members_rejected() {
+        let set = JwkSet::parse(RFC7517_A2).unwrap();
+        let good = set.keys()[1].to_object();
+        assert!(Jwk::from_object(&good).is_ok());
+        let p = base64url::decode(good.get_str("p").unwrap().unwrap()).unwrap();
+        for name in ["dp", "dq", "qi"] {
+            let raw = base64url::decode(good.get_str(name).unwrap().unwrap()).unwrap();
+            let mut wrong = raw.clone();
+            let last = wrong.len() - 1;
+            wrong[last] ^= 0x02;
+            // qi = p is below n's width but out of range (≥ p).
+            let candidates: &[&[u8]] = if name == "qi" {
+                &[&wrong, &p]
+            } else {
+                &[&wrong]
+            };
+            for bad in candidates {
+                let mut out = Object::new();
+                for (k, v) in good.iter() {
+                    let v = if k == name {
+                        crate::jose::json::Value::String(base64url::encode(bad))
+                    } else {
+                        v.clone()
+                    };
+                    out.insert(k, v).unwrap();
+                }
+                let r = Jwk::from_object(&out);
+                assert!(matches!(r, Err(Error::InvalidKey)), "{name}");
+            }
+        }
     }
 
     /// The RFC 7517 A.2 RSA private key with member `name` re-encoded with
