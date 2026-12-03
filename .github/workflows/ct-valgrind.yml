@@ -227,10 +227,14 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.sqisign_levels }}
         run: |
           set +e -uo pipefail
+          supp=()
+          if [ -n "${{ matrix.suppressions }}" ]; then
+            supp=(--suppressions="${{ matrix.suppressions }}")
+          fi
           CT_REQUIRE_VALGRIND=1 valgrind --tool=memcheck --error-exitcode=1 \
             --track-origins=yes --leak-check=no --errors-for-leak-kinds=none \
             --num-callers=40 --error-limit=no --expensive-definedness-checks=yes \
-            "$CT_BIN" sqisign_lvl3_full sqisign_lvl5_full 2>&1 | tee memcheck-sqisign.log
+            "${supp[@]}" "$CT_BIN" sqisign_lvl3_full sqisign_lvl5_full 2>&1 | tee memcheck-sqisign.log
           exit "${PIPESTATUS[0]}"
 
       # On failure, disassemble around every reported instruction so a
