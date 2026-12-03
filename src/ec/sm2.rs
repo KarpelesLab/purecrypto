@@ -140,6 +140,22 @@ fn enc32_secret(v: &BoxedUint) -> Vec<u8> {
     v.to_be_bytes(32)
 }
 
+/// `x2 ‖ y2`, the encryption shared point, as a fixed 64-byte stack buffer.
+///
+/// Built without growing a `Vec`: appending `y2` to a 32-byte `x2` vector
+/// reallocates and frees the old buffer (holding `x2`) unwiped. The two
+/// temporary encodings are wiped here; the caller wipes the result.
+fn shared_z(x2: &BoxedUint, y2: &BoxedUint) -> [u8; 64] {
+    let mut z = [0u8; 64];
+    let mut xb = enc32_secret(x2);
+    let mut yb = enc32_secret(y2);
+    z[..32].copy_from_slice(&xb);
+    z[32..].copy_from_slice(&yb);
+    wipe(&mut xb);
+    wipe(&mut yb);
+    z
+}
+
 /// An SM2 public key: an affine point `PA = (xA, yA)` on `sm2p256v1`.
 #[derive(Clone, Debug)]
 pub struct Sm2PublicKey {
@@ -216,7 +232,9 @@ fn prehash_int(digest: &[u8], n: &BoxedUint) -> BoxedUint {
 /// The GB/T 32918 KDF built on SM3: counter-mode `Ha = SM3(Z ‖ ct)` with a
 /// 32-bit big-endian counter starting at 1, concatenated to `klen` bytes.
 fn kdf(z: &[u8], klen: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(klen);
+    // Reserve whole SM3 blocks up front: growing the Vec mid-loop would free
+    // the previous buffer (key stream) without wiping it.
+    let mut out = Vec::with_capacity(klen.div_ceil(32) * 32);
     let mut ct: u32 = 1;
     while out.len() < klen {
         let mut h = Sm3::new();
@@ -352,8 +370,7 @@ impl Sm2PublicKey {
             k.zeroize();
 
             // t = KDF(x2 ‖ y2, mlen); retry if all-zero.
-            let mut z = enc32_secret(&x2);
-            z.extend_from_slice(&enc32_secret(&y2));
+            let mut z = shared_z(&x2, &y2);
             let mut t = kdf(&z, msg.len());
             // GB/T 32918.4 requires retrying when the whole key stream is zero.
             // `t` is derived from the shared secret, so fold every byte into one
@@ -613,8 +630,7 @@ impl Sm2PrivateKey {
             .ok_or(Error::InvalidInput)?;
 
         // t = KDF(x2 ‖ y2, |C2|); M = C2 ⊕ t.
-        let mut z = enc32_secret(&x2);
-        z.extend_from_slice(&enc32_secret(&y2));
+        let mut z = shared_z(&x2, &y2);
         x2.zeroize();
         y2.zeroize();
         let mut t = kdf(&z, c2.len());
@@ -1099,6 +1115,29 @@ mod tests {
         // Decryption recovers the plaintext.
         let pt = sk.decrypt(&ct).unwrap();
         assert_eq!(pt, msg);
+    }
+
+    #[test]
+    fn kdf_reserves_whole_blocks_and_prefixes_agree() {
+        let z = [0x5au8; 64];
+        let full = kdf(&z, 96);
+        for klen in [0usize, 1, 31, 32, 33, 63, 64, 65, 95, 96] {
+            let t = kdf(&z, klen);
+            assert_eq!(t.len(), klen);
+            // Capacity was reserved once for whole SM3 blocks: no growth.
+            assert_eq!(t.capacity(), klen.div_ceil(32) * 32);
+            assert_eq!(&t[..], &full[..klen]);
+        }
+    }
+
+    #[test]
+    fn shared_z_is_x_then_y() {
+        let x = BoxedUint::from_u64(0x0102);
+        let y = BoxedUint::from_u64(0x0304);
+        let z = shared_z(&x, &y);
+        assert_eq!(&z[30..32], &[0x01, 0x02]);
+        assert_eq!(&z[62..64], &[0x03, 0x04]);
+        assert!(z[..30].iter().chain(&z[32..62]).all(|&b| b == 0));
     }
 
     #[test]
