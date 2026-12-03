@@ -123,6 +123,7 @@ use purecrypto::mlkem::{
     MlKem512DecapsKey, MlKem768Ciphertext, MlKem768DecapsKey, MlKem1024DecapsKey,
 };
 use purecrypto::rsa::{BoxedRsaPrivateKey, RsaPrivateKey};
+use purecrypto::sdith::{ParamSet as SdithParamSet, PrivateKey as SdithPrivateKey};
 use purecrypto::slhdsa::{self, ParamSet};
 use purecrypto::uov::{self, ParamSet as UovParamSet};
 use purecrypto::xmss::{XmssMtParamSet, XmssMtPrivateKey, XmssParamSet, XmssPrivateKey};
@@ -1651,6 +1652,31 @@ fn hss_l2_sign() -> String {
     declassify(&sig);
     assert!(pk.verify(b"ct_valgrind message", &sig));
     format!("pk={} sig={}", hex8(pk.to_bytes()), hex8(&sig))
+}
+
+/// SDitH v3 key generation and signing: the RSD sampler, syndrome and
+/// witness encoding on secret seeds, then the GGM tree, the VOLE expansion
+/// (AES-128 for category I, Rijndael-256 for category III), the transposed
+/// VOLE and the masked MUX-tree prover on the secret witness. The salt and
+/// root seed come from the tainted RNG; the published `seed_pk ‖ y` prefix
+/// of the key is declassified as the public key it is. The library itself
+/// declassifies `h_aux` and `h_piop` (hashes the verifier
+/// recomputes from the signature) and the sampler's reject bit.
+fn sdith_sign() -> String {
+    let mut out = String::new();
+    for (set, tag) in [
+        (SdithParamSet::L1Fast, 180),
+        (SdithParamSet::L3FastCipherPow, 182),
+    ] {
+        let (sk, pk) = SdithPrivateKey::generate(set, &mut TaintRng::new(tag));
+        declassify(pk.to_bytes());
+        declassify(&sk.to_bytes()[..set.public_key_size()]);
+        let sig = sk.sign(&mut TaintRng::new(tag + 1), b"ct_valgrind message");
+        declassify(&sig);
+        assert!(pk.verify(&sig, b"ct_valgrind message"));
+        out += &format!("{}={} ", set.name(), hex8(&sig[sig.len() - 40..]));
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -3312,6 +3338,7 @@ const CASES: &[Case] = &[
     ("xmssmt_sign", xmssmt_sign),
     ("hss_l2_sign", hss_l2_sign),
     ("qruov_sign", qruov_sign),
+    ("sdith_sign", sdith_sign),
     // Protocols
     ("tls13_key_schedule", tls13_key_schedule),
     ("tls13_finished", tls13_finished),
