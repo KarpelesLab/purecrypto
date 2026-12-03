@@ -352,6 +352,12 @@ pub unsafe extern "C" fn pc_rsa_encrypt_oaep(
         };
         match ct {
             Ok(c) => unsafe { out_write(&c, out, out_len) },
+            // A plaintext longer than `k - 2·hLen - 2` (or a modulus too
+            // small for the chosen hash) is a caller input error, as is a
+            // public key whose components are malformed.
+            Err(crate::rsa::Error::MessageTooLong | crate::rsa::Error::InvalidKey) => {
+                PcStatus::BadEncoding
+            }
             Err(_) => PcStatus::Internal,
         }
     });

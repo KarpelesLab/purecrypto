@@ -313,6 +313,8 @@ pc_status pc_hmac(int32_t alg, const uint8_t *key, size_t key_len,
  * A nonce length the algorithm does not accept (empty for AES-GCM, outside
  * 7..=13 bytes for AES-CCM, anything but the fixed size for the others) is
  * PC_UNSUPPORTED from both, with nothing written to the output buffer.
+ * pc_aead_decrypt input shorter than the tag (for AES-SIV: the 16-byte
+ * synthetic IV) is PC_BAD_ENCODING.
  */
 pc_status pc_aead_encrypt(int32_t alg, const uint8_t *key, size_t key_len,
                           const uint8_t *nonce, size_t nonce_len,
@@ -327,6 +329,8 @@ pc_status pc_aead_decrypt(int32_t alg, const uint8_t *key, size_t key_len,
 
 /* ---- AES key wrap (RFC 3394) and key wrap with padding (RFC 5649) ----
  * kek_len = 16 or 32 selects AES-128 or AES-256.
+ * pc_aes_kw_unwrap: a ct_len below 24 or not a multiple of 8 is
+ * PC_BAD_ENCODING; an integrity-check failure is PC_VERIFICATION.
  */
 pc_status pc_aes_kw_wrap(const uint8_t *kek, size_t kek_len,
                          const uint8_t *key, size_t key_len,
@@ -552,7 +556,9 @@ pc_status pc_rsa_verify_pss(const uint8_t *spki, size_t spki_len, int32_t alg,
 
 /* ---- RSA-OAEP encrypt / decrypt ----
  * hash selects both EME and MGF1 (SHA-256/384/512).
- * label may be empty (NULL with label_len == 0). */
+ * label may be empty (NULL with label_len == 0).
+ * pc_rsa_encrypt_oaep: a plaintext longer than k - 2*hLen - 2 bytes is
+ * PC_BAD_ENCODING. */
 pc_status pc_rsa_encrypt_oaep(const uint8_t *spki, size_t spki_len, int32_t hash,
                               const uint8_t *label, size_t label_len,
                               const uint8_t *pt, size_t pt_len,

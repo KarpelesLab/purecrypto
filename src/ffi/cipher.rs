@@ -140,9 +140,10 @@ fn decrypt_ok(res: Result<(), AeadError>) -> Option<bool> {
 /// The in-place AEAD working buffer, scrubbed on **every** exit path.
 ///
 /// `pc_aead_encrypt` copies the caller's plaintext in here before the cipher
-/// runs, and `pc_aead_decrypt` copies the ciphertext (decrypted in place,
-/// so it holds plaintext — authenticated or not); without a `Drop` scrub, any early `return` (or a caught panic) would
-/// return that copy to the allocator intact.
+/// runs, and `pc_aead_decrypt` copies the ciphertext (decrypted in place, so
+/// it holds plaintext — authenticated or not); without a `Drop` scrub, any
+/// early `return` (or a caught panic) would return that copy to the
+/// allocator intact.
 struct AeadBuf(Vec<u8>);
 
 impl Drop for AeadBuf {
@@ -361,6 +362,11 @@ pub unsafe extern "C" fn pc_aead_decrypt(
         }
         // AES-SIV: input is `V ‖ ciphertext`; the `nonce` argument is the AD.
         if is_siv(alg) {
+            // An input shorter than the 16-byte synthetic IV is malformed,
+            // reported like a too-short `ct ‖ tag` for the other modes.
+            if blob.len() < 16 {
+                return PcStatus::BadEncoding;
+            }
             let Ok(siv) = AesSiv::try_new(k) else {
                 return PcStatus::Unsupported;
             };
@@ -574,7 +580,9 @@ pub unsafe extern "C" fn pc_aes_kw_unwrap(
         else {
             return PcStatus::NullPointer;
         };
-        if c.len() < 24 {
+        // RFC 3394 output is `n + 1` 64-bit blocks with n >= 2: anything
+        // shorter or not block-aligned is malformed, not an integrity failure.
+        if c.len() < 24 || c.len() % 8 != 0 {
             return PcStatus::BadEncoding;
         }
         let mut plain = vec![0u8; c.len() - 8];

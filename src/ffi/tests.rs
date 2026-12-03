@@ -223,6 +223,109 @@ fn quic_stream_read_oversized_capacity_is_a_short_read() {
     }
 }
 
+/// Malformed inputs report an input error, not `Unsupported` / `Internal`:
+/// an AES-SIV blob shorter than its synthetic IV and a too-short AEAD blob
+/// are `BadEncoding`, an AES-KW ciphertext that is not block-aligned is
+/// `BadEncoding`, and an over-long RSA-OAEP plaintext is `BadEncoding`.
+#[test]
+fn malformed_inputs_report_bad_encoding() {
+    use cipher::{aead_id, pc_aead_decrypt, pc_aes_kw_unwrap};
+
+    for (alg, klen, nlen) in [
+        (aead_id::AES128_SIV, 32usize, 4usize),
+        (aead_id::AES256_SIV, 64, 4),
+        (aead_id::AES256_GCM, 32, 12),
+    ] {
+        let key = vec![7u8; klen];
+        let nonce = vec![9u8; nlen];
+        for blob_len in [0usize, 15] {
+            let blob = vec![0u8; blob_len];
+            let mut out = [0u8; 32];
+            let mut out_len = out.len();
+            let st = unsafe {
+                pc_aead_decrypt(
+                    alg,
+                    key.as_ptr(),
+                    key.len(),
+                    nonce.as_ptr(),
+                    nonce.len(),
+                    core::ptr::null(),
+                    0,
+                    blob.as_ptr(),
+                    blob.len(),
+                    out.as_mut_ptr(),
+                    &mut out_len,
+                )
+            };
+            assert_eq!(
+                st,
+                PcStatus::BadEncoding,
+                "alg {alg}, {blob_len}-byte input"
+            );
+            assert_eq!(out_len, 0);
+        }
+    }
+
+    let kek = [1u8; 16];
+    for ct_len in [25usize, 31, 39] {
+        let ct = vec![0u8; ct_len];
+        let mut out = [0u8; 64];
+        let mut out_len = out.len();
+        let st = unsafe {
+            pc_aes_kw_unwrap(
+                kek.as_ptr(),
+                kek.len(),
+                ct.as_ptr(),
+                ct.len(),
+                out.as_mut_ptr(),
+                &mut out_len,
+            )
+        };
+        assert_eq!(st, PcStatus::BadEncoding, "{ct_len}-byte KW ciphertext");
+        assert_eq!(out_len, 0);
+    }
+    // Block-aligned but inauthentic: still an integrity failure.
+    let ct = [0u8; 24];
+    let mut out = [0u8; 64];
+    let mut out_len = out.len();
+    let st = unsafe {
+        pc_aes_kw_unwrap(
+            kek.as_ptr(),
+            kek.len(),
+            ct.as_ptr(),
+            ct.len(),
+            out.as_mut_ptr(),
+            &mut out_len,
+        )
+    };
+    assert_eq!(st, PcStatus::Verification);
+
+    let pem = crate::test_util::rsa_test_key_a().to_pkcs1_pem();
+    let key = unsafe { rsa::pc_rsa_from_pem(pem.as_ptr(), pem.len()) };
+    assert!(!key.is_null());
+    let pub_pem = read_out(|o, l| unsafe { rsa::pc_rsa_public_to_pem(key, o, l) });
+    unsafe { rsa::pc_rsa_free(key) };
+    let spki = pem_decode(core::str::from_utf8(&pub_pem).unwrap(), "PUBLIC KEY").unwrap();
+    let pt = vec![0x55u8; 1024];
+    let mut out = vec![0u8; 1024];
+    let mut out_len = out.len();
+    let st = unsafe {
+        rsa::pc_rsa_encrypt_oaep(
+            spki.as_ptr(),
+            spki.len(),
+            hash::id::SHA256,
+            core::ptr::null(),
+            0,
+            pt.as_ptr(),
+            pt.len(),
+            out.as_mut_ptr(),
+            &mut out_len,
+        )
+    };
+    assert_eq!(st, PcStatus::BadEncoding, "over-long OAEP plaintext");
+    assert_eq!(out_len, 0);
+}
+
 /// The KDF entry points surface a parameter the KDF itself rejects — a zero
 /// PBKDF2 iteration count, an HKDF output past `255 * HashLen` — as
 /// `PC_UNSUPPORTED` with nothing written, rather than as a caught panic
