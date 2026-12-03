@@ -1589,6 +1589,20 @@ impl XmssPrivateKey {
     /// (`SK_SEED ‖ SK_PRF ‖ PUB_SEED`). The seed is caller-supplied local key
     /// material.
     ///
+    /// # Security
+    ///
+    /// The returned key **always starts at index `0`**: this constructor
+    /// carries no signing state. Calling it twice with the same seed yields
+    /// two keys that will sign with the *same* one-time (WOTS+) keys, and two
+    /// signatures from one WOTS+ key let anyone forge signatures. Never call it
+    /// more than once with the same seed material for a key that signs real
+    /// messages; in particular, do not use it to "reload" a key.
+    ///
+    /// For live keys, create the key once with [`generate`](Self::generate),
+    /// and persist the advancing state with [`to_bytes`](Self::to_bytes) after
+    /// every signature, restoring it with [`from_bytes`](Self::from_bytes).
+    /// Reserve this constructor for test vectors and reproducible fixtures.
+    ///
     /// # Panics
     ///
     /// Panics if `seed` is shorter than `3n` bytes.
@@ -1777,6 +1791,20 @@ impl XmssMtPrivateKey {
 
     /// Deterministically derives a key pair from a `3n`-byte seed
     /// (`SK_SEED ‖ SK_PRF ‖ PUB_SEED`).
+    ///
+    /// # Security
+    ///
+    /// The returned key **always starts at index `0`**: this constructor
+    /// carries no signing state. Calling it twice with the same seed yields
+    /// two keys that will sign with the *same* one-time (WOTS+) keys, and two
+    /// signatures from one WOTS+ key let anyone forge signatures. Never call it
+    /// more than once with the same seed material for a key that signs real
+    /// messages; in particular, do not use it to "reload" a key.
+    ///
+    /// For live keys, create the key once with [`generate`](Self::generate),
+    /// and persist the advancing state with [`to_bytes`](Self::to_bytes) after
+    /// every signature, restoring it with [`from_bytes`](Self::from_bytes).
+    /// Reserve this constructor for test vectors and reproducible fixtures.
     ///
     /// # Panics
     ///

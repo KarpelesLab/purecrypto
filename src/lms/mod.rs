@@ -297,6 +297,21 @@ impl LmsPrivateKey {
     /// This is the seeded constructor used to reproduce RFC 8554 vectors; the
     /// per-leaf LM-OTS secrets are derived as in RFC 8554 Appendix A /
     /// SP 800-208 §6.2.
+    ///
+    /// # Security
+    ///
+    /// The returned key **always starts at leaf `q = 0`**: this constructor
+    /// carries no signing state. Calling it twice with the same `(i_id, seed)`
+    /// yields two keys that will sign with the *same* one-time (LM-OTS) keys,
+    /// and two signatures from one LM-OTS key let anyone forge signatures.
+    /// Never call it more than once with the same seed material for a key that
+    /// signs real messages; in particular, do not use it to "reload" a key.
+    ///
+    /// For live keys, create the key once with [`generate`](Self::generate),
+    /// and persist the advancing state with
+    /// [`to_bytes_array`](Self::to_bytes_array) (or `to_bytes`) after every
+    /// signature, restoring it with [`from_bytes`](Self::from_bytes). Reserve
+    /// this constructor for test vectors and reproducible fixtures.
     pub fn from_seed(
         lms_type: LmsType,
         ots_type: LmotsType,
@@ -961,6 +976,21 @@ impl HssPrivateKey {
     /// their `(I, seed)` from the parent (see the type documentation).
     ///
     /// This is the seeded constructor used to reproduce RFC 8554 Test Case 2.
+    ///
+    /// # Security
+    ///
+    /// The returned key **always starts from the beginning of every tree**
+    /// (leaf `0` at the bottom level, leaf `1` above): this constructor carries
+    /// no signing state. Calling it twice with the same per-level `(I, seed)`
+    /// material yields two keys that reuse the same one-time (LM-OTS) keys,
+    /// and two signatures from one LM-OTS key let anyone forge signatures.
+    /// Never call it more than once with the same seed material for a key that
+    /// signs real messages; in particular, do not use it to "reload" a key.
+    ///
+    /// For live keys, create the key once with [`generate`](Self::generate),
+    /// and persist the advancing state with [`to_bytes`](Self::to_bytes) after
+    /// every signature, restoring it with [`from_bytes`](Self::from_bytes).
+    /// Reserve this constructor for test vectors and reproducible fixtures.
     pub fn from_levels(levels: &[(LmsType, LmotsType, [u8; 16], [u8; N])]) -> Result<Self, Error> {
         let l = levels.len();
         if !(1..=8).contains(&l) {
