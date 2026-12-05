@@ -19,6 +19,19 @@
 //! Also exposes X25519 ([`x25519`]) / X448 ([`x448`]) Diffie-Hellman and
 //! Ed25519 ([`ed25519`]) / Ed448 ([`ed448`]) signatures.
 //!
+//! # Choosing a curve
+//!
+//! Treat the 256-bit curves (P-256, secp256k1, brainpoolP256r1, Ed25519,
+//! X25519, SM2) as compatibility-only: use them to talk to systems that
+//! already depend on them, not for new keys. Quantum resource estimates
+//! published in 2026 put a break of a 256-bit curve within reach of a far
+//! smaller fault-tolerant machine than previously thought. For new designs,
+//! sign with ML-DSA (`mldsa`) and agree keys with an ML-KEM (`mlkem`)
+//! hybrid. Where a classical key is unavoidable, use
+//! P-384, P-521, Ed448 or X448: that adds margin, but it is not
+//! quantum-safe. `docs/recommended-usage.md` in the repository gives the
+//! details.
+//!
 //! # Without `alloc`
 //!
 //! This module does **not** require the `alloc` feature. An allocator-free build

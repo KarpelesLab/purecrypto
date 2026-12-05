@@ -63,6 +63,14 @@ The implementations are built to withstand:
   signing, DES/3DES, …): provided for interop, with documented residual
   weaknesses (Lucky13/POODLE/Bleichenbacher/collisions). Not part of the safe
   model.
+- **A cryptographically relevant quantum computer** against the classical
+  public-key algorithms: ECDSA / ECDH / EdDSA / X25519 / X448 / SM2 on every
+  curve, RSA, and finite-field DH. Only the post-quantum schemes (ML-KEM,
+  ML-DSA, SLH-DSA, LMS/HSS, XMSS, and the other PQC modules at their stated
+  levels) and the ML-KEM hybrid TLS groups are meant to resist one. After
+  2026's resource estimates the 256-bit curves are the nearest target;
+  [`recommended-usage.md`](recommended-usage.md#256-bit-elliptic-curves-are-compatibility-only)
+  treats them as compatibility-only for new keys.
 - **Supply-chain / build integrity**, FIPS/CMVP validation, and protocol-level
   concerns outside the implemented RFCs.
 

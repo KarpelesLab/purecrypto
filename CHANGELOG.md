@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documentation
+
+- 256-bit elliptic curves (P-256, secp256k1, brainpoolP256r1, Ed25519,
+  X25519 outside a hybrid, SM2) are now compatibility-only for new keys
+  in `docs/recommended-usage.md`, after 2026's sharp drop in quantum
+  resource estimates for breaking them. The blessed defaults are ML-DSA-65
+  for signatures and an ML-KEM hybrid for key agreement, with P-384 /
+  Ed448 / X448 as a classical stopgap. The README quick start, the CLI
+  cookbook (P-384 CA, ML-DSA-65 mTLS), the `ec` module docs and the threat
+  model follow. No behaviour changes: every curve is still supported and
+  accepted by the default policies, and `genpkey` / `ca init` still default
+  to P-256.
+- *(cli)* the mTLS cookbook's client certificate step now passes
+  `-subj "/CN=alice"`; without it the dotless commonName is screened as a
+  host name and the issuance is refused.
+
 ### Security
 
 - *(sqisign)* key generation and signing now run in constant time in

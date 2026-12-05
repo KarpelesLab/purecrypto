@@ -27,15 +27,15 @@ Rust:
 
 ```rust
 use purecrypto::hash::{Digest, Sha256};
-use purecrypto::ec::Ed25519PrivateKey;
+use purecrypto::mldsa::MlDsa65PrivateKey;
 use purecrypto::mlkem::MlKem768DecapsKey;
 use purecrypto::rng::OsRng;
 
 let digest = Sha256::digest(b"abc");
 
-let sk = Ed25519PrivateKey::generate(&mut OsRng);
-let sig = sk.sign(b"hello");
-sk.public_key().verify(b"hello", &sig).unwrap();
+let (sk, pk) = MlDsa65PrivateKey::generate(&mut OsRng);
+let sig = sk.sign(&mut OsRng, b"hello", b"").unwrap();
+assert!(pk.verify(&sig, b"hello", b""));
 
 let (dk, ek) = MlKem768DecapsKey::generate(&mut OsRng);
 let (ct, ss_a) = ek.encapsulate(&mut OsRng);
@@ -85,7 +85,12 @@ cc app.c -I include target/release/libpurecrypto.a -lpthread -ldl -lm -o app
 - **[Signature registry and policy](docs/signature-registry.md)**: which
   signature algorithms X.509 and TLS verifiers accept, and how to change it.
 - **[Recommended usage](docs/recommended-usage.md)**: the opinionated safe
-  path, blessed defaults versus compatibility-only versus hazmat.
+  path, blessed defaults versus compatibility-only versus hazmat. As of
+  December 2026 it treats 256-bit elliptic curves (P-256, secp256k1,
+  Ed25519, X25519 outside a hybrid) as compatibility-only, after that
+  year's sharp drop in quantum resource estimates: new keys should be
+  ML-DSA / ML-KEM hybrids, or P-384 / Ed448 where a classical key is
+  unavoidable.
 - **[Validation and assurance matrix](docs/validation.md)**: per module,
   test vectors, interop targets, fuzzing, negative-input coverage,
   constant-time posture, known limitations.

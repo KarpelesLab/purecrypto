@@ -154,9 +154,9 @@ purecrypto rand 32 -out seed.bin
 ```sh
 # Classical
 purecrypto genpkey -algorithm RSA -bits 2048   -out rsa.pem    # any even size, 512..=65536
-purecrypto genpkey -algorithm EC  -curve P-256 -out ec.pem     # or P-384, P-521, secp256k1
+purecrypto genpkey -algorithm EC  -curve P-384 -out ec.pem     # or P-521; P-256, secp256k1 for interop
 purecrypto genpkey -algorithm SM2              -out sm2.pem
-purecrypto genpkey -algorithm ED25519          -out ed.pem     # or ED448
+purecrypto genpkey -algorithm ED448            -out ed.pem     # or ED25519 for interop
 
 # Post-quantum signatures (FIPS 204 / FIPS 205)
 purecrypto genpkey -algorithm ML-DSA-65               -out mldsa65.pem   # 44, 65, 87
@@ -173,6 +173,14 @@ purecrypto genpkey -algorithm XMSSMT-SHA2_20/2_256    -out xmssmt.key
 ```
 
 The full SLH-DSA matrix is `SLH-DSA-{SHA2,SHAKE}-{128,192,256}{s,f}`.
+
+For a new key, prefer ML-DSA (signatures) and ML-KEM (key exchange). If it
+has to be a classical curve, use P-384, P-521 or Ed448. The 256-bit curves
+(P-256, secp256k1, Ed25519) are for interoperating with systems that
+already use them: 2026's quantum resource estimates put them within reach
+of a machine far smaller than previously thought (see
+[recommended-usage](recommended-usage.md#256-bit-elliptic-curves-are-compatibility-only)).
+`-algorithm EC` without `-curve` still gives P-256, for compatibility.
 
 Output format:
 
@@ -903,10 +911,10 @@ are exercised against quic-go by `tools/quic-interop/run.sh` (see
 ### CA plus leaf with EC keys
 
 ```sh
-purecrypto genpkey -algorithm EC -curve P-256 -out ca.pem
+purecrypto genpkey -algorithm EC -curve P-384 -out ca.pem
 purecrypto x509 -new -ca -key ca.pem -subj "/CN=My CA" -out ca.crt
 
-purecrypto genpkey -algorithm EC -curve P-256 -out leaf.pem
+purecrypto genpkey -algorithm EC -curve P-384 -out leaf.pem
 purecrypto req -key leaf.pem -subj "/CN=leaf.example" \
                -addext "subjectAltName=DNS:leaf.example" -out leaf.csr
 purecrypto x509 -req -in leaf.csr -CA ca.crt -CAkey ca.pem \
@@ -921,7 +929,7 @@ own subject, or `-allow-cn-hostname` to override.
 ### The same with the `ca` subcommand, plus revocation
 
 ```sh
-purecrypto ca init -dir ./myca -cn "My CA" -algorithm EC
+purecrypto ca init -dir ./myca -cn "My CA" -algorithm EC -curve P-384
 purecrypto ca sign-csr -dir ./myca -in leaf.csr -san leaf.example -out leaf.crt
 purecrypto ca revoke -dir ./myca -serial 0x<serial printed by sign-csr> -reason superseded
 purecrypto ca crl -dir ./myca -out myca.crl
@@ -942,17 +950,17 @@ purecrypto pkeyutl verify -inkey mldsa.pub.pem -pubin -sigfile msg.sig -in msg
 ### A two-process mTLS handshake on one host
 
 ```sh
-# CA + server cert + client cert, all Ed25519
-purecrypto genpkey -algorithm ED25519 -out ca.pem
+# CA + server cert + client cert, all ML-DSA-65
+purecrypto genpkey -algorithm ML-DSA-65 -out ca.pem
 purecrypto x509 -new -ca -key ca.pem -subj "/CN=Local CA" -out ca.crt
-purecrypto genpkey -algorithm ED25519 -out server.pem
+purecrypto genpkey -algorithm ML-DSA-65 -out server.pem
 purecrypto req -key server.pem -subj "/CN=127.0.0.1" \
                -addext "subjectAltName=IP:127.0.0.1" -out server.csr
 purecrypto x509 -req -in server.csr -CA ca.crt -CAkey ca.pem \
                 -san 127.0.0.1 -out server.crt
-purecrypto genpkey -algorithm ED25519 -out client.pem
+purecrypto genpkey -algorithm ML-DSA-65 -out client.pem
 purecrypto req -key client.pem -subj "/CN=alice" -out client.csr
-purecrypto x509 -req -in client.csr -CA ca.crt -CAkey ca.pem -out client.crt
+purecrypto x509 -req -in client.csr -CA ca.crt -CAkey ca.pem -subj "/CN=alice" -out client.crt
 
 # Terminal 1: server requires + verifies client certs against ca.crt
 purecrypto s_server -cert server.crt -key server.pem -accept 8443 -Verify ca.crt -www
