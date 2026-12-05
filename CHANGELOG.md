@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- *(cli)* `genpkey -algorithm EC` and `ca init` default to P-384 instead
+  of P-256, following the guidance that 256-bit curves are
+  compatibility-only for new keys. Pass `-curve P-256` to get the old
+  behaviour.
+
 ### Added
 
 - *(mldsa)* composite ML-DSA (RFC 10073) behind the new default feature

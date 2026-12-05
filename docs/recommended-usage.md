@@ -122,9 +122,9 @@ The crate exposes a lot. Most of it you should not reach for. Three tiers:
   [above](#256-bit-elliptic-curves-are-compatibility-only)).
 - **Elliptic curves**: for new classical keys, P-384 or Ed448 / X448 at
   least. 256-bit curves (P-256, secp256k1, brainpoolP256r1, SM2, Ed25519,
-  X25519) only to interoperate with what already uses them. Note that
-  `purecrypto genpkey -algorithm EC` and `purecrypto ca init` still default
-  to P-256 for compatibility, so pass `-curve P-384` explicitly.
+  X25519) only to interoperate with what already uses them.
+  `purecrypto genpkey -algorithm EC` and `purecrypto ca init` default to
+  P-384.
 - **ML-DSA**: ML-DSA-65 by default; ML-DSA-87 for keys that must outlive
   everything else (roots). **ML-KEM**: ML-KEM-768; ML-KEM-1024 to pair with
   P-384 / X448.

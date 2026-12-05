@@ -3371,6 +3371,25 @@ fn genpkey_ec_then_inspect() {
     assert!(text.contains("P-256"));
 }
 
+/// Without `-curve`, `genpkey -algorithm EC` and `ca init` make P-384
+/// keys: the 256-bit curves are compatibility-only for new keys.
+#[test]
+fn ec_defaults_to_p384() {
+    let (key_pem, ok) = run(&["genpkey", "-algorithm", "EC"], b"");
+    assert!(ok);
+    let (text, ok) = run(&["pkey", "-text"], key_pem.as_bytes());
+    assert!(ok);
+    assert!(text.contains("P-384"), "{text}");
+
+    let dir = std::env::temp_dir().join(format!("pc_cli_ca_default_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run(&["ca", "init", "-dir", dir.to_str().unwrap()], b"").1);
+    let (show, ok) = run(&["ca", "show", "-dir", dir.to_str().unwrap()], b"");
+    assert!(ok);
+    assert!(show.contains("P-384"), "{show}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn genpkey_ed25519_then_inspect() {
     let (key_pem, ok) = run(&["genpkey", "-algorithm", "ED25519"], b"");

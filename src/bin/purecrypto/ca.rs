@@ -381,7 +381,9 @@ fn run_init(args: Args) {
 
     let cn = args.value("-cn").unwrap_or("purecrypto Development CA");
     let algorithm = args.value("-algorithm").unwrap_or("EC");
-    let curve = args.value("-curve").unwrap_or("P-256");
+    // P-384, not P-256: 256-bit curves are compatibility-only for new keys,
+    // and Chrome refuses P-256 CA keys in public chains from March 2027.
+    let curve = args.value("-curve").unwrap_or("P-384");
     // The `ca-root` profile carries `default_days = 3650`; honour it when the
     // operator gives no `-days`, instead of quietly minting a root that
     // expires in a year (and outlives nothing it signed).
@@ -1246,7 +1248,7 @@ const USAGE: &str = "\
 purecrypto ca — manage a development CA
 
 USAGE:
-    purecrypto ca init    -dir DIR [-cn NAME] [-algorithm EC|RSA|ED25519|ED448|MLDSA65-ECDSA-P384|...] [-curve P-256] [-days N]
+    purecrypto ca init    -dir DIR [-cn NAME] [-algorithm EC|RSA|ED25519|ED448|MLDSA65-ECDSA-P384|...] [-curve P-384] [-days N]
     purecrypto ca issue   -dir DIR -pubkey leaf.pub -cn NAME [-sans a,b] [-days N] [-out cert.pem] [-ca] [-template NAME] [-template-file PATH] [-force]
     purecrypto ca sign-csr -dir DIR -in csr.pem [-out cert.pem] [-days N] [-ca] [-san a,b] [-copy-csr-san] [-subj /CN=...] [-allow-cn-hostname] [-template NAME] [-template-file PATH] [-force]
     purecrypto ca revoke  -dir DIR -serial N|0xN [-reason key-compromise|superseded|...] [-force]

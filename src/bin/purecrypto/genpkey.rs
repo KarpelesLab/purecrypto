@@ -251,7 +251,10 @@ pub(crate) fn run(args: Args) {
             let name = args
                 .value("-curve")
                 .or_else(|| args.value("--curve"))
-                .unwrap_or("P-256");
+                // P-384, not P-256: the 256-bit curves are compatibility-only
+                // for new keys (docs/recommended-usage.md); pass
+                // `-curve P-256` explicitly to interoperate.
+                .unwrap_or("P-384");
             let curve =
                 curve_from_name(name).unwrap_or_else(|| die(format!("unknown curve: {name}")));
             BoxedEcdsaPrivateKey::generate(curve, &mut OsRng).to_sec1_pem()

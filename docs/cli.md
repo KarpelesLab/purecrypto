@@ -183,7 +183,8 @@ has to be a classical curve, use P-384, P-521 or Ed448. The 256-bit curves
 already use them: 2026's quantum resource estimates put them within reach
 of a machine far smaller than previously thought (see
 [recommended-usage](recommended-usage.md#256-bit-elliptic-curves-are-compatibility-only)).
-`-algorithm EC` without `-curve` still gives P-256, for compatibility.
+`-algorithm EC` without `-curve` gives P-384 (P-256 in 0.10.7 and
+earlier); pass `-curve P-256` explicitly for a peer that needs it.
 
 Composite ML-DSA keys take the RFC 10073 name, in any case, with or without
 the `id-` prefix and the hash suffix: `MLDSA65-ECDSA-P384` (recommended),
@@ -383,15 +384,16 @@ intranet names too. Names with spaces or punctuation (`John Smith`,
 
 A small development CA that keeps its state in a directory.
 
-`ca init -algorithm EC` defaults to `-curve P-256`. Pass `-curve P-384`
-(or use `-algorithm RSA` / `ED448`), or make a composite ML-DSA root with
-`-algorithm MLDSA65-ECDSA-P384` (any composite name `genpkey` accepts). Chrome's 15 March 2027 block on P-256
-CA keys covers only chains to Chrome Root Store roots, so a private CA
-like this one is not blocked, but a P-256 CA key goes against the
-[recommended usage](recommended-usage.md#256-bit-elliptic-curves-are-compatibility-only).
+`ca init` makes an ECDSA P-384 root by default (P-256 in 0.10.7 and earlier).
+`-algorithm RSA` / `ED448` pick another classical key, and
+`-algorithm MLDSA65-ECDSA-P384` (any composite name `genpkey` accepts)
+makes a composite ML-DSA root. `-curve P-256` still works, but goes against
+the [recommended usage](recommended-usage.md#256-bit-elliptic-curves-are-compatibility-only);
+Chrome's 15 March 2027 block on P-256 CA keys covers only chains to Chrome
+Root Store roots, so it would not block a private CA like this one.
 
 ```text
-purecrypto ca init     -dir DIR [-cn NAME] [-algorithm EC|RSA|ED25519|ED448|MLDSA65-ECDSA-P384|...] [-curve P-256] [-days N]
+purecrypto ca init     -dir DIR [-cn NAME] [-algorithm EC|RSA|ED25519|ED448|MLDSA65-ECDSA-P384|...] [-curve P-384] [-days N]
 purecrypto ca issue    -dir DIR -pubkey leaf.pub -cn NAME [-sans a,b] [-days N] [-out cert.pem] [-ca] [-template NAME] [-template-file PATH] [-force]
 purecrypto ca sign-csr -dir DIR -in csr.pem [-out cert.pem] [-days N] [-ca] [-san a,b] [-copy-csr-san] [-subj /CN=...] [-allow-cn-hostname] [-template NAME] [-template-file PATH] [-force]
 purecrypto ca revoke   -dir DIR -serial N|0xN [-reason key-compromise|superseded|...] [-force]
