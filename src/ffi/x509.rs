@@ -210,6 +210,14 @@ fn key_json(cert: &Certificate) -> String {
         AnyPublicKey::MlDsa65(_) => ("ML-DSA-65", None, None),
         AnyPublicKey::MlDsa87(_) => ("ML-DSA-87", None, None),
         AnyPublicKey::SlhDsa(_) => ("SLH-DSA", None, None),
+        // The RFC 10073 name, e.g. "MLDSA65-ECDSA-P384-SHA512"; the curve is
+        // the ECDSA component's, when there is one.
+        #[cfg(feature = "mldsa-composite")]
+        AnyPublicKey::CompositeMlDsa(k) => (
+            k.algorithm().name(),
+            k.algorithm().ecdsa_curve().map(curve_label),
+            None,
+        ),
     };
     format!(
         "{{\"algorithm\":{},\"curve\":{},\"bits\":{}}}",

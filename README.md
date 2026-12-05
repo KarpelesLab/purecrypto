@@ -89,8 +89,8 @@ cc app.c -I include target/release/libpurecrypto.a -lpthread -ldl -lm -o app
   December 2026 it treats 256-bit elliptic curves (P-256, secp256k1,
   Ed25519, X25519 outside a hybrid) as compatibility-only, after that
   year's sharp drop in quantum resource estimates: new keys should be
-  ML-DSA / ML-KEM hybrids, or P-384 / Ed448 where a classical key is
-  unavoidable. CA keys in particular must not be P-256: Chrome refuses
+  ML-DSA (alone, or as an RFC 10073 composite with P-384) / ML-KEM
+  hybrids, or P-384 / Ed448 where a classical key is unavoidable. CA keys in particular must not be P-256: Chrome refuses
   publicly trusted chains through a P-256 CA from 15 March 2027.
 - **[Validation and assurance matrix](docs/validation.md)**: per module,
   test vectors, interop targets, fuzzing, negative-input coverage,
@@ -178,6 +178,7 @@ known limitations for each row live in [docs/validation.md](docs/validation.md).
 | `bike` | BIKE Level 1/3/5 code-based KEM (spec v5.2, plus the round-4 v5.1 in `bike::v51`; official KATs of both), constant-time, no allocator needed (opt-in) |
 | `hqc` | HQC-1/3/5 code-based KEM (specification v5.1, NIST-selected 2025), no allocator needed (opt-in) |
 | `mldsa` | ML-DSA-44/65/87 (FIPS 204), hedged and deterministic |
+| `mldsa-composite` | Composite ML-DSA (RFC 10073): ML-DSA-44/65/87 paired with ECDSA (P-256/384/521, brainpoolP256r1/P384r1) or Ed25519/Ed448 under one OID, both halves required to verify; keys, signatures, X.509, PKCS#8 and CLI |
 | `slhdsa` | SLH-DSA, all 12 parameter sets (FIPS 205) |
 | `falcon` | Falcon-512/1024 (FN-DSA, FIPS 206 draft) with a constant-time emulated-float sampler |
 | `cross` | CROSS signatures (NIST additional signatures round 2, spec v2.2): all 18 R-SDP / R-SDP(G) sets, KAT-exact (opt-in) |

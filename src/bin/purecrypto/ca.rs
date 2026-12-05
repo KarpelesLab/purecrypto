@@ -180,6 +180,7 @@ enum RootKey {
     Ec(BoxedEcdsaPrivateKey),
     Ed25519(Ed25519PrivateKey),
     Ed448(Ed448PrivateKey),
+    Composite(purecrypto::mldsa::composite::CompositePrivateKey),
 }
 
 impl RootKey {
@@ -189,6 +190,7 @@ impl RootKey {
             RootKey::Ec(k) => CertSigner::Ecdsa(k),
             RootKey::Ed25519(k) => CertSigner::Ed25519(k),
             RootKey::Ed448(k) => CertSigner::Ed448(k),
+            RootKey::Composite(k) => CertSigner::CompositeMlDsa(k),
         }
     }
 
@@ -199,6 +201,7 @@ impl RootKey {
             RootKey::Ec(k) => AnyPublicKey::Ecdsa(k.public_key()),
             RootKey::Ed25519(k) => AnyPublicKey::Ed25519(k.public_key()),
             RootKey::Ed448(k) => AnyPublicKey::Ed448(k.public_key()),
+            RootKey::Composite(k) => AnyPublicKey::CompositeMlDsa(k.public_key()),
         }
     }
 }
@@ -250,6 +253,9 @@ fn load_root_key(ca: &CaDir) -> RootKey {
     }
     if let Ok(k) = Ed448PrivateKey::from_pkcs8_pem(pem) {
         return RootKey::Ed448(k);
+    }
+    if let Ok(k) = purecrypto::mldsa::composite::CompositePrivateKey::from_pkcs8_pem(pem) {
+        return RootKey::Composite(k);
     }
     die(format!("cannot parse {}", ca.root_key().display()))
 }
@@ -422,9 +428,18 @@ fn run_init(args: Args) {
             let k = Ed448PrivateKey::generate(&mut OsRng);
             (Zeroizing::new(k.to_pkcs8_pem()), RootKey::Ed448(k))
         }
-        other => die(format!(
-            "unsupported -algorithm {other} (try EC, RSA, ED25519, ED448)"
-        )),
+        other => match crate::pki::composite_from_cli_name(other) {
+            Some(alg) => {
+                let k =
+                    purecrypto::mldsa::composite::CompositePrivateKey::generate(alg, &mut OsRng);
+                (k.to_pkcs8_pem(), RootKey::Composite(k))
+            }
+            None => die(format!(
+                "unsupported -algorithm {other} (try EC, RSA, ED25519, ED448, or a composite \
+                 ML-DSA: {})",
+                crate::pki::COMPOSITE_NAMES
+            )),
+        },
     };
 
     // Build the self-signed CA cert using the built-in `ca-root` template.
@@ -1231,7 +1246,7 @@ const USAGE: &str = "\
 purecrypto ca — manage a development CA
 
 USAGE:
-    purecrypto ca init    -dir DIR [-cn NAME] [-algorithm EC|RSA|ED25519|ED448] [-curve P-256] [-days N]
+    purecrypto ca init    -dir DIR [-cn NAME] [-algorithm EC|RSA|ED25519|ED448|MLDSA65-ECDSA-P384|...] [-curve P-256] [-days N]
     purecrypto ca issue   -dir DIR -pubkey leaf.pub -cn NAME [-sans a,b] [-days N] [-out cert.pem] [-ca] [-template NAME] [-template-file PATH] [-force]
     purecrypto ca sign-csr -dir DIR -in csr.pem [-out cert.pem] [-days N] [-ca] [-san a,b] [-copy-csr-san] [-subj /CN=...] [-allow-cn-hostname] [-template NAME] [-template-file PATH] [-force]
     purecrypto ca revoke  -dir DIR -serial N|0xN [-reason key-compromise|superseded|...] [-force]

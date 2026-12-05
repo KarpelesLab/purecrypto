@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- *(mldsa)* composite ML-DSA (RFC 10073) behind the new default feature
+  `mldsa-composite`: `mldsa::composite::{CompositeAlgorithm,
+  CompositePrivateKey, CompositePublicKey}` for the ten combinations with
+  an ECDSA (P-256/384/521, brainpoolP256r1/P384r1) or EdDSA (Ed25519,
+  Ed448) half. A signature verifies only if both its ML-DSA and its
+  classical half do. Keys encode to the RFC's raw, PKCS#8 and SPKI forms
+  and are parsed strictly; signing is hedged or deterministic. Checked
+  against the LAMPS working-group vectors and, in both directions, against
+  pyca/cryptography 50 with the construction built independently
+  (`tools/composite-interop/`); key generation and signing are clean under
+  the Valgrind constant-time harness.
+- *(x509)* `AnyPublicKey::CompositeMlDsa`, `AnyPrivateKey::CompositeMlDsa`,
+  `CertSigner::CompositeMlDsa` and ten signature-registry entries
+  (`mldsa65-ecdsa-p384-sha512`, …), all on `SignaturePolicy::modern()`;
+  the ECDSA half counts against `min_ec_bits`. No TLS code point yet: a
+  composite CA can sign certificates, CRLs and OCSP responses that TLS
+  verifies, but a TLS endpoint cannot sign `CertificateVerify` with one.
+- *(key)* `Algorithm::CompositeMlDsa`, and the `key` facade traits for the
+  composite keys.
+- *(cli)* `genpkey -algorithm MLDSA65-ECDSA-P384` (any RFC 10073 name),
+  `ca init -algorithm MLDSA65-ECDSA-P384`; `pkey`, `x509`, `req`, `ca` and
+  `pkeyutl` load composite keys.
+
 ### Documentation
 
 - 256-bit elliptic curves (P-256, secp256k1, brainpoolP256r1, Ed25519,

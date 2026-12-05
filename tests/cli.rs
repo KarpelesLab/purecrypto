@@ -3418,6 +3418,201 @@ fn genpkey_ml_dsa_65_roundtrip() {
     assert!(pub_pem.contains("BEGIN PUBLIC KEY"));
 }
 
+/// Composite ML-DSA (RFC 10073) through the CLI: genpkey under the short
+/// and full names, pkey -text / -pubout, a self-signed CA, pkeyutl sign /
+/// verify, and a leaf issued by a composite `ca init` CA whose chain the
+/// library verifies.
+#[test]
+fn composite_mldsa_cli_flow() {
+    use purecrypto::x509::{AnyPublicKey, Certificate};
+    let dir = std::env::temp_dir().join(format!("pc_cli_composite_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = |name: &str| dir.join(name).to_str().unwrap().to_string();
+
+    assert!(
+        run(
+            &[
+                "genpkey",
+                "-algorithm",
+                "MLDSA65-ECDSA-P384",
+                "-out",
+                &p("ca.pem")
+            ],
+            b""
+        )
+        .1
+    );
+    let (text, ok) = run(&["pkey", "-in", &p("ca.pem"), "-text"], b"");
+    assert!(ok);
+    assert!(text.contains("MLDSA65-ECDSA-P384-SHA512"), "{text}");
+    assert!(text.contains("ECDSA P-384"), "{text}");
+    let (pub_pem, ok) = run(&["pkey", "-in", &p("ca.pem"), "-pubout"], b"");
+    assert!(ok);
+    std::fs::write(p("ca.pub"), &pub_pem).unwrap();
+    let spki = purecrypto::der::pem_decode(&pub_pem, "PUBLIC KEY").unwrap();
+    assert!(matches!(
+        AnyPublicKey::from_spki_der(&spki).unwrap(),
+        AnyPublicKey::CompositeMlDsa(_)
+    ));
+
+    // The full RFC name (any case, `id-` prefix) works too.
+    let (pem, ok) = run(&["genpkey", "-algorithm", "id-mldsa87-ed448-shake256"], b"");
+    assert!(ok);
+    assert!(pem.contains("BEGIN PRIVATE KEY"));
+    assert!(!run(&["genpkey", "-algorithm", "MLDSA65-ECDSA-P999"], b"").1);
+
+    // Self-signed CA certificate.
+    assert!(
+        run(
+            &[
+                "x509",
+                "-new",
+                "-ca",
+                "-key",
+                &p("ca.pem"),
+                "-subj",
+                "/CN=Composite CA",
+                "-out",
+                &p("ca.crt")
+            ],
+            b""
+        )
+        .1
+    );
+    let ca = Certificate::from_pem(&std::fs::read_to_string(p("ca.crt")).unwrap()).unwrap();
+    let ca_key = ca.subject_public_key().unwrap();
+    ca.verify_signature_with_policy(
+        &ca_key,
+        &purecrypto::signature_registry::SignaturePolicy::modern(),
+    )
+    .unwrap();
+
+    // pkeyutl sign / verify, and a tampered message is refused.
+    std::fs::write(p("msg"), b"hello composite").unwrap();
+    assert!(
+        run(
+            &[
+                "pkeyutl",
+                "sign",
+                "-inkey",
+                &p("ca.pem"),
+                "-in",
+                &p("msg"),
+                "-out",
+                &p("msg.sig")
+            ],
+            b""
+        )
+        .1
+    );
+    assert!(
+        run(
+            &[
+                "pkeyutl",
+                "verify",
+                "-inkey",
+                &p("ca.pub"),
+                "-pubin",
+                "-sigfile",
+                &p("msg.sig"),
+                "-in",
+                &p("msg")
+            ],
+            b""
+        )
+        .1
+    );
+    std::fs::write(p("msg2"), b"hello composita").unwrap();
+    assert!(
+        !run(
+            &[
+                "pkeyutl",
+                "verify",
+                "-inkey",
+                &p("ca.pub"),
+                "-pubin",
+                "-sigfile",
+                &p("msg.sig"),
+                "-in",
+                &p("msg2")
+            ],
+            b""
+        )
+        .1
+    );
+
+    // `ca init` with a composite root issues a leaf whose chain verifies.
+    let cadir = p("myca");
+    assert!(
+        run(
+            &[
+                "ca",
+                "init",
+                "-dir",
+                &cadir,
+                "-cn",
+                "Composite Dev CA",
+                "-algorithm",
+                "MLDSA87-ECDSA-P384"
+            ],
+            b""
+        )
+        .1
+    );
+    assert!(
+        run(
+            &[
+                "genpkey",
+                "-algorithm",
+                "EC",
+                "-curve",
+                "P-384",
+                "-out",
+                &p("leaf.key")
+            ],
+            b""
+        )
+        .1
+    );
+    let (leaf_pub, ok) = run(&["pkey", "-in", &p("leaf.key"), "-pubout"], b"");
+    assert!(ok);
+    std::fs::write(p("leaf.pub"), leaf_pub).unwrap();
+    assert!(
+        run(
+            &[
+                "ca",
+                "issue",
+                "-dir",
+                &cadir,
+                "-pubkey",
+                &p("leaf.pub"),
+                "-cn",
+                "leaf.example",
+                "-sans",
+                "leaf.example",
+                "-out",
+                &p("leaf.crt")
+            ],
+            b""
+        )
+        .1
+    );
+    let root =
+        Certificate::from_pem(&std::fs::read_to_string(dir.join("myca").join("root.crt")).unwrap())
+            .unwrap();
+    let leaf = Certificate::from_pem(&std::fs::read_to_string(p("leaf.crt")).unwrap()).unwrap();
+    let root_key = root.subject_public_key().unwrap();
+    assert!(matches!(root_key, AnyPublicKey::CompositeMlDsa(_)));
+    leaf.verify_signature_with_policy(
+        &root_key,
+        &purecrypto::signature_registry::SignaturePolicy::modern(),
+    )
+    .unwrap();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn genpkey_ml_kem_768_roundtrip() {
     let (pem, ok) = run(&["genpkey", "-algorithm", "ML-KEM-768"], b"");

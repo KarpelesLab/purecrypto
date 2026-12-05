@@ -254,6 +254,27 @@ pub static ALGORITHMS: &[&'static dyn SignatureAlgorithm] = &[
     &crate::mldsa::registry::MlDsa65,
     #[cfg(all(feature = "mldsa", feature = "alloc"))]
     &crate::mldsa::registry::MlDsa87,
+    // Composite ML-DSA (RFC 10073): ML-DSA + ECDSA / EdDSA under one OID.
+    #[cfg(feature = "mldsa-composite")]
+    &crate::mldsa::composite::registry::MlDsa44Ed25519Sha512,
+    #[cfg(feature = "mldsa-composite")]
+    &crate::mldsa::composite::registry::MlDsa44EcdsaP256Sha256,
+    #[cfg(feature = "mldsa-composite")]
+    &crate::mldsa::composite::registry::MlDsa65EcdsaP256Sha512,
+    #[cfg(feature = "mldsa-composite")]
+    &crate::mldsa::composite::registry::MlDsa65EcdsaP384Sha512,
+    #[cfg(feature = "mldsa-composite")]
+    &crate::mldsa::composite::registry::MlDsa65EcdsaBrainpoolP256r1Sha512,
+    #[cfg(feature = "mldsa-composite")]
+    &crate::mldsa::composite::registry::MlDsa65Ed25519Sha512,
+    #[cfg(feature = "mldsa-composite")]
+    &crate::mldsa::composite::registry::MlDsa87EcdsaP384Sha512,
+    #[cfg(feature = "mldsa-composite")]
+    &crate::mldsa::composite::registry::MlDsa87EcdsaBrainpoolP384r1Sha512,
+    #[cfg(feature = "mldsa-composite")]
+    &crate::mldsa::composite::registry::MlDsa87Ed448Shake256,
+    #[cfg(feature = "mldsa-composite")]
+    &crate::mldsa::composite::registry::MlDsa87EcdsaP521Sha512,
     // SLH-DSA (FIPS 205) × 12 parameter sets. None are on `modern()`;
     // explicit opt-in (signatures are 7–50 KB).
     #[cfg(all(feature = "slhdsa", feature = "alloc"))]
@@ -400,6 +421,10 @@ mod policy {
         ///     matched-curve / matched-hash restriction applies.
         ///   * `ed25519`, `ed448`
         ///   * `ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87` (NIST FIPS 204)
+        ///   * the ten composite ML-DSA entries (RFC 10073, with the
+        ///     `mldsa-composite` feature): `mldsa65-ecdsa-p384-sha512`,
+        ///     `mldsa87-ecdsa-p384-sha512`, `mldsa87-ed448-shake256`, … The
+        ///     ECDSA component counts against `min_ec_bits`.
         ///
         /// Note the asymmetry for ECDSA: an X.509 chain signature over
         /// secp256k1 (or any supported-curve / SHA-256-384-512 combination
@@ -441,6 +466,19 @@ mod policy {
                 "ml-dsa-44",
                 "ml-dsa-65",
                 "ml-dsa-87",
+                // Composite ML-DSA (RFC 10073). Absent from the registry
+                // (and so skipped below) without `mldsa-composite`. The
+                // ECDSA half is floored by `min_ec_bits` like plain ECDSA.
+                "mldsa44-ed25519-sha512",
+                "mldsa44-ecdsa-p256-sha256",
+                "mldsa65-ecdsa-p256-sha512",
+                "mldsa65-ecdsa-p384-sha512",
+                "mldsa65-ecdsa-brainpoolP256r1-sha512",
+                "mldsa65-ed25519-sha512",
+                "mldsa87-ecdsa-p384-sha512",
+                "mldsa87-ecdsa-brainpoolP384r1-sha512",
+                "mldsa87-ed448-shake256",
+                "mldsa87-ecdsa-p521-sha512",
             ];
             let mut permitted = Vec::new();
             for id in permitted_ids {

@@ -63,6 +63,10 @@ pub enum AnyPrivateKey {
     /// the [`slhdsa::PrivateKey`].
     #[cfg(feature = "slhdsa")]
     SlhDsa(slhdsa::PrivateKey),
+    /// A composite ML-DSA (RFC 10073) private key. Requires the
+    /// `mldsa-composite` feature.
+    #[cfg(feature = "mldsa-composite")]
+    CompositeMlDsa(crate::mldsa::composite::CompositePrivateKey),
 }
 
 impl core::fmt::Debug for AnyPrivateKey {
@@ -85,6 +89,8 @@ impl core::fmt::Debug for AnyPrivateKey {
             AnyPrivateKey::MlDsa87(_) => "MlDsa87",
             #[cfg(feature = "slhdsa")]
             AnyPrivateKey::SlhDsa(_) => "SlhDsa",
+            #[cfg(feature = "mldsa-composite")]
+            AnyPrivateKey::CompositeMlDsa(_) => "CompositeMlDsa",
         };
         write!(f, "AnyPrivateKey::{kind}(<redacted>)")
     }
@@ -144,6 +150,8 @@ impl AnyPrivateKey {
             AnyPrivateKey::MlDsa87(k) => CertSigner::MlDsa87(k),
             #[cfg(feature = "slhdsa")]
             AnyPrivateKey::SlhDsa(k) => CertSigner::SlhDsa(k),
+            #[cfg(feature = "mldsa-composite")]
+            AnyPrivateKey::CompositeMlDsa(k) => CertSigner::CompositeMlDsa(k),
         })
     }
 
@@ -239,6 +247,15 @@ impl AnyPrivateKey {
                     ));
                 }
             }
+            #[cfg(feature = "mldsa-composite")]
+            {
+                if crate::mldsa::composite::CompositeAlgorithm::from_oid(alg).is_some() {
+                    return Ok(AnyPrivateKey::CompositeMlDsa(
+                        crate::mldsa::composite::CompositePrivateKey::from_pkcs8_der(plain)
+                            .map_err(|_| Error::Malformed)?,
+                    ));
+                }
+            }
             #[cfg(feature = "slhdsa")]
             {
                 if slhdsa::ParamSet::from_oid(alg).is_some() {
@@ -292,6 +309,8 @@ impl AnyPrivateKey {
             AnyPrivateKey::MlDsa87(k) => Box::new(k),
             #[cfg(feature = "slhdsa")]
             AnyPrivateKey::SlhDsa(k) => Box::new(k),
+            #[cfg(feature = "mldsa-composite")]
+            AnyPrivateKey::CompositeMlDsa(k) => Box::new(k),
         }
     }
 
@@ -314,6 +333,8 @@ impl AnyPrivateKey {
             AnyPrivateKey::MlDsa87(k) => k,
             #[cfg(feature = "slhdsa")]
             AnyPrivateKey::SlhDsa(k) => k,
+            #[cfg(feature = "mldsa-composite")]
+            AnyPrivateKey::CompositeMlDsa(k) => k,
         }
     }
 }

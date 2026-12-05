@@ -22,7 +22,7 @@ The crate exposes a lot. Most of it you should not reach for. Three tiers:
 | Nonce-misuse safety | AES-GCM-SIV or AES-SIV | when you can't guarantee unique nonces |
 | MAC | HMAC-SHA-256 (verify via the constant-time `Mac::verify`) | `crate::hash` |
 | Randomness | `OsRng` | `crate::rng`; or an HMAC-DRBG seeded from it |
-| Signature | **ML-DSA-65** | `crate::mldsa`; or SLH-DSA for a conservative hash-based choice. See [256-bit curves](#256-bit-elliptic-curves-are-compatibility-only) |
+| Signature | **ML-DSA-65**, or **composite ML-DSA-65 + ECDSA P-384** to keep a classical safety net | `crate::mldsa`, `crate::mldsa::composite`; or SLH-DSA for a conservative hash-based choice. See [256-bit curves](#256-bit-elliptic-curves-are-compatibility-only) |
 | Signature (classical, where a peer cannot take ML-DSA yet) | **Ed448** or **ECDSA P-384** | `crate::ec`; not quantum-safe, a stopgap only. Ed25519 / P-256 / secp256k1 for existing ecosystems only |
 | Key agreement | **ML-KEM hybrid**: X25519MLKEM768 (or SecP384r1MLKEM1024) | the TLS default; for a custom protocol, ML-KEM-768 combined with X25519 / X448 through HKDF. Never a classical-only exchange for data that must stay secret for years |
 | Public-key encryption | **ML-KEM** + AEAD, or **RSA-OAEP** (SHA-256) | never PKCS#1 v1.5 encryption |
@@ -46,7 +46,15 @@ The crate exposes a lot. Most of it you should not reach for. Three tiers:
   `XChaCha20Poly1305`. Always treat a decryption error as "reject the message,"
   never branch on *why*.
 - **Signatures.** ML-DSA-65 is the default for new keys: balanced size and
-  speed, FIPS 204. SLH-DSA is slower and larger but rests only on hash
+  speed, FIPS 204. If you would rather not rest on ML-DSA alone while it is
+  young, use a **composite** key (RFC 10073, `mldsa::composite`):
+  `MlDsa65EcdsaP384Sha512` (or `MlDsa87EcdsaP384Sha512` /
+  `MlDsa87Ed448Shake256` for long-lived roots) carries an ML-DSA key and a
+  classical key under one OID, and a signature verifies only if both halves
+  do, so a forger has to break both. It costs one extra classical signature
+  (about 100 bytes) and is not yet understood by browsers or other TLS
+  stacks: use it for a private PKI, or for a root above classical or ML-DSA
+  intermediates. SLH-DSA is slower and larger but rests only on hash
   assumptions. Where a peer or an ecosystem cannot verify ML-DSA yet, use
   Ed448 or ECDSA P-384 as a classical stopgap, and plan the move. Keep
   Ed25519, ECDSA P-256 and secp256k1 for systems that already depend on them
@@ -107,8 +115,9 @@ The crate exposes a lot. Most of it you should not reach for. Three tiers:
 - **RSA**: ≥ 3072-bit for new keys (2048 is the floor, for legacy interop). PSS
   with salt length = digest length, SHA-256.
 - **RSA-OAEP**: SHA-256 label/MGF1.
-- **CA keys**: ML-DSA-65 / ML-DSA-87 for a private PKI whose relying parties
-  accept it. Otherwise P-384 or RSA ≥ 3072, **never P-256**: Chrome stops
+- **CA keys**: for a private PKI whose relying parties accept it, composite
+  ML-DSA-65 + P-384 (or ML-DSA-87 + P-384 / Ed448 for roots), or plain
+  ML-DSA-65 / ML-DSA-87. Otherwise P-384 or RSA ≥ 3072, **never P-256**: Chrome stops
   accepting chains through P-256 CA keys on 15 March 2027 (see
   [above](#256-bit-elliptic-curves-are-compatibility-only)).
 - **Elliptic curves**: for new classical keys, P-384 or Ed448 / X448 at

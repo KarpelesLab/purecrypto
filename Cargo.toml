@@ -55,7 +55,7 @@ name = "purecrypto"
 # The feature is internally `#[cfg(target_os = "linux")]`-gated, so enabling it
 # by default is inert on every non-Linux target and on unsupported Linux arches
 # (where it transparently falls back to /dev/urandom).
-default = ["std", "hash", "cipher", "kdf", "bignum", "rng", "rsa", "der", "dh", "x509", "pkcs12", "ec", "ed25519-table", "ed448-table", "p256-table", "secp256k1-table", "zkp-h-table", "streebog-table", "whirlpool-table", "tls", "dtls", "mlkem", "mldsa", "slhdsa", "ascon", "aez", "lms", "xmss", "mac", "key", "cert-compression", "embedded-roots", "cli", "linux-getrandom", "jose"]
+default = ["std", "hash", "cipher", "kdf", "bignum", "rng", "rsa", "der", "dh", "x509", "pkcs12", "ec", "ed25519-table", "ed448-table", "p256-table", "secp256k1-table", "zkp-h-table", "streebog-table", "whirlpool-table", "tls", "dtls", "mlkem", "mldsa", "mldsa-composite", "slhdsa", "ascon", "aez", "lms", "xmss", "mac", "key", "cert-compression", "embedded-roots", "cli", "linux-getrandom", "jose"]
 # `compcol?/…`: under `cert-compression` a `std` build also gets compcol's
 # brotli codec, whose encoder uses floating-point `log2` and so cannot be
 # built for `no_std` (zlib and zstd can).
@@ -304,6 +304,11 @@ mldsa = ["hash", "rng"]
 # / packing / rounding primitives for threshold signing. NO semver guarantee;
 # the caller owns correctness and constant-time discipline. Off by default.
 hazmat-mldsa = ["mldsa"]
+# Composite ML-DSA (RFC 10073): ML-DSA paired with ECDSA (P-256/384/521,
+# brainpoolP256r1/P384r1) or Ed25519/Ed448 under one OID, both halves
+# required to verify. `mldsa::composite`, plus X.509 / PKCS#8 / key facade /
+# CLI support when those are enabled.
+mldsa-composite = ["mldsa", "ec", "alloc", "der"]
 # SLH-DSA (FIPS 205) hash-based signatures. Needs alloc for the large
 # signatures (up to ~50 KB); built purely from the hash primitives.
 slhdsa = ["hash", "rng"]
@@ -450,7 +455,7 @@ embedded-roots = ["tls", "dep:cacrt"]
 # `cargo rustc --features ffi --crate-type cdylib` (or staticlib).
 ffi = ["std", "hash", "rng", "rsa", "ec", "der", "x509", "tls", "dtls", "quic", "mldsa", "slhdsa", "mlkem", "kdf", "cipher", "ascon", "lms", "xmss"]
 # The `purecrypto` command-line tool (gates the binary target below).
-cli = ["std", "hash", "rng", "rsa", "ec", "der", "x509", "pkcs12", "key", "tls", "dtls", "quic", "kdf", "cipher", "ascon", "lms", "xmss", "mldsa", "slhdsa", "embedded-roots"]
+cli = ["std", "hash", "rng", "rsa", "ec", "der", "x509", "pkcs12", "key", "tls", "dtls", "quic", "kdf", "cipher", "ascon", "lms", "xmss", "mldsa", "mldsa-composite", "slhdsa", "embedded-roots"]
 # Async I/O surface for the sans-I/O TLS engine: `tls::tokio::TlsStream`
 # (AsyncRead + AsyncWrite) that drives the handshake and awaits the
 # device-signer `Readiness` via `tokio::io::unix::AsyncFd`. Off by default.

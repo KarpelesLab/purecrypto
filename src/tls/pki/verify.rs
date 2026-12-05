@@ -2518,6 +2518,61 @@ mod tests {
         assert!(matches!(leaf_key, AnyPublicKey::MlDsa65(_)));
     }
 
+    /// A composite ML-DSA-65 + ECDSA-P384 root (RFC 10073) issuing a P-384
+    /// leaf, through the full `verify_chain` path under `modern()`. The
+    /// composite's ECDSA half counts against `min_ec_bits`, and a policy
+    /// that does not name the composite refuses the chain.
+    #[cfg(feature = "mldsa-composite")]
+    #[test]
+    fn composite_mldsa_root_chain() {
+        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
+        use crate::hash::Sha256;
+        use crate::mldsa::composite::{CompositeAlgorithm, CompositePrivateKey};
+        use crate::rng::HmacDrbg;
+        use crate::x509::CertSigner;
+        let mut rng = HmacDrbg::<Sha256>::new(b"verify-composite", b"n", &[]);
+        let root_sk =
+            CompositePrivateKey::generate(CompositeAlgorithm::MlDsa65EcdsaP384Sha512, &mut rng);
+        let root_signer = CertSigner::CompositeMlDsa(&root_sk);
+        let root_name = DistinguishedName::common_name("Composite Root");
+        let root =
+            Certificate::self_signed_general(&root_signer, &root_name, &validity(), 1, true, &[])
+                .unwrap();
+
+        let leaf_sk = BoxedEcdsaPrivateKey::generate(CurveId::P384, &mut rng);
+        let leaf = Certificate::issue_general(
+            &root_signer,
+            &root_name,
+            &DistinguishedName::common_name("leaf.example"),
+            &AnyPublicKey::Ecdsa(leaf_sk.public_key()),
+            &validity(),
+            2,
+            false,
+            &["leaf.example"],
+        )
+        .unwrap();
+
+        let mut store = RootCertStore::new();
+        store.add_der(root.to_der().to_vec()).unwrap();
+        let chain = [leaf.to_der().to_vec(), root.to_der().to_vec()];
+        let leaf_key = verify_chain(&store, &chain, None, &policy()).unwrap();
+        assert!(matches!(leaf_key, AnyPublicKey::Ecdsa(_)));
+
+        // The root's own key parses back as a composite.
+        assert!(matches!(
+            root.subject_public_key().unwrap(),
+            AnyPublicKey::CompositeMlDsa(_)
+        ));
+
+        // P-384 clears a 384-bit floor but not a 521-bit one.
+        verify_chain(&store, &chain, None, &policy().with_min_ec_bits(384)).unwrap();
+        assert!(verify_chain(&store, &chain, None, &policy().with_min_ec_bits(521)).is_err());
+
+        // Not on the whitelist → refused.
+        let no_composite = SignaturePolicy::empty().permit("ecdsa-with-sha384");
+        assert!(verify_chain(&store, &chain, None, &no_composite).is_err());
+    }
+
     /// A chain whose leaf is signed with secp256k1 verifies only when the
     /// policy explicitly permits the algorithm; the default `modern()`
     /// policy refuses (secp256k1 is in the registry but not on the

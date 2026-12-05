@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::util::die;
 use purecrypto::ec::{BoxedEcdsaPrivateKey, CurveId, Ed448PrivateKey, Ed25519PrivateKey};
+use purecrypto::mldsa::composite::{CompositeAlgorithm, CompositePrivateKey};
 use purecrypto::mldsa::{MlDsa44PrivateKey, MlDsa65PrivateKey, MlDsa87PrivateKey};
 use purecrypto::rng::{OsRng, RngCore};
 use purecrypto::rsa::BoxedRsaPrivateKey;
@@ -27,13 +28,43 @@ pub(crate) enum PrivateKey {
     MlDsa44(MlDsa44PrivateKey),
     MlDsa65(MlDsa65PrivateKey),
     MlDsa87(MlDsa87PrivateKey),
+    Composite(CompositePrivateKey),
 }
+
+/// Resolves a composite ML-DSA algorithm name as typed on the command line:
+/// the RFC 10073 name (`MLDSA65-ECDSA-P384-SHA512`, any case, optional
+/// `id-` prefix), or the same name without its pre-hash suffix
+/// (`MLDSA65-ECDSA-P384`), which is unambiguous for every supported pair.
+pub(crate) fn composite_from_cli_name(name: &str) -> Option<CompositeAlgorithm> {
+    if let Some(alg) = CompositeAlgorithm::from_name(name) {
+        return Some(alg);
+    }
+    let bare = name
+        .get(..3)
+        .filter(|p| p.eq_ignore_ascii_case("id-"))
+        .map_or(name, |_| &name[3..]);
+    CompositeAlgorithm::ALL.into_iter().find(|a| {
+        a.name()
+            .rsplit_once('-')
+            .is_some_and(|(stem, _)| stem.eq_ignore_ascii_case(bare))
+    })
+}
+
+/// The `genpkey` / `ca init` spellings of the supported composites, for
+/// usage messages.
+pub(crate) const COMPOSITE_NAMES: &str = "MLDSA65-ECDSA-P384 | MLDSA87-ECDSA-P384 | \
+     MLDSA87-ECDSA-P521 | MLDSA87-Ed448 | MLDSA65-Ed25519 | MLDSA65-ECDSA-P256 | \
+     MLDSA65-ECDSA-brainpoolP256r1 | MLDSA87-ECDSA-brainpoolP384r1 | MLDSA44-Ed25519 | \
+     MLDSA44-ECDSA-P256";
 
 impl PrivateKey {
     /// Loads an RSA (PKCS#1 or PKCS#8), EC (SEC1 or PKCS#8), Ed25519, Ed448
     /// or ML-DSA (PKCS#8) private-key PEM — every key `genpkey` can produce
     /// that `CertSigner` can sign with.
     pub(crate) fn from_pem(pem: &str) -> Option<Self> {
+        if let Ok(k) = CompositePrivateKey::from_pkcs8_pem(pem) {
+            return Some(PrivateKey::Composite(k));
+        }
         if let Ok(k) = MlDsa44PrivateKey::from_pkcs8_pem(pem) {
             return Some(PrivateKey::MlDsa44(k));
         }
@@ -73,6 +104,7 @@ impl PrivateKey {
             PrivateKey::MlDsa44(k) => CertSigner::MlDsa44(k),
             PrivateKey::MlDsa65(k) => CertSigner::MlDsa65(k),
             PrivateKey::MlDsa87(k) => CertSigner::MlDsa87(k),
+            PrivateKey::Composite(k) => CertSigner::CompositeMlDsa(k),
         }
     }
 
@@ -86,6 +118,7 @@ impl PrivateKey {
             PrivateKey::MlDsa44(k) => AnyPublicKey::MlDsa44(k.public_key()),
             PrivateKey::MlDsa65(k) => AnyPublicKey::MlDsa65(k.public_key()),
             PrivateKey::MlDsa87(k) => AnyPublicKey::MlDsa87(k.public_key()),
+            PrivateKey::Composite(k) => AnyPublicKey::CompositeMlDsa(k.public_key()),
         }
     }
 }
@@ -281,6 +314,7 @@ pub(crate) fn describe_key(key: &AnyPublicKey) -> String {
         AnyPublicKey::MlDsa65(_) => "ML-DSA-65".to_string(),
         AnyPublicKey::MlDsa87(_) => "ML-DSA-87".to_string(),
         AnyPublicKey::SlhDsa(k) => format!("SLH-DSA ({:?})", k.parameter_set()),
+        AnyPublicKey::CompositeMlDsa(k) => format!("composite {}", k.algorithm()),
         _ => "unknown".to_string(),
     }
 }

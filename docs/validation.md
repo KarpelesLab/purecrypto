@@ -69,6 +69,7 @@ vectors · **CAVP** = NIST CAVP · **OpenSSL** = vectors produced by OpenSSL ·
 | `key` | — (facade over the above) | unit (incl. OpenSSL X25519 PKCS#8) | inherits | `spki_pubkey`, `pkcs8_*` | inherits |
 | `mlkem` | FIPS 203 | **ACVP** + OpenSSL 3.5; **Wycheproof** (keygen, encaps, decaps, malformed keys) | OpenSSL (SPKI, ct/ss) | `mlkem_pkcs8` | CT decaps + implicit rejection |
 | `mldsa` | FIPS 204 | **ACVP** (keygen/siggen/sigver, all levels); **Wycheproof** (verify, sign from seed / expanded key, contexts) | OpenSSL (SPKI) | `pkcs8_mldsa`, `mldsa_verify` | hedged; CT compare + wipe |
+| `mldsa::composite` (`mldsa-composite`) | RFC 10073 (composite ML-DSA: the ten ECDSA / EdDSA combinations) | **LAMPS working-group vectors** (`testdata/composite_mldsa.kat`: keys from seed, PKCS#8, SPKI, signatures with and without context, self-signed certificates) | **pyca/cryptography 50 + OpenSSL 3.5, both directions** (`tools/composite-interop/`, by hand) | via `x509_certificate`, `spki_pubkey`, `pkcs8_*` | inherits ML-DSA / ECDSA / EdDSA; `ct_valgrind` `composite_mldsa` (keygen, key encoding, deterministic and hedged signing) |
 | `slhdsa` | FIPS 205 | **ACVP** (keygen/siggen/sigver) | — | `pkcs8_slhdsa`, `slhdsa_verify` | hedged; wipe-on-drop |
 | `falcon` | FN-DSA / FIPS 206 draft | ref (samplerz KAT) + unit | — | `falcon_verify` | signing CT (FPEMU); keygen best-effort |
 | `lms` | RFC 8554, SP 800-208 | **RFC 8554 App. F** | ref vectors | `lms_parse` | n/a (hash-based, **stateful**) |
@@ -89,6 +90,14 @@ vectors · **CAVP** = NIST CAVP · **OpenSSL** = vectors produced by OpenSSL ·
   `testdata/slhdsa_{keygen,siggen,sigver}.kat`). Falcon runs the reference
   discrete-Gaussian sampler KAT (`testdata/falcon_samplerz.kat`) plus
   sign→verify round-trips.
+- **Composite ML-DSA** (RFC 10073) — the LAMPS working group's vectors
+  (`lamps-wg/draft-composite-sigs` `src/testvectors.json`, unchanged through
+  draft -19) for the ten supported combinations, in
+  `testdata/composite_mldsa.kat`: each private key re-derives the vector's
+  public key from the ML-DSA seed and the traditional key, re-encodes to the
+  same raw and PKCS#8 bytes, both signatures (empty context and with a
+  context) verify and fail under the other context, and the self-signed
+  certificate verifies through the X.509 layer under `SignaturePolicy::modern()`.
 - **ML-KEM** — **NIST ACVP** keyGen / encapDecap vectors at all three parameter
   sets (`testdata/mlkem{512,768,1024}_{keygen,encap,decap}.kat`, a trimmed slice
   of the multi-MB ACVP-Server corpus), plus round-trips and **OpenSSL 3.5
@@ -168,6 +177,14 @@ update with the commands in `tools/wycheproof/README.md`.
   -pubcheck`, `pkeyutl -derive` and `verify -check_ss_sig` accepted our
   keys, signatures, shared secrets and certificates on every curve
   (checked by hand when the curves were added).
+- **pyca/cryptography 50 (ML-DSA through OpenSSL 3.5), composite ML-DSA**
+  (`tools/composite-interop/run.sh`, run by hand; pyca has no composite
+  support, so `xcheck.py` builds the RFC 10073 construction from the RFC
+  text over pyca's ML-DSA, ECDSA and EdDSA): for MLDSA65-ECDSA-P384,
+  MLDSA87-ECDSA-P384, MLDSA87-ECDSA-P521, MLDSA87-Ed448 and
+  MLDSA65-Ed25519, pyca derives the same public key from our private key,
+  verifies our signatures and our certificates' self-signatures, and its
+  signatures verify with `pkeyutl verify`.
 - **OpenSSL, behavioural**: ECDSA sign↔verify via `openssl dgst`, TLS 1.0/1.1
   legacy interop against OpenSSL 1.1.1 (`examples/tls_legacy_interop`, the
   `tls-legacy` feature).

@@ -79,6 +79,12 @@ pub enum CertSigner<'a> {
     /// the key.
     #[cfg(feature = "slhdsa")]
     SlhDsa(&'a slhdsa::PrivateKey),
+    /// A composite ML-DSA signing key (RFC 10073): signs under the
+    /// composite OID with the empty context, deterministically (FIPS 204
+    /// deterministic ML-DSA, RFC 6979 ECDSA). Requires the
+    /// `mldsa-composite` feature.
+    #[cfg(feature = "mldsa-composite")]
+    CompositeMlDsa(&'a crate::mldsa::composite::CompositePrivateKey),
 }
 
 /// The signature algorithm of an externally held (TPM/HSM) CA key.
@@ -275,6 +281,8 @@ impl CertSigner<'_> {
             CertSigner::MlDsa87(_) => oid::ID_ML_DSA_87,
             #[cfg(feature = "slhdsa")]
             CertSigner::SlhDsa(k) => k.parameter_set().oid(),
+            #[cfg(feature = "mldsa-composite")]
+            CertSigner::CompositeMlDsa(k) => k.algorithm().oid(),
         }
     }
 
@@ -362,6 +370,10 @@ impl CertSigner<'_> {
             CertSigner::SlhDsa(k) => k
                 .sign_deterministic(tbs, b"")
                 .map_err(|_| Error::Verification),
+            #[cfg(feature = "mldsa-composite")]
+            CertSigner::CompositeMlDsa(k) => k
+                .sign_deterministic(tbs, b"")
+                .map_err(|_| Error::Verification),
         }
     }
 
@@ -394,6 +406,8 @@ impl CertSigner<'_> {
                 .map(|s| s.to_vec()),
             #[cfg(feature = "slhdsa")]
             CertSigner::SlhDsa(k) => k.sign(rng, tbs, b"").map_err(|_| Error::Verification),
+            #[cfg(feature = "mldsa-composite")]
+            CertSigner::CompositeMlDsa(k) => k.sign(rng, tbs, b"").map_err(|_| Error::Verification),
             other => other.sign(tbs),
         }
     }
@@ -418,6 +432,8 @@ impl CertSigner<'_> {
             CertSigner::MlDsa87(k) => AnyPublicKey::MlDsa87(k.public_key()),
             #[cfg(feature = "slhdsa")]
             CertSigner::SlhDsa(k) => AnyPublicKey::SlhDsa(k.public_key()),
+            #[cfg(feature = "mldsa-composite")]
+            CertSigner::CompositeMlDsa(k) => AnyPublicKey::CompositeMlDsa(k.public_key()),
         }
     }
 }

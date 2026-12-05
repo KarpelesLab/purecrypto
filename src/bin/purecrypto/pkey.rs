@@ -4,6 +4,7 @@ use crate::util::{
     Args, die, read_input, warn_if_world_readable_key, write_output, write_output_with_mode,
 };
 use purecrypto::ec::{BoxedEcdsaPrivateKey, CurveId, Ed448PrivateKey, Ed25519PrivateKey};
+use purecrypto::mldsa::composite::CompositePrivateKey;
 use purecrypto::mldsa::{MlDsa44PrivateKey, MlDsa65PrivateKey, MlDsa87PrivateKey};
 use purecrypto::mlkem::{MlKem512DecapsKey, MlKem768DecapsKey, MlKem1024DecapsKey};
 use purecrypto::rsa::BoxedRsaPrivateKey;
@@ -26,6 +27,7 @@ enum Key {
     MlKem768(MlKem768DecapsKey),
     MlKem1024(MlKem1024DecapsKey),
     SlhDsa(slhdsa::PrivateKey),
+    Composite(CompositePrivateKey),
 }
 
 fn curve_name(c: CurveId) -> &'static str {
@@ -35,6 +37,8 @@ fn curve_name(c: CurveId) -> &'static str {
         CurveId::P521 => "P-521",
         CurveId::Secp256k1 => "secp256k1",
         CurveId::Sm2p256v1 => "sm2p256v1",
+        CurveId::BrainpoolP256r1 => "brainpoolP256r1",
+        CurveId::BrainpoolP384r1 => "brainpoolP384r1",
         _ => "unknown",
     }
 }
@@ -77,6 +81,9 @@ fn parse_pkcs8(pem: &str) -> Option<Key> {
     if let Ok(k) = slhdsa::PrivateKey::from_pkcs8_pem(pem) {
         return Some(Key::SlhDsa(k));
     }
+    if let Ok(k) = CompositePrivateKey::from_pkcs8_pem(pem) {
+        return Some(Key::Composite(k));
+    }
     None
 }
 
@@ -104,7 +111,7 @@ pub(crate) fn run(args: Args) {
     } else {
         die(
             "could not parse key (expected RSA PKCS#1, EC SEC1, or a PKCS#8 \
-             Ed25519/ML-DSA/ML-KEM/SLH-DSA PEM)",
+             Ed25519/ML-DSA/ML-KEM/SLH-DSA/composite ML-DSA PEM)",
         );
     };
 
@@ -126,6 +133,18 @@ pub(crate) fn run(args: Args) {
             Key::MlKem768(_) => "ML-KEM-768 decapsulation key\n".to_string(),
             Key::MlKem1024(_) => "ML-KEM-1024 decapsulation key\n".to_string(),
             Key::SlhDsa(_) => "SLH-DSA private key\n".to_string(),
+            Key::Composite(k) => {
+                let alg = k.algorithm();
+                format!(
+                    "composite ML-DSA private key, {alg} (RFC 10073): ML-DSA-{} + {}\n",
+                    alg.mldsa_level(),
+                    match alg.ecdsa_curve() {
+                        Some(c) => format!("ECDSA {}", curve_name(c)),
+                        None if alg.mldsa_level() == 87 => "Ed448".to_string(),
+                        None => "Ed25519".to_string(),
+                    }
+                )
+            }
         };
         write_output(dest, text.as_bytes());
         return;
@@ -144,6 +163,7 @@ pub(crate) fn run(args: Args) {
             Key::MlKem768(k) => k.encapsulation_key().to_spki_pem(),
             Key::MlKem1024(k) => k.encapsulation_key().to_spki_pem(),
             Key::SlhDsa(k) => k.public_key().to_spki_pem(),
+            Key::Composite(k) => k.public_key().to_spki_pem(),
         };
         write_output(dest, spki.as_bytes());
         return;
@@ -167,5 +187,6 @@ pub(crate) fn run(args: Args) {
         Key::MlKem768(k) => write_output_with_mode(dest, k.to_pkcs8_pem().as_bytes(), private),
         Key::MlKem1024(k) => write_output_with_mode(dest, k.to_pkcs8_pem().as_bytes(), private),
         Key::SlhDsa(k) => write_output_with_mode(dest, k.to_pkcs8_pem().as_bytes(), private),
+        Key::Composite(k) => write_output_with_mode(dest, k.to_pkcs8_pem().as_bytes(), private),
     }
 }

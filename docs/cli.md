@@ -162,6 +162,9 @@ purecrypto genpkey -algorithm ED448            -out ed.pem     # or ED25519 for 
 purecrypto genpkey -algorithm ML-DSA-65               -out mldsa65.pem   # 44, 65, 87
 purecrypto genpkey -algorithm SLH-DSA-SHA2-128f       -out slh128f.pem   # all 12 sets
 
+# Composite ML-DSA (RFC 10073): ML-DSA + a classical key, both must verify
+purecrypto genpkey -algorithm MLDSA65-ECDSA-P384      -out comp.pem      # see the list below
+
 # Post-quantum KEM (FIPS 203)
 purecrypto genpkey -algorithm ML-KEM-768              -out mlkem768.pem  # 512, 768, 1024
 
@@ -181,6 +184,16 @@ already use them: 2026's quantum resource estimates put them within reach
 of a machine far smaller than previously thought (see
 [recommended-usage](recommended-usage.md#256-bit-elliptic-curves-are-compatibility-only)).
 `-algorithm EC` without `-curve` still gives P-256, for compatibility.
+
+Composite ML-DSA keys take the RFC 10073 name, in any case, with or without
+the `id-` prefix and the hash suffix: `MLDSA65-ECDSA-P384` (recommended),
+`MLDSA87-ECDSA-P384`, `MLDSA87-ECDSA-P521`, `MLDSA87-Ed448`,
+`MLDSA65-Ed25519`, `MLDSA65-ECDSA-P256`, `MLDSA65-ECDSA-brainpoolP256r1`,
+`MLDSA87-ECDSA-brainpoolP384r1`, `MLDSA44-Ed25519`, `MLDSA44-ECDSA-P256`.
+They work wherever a signing key does outside TLS: `x509`, `req`, `ca`,
+`crl`, `pkey` and `pkeyutl sign` / `verify`. A TLS server or client cannot
+use one as its own certificate key yet (TLS has no code point for it), but a
+composite CA can issue the certificates it uses.
 Never use P-256 for a CA key: from 15 March 2027 Chrome refuses any chain
 to a Chrome Root Store root that contains a P-256 CA certificate.
 
@@ -371,13 +384,14 @@ intranet names too. Names with spaces or punctuation (`John Smith`,
 A small development CA that keeps its state in a directory.
 
 `ca init -algorithm EC` defaults to `-curve P-256`. Pass `-curve P-384`
-(or use `-algorithm RSA` / `ED448`). Chrome's 15 March 2027 block on P-256
+(or use `-algorithm RSA` / `ED448`), or make a composite ML-DSA root with
+`-algorithm MLDSA65-ECDSA-P384` (any composite name `genpkey` accepts). Chrome's 15 March 2027 block on P-256
 CA keys covers only chains to Chrome Root Store roots, so a private CA
 like this one is not blocked, but a P-256 CA key goes against the
 [recommended usage](recommended-usage.md#256-bit-elliptic-curves-are-compatibility-only).
 
 ```text
-purecrypto ca init     -dir DIR [-cn NAME] [-algorithm EC|RSA|ED25519|ED448] [-curve P-256] [-days N]
+purecrypto ca init     -dir DIR [-cn NAME] [-algorithm EC|RSA|ED25519|ED448|MLDSA65-ECDSA-P384|...] [-curve P-256] [-days N]
 purecrypto ca issue    -dir DIR -pubkey leaf.pub -cn NAME [-sans a,b] [-days N] [-out cert.pem] [-ca] [-template NAME] [-template-file PATH] [-force]
 purecrypto ca sign-csr -dir DIR -in csr.pem [-out cert.pem] [-days N] [-ca] [-san a,b] [-copy-csr-san] [-subj /CN=...] [-allow-cn-hostname] [-template NAME] [-template-file PATH] [-force]
 purecrypto ca revoke   -dir DIR -serial N|0xN [-reason key-compromise|superseded|...] [-force]
@@ -942,6 +956,24 @@ purecrypto ca sign-csr -dir ./myca -in leaf.csr -san leaf.example -out leaf.crt
 purecrypto ca revoke -dir ./myca -serial 0x<serial printed by sign-csr> -reason superseded
 purecrypto ca crl -dir ./myca -out myca.crl
 purecrypto crl -in myca.crl -verify -CAfile ./myca/root.crt
+```
+
+### A composite ML-DSA + P-384 CA issuing a classical leaf
+
+The root's signatures need both its ML-DSA-65 and its P-384 half to verify;
+the leaf stays P-384, so any TLS 1.3 peer that trusts the root can use it.
+
+```sh
+purecrypto genpkey -algorithm MLDSA65-ECDSA-P384 -out ca.pem
+purecrypto x509 -new -ca -key ca.pem -subj "/CN=Composite Root" -out ca.crt
+
+purecrypto genpkey -algorithm EC -curve P-384 -out leaf.pem
+purecrypto req -key leaf.pem -subj "/CN=127.0.0.1" \
+               -addext "subjectAltName=IP:127.0.0.1" -out leaf.csr
+purecrypto x509 -req -in leaf.csr -CA ca.crt -CAkey ca.pem -san 127.0.0.1 -out leaf.crt
+
+purecrypto s_server -cert leaf.crt -key leaf.pem -accept 8443 -www &
+purecrypto s_client -connect 127.0.0.1:8443 -CAfile ca.crt
 ```
 
 ### A post-quantum signature key and its public counterpart

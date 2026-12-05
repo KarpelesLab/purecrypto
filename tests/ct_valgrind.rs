@@ -1470,6 +1470,45 @@ fn mldsa44_87_sign() -> String {
     format!("sig44={} sig87={}", hex8(&sig), hex8(&sig2))
 }
 
+/// Composite ML-DSA (RFC 10073): key generation from a tainted RNG (ML-DSA
+/// seed and ECDSA / EdDSA scalar), the private-key encoding and its parse
+/// back, and deterministic plus hedged signing. Only the public key and the
+/// signatures are declassified.
+#[cfg(feature = "mldsa-composite")]
+fn composite_mldsa() -> String {
+    use purecrypto::mldsa::composite::{
+        CompositeAlgorithm, CompositePrivateKey, CompositePublicKey,
+    };
+    let mut out = String::new();
+    for (i, alg) in [
+        CompositeAlgorithm::MlDsa65EcdsaP384Sha512,
+        CompositeAlgorithm::MlDsa87Ed448Shake256,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sk = CompositePrivateKey::generate(alg, &mut TaintRng::new(150 + i as u64));
+        let raw = sk.to_bytes();
+        let sk = CompositePrivateKey::from_bytes(alg, &raw).expect("round trip");
+        let pkb = sk.public_key().to_bytes();
+        let pk = CompositePublicKey::from_bytes(alg, public(&pkb[..])).unwrap();
+        let sig = sk.sign_deterministic(b"ct_valgrind message", b"").unwrap();
+        declassify(&sig);
+        pk.verify(b"ct_valgrind message", b"", &sig).unwrap();
+        let sig2 = sk
+            .sign(
+                &mut TaintRng::new(152 + i as u64),
+                b"ct_valgrind message",
+                b"ctx",
+            )
+            .unwrap();
+        declassify(&sig2);
+        pk.verify(b"ct_valgrind message", b"ctx", &sig2).unwrap();
+        out.push_str(&format!("{alg}: pk={} sig={} ", hex8(&pkb), hex8(&sig)));
+    }
+    out
+}
+
 fn mldsa65_keygen() -> String {
     let (_sk, pk) = MlDsa65PrivateKey::from_seed(&secret_bytes::<32>(70));
     hex8(public(pk.to_bytes()))
@@ -3434,6 +3473,8 @@ const CASES: &[Case] = &[
     ("mldsa65_keygen", mldsa65_keygen),
     ("mldsa65_sign_deterministic", mldsa65_sign_deterministic),
     ("mldsa65_sign_hedged", mldsa65_sign_hedged),
+    #[cfg(feature = "mldsa-composite")]
+    ("composite_mldsa", composite_mldsa),
     ("slhdsa_sha2_128f", slhdsa_sha2_128f),
     ("slhdsa_shake_128f", slhdsa_shake_128f),
     ("slhdsa_sha2_128s", slhdsa_sha2_128s),

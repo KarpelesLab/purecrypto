@@ -11,6 +11,8 @@
 //! deterministic variant available; both are validated against the FIPS 204
 //! ACVP vectors.
 
+#[cfg(feature = "mldsa-composite")]
+pub mod composite;
 mod encode;
 mod field;
 #[cfg(feature = "hazmat-mldsa")]

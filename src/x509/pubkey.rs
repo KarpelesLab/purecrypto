@@ -406,6 +406,10 @@ pub enum AnyPublicKey {
     /// twelve standardized sets).
     #[cfg(feature = "slhdsa")]
     SlhDsa(slhdsa::PublicKey),
+    /// A composite ML-DSA (RFC 10073) public key: ML-DSA plus ECDSA or
+    /// EdDSA under one OID. Requires the `mldsa-composite` feature.
+    #[cfg(feature = "mldsa-composite")]
+    CompositeMlDsa(crate::mldsa::composite::CompositePublicKey),
 }
 
 impl AnyPublicKey {
@@ -462,6 +466,8 @@ impl AnyPublicKey {
             AnyPublicKey::MlDsa87(k) => mldsa_spki(oid::ID_ML_DSA_87, k.to_bytes()),
             #[cfg(feature = "slhdsa")]
             AnyPublicKey::SlhDsa(k) => k.to_spki_der(),
+            #[cfg(feature = "mldsa-composite")]
+            AnyPublicKey::CompositeMlDsa(k) => k.to_spki_der(),
         }
     }
 
@@ -612,6 +618,22 @@ impl AnyPublicKey {
                     return Ok(AnyPublicKey::MlDsa87(
                         MlDsa87PublicKey::from_bytes(key_bits).map_err(|_| Error::Malformed)?,
                     ));
+                }
+            }
+            #[cfg(feature = "mldsa-composite")]
+            {
+                if let Some(calg) =
+                    crate::mldsa::composite::CompositeAlgorithm::from_oid(alg.as_slice())
+                {
+                    // RFC 10073 §5: bare OID, parameters absent; the raw
+                    // `mldsaPK || tradPK` in the BIT STRING.
+                    algid.finish()?;
+                    let key_bits = spki.read_bit_string()?;
+                    spki.finish()?;
+                    let pk =
+                        crate::mldsa::composite::CompositePublicKey::from_bytes(calg, key_bits)
+                            .map_err(|_| Error::Malformed)?;
+                    return Ok(AnyPublicKey::CompositeMlDsa(pk));
                 }
             }
             #[cfg(feature = "slhdsa")]
@@ -775,6 +797,8 @@ impl AnyPublicKey {
             AnyPublicKey::MlDsa87(k) => Box::new(k),
             #[cfg(feature = "slhdsa")]
             AnyPublicKey::SlhDsa(k) => Box::new(k),
+            #[cfg(feature = "mldsa-composite")]
+            AnyPublicKey::CompositeMlDsa(k) => Box::new(k),
         }
     }
 
@@ -802,6 +826,8 @@ impl AnyPublicKey {
             AnyPublicKey::MlDsa87(k) => k,
             #[cfg(feature = "slhdsa")]
             AnyPublicKey::SlhDsa(k) => k,
+            #[cfg(feature = "mldsa-composite")]
+            AnyPublicKey::CompositeMlDsa(k) => k,
         }
     }
 }

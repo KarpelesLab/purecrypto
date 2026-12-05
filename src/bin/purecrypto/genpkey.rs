@@ -191,6 +191,7 @@ pub(crate) fn run(args: Args) {
             die(
                 "usage: purecrypto genpkey -algorithm ALG [-bits N|-curve NAME] [-out file]\n  \
                  ALG: RSA | EC | SM2 | ED25519 | ED448 | ML-DSA-{44,65,87} | \
+                 composite ML-DSA (MLDSA65-ECDSA-P384, MLDSA87-Ed448, ...) | \
                  ML-KEM-{512,768,1024} | SLH-DSA-{SHA2,SHAKE}-{128,192,256}{s,f} | \
                  LMS-SHA256-H{5,10,15,20,25}[-W{1,2,4,8}] | HSS-L{1..8}-SHA256-H..[-W..] | \
                  XMSS-{SHA2,SHAKE,SHAKE256}_{10,16,20}_{192,256} | XMSSMT-SHA2_{20,40,60}/L_256",
@@ -265,6 +266,11 @@ pub(crate) fn run(args: Args) {
         "ML-KEM-768" => MlKem768DecapsKey::generate(&mut OsRng).0.to_pkcs8_pem(),
         "ML-KEM-1024" => MlKem1024DecapsKey::generate(&mut OsRng).0.to_pkcs8_pem(),
         other => {
+            if let Some(alg) = crate::pki::composite_from_cli_name(other) {
+                let k =
+                    purecrypto::mldsa::composite::CompositePrivateKey::generate(alg, &mut OsRng);
+                return write_output_with_mode(dest, k.to_pkcs8_pem().as_bytes(), true);
+            }
             if let Some(set) = slhdsa_from_name(other) {
                 slhdsa::PrivateKey::generate(set, &mut OsRng)
                     .0
@@ -273,7 +279,8 @@ pub(crate) fn run(args: Args) {
                 die(format!(
                     "unknown algorithm: {other} (RSA | EC | SM2 | ED25519 | ED448 | \
                      ML-DSA-44/65/87 | ML-KEM-512/768/1024 | \
-                     SLH-DSA-{{SHA2,SHAKE}}-{{128,192,256}}{{s,f}})"
+                     SLH-DSA-{{SHA2,SHAKE}}-{{128,192,256}}{{s,f}} | {})",
+                    crate::pki::COMPOSITE_NAMES
                 ))
             }
         }

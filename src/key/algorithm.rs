@@ -148,6 +148,10 @@ pub enum Algorithm {
     Sdith,
     /// MQOM (round 3, version 3.0), any of its 18 parameter sets.
     Mqom,
+    /// Composite ML-DSA (RFC 10073), any of its supported combinations
+    /// (`mldsa::composite::CompositeAlgorithm`). Only keys from the
+    /// `mldsa-composite` feature report it.
+    CompositeMlDsa,
 }
 
 /// The asymmetric operation a key was asked to perform.

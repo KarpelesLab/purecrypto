@@ -36,6 +36,7 @@ the caller has to name the id explicitly.
 | `ed25519`                   | `1.3.101.112`                   | `0x0807`       | yes |
 | `ed448`                     | `1.3.101.113`                   | `0x0808`       | yes |
 | `ml-dsa-44` / `-65` / `-87` | `2.16.840.1.101.3.4.3.17/18/19` | `0x0904/05/06` | yes (FIPS 204) |
+| `mldsa65-ecdsa-p384-sha512`, `mldsa87-ecdsa-p384-sha512`, `mldsa87-ecdsa-p521-sha512`, `mldsa87-ed448-shake256`, `mldsa65-ed25519-sha512`, `mldsa65-ecdsa-p256-sha512`, `mldsa65-ecdsa-brainpoolP256r1-sha512`, `mldsa87-ecdsa-brainpoolP384r1-sha512`, `mldsa44-ed25519-sha512`, `mldsa44-ecdsa-p256-sha256` | `1.3.6.1.5.5.7.6.46 / 49 / 54 / 51 / 48 / 45 / 47 / 50 / 39 / 40` (RFC 10073) | (none) | yes (`mldsa-composite`) |
 | `slh-dsa-sha2-128s/128f/192s/192f/256s/256f`, `slh-dsa-shake-128s/128f/192s/192f/256s/256f` | `2.16.840.1.101.3.4.3.20..31` | (none) | opt-in (FIPS 205) |
 
 The matched-curve, matched-hash ECDSA pairs (P-256 with SHA-256, and so on)
@@ -159,7 +160,14 @@ PssHash)` and `SignatureAlgId::RsaPssSha256 / Sha384 / Sha512` write the
 matching `RSASSA-PSS-params` (MGF1 with the same digest, salt = digest
 length) into both identifiers.
 
-ML-DSA is on the default whitelist. SLH-DSA's twelve parameter sets are
+ML-DSA is on the default whitelist, and so are the composite ML-DSA
+entries (RFC 10073, `mldsa-composite` feature): a composite signature needs
+both its ML-DSA half and its ECDSA / EdDSA half to verify. The ECDSA half of
+a composite key counts against `min_ec_bits` like a plain ECDSA key, so
+`with_min_ec_bits(384)` also refuses the P-256 and brainpoolP256r1
+composites. The composites have no TLS `SignatureScheme` code point yet:
+they verify chains, CRLs, OCSP responses and CSRs, not a TLS
+`CertificateVerify`. SLH-DSA's twelve parameter sets are
 registered but never on the default whitelist: signatures are 7 to 50 KB and
 rarely the right default for X.509 leaves.
 
