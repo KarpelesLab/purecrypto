@@ -127,7 +127,8 @@ The crate exposes a lot. Most of it you should not reach for. Three tiers:
   P-384.
 - **ML-DSA**: ML-DSA-65 by default; ML-DSA-87 for keys that must outlive
   everything else (roots). **ML-KEM**: ML-KEM-768; ML-KEM-1024 to pair with
-  P-384 / X448.
+  P-384 / X448. Under NSA's CNSA 2.0, only ML-DSA-87 and ML-KEM-1024 count
+  (see [below](#us-national-security-systems-cnsa-20)).
 - **Argon2id**: tune to your latency budget; a reasonable server baseline is
   m = 64 MiB, t = 3, p = 1 (raise memory/time toward ~250 ms+).
 - **scrypt**: N = 2¹⁵ (32768), r = 8, p = 1 as a minimum.
@@ -195,6 +196,35 @@ What that means here:
   including the peer's own TLS handshake signature, so it refuses P-256
   leaves too (along with secp256k1, brainpoolP256r1 and SM2). See
   [`signature-registry.md`](signature-registry.md).
+
+## US national security systems (CNSA 2.0)
+
+NSA's **CNSA 2.0** suite (2022) is the target for US national security
+systems, and the December 2026 advisory (PP-26-4956) tells their owners and
+vendors to move to it now: new acquisitions must comply from 1 January 2027,
+and everything must be quantum-resistant by 2035. A common misreading is that
+NSA says "use RSA or P-384". That is **CNSA 1.0** (2016), now only the
+classical baseline for the transition, not the destination.
+
+| CNSA 2.0 | Use in this crate |
+|---|---|
+| Signatures: **ML-DSA-87** | `mldsa::MlDsa87PrivateKey`; `genpkey -algorithm ML-DSA-87` |
+| Key establishment: **ML-KEM-1024** | `mlkem::MlKem1024DecapsKey`; in TLS the hybrid `SecP384r1MLKEM1024` group |
+| Firmware / software signing: **LMS or XMSS** (SP 800-208) | `lms`, `xmss`. NSA recommends LMS with SHA-256/192; this crate implements only the SHA-256/256 LMS sets, which are also approved |
+| Symmetric: **AES-256**; hashing: **SHA-384 / SHA-512** | `Aes256Gcm`, `Sha384` / `Sha512`; in TLS 1.3, `TLS_AES_256_GCM_SHA384` |
+
+Things to watch:
+
+- **The general defaults in this guide are not CNSA 2.0.** ML-DSA-65 and
+  ML-KEM-768 are sound choices, but CNSA 2.0 approves only the top
+  parameter sets. Neither EdDSA, X25519 / X448, SLH-DSA nor composite
+  ML-DSA signatures are among the CNSA 2.0 algorithms.
+- **During the transition**, classical algorithms must still meet CNSA 1.0:
+  ECDSA / ECDH on **P-384**, RSA and finite-field DH at **3072 bits** or
+  more. Hybrid key exchange is allowed. For TLS 1.3, restrict the groups
+  to `SecP384r1MLKEM1024` (`Config::key_exchange_groups`), the suites to
+  `TLS_AES_256_GCM_SHA384` (`Config::cipher_suites`), and the certificates
+  to ML-DSA-87 (or P-384 until the peer can take ML-DSA).
 
 ## Compatibility-only — do not use in new designs
 

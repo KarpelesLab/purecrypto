@@ -57,6 +57,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   3072 or ML-DSA. The chain verifier does not apply that rule. The docs
   explain how `SignaturePolicy::with_min_ec_bits(384)` comes close, and
   that it also refuses P-256 leaves.
+- `recommended-usage.md` gains a CNSA 2.0 section for US national
+  security systems: ML-DSA-87, ML-KEM-1024, LMS / XMSS, AES-256,
+  SHA-384/512, with CNSA 1.0's P-384 / RSA ≥ 3072 as the transition
+  baseline only. It notes that the guide's general ML-DSA-65 / ML-KEM-768
+  defaults do not meet CNSA 2.0, and how to configure TLS for it.
 - *(cli)* the mTLS cookbook's client certificate step now passes
   `-subj "/CN=alice"`; without it the dotless commonName is screened as a
   host name and the issuance is refused.
