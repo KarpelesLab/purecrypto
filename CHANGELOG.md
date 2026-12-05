@@ -19,6 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   model follow. No behaviour changes: every curve is still supported and
   accepted by the default policies, and `genpkey` / `ca init` still default
   to P-256.
+- Chrome's block on P-256 CA keys in publicly trusted chains (from
+  15 March 2027, Chrome 164) is documented in `recommended-usage.md`,
+  `signature-registry.md` and `cli.md`: CA keys should be P-384, RSA ≥
+  3072 or ML-DSA. The chain verifier does not apply that rule. The docs
+  explain how `SignaturePolicy::with_min_ec_bits(384)` comes close, and
+  that it also refuses P-256 leaves.
 - *(cli)* the mTLS cookbook's client certificate step now passes
   `-subj "/CN=alice"`; without it the dotless commonName is screened as a
   host name and the issuance is refused.

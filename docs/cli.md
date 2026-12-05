@@ -181,6 +181,8 @@ already use them: 2026's quantum resource estimates put them within reach
 of a machine far smaller than previously thought (see
 [recommended-usage](recommended-usage.md#256-bit-elliptic-curves-are-compatibility-only)).
 `-algorithm EC` without `-curve` still gives P-256, for compatibility.
+Never use P-256 for a CA key: from 15 March 2027 Chrome refuses any chain
+to a Chrome Root Store root that contains a P-256 CA certificate.
 
 Output format:
 
@@ -367,6 +369,12 @@ intranet names too. Names with spaces or punctuation (`John Smith`,
 ## `ca`
 
 A small development CA that keeps its state in a directory.
+
+`ca init -algorithm EC` defaults to `-curve P-256`. Pass `-curve P-384`
+(or use `-algorithm RSA` / `ED448`). Chrome's 15 March 2027 block on P-256
+CA keys covers only chains to Chrome Root Store roots, so a private CA
+like this one is not blocked, but a P-256 CA key goes against the
+[recommended usage](recommended-usage.md#256-bit-elliptic-curves-are-compatibility-only).
 
 ```text
 purecrypto ca init     -dir DIR [-cn NAME] [-algorithm EC|RSA|ED25519|ED448] [-curve P-256] [-days N]

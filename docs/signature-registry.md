@@ -57,6 +57,15 @@ and brainpoolP256/320/384/512r1 pass; P-224, brainpoolP224r1 and every
 `legacy-ec` prime curve (secp160k1/r1/r2, secp192k1, P-192, secp224k1) are
 refused unless the caller lowers the floor with `with_min_ec_bits`.
 
+Raising the floor to 384 refuses P-256 CA keys, which Chrome blocks in
+publicly trusted chains from 15 March 2027 (see
+[`recommended-usage.md`](recommended-usage.md#256-bit-elliptic-curves-are-compatibility-only)).
+The floor is not limited to CA keys: it also applies to the TLS
+`CertificateVerify` check of the peer's own key. So
+`with_min_ec_bits(384)` refuses P-256, secp256k1, brainpoolP256r1 and SM2
+leaves as well, which is stricter than Chrome. There is no CA-only curve
+floor.
+
 The `legacy-ec` binary-field curves (`sect*`, `c2pnb*` / `c2tnb*`, WTLS) are
 refused by default regardless of their order: order size does not separate
 them from the prime curves (sect283k1/r1, sect409k1/r1, sect571k1/r1,

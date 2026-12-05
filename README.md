@@ -90,7 +90,8 @@ cc app.c -I include target/release/libpurecrypto.a -lpthread -ldl -lm -o app
   Ed25519, X25519 outside a hybrid) as compatibility-only, after that
   year's sharp drop in quantum resource estimates: new keys should be
   ML-DSA / ML-KEM hybrids, or P-384 / Ed448 where a classical key is
-  unavoidable.
+  unavoidable. CA keys in particular must not be P-256: Chrome refuses
+  publicly trusted chains through a P-256 CA from 15 March 2027.
 - **[Validation and assurance matrix](docs/validation.md)**: per module,
   test vectors, interop targets, fuzzing, negative-input coverage,
   constant-time posture, known limitations.

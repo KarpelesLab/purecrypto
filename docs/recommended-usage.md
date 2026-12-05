@@ -107,6 +107,10 @@ The crate exposes a lot. Most of it you should not reach for. Three tiers:
 - **RSA**: ≥ 3072-bit for new keys (2048 is the floor, for legacy interop). PSS
   with salt length = digest length, SHA-256.
 - **RSA-OAEP**: SHA-256 label/MGF1.
+- **CA keys**: ML-DSA-65 / ML-DSA-87 for a private PKI whose relying parties
+  accept it. Otherwise P-384 or RSA ≥ 3072, **never P-256**: Chrome stops
+  accepting chains through P-256 CA keys on 15 March 2027 (see
+  [above](#256-bit-elliptic-curves-are-compatibility-only)).
 - **Elliptic curves**: for new classical keys, P-384 or Ed448 / X448 at
   least. 256-bit curves (P-256, secp256k1, brainpoolP256r1, SM2, Ed25519,
   X25519) only to interoperate with what already uses them. Note that
@@ -158,11 +162,30 @@ What that means here:
   are affected more, and RSA and finite-field DH are affected too (a
   2048-bit modulus needs more qubits than a 256-bit curve, but not
   fundamentally more).
+- **WebPKI certificate authorities: a hard deadline.** The Chrome Root
+  Program announced on 3 December 2026 that from **15 March 2027,
+  00:00 UTC** (Chrome 164 and later), Chrome refuses a TLS server
+  certificate whose chain to a Chrome Root Store root contains **any CA
+  certificate with an ECDSA P-256 key**, root or intermediate. Leaf
+  (subscriber) P-256 keys are not affected for now. Chrome asks CAs to
+  use P-384 or RSA ≥ 3072 (CNSA 1.0). A 90-day certificate issued from a
+  P-256 CA after mid-December 2026 will break in Chrome before it
+  expires. If you run a publicly trusted CA, or you build chains that go to
+  one, move off P-256 CA keys now. A private CA is not in the Chrome Root
+  Store, so the rule does not apply to it, but follow it anyway.
 - **Nothing is removed or rejected.** These curves remain fully
   supported, constant-time and validated, and the default X.509 / TLS
   signature policy still accepts them, because the WebPKI, Bitcoin and
   much else run on them. The change is to what this guide recommends for
-  *new* keys and designs.
+  *new* keys and designs. In particular, this crate's chain verifier does
+  **not** apply Chrome's P-256 CA rule, and the embedded root store
+  (`cacrt` 0.1.4) still holds three P-256 roots: Amazon Root CA 3,
+  e-Szigno Root CA 2017 and GlobalSign ECC Root CA R4. To refuse P-256 issuers, set
+  `SignaturePolicy::modern().with_min_ec_bits(384)`. That floor is
+  stricter than Chrome's: it applies to every key the policy checks,
+  including the peer's own TLS handshake signature, so it refuses P-256
+  leaves too (along with secp256k1, brainpoolP256r1 and SM2). See
+  [`signature-registry.md`](signature-registry.md).
 
 ## Compatibility-only — do not use in new designs
 
