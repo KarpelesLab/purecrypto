@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.8](https://github.com/KarpelesLab/purecrypto/compare/v0.10.7...v0.10.8) - 2026-12-06
+
+### Added
+
+- *(ec)* hazmat-edwards448 — expose edwards448 group and scalar arithmetic
+- *(cli)* default EC keys to P-384 in genpkey and ca init
+- *(mldsa)* composite ML-DSA (RFC 10073) for X.509, PKCS#8, key facade and CLI
+- *(sqisign)* constant-time PRNG reads of secret length
+
+### Fixed
+
+- *(sqisign)* keep MontCtx::sub's mask and secret shift amounts opaque
+- *(sqisign)* constant-time Qlapoty and ideal-to-isogeny control flow
+- *(sqisign)* constant-time ideal case splits, declassified search verdicts
+- *(sqisign)* run the quaternion helpers in constant time
+- *(sqisign)* fix the Newton square root's steps and Tonelli-Shanks' schedule
+- *(sqisign)* run the BPSW stages in constant time, one verdict each
+- *(sqisign)* evaluate Jacobi symbols and small residues in constant time
+- *(sqisign)* compute gcd, xgcd and invmod with constant-time divsteps
+- *(sqisign)* divide in constant time over the bounds' public widths
+- *(sqisign)* decide the key-import and signing guards with one declassified verdict each
+- *(sqisign)* run the strong Lucas chain over the public bound of d
+- *(sqisign)* keep value-derived bounds public at the remaining roots
+- *(sqisign)* draw secret-length bounds in constant time, test primes at public width
+- *(sqisign)* constant-time Montgomery context and modular exponentiation
+- *(sqisign)* compare and scan big integers without early exits
+
+### Other
+
+- *(ct-valgrind)* skip armv7 on arm64 hosts that cannot run AArch32
+- add CNSA 2.0 guidance for US national security systems
+- document Chrome's 15 March 2027 block on P-256 CA keys
+- treat 256-bit elliptic curves as compatibility-only for new keys
+- *(ct-valgrind)* cap VEX superblock size for the SQIsign levels III/V step
+- *(ct-valgrind)* pass the job's suppressions to the SQIsign levels III/V step
+- *(sqisign)* record step 6 and close the constant-time plan
+- *(ct-valgrind)* run full SQIsign keygen + sign in CI at levels I, III, V
+- *(sqisign)* record the constant-time step-5 results and the residual
+- *(sqisign)* record the constant-time step-4 results and what remains
+- *(sqisign)* record the constant-time step-3 results and what remains
+
 ### Changed
 
 - *(cli)* `genpkey -algorithm EC` and `ca init` default to P-384 instead
