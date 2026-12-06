@@ -1,13 +1,19 @@
 //! Arithmetic modulo the edwards448 group order
 //! `L = 2⁴⁴⁶ − 13818066809895115352007386748515426880336692474882178609894547503885`.
 //!
-//! These are the low-level scalar helpers used by Ed448. The Ed448 nonce and
+//! These are the low-level scalar helpers used by Ed448 and, under
+//! `hazmat-edwards448`, by the public `Scalar` in
+//! `crate::ec::edwards448::hazmat` (which adds the full field operations
+//! — add, sub, mul, negate, invert — that threshold protocols need). The
+//! Ed448 nonce and
 //! challenge are SHAKE256 outputs of 114 bytes (912 bits), so the wide
 //! integers here are fifteen limbs (960 bits) to hold them without
 //! truncation; [`reduce960`] is a constant-time Barrett reduction of those
 //! modulo `L`.
 
 use crate::bignum::Uint;
+#[cfg(feature = "hazmat-edwards448")]
+use crate::bignum::safegcd::SafegcdModulus;
 use crate::ct::{Choice, ConditionallySelectable};
 use crate::zeroize::Zeroize;
 
@@ -145,6 +151,67 @@ pub(crate) fn prune(b: &mut [u8; 57]) {
     b[56] = 0;
 }
 
+/// Computes `(a · b) mod L` for any `a, b < 2⁴⁴⁸`.
+///
+/// The fourteen-limb product is below `2⁸⁹⁶ < 2⁹⁶⁰`, the width [`reduce960`]
+/// reduces exactly. The product halves are wiped (either operand may be
+/// secret).
+#[cfg(feature = "hazmat-edwards448")]
+pub(crate) fn scalar_mul(a: &ScalarInt, b: &ScalarInt) -> ScalarInt {
+    let (mut lo, mut hi) = a.mul_wide(b);
+    let l = lo.as_limbs();
+    let h = hi.as_limbs();
+    let mut prod = Uint::<15>::from_limbs([
+        l[0], l[1], l[2], l[3], l[4], l[5], l[6], h[0], h[1], h[2], h[3], h[4], h[5], h[6], 0,
+    ]);
+    let out = reduce960(&prod);
+    lo.zeroize();
+    hi.zeroize();
+    prod.zeroize();
+    out
+}
+
+/// Computes `(a + b) mod L` for `a, b < L`.
+#[cfg(feature = "hazmat-edwards448")]
+pub(crate) fn scalar_add(a: &ScalarInt, b: &ScalarInt, l: &ScalarInt) -> ScalarInt {
+    // a, b < L < 2⁴⁴⁶, so the sum fits in 448 bits with no carry out; one
+    // conditional subtraction of L canonicalises it.
+    let (sum, _) = a.adc(b, 0);
+    let (reduced, borrow) = sum.sbb(l, 0);
+    ScalarInt::conditional_select(&reduced, &sum, Choice::from((borrow ^ 1) as u8))
+}
+
+/// Computes `(a − b) mod L` for `a, b < L`.
+#[cfg(feature = "hazmat-edwards448")]
+pub(crate) fn scalar_sub(a: &ScalarInt, b: &ScalarInt, l: &ScalarInt) -> ScalarInt {
+    let (diff, borrow) = a.sbb(b, 0);
+    let (wrapped, _) = diff.adc(l, 0);
+    ScalarInt::conditional_select(&wrapped, &diff, Choice::from(borrow as u8))
+}
+
+/// Computes `(−a) mod L` for `a < L`.
+#[cfg(feature = "hazmat-edwards448")]
+pub(crate) fn scalar_negate(a: &ScalarInt, l: &ScalarInt) -> ScalarInt {
+    scalar_sub(&ScalarInt::ZERO, a, l)
+}
+
+/// `L` prepared for constant-time safegcd inversion ([`scalar_invert`]).
+#[cfg(feature = "hazmat-edwards448")]
+const SAFEGCD_L: SafegcdModulus<7> = SafegcdModulus::new(&super::field::L_INT);
+
+/// Computes the modular inverse `a⁻¹ mod L`, constant time in the value of
+/// `a`, by the Bernstein–Yang safegcd divstep machine ([`SafegcdModulus`],
+/// a fixed divstep schedule for the 446-bit modulus). The input is first
+/// canonicalised with one masked subtraction of `L`, so any `a < 2L` is
+/// accepted. `L` is prime, so this is well-defined for every nonzero `a`;
+/// the inverse of `0` is `0`.
+#[cfg(feature = "hazmat-edwards448")]
+pub(crate) fn scalar_invert(a: &ScalarInt, l: &ScalarInt) -> ScalarInt {
+    let (reduced, borrow) = a.sbb(l, 0);
+    let a = ScalarInt::conditional_select(&reduced, a, Choice::from((borrow ^ 1) as u8));
+    SAFEGCD_L.invert(&a)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,5 +344,67 @@ mod tests {
         ] {
             assert_eq!(scalar_muladd(&r, &k, &a), reference(&r, &k, &a));
         }
+    }
+
+    /// The hazmat scalar field operations against the wide reduction and a
+    /// Fermat-exponentiation inverse.
+    #[cfg(feature = "hazmat-edwards448")]
+    #[test]
+    fn hazmat_scalar_ops() {
+        use super::super::field::L_INT;
+        use crate::ct::ConstantTimeLess;
+        let l = &L_INT;
+        let mut st = 0x05ee_d448_u64;
+        let rand = |st: &mut u64| {
+            let mut b = [0u8; 114];
+            for c in b.chunks_mut(8) {
+                let v = next(st).to_le_bytes();
+                c.copy_from_slice(&v[..c.len()]);
+            }
+            scalar_reduce_wide(&b)
+        };
+        let one = ScalarInt::ONE;
+        let lm1 = l.wrapping_sub(&one);
+        // Fermat: a^(L−2), square-and-multiply over 446 bits.
+        let fermat = |a: &ScalarInt| {
+            let e = l.wrapping_sub(&ScalarInt::from_u64(2));
+            let el = e.as_limbs();
+            let mut r = ScalarInt::ONE;
+            for i in (0..446).rev() {
+                r = scalar_mul(&r, &r);
+                if (el[i / 64] >> (i % 64)) & 1 == 1 {
+                    r = scalar_mul(&r, a);
+                }
+            }
+            r
+        };
+        let mut cases = [ScalarInt::ZERO; 16];
+        cases[1] = one;
+        cases[2] = lm1;
+        cases[3] = ScalarInt::from_u64(2);
+        for c in cases.iter_mut().skip(4) {
+            *c = rand(&mut st);
+        }
+        for a in &cases {
+            for b in &cases {
+                // a + b, a − b, a·b against the wide reduction / muladd.
+                let sum = scalar_add(a, b, l);
+                assert_eq!(scalar_sub(&sum, b, l), *a);
+                assert_eq!(scalar_add(&scalar_sub(a, b, l), b, l), *a);
+                assert_eq!(scalar_mul(a, b), scalar_muladd(&ScalarInt::ZERO, a, b));
+                assert_eq!(scalar_add(a, &scalar_negate(a, l), l), ScalarInt::ZERO);
+                assert!(bool::from(sum.ct_lt(l)));
+            }
+            let inv = scalar_invert(a, l);
+            if *a == ScalarInt::ZERO {
+                assert_eq!(inv, ScalarInt::ZERO);
+            } else {
+                assert_eq!(scalar_mul(a, &inv), one);
+                assert_eq!(inv, fermat(a));
+            }
+        }
+        // L − 1 = −1 is its own inverse; L ≡ 0 inverts to 0.
+        assert_eq!(scalar_invert(&lm1, l), lm1);
+        assert_eq!(scalar_invert(l, l), ScalarInt::ZERO);
     }
 }

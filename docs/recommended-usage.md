@@ -255,8 +255,9 @@ Present for talking to existing systems; each has a documented weakness:
 
 ## Hazmat — do not use unless you know why
 
-The `hazmat-secp256k1`, `hazmat-edwards25519`, and `hazmat-mldsa` features expose
-low-level scalar/point/polynomial arithmetic for threshold/FROST-style callers.
+The `hazmat-secp256k1`, `hazmat-edwards25519`, `hazmat-edwards448`, and
+`hazmat-mldsa` features expose low-level scalar/point/polynomial arithmetic
+for threshold/FROST-style callers.
 They carry **no semver stability and no constant-time guarantee** — you own
 correctness and timing discipline. The stable `ristretto255` module is the safe
 prime-order-group choice for FROST-like protocols.

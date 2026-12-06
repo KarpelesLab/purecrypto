@@ -110,6 +110,7 @@ pub mod ecdsa;
 pub mod ed25519;
 pub mod ed448;
 pub mod edwards25519;
+pub mod edwards448;
 #[cfg(feature = "gost")]
 pub mod gost;
 mod p256;

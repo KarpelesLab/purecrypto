@@ -154,8 +154,9 @@ fn radix16_signed(scalar: &[u8; 57]) -> [i8; 113] {
 impl Field {
     /// The base point `B` (precomputed at compile time).
     // With the fixed-base table, library-path base multiplications never
-    // touch the point itself; only the table-free ladders and tests do.
-    #[cfg(any(test, not(feature = "ed448-table")))]
+    // touch the point itself; only the table-free ladders, the
+    // `hazmat-edwards448` surface and tests do.
+    #[cfg(any(test, feature = "hazmat-edwards448", not(feature = "ed448-table")))]
     #[inline]
     pub(crate) fn base(&self) -> Point {
         self.base_point
@@ -293,8 +294,8 @@ impl Field {
     /// edwards25519 window; a 3-bit window would halve it but cost ~38 more
     /// additions per multiplication.
     // Ed448 only ever multiplies the base point; with the fixed-base table
-    // this generic ladder has no library users.
-    #[cfg(any(test, not(feature = "ed448-table")))]
+    // this generic ladder has no library users beyond `hazmat-edwards448`.
+    #[cfg(any(test, feature = "hazmat-edwards448", not(feature = "ed448-table")))]
     pub(crate) fn scalar_mult(&self, scalar: &[u8; 57], p: &Point) -> Point {
         // table[j] = [j]P; table[0] is the identity.
         let mut table = [self.identity(); 16];
@@ -625,7 +626,7 @@ fn wnaf<const W: u32>(scalar: &[u8; 57]) -> [i8; 464] {
 /// Constant-time point selection: `b` if `mask` is all-ones, else `a`. The
 /// caller derives the single opaque mask ([`mask_from_bit`] / [`eq_mask`]);
 /// it is applied to all four coordinates with plain xor/and.
-#[cfg(any(test, not(feature = "ed448-table")))]
+#[cfg(any(test, feature = "hazmat-edwards448", not(feature = "ed448-table")))]
 #[inline]
 pub(crate) fn point_select(a: &Point, b: &Point, mask: u64) -> Point {
     Point {

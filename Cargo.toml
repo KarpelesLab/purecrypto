@@ -195,6 +195,12 @@ __ct-check = []
 # plus point coordinates, a minimal GF(2^255-19) `FieldElement`, the
 # Montgomery u map, and a vartime `[a]A + [b]B`.
 hazmat-edwards25519 = ["ec"]
+# `edwards448::hazmat` exposes the order-L `Scalar` (with the add / sub /
+# mul / negate / invert a FROST(Ed448, SHAKE256) implementation needs for
+# Lagrange coefficients) and the `EdwardsPoint` group over the shared
+# curve448 backend, plus point coordinates, a minimal GF(2^448-2^224-1)
+# `FieldElement`, the RFC 7748 4-isogeny `u` map, and a vartime `[a]A + [b]B`.
+hazmat-edwards448 = ["ec"]
 # ristretto255 (RFC 9496) — a STABLE public prime-order group module (not
 # hazmat), the natural FROST dependency. Shares the order-L `Scalar` with
 # `edwards25519::hazmat`.

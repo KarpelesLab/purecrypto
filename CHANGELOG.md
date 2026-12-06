@@ -16,6 +16,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- *(ec)* `ec::edwards448::hazmat` behind the new opt-in feature
+  `hazmat-edwards448`, the Ed448 counterpart of `edwards25519::hazmat`:
+  an order-`L` `Scalar` with full field arithmetic (add, sub, mul, negate,
+  and constant-time safegcd `invert`, so FROST(Ed448, SHAKE256) can compute
+  Lagrange coefficients), 57-byte canonical and 114-byte wide decoding; an
+  `EdwardsPoint` with the group law, constant-time `mul` / `mul_base`,
+  RFC 8032 compression, affine / extended coordinates, cofactor and torsion
+  checks, the RFC 7748 4-isogeny `u = y²/x²` (the basepoint maps to the X448
+  base point `u = 5`), and a vartime `[a]A + [b]B`; and a minimal
+  GF(2⁴⁴⁸ − 2²²⁴ − 1) `FieldElement`. No semver guarantee.
 - *(mldsa)* composite ML-DSA (RFC 10073) behind the new default feature
   `mldsa-composite`: `mldsa::composite::{CompositeAlgorithm,
   CompositePrivateKey, CompositePublicKey}` for the ten combinations with
