@@ -83,7 +83,9 @@ jobs:
             os: ubuntu-24.04
             target: i686-unknown-linux-gnu
           # 32-bit Arm, run in AArch32 compatibility mode on the arm64 runner
-          # (its Neoverse-N2 cores execute AArch32 at EL0).
+          # (its Neoverse-N2 cores execute AArch32 at EL0). The arm64 pool
+          # also has hosts that cannot run AArch32 code; the job probes for
+          # this and skips itself with a warning there (see the probe step).
           - name: armv7
             os: ubuntu-24.04-arm
             target: armv7-unknown-linux-gnueabihf
@@ -99,17 +101,43 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Some ubuntu-24.04-arm hosts cannot execute AArch32 code at all (no
+      # 32-bit EL0 support or no compat kernel): every armhf binary dies with
+      # "Exec format error", Valgrind included. Run a static armhf binary
+      # first; on such a host, skip the job with a warning instead of
+      # failing on an infrastructure problem.
+      - name: Probe AArch32 support
+        id: host
+        if: ${{ startsWith(matrix.target, 'armv7-') }}
+        run: |
+          set -uo pipefail
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-linux-gnueabihf
+          printf 'int main(void) { return 0; }\n' > probe.c
+          arm-linux-gnueabihf-gcc -static -o probe probe.c
+          lscpu | grep -E 'Model name|op-mode' || true
+          if ./probe; then
+            echo "AArch32 code runs on this host"
+          else
+            echo "::warning::this runner cannot execute AArch32 code; armv7 constant-time check skipped"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+          rm -f probe probe.c
+
       - name: Install Rust
+        if: ${{ steps.host.outputs.skip != 'true' }}
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
 
       - name: Cache
+        if: ${{ steps.host.outputs.skip != 'true' }}
         uses: Swatinem/rust-cache@v2
         with:
           key: ct-valgrind-${{ matrix.target }}-${{ matrix.table_free && 'table-free' || 'default' }}
 
       - name: Install Valgrind
+        if: ${{ steps.host.outputs.skip != 'true' }}
         run: |
           set -euxo pipefail
           case "${{ matrix.target }}" in
@@ -140,6 +168,7 @@ jobs:
 
       - name: Build the harness (release)
         id: build
+        if: ${{ steps.host.outputs.skip != 'true' }}
         run: |
           set -euo pipefail
           if [ "${{ matrix.table_free }}" = "true" ]; then
@@ -165,9 +194,11 @@ jobs:
           fi
 
       - name: Native smoke run
+        if: ${{ steps.host.outputs.skip != 'true' }}
         run: '"$CT_BIN" | tee native.log'
 
       - name: Check the variant under test
+        if: ${{ steps.host.outputs.skip != 'true' }}
         run: |
           set -euo pipefail
           grep -E '^ct_valgrind: (cpu dispatch|tables):' native.log
@@ -185,6 +216,7 @@ jobs:
       # not, the client requests are broken and a clean run below would be
       # meaningless.
       - name: Positive control (must be flagged)
+        if: ${{ steps.host.outputs.skip != 'true' }}
         run: |
           set +e -uo pipefail
           CT_REQUIRE_VALGRIND=1 valgrind --tool=memcheck --error-exitcode=1 \
