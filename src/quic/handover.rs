@@ -2,92 +2,8 @@
 //! process handover (a seamless binary upgrade that keeps HTTP/3 connections
 //! open).
 //!
-//! The old process waits until a connection is *quiescent*, exports it with
-//! [`QuicConnection::export_established`], ships the blob to the new process
-//! (over IPC, together with the shared UDP socket) and the new process
-//! rebuilds it with [`QuicConnection::import_established`] — or, for a
-//! connection hosted by a [`QuicServer`](crate::quic::QuicServer), with
-//! [`QuicServer::export_connection`](crate::quic::QuicServer::export_connection)
-//! and [`QuicServer::import_connection`](crate::quic::QuicServer::import_connection).
-//! The peer notices nothing: packets keep arriving for the same connection
-//! IDs, under the same 1-RTT keys, and streams, ACKs and key updates carry on
-//! where they left off.
-//!
-//! # Quiescence
-//!
-//! A connection can only be exported when nothing about it is in motion, so
-//! that no loss-recovery or retransmission state has to travel:
-//!
-//! * it is a server whose handshake is complete and confirmed —
-//!   HANDSHAKE_DONE sent *and acknowledged* — and whose Initial, Handshake
-//!   and 0-RTT keys are gone;
-//! * no packet it sent is outstanding (everything ack-eliciting or counted
-//!   in flight has been acknowledged), and no PTO probe is owed;
-//! * no stream has unsent, unacknowledged or queued-for-retransmission data,
-//!   an unsent FIN or RESET_STREAM / STOP_SENDING / MAX_STREAM_DATA, received
-//!   bytes the application has not read yet, or out-of-order received
-//!   fragments; no connection-level flow-control or stream-limit frame is
-//!   queued. Open streams with empty buffers are fine and are carried (an
-//!   HTTP/3 connection keeps its control and QPACK streams open for good);
-//! * nothing else is queued for transmission — an ACK excepted, which is
-//!   regenerated from the carried received-packet ranges (and sent at the
-//!   importer's first opportunity);
-//! * no key update awaits confirmation, no previous-phase read keys are
-//!   still retained (RFC 9001 §6.5: they go 3×PTO after the update), no path
-//!   validation or migration is in progress, no off-path PATH_RESPONSE is
-//!   owed, no NEW_CONNECTION_ID / RETIRE_CONNECTION_ID is owed, and no
-//!   DATAGRAM is queued in either direction;
-//! * it is not closing, draining or closed.
-//!
-//! Otherwise the export fails with [`Error::InappropriateState`]; the caller
-//! stops opening new work on the connection and retries later.
-//!
-//! # What travels
-//!
-//! The QUIC version (in use, original and negotiated); the 1-RTT traffic
-//! secrets of both directions for the current key phase, the phase bit and
-//! the header-protection keys (the next key-update generation is derived
-//! from the secrets, RFC 9001 §6.1), the per-key replay window and the AEAD
-//! usage / integrity counters; the negotiated TLS facts (ALPN, SNI, cipher
-//! suite, key-exchange group, client certificate chain, resumption / HRR /
-//! 0-RTT flags); every local and peer connection ID with its sequence number
-//! and stateless-reset token, which of the peer's is in use, both
-//! `retire_prior_to` values and the issuing high-water marks; the
-//! Application packet-number space (next PN, largest received, largest
-//! acknowledged, ranges still to acknowledge, ECN counts and the
-//! ack-eliciting state); both transport-parameter sets; connection flow
-//! control and stream limits in both directions; every open stream's
-//! offsets, credit, FIN / RESET state; the path (peer address, validation
-//! and anti-amplification state, `max_datagram_size`, ECN validation); the
-//! RTT estimator; the congestion window and slow-start threshold; the
-//! stateless-reset key; and the idle time already elapsed.
-//!
-//! # What does not
-//!
-//! * **The TLS engine.** An imported connection has none: QUIC owns the
-//!   1-RTT keys and its own key updates, and a client sends no
-//!   post-handshake TLS message over QUIC, so none is needed. Consequently
-//!   the importer issues no further session tickets — the resumption master
-//!   secret lives inside the engine and is not carried — and any CRYPTO data
-//!   a client sends after the handover is answered like an unexpected
-//!   message. Tickets the server issued during the handshake stay valid
-//!   (they are sealed with `tls.ticket_key`, which both processes share).
-//! * **Timestamps.** `Instant` is not portable across processes. The idle
-//!   timer resumes with the time already elapsed, but the arrival times of
-//!   packets still to be acknowledged are not kept: the regenerated ACK goes
-//!   out at once, with a zero ACK Delay. The congestion controller's
-//!   recovery period is closed; `cwnd` and `ssthresh` are kept.
-//! * **The spin bit**, which this stack never sets.
-//!
-//! # Format
-//!
-//! `"PCQH"`, a big-endian `u16` format version, the fields, and a SHA-256
-//! digest of everything before it. A blob from an unknown format version is
-//! rejected with [`Error::UnsupportedVersion`] (the caller then closes the
-//! connection); a malformed or corrupted one with [`Error::Decode`]. The
-//! blob carries traffic secrets: it is wiped when dropped, its `Debug`
-//! output is redacted, and it must only ever travel over a channel as
-//! trusted as the process memory it came from.
+//! The format, the quiescence rules and what is (not) carried are documented
+//! on [`ExportedState`].
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -129,12 +45,99 @@ const DIGEST_LEN: usize = 32;
 
 /// The serialized state of an established, quiescent server QUIC connection,
 /// produced by [`QuicConnection::export_established`] and consumed by
-/// [`QuicConnection::import_established`].
+/// [`QuicConnection::import_established`], for a live process handover.
 ///
-/// The bytes are opaque and versioned (see the [module docs](self)). They
-/// contain the connection's 1-RTT traffic secrets: the buffer is wiped on
-/// drop, `Debug` prints only the length, and the blob must only cross a
-/// channel as trusted as the memory of the processes at either end.
+/// The bytes are opaque and versioned. They contain the connection's 1-RTT
+/// traffic secrets: the buffer is wiped on drop, `Debug` prints only the
+/// length, and the blob must only cross a channel as trusted as the memory of
+/// the processes at either end.
+///
+/// The old process waits until a connection is *quiescent*, exports it with
+/// [`QuicConnection::export_established`], ships the blob to the new process
+/// (over IPC, together with the shared UDP socket) and the new process
+/// rebuilds it with [`QuicConnection::import_established`] — or, for a
+/// connection hosted by a [`QuicServer`](crate::quic::QuicServer), with
+/// [`QuicServer::export_connection`](crate::quic::QuicServer::export_connection)
+/// and [`QuicServer::import_connection`](crate::quic::QuicServer::import_connection).
+/// The peer notices nothing: packets keep arriving for the same connection
+/// IDs, under the same 1-RTT keys, and streams, ACKs and key updates carry on
+/// where they left off.
+///
+/// # Quiescence
+///
+/// A connection can only be exported when nothing about it is in motion, so
+/// that no loss-recovery or retransmission state has to travel:
+///
+/// * it is a server whose handshake is complete and confirmed —
+///   HANDSHAKE_DONE sent *and acknowledged* — and whose Initial, Handshake
+///   and 0-RTT keys are gone;
+/// * no packet it sent is outstanding (everything ack-eliciting or counted
+///   in flight has been acknowledged), and no PTO probe is owed;
+/// * no stream has unsent, unacknowledged or queued-for-retransmission data,
+///   an unsent FIN or RESET_STREAM / STOP_SENDING / MAX_STREAM_DATA, received
+///   bytes the application has not read yet, or out-of-order received
+///   fragments; no connection-level flow-control or stream-limit frame is
+///   queued. Open streams with empty buffers are fine and are carried (an
+///   HTTP/3 connection keeps its control and QPACK streams open for good);
+/// * nothing else is queued for transmission — an ACK excepted, which is
+///   regenerated from the carried received-packet ranges (and sent at the
+///   importer's first opportunity);
+/// * no key update awaits confirmation, no previous-phase read keys are
+///   still retained (RFC 9001 §6.5: they go 3×PTO after the update), no path
+///   validation or migration is in progress, no off-path PATH_RESPONSE is
+///   owed, no NEW_CONNECTION_ID / RETIRE_CONNECTION_ID is owed, and no
+///   DATAGRAM is queued in either direction;
+/// * it is not closing, draining or closed.
+///
+/// Otherwise the export fails with [`Error::InappropriateState`]; the caller
+/// stops opening new work on the connection and retries later.
+///
+/// # What travels
+///
+/// The QUIC version (in use, original and negotiated); the 1-RTT traffic
+/// secrets of both directions for the current key phase, the phase bit and
+/// the header-protection keys (the next key-update generation is derived
+/// from the secrets, RFC 9001 §6.1), the per-key replay window and the AEAD
+/// usage / integrity counters; the negotiated TLS facts (ALPN, SNI, cipher
+/// suite, key-exchange group, client certificate chain, resumption / HRR /
+/// 0-RTT flags); every local and peer connection ID with its sequence number
+/// and stateless-reset token, which of the peer's is in use, both
+/// `retire_prior_to` values and the issuing high-water marks; the
+/// Application packet-number space (next PN, largest received, largest
+/// acknowledged, ranges still to acknowledge, ECN counts and the
+/// ack-eliciting state); both transport-parameter sets; connection flow
+/// control and stream limits in both directions; every open stream's
+/// offsets, credit, FIN / RESET state; the path (peer address, validation
+/// and anti-amplification state, `max_datagram_size`, ECN validation); the
+/// RTT estimator; the congestion window and slow-start threshold; the
+/// stateless-reset key; and the idle time already elapsed.
+///
+/// # What does not
+///
+/// * **The TLS engine.** An imported connection has none: QUIC owns the
+///   1-RTT keys and its own key updates, and a client sends no
+///   post-handshake TLS message over QUIC, so none is needed. Consequently
+///   the importer issues no further session tickets — the resumption master
+///   secret lives inside the engine and is not carried — and any CRYPTO data
+///   a client sends after the handover is answered like an unexpected
+///   message. Tickets the server issued during the handshake stay valid
+///   (they are sealed with `tls.ticket_key`, which both processes share).
+/// * **Timestamps.** `Instant` is not portable across processes. The idle
+///   timer resumes with the time already elapsed, but the arrival times of
+///   packets still to be acknowledged are not kept: the regenerated ACK goes
+///   out at once, with a zero ACK Delay. The congestion controller's
+///   recovery period is closed; `cwnd` and `ssthresh` are kept.
+/// * **The spin bit**, which this stack never sets.
+///
+/// # Format
+///
+/// `"PCQH"`, a big-endian `u16` format version, the fields, and a SHA-256
+/// digest of everything before it. A blob from an unknown format version is
+/// rejected with [`Error::UnsupportedVersion`] (the caller then closes the
+/// connection); a malformed or corrupted one with [`Error::Decode`]. The
+/// blob carries traffic secrets: it is wiped when dropped, its `Debug`
+/// output is redacted, and it must only ever travel over a channel as
+/// trusted as the process memory it came from.
 pub struct ExportedState(Zeroizing<Vec<u8>>);
 
 impl ExportedState {
@@ -562,7 +565,7 @@ fn secret_len(alg: AeadAlg) -> usize {
 // ---------------------------------------------------------------------------
 
 impl QuicConnection {
-    /// Checks every quiescence condition of the [module docs](self).
+    /// Checks every quiescence condition listed on [`ExportedState`].
     fn handover_quiescent(&self) -> Result<(), Error> {
         let fail = Err(Error::InappropriateState);
         if self.role != Role::Server
@@ -678,7 +681,7 @@ impl QuicConnection {
     }
 
     /// Serializes this established server connection for a live process
-    /// handover (see the [`handover`](self) module docs).
+    /// handover (see [`ExportedState`]).
     ///
     /// Fails with [`Error::InappropriateState`] unless the connection is a
     /// server and *quiescent*: handshake confirmed (HANDSHAKE_DONE
@@ -1411,5 +1414,523 @@ impl QuicConnection {
         // already have passed; let the first timer tick close it as usual.
         conn.sync_loss_context();
         Ok(conn)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{
+        drive_until_complete, ed25519_server, ip4, migration_pair, quiesce,
+        streams_loopback_pair_with_limits,
+    };
+    use super::*;
+
+    fn import_cfg() -> QuicConfig {
+        QuicConfig {
+            tls: ed25519_server().0,
+            ..QuicConfig::default()
+        }
+    }
+
+    fn import(state: &ExportedState) -> QuicConnection {
+        QuicConnection::import_established(state.as_bytes(), &import_cfg(), Instant::now())
+            .expect("import")
+    }
+
+    /// Reads everything readable on `conn`, returning `(stream, bytes, fin)`.
+    fn read_all(conn: &mut QuicConnection) -> Vec<(StreamId, Vec<u8>, bool)> {
+        let ids: Vec<StreamId> = conn.readable_streams().collect();
+        let mut out = Vec::new();
+        for id in ids {
+            let mut data = Vec::new();
+            let mut fin = false;
+            loop {
+                let mut buf = [0u8; 4096];
+                let (n, f) = conn.read(id, &mut buf).expect("read");
+                data.extend_from_slice(&buf[..n]);
+                fin |= f;
+                if n == 0 {
+                    break;
+                }
+            }
+            out.push((id, data, fin));
+        }
+        out
+    }
+
+    /// Pumps and drains reads until the server exports, as a host would poll.
+    fn export_when_quiescent(
+        c: &mut QuicConnection,
+        s: &mut QuicConnection,
+        addr: SocketAddr,
+    ) -> ExportedState {
+        for _ in 0..8 {
+            quiesce(c, s, addr);
+            read_all(c);
+            read_all(s);
+            if let Ok(state) = s.export_established() {
+                return state;
+            }
+        }
+        panic!("server never became quiescent");
+    }
+
+    /// An HTTP/3-shaped session: one request/response finished on a bidi
+    /// stream, three uni streams open in each direction carrying a few bytes.
+    /// Returns the client's and the server's uni stream ids.
+    fn h3_like_session(
+        c: &mut QuicConnection,
+        s: &mut QuicConnection,
+        addr: SocketAddr,
+    ) -> (Vec<StreamId>, Vec<StreamId>) {
+        let req = c.open_bidi().unwrap();
+        c.write(req, b"GET /").unwrap();
+        c.finish(req).unwrap();
+        let mut c_uni = Vec::new();
+        for i in 0..3u8 {
+            let id = c.open_uni().unwrap();
+            c.write(id, &[i, 0xc0]).unwrap();
+            c_uni.push(id);
+        }
+        quiesce(c, s, addr);
+        let got = read_all(s);
+        let (rid, body, fin) = got.iter().find(|(id, ..)| *id == req).unwrap().clone();
+        assert_eq!((body.as_slice(), fin), (&b"GET /"[..], true));
+        s.write(rid, b"200 OK").unwrap();
+        s.finish(rid).unwrap();
+        let mut s_uni = Vec::new();
+        for i in 0..3u8 {
+            let id = s.open_uni().unwrap();
+            s.write(id, &[i, 0x50]).unwrap();
+            s_uni.push(id);
+        }
+        quiesce(c, s, addr);
+        let got = read_all(c);
+        assert!(
+            got.iter()
+                .any(|(id, b, f)| *id == req && b == b"200 OK" && *f)
+        );
+        (c_uni, s_uni)
+    }
+
+    /// Exercises a (possibly imported) server against the unchanged client:
+    /// existing uni streams continue in both directions at the right
+    /// offsets, and a new request/response round-trips.
+    fn continue_session(
+        c: &mut QuicConnection,
+        s: &mut QuicConnection,
+        addr: SocketAddr,
+        c_uni: &[StreamId],
+        s_uni: &[StreamId],
+        tag: &[u8],
+    ) {
+        for id in c_uni {
+            c.write(*id, tag).unwrap();
+        }
+        for id in s_uni {
+            s.write(*id, tag).unwrap();
+        }
+        let req = c.open_bidi().unwrap();
+        c.write(req, b"GET /again").unwrap();
+        c.finish(req).unwrap();
+        quiesce(c, s, addr);
+        let got = read_all(s);
+        for id in c_uni {
+            assert!(
+                got.iter().any(|(g, b, _)| g == id && b == tag),
+                "client uni stream {id:?} continues on the server"
+            );
+        }
+        let (rid, ..) = got
+            .iter()
+            .find(|(_, b, f)| b == b"GET /again" && *f)
+            .expect("new request reaches the server")
+            .clone();
+        s.write(rid, b"OK again").unwrap();
+        s.finish(rid).unwrap();
+        quiesce(c, s, addr);
+        let got = read_all(c);
+        for id in s_uni {
+            assert!(
+                got.iter().any(|(g, b, _)| g == id && b == tag),
+                "server uni stream {id:?} continues"
+            );
+        }
+        assert!(
+            got.iter()
+                .any(|(g, b, f)| *g == req && b == b"OK again" && *f)
+        );
+        assert!(!c.is_closing() && !c.is_closed() && !s.is_closing() && !s.is_closed());
+    }
+
+    /// Advances `s`'s clock by two seconds (well past 3×PTO on loopback, far
+    /// short of the idle timeout) and runs its timers.
+    fn let_time_pass(s: &mut QuicConnection) {
+        let start = s.started_at();
+        s.set_start_for_test(start - Duration::from_secs(2));
+        s.on_timeout(s.now_since_start());
+    }
+
+    #[test]
+    fn round_trip_mid_session_with_open_idle_streams() {
+        let addr = ip4(192, 0, 2, 7, 4433);
+        let (mut c, mut s) = migration_pair(addr);
+        let (c_uni, s_uni) = h3_like_session(&mut c, &mut s, addr);
+        continue_session(&mut c, &mut s, addr, &c_uni, &s_uni, b"pre");
+
+        let state = export_when_quiescent(&mut c, &mut s, addr);
+        let mut s2 = import(&state);
+        // The negotiated facts survive without a TLS engine.
+        assert_eq!(s2.alpn_protocol(), s.alpn_protocol());
+        assert_eq!(s2.peer_server_name(), Some("loopback.example"));
+        assert_eq!(s2.negotiated_cipher_suite(), s.negotiated_cipher_suite());
+        assert_eq!(s2.negotiated_group(), s.negotiated_group());
+        assert_eq!(s2.version(), s.version());
+        assert_eq!(s2.original_dcid(), s.original_dcid());
+        assert_eq!(s2.peer_address(), Some(addr));
+        assert_eq!(s2.local_cids(), s.local_cids());
+        assert!(s2.is_handshake_complete());
+        drop(s);
+
+        continue_session(&mut c, &mut s2, addr, &c_uni, &s_uni, b"post");
+        // Export → import again, from the imported connection.
+        let state = export_when_quiescent(&mut c, &mut s2, addr);
+        let mut s3 = import(&state);
+        drop(s2);
+        continue_session(&mut c, &mut s3, addr, &c_uni, &s_uni, b"again");
+    }
+
+    #[test]
+    fn round_trip_after_key_updates_and_key_updates_keep_working() {
+        let addr = ip4(192, 0, 2, 8, 4433);
+        let (mut c, mut s) = migration_pair(addr);
+        let (c_uni, s_uni) = h3_like_session(&mut c, &mut s, addr);
+        s.initiate_key_update().expect("server key update");
+        continue_session(&mut c, &mut s, addr, &c_uni, &s_uni, b"ku");
+        assert_eq!(s.key_phase(), 1);
+        // The previous-phase read keys are retained for 3×PTO (RFC 9001
+        // §6.5): the update is not over until then.
+        assert_eq!(
+            s.export_established().unwrap_err(),
+            Error::InappropriateState
+        );
+        let_time_pass(&mut s);
+        let state = export_when_quiescent(&mut c, &mut s, addr);
+        let mut s2 = import(&state);
+        assert_eq!(s2.key_phase(), 1);
+        drop(s);
+        continue_session(&mut c, &mut s2, addr, &c_uni, &s_uni, b"after");
+        // A peer-initiated update onto the next generation, derived from the
+        // carried secrets...
+        c.initiate_key_update().expect("client key update");
+        continue_session(&mut c, &mut s2, addr, &c_uni, &s_uni, b"peer-ku");
+        assert_eq!((c.key_phase(), s2.key_phase()), (0, 0));
+        // ...and one the imported server initiates itself.
+        let_time_pass(&mut s2);
+        quiesce(&mut c, &mut s2, addr);
+        s2.initiate_key_update()
+            .expect("imported server key update");
+        continue_session(&mut c, &mut s2, addr, &c_uni, &s_uni, b"own-ku");
+        assert_eq!((c.key_phase(), s2.key_phase()), (1, 1));
+    }
+
+    #[test]
+    fn round_trip_after_connection_id_churn() {
+        let addr = ip4(192, 0, 2, 9, 4433);
+        let (mut c, mut s) = migration_pair(addr);
+        let (c_uni, s_uni) = h3_like_session(&mut c, &mut s, addr);
+        // The client retires the server CID it used (the server issues a
+        // replacement) and the server retires the client's.
+        c.switch_connection_id().expect("client switches CID");
+        s.switch_connection_id().expect("server switches CID");
+        continue_session(&mut c, &mut s, addr, &c_uni, &s_uni, b"churn");
+        let state = export_when_quiescent(&mut c, &mut s, addr);
+        let before = s.local_cids();
+        let mut s2 = import(&state);
+        assert_eq!(s2.local_cids(), before);
+        assert_eq!(s2.cid_pair_for_test(), s.cid_pair_for_test());
+        assert_eq!(
+            s2.cid_remote.as_ref().unwrap().active_seq,
+            s.cid_remote.as_ref().unwrap().active_seq
+        );
+        drop(s);
+        continue_session(&mut c, &mut s2, addr, &c_uni, &s_uni, b"same");
+        // The client moves to another CID the old process issued: still
+        // accepted, and the importer mints a replacement.
+        c.switch_connection_id().expect("client switches again");
+        continue_session(&mut c, &mut s2, addr, &c_uni, &s_uni, b"moved");
+        let (dcid, _) = c.cid_pair_for_test();
+        assert!(before.contains(&dcid), "client uses an exported CID");
+        quiesce(&mut c, &mut s2, addr);
+        assert!(
+            s2.local_cids().iter().any(|cid| !before.contains(cid)),
+            "the importer issued a fresh CID"
+        );
+        c.switch_connection_id()
+            .expect("client moves to the fresh CID");
+        continue_session(&mut c, &mut s2, addr, &c_uni, &s_uni, b"fresh");
+    }
+
+    #[test]
+    fn export_refuses_non_quiescent_connections() {
+        // Before the handshake completes.
+        let (mut c, mut s) = streams_loopback_pair_with_limits(1 << 16, 1 << 18);
+        assert_eq!(
+            s.export_established().unwrap_err(),
+            Error::InappropriateState
+        );
+        drive_until_complete(&mut c, &mut s, 8);
+        assert!(s.is_handshake_complete());
+        // A client is never exported.
+        assert_eq!(
+            c.export_established().unwrap_err(),
+            Error::InappropriateState
+        );
+
+        // Complete but HANDSHAKE_DONE not yet acknowledged.
+        let (mut c, mut s) = streams_loopback_pair_with_limits(1 << 16, 1 << 18);
+        for _ in 0..8 {
+            for dg in core::iter::from_fn(|| Some(c.pop_datagram())).take_while(|d| !d.is_empty()) {
+                s.feed_datagram(&dg).unwrap();
+            }
+            if s.is_handshake_complete() {
+                break;
+            }
+            for dg in core::iter::from_fn(|| Some(s.pop_datagram())).take_while(|d| !d.is_empty()) {
+                c.feed_datagram(&dg).unwrap();
+            }
+        }
+        assert!(s.is_handshake_complete() && !s.handshake_done_acked);
+        assert_eq!(
+            s.export_established().unwrap_err(),
+            Error::InappropriateState
+        );
+
+        let addr = ip4(192, 0, 2, 10, 4433);
+        let (mut c, mut s) = migration_pair(addr);
+        let (_c_uni, s_uni) = h3_like_session(&mut c, &mut s, addr);
+        drop(export_when_quiescent(&mut c, &mut s, addr));
+        // Buffered unsent stream data.
+        s.write(s_uni[0], b"x").unwrap();
+        assert_eq!(
+            s.export_established().unwrap_err(),
+            Error::InappropriateState
+        );
+        // Sent but unacknowledged.
+        let dg = s.pop_datagram();
+        assert!(!dg.is_empty());
+        assert_eq!(
+            s.export_established().unwrap_err(),
+            Error::InappropriateState
+        );
+        c.feed_datagram(&dg).unwrap();
+        // Received but not read by the application.
+        let id = c.open_bidi().unwrap();
+        c.write(id, b"y").unwrap();
+        quiesce(&mut c, &mut s, addr);
+        read_all(&mut c);
+        assert_eq!(
+            s.export_established().unwrap_err(),
+            Error::InappropriateState
+        );
+        read_all(&mut s);
+        drop(export_when_quiescent(&mut c, &mut s, addr));
+        // A key update awaiting confirmation.
+        s.initiate_key_update().unwrap();
+        assert_eq!(
+            s.export_established().unwrap_err(),
+            Error::InappropriateState
+        );
+        // Path validation in progress.
+        let (mut c, mut s) = migration_pair(addr);
+        drop(export_when_quiescent(&mut c, &mut s, addr));
+        s.send_path_challenge().unwrap();
+        assert_eq!(
+            s.export_established().unwrap_err(),
+            Error::InappropriateState
+        );
+        // Closing.
+        let (mut c, mut s) = migration_pair(addr);
+        drop(export_when_quiescent(&mut c, &mut s, addr));
+        s.close(0, b"bye").unwrap();
+        assert_eq!(
+            s.export_established().unwrap_err(),
+            Error::InappropriateState
+        );
+    }
+
+    #[test]
+    fn corrupted_and_unknown_version_blobs_are_rejected() {
+        let addr = ip4(192, 0, 2, 11, 4433);
+        let (mut c, mut s) = migration_pair(addr);
+        let state = export_when_quiescent(&mut c, &mut s, addr);
+        let blob = state.as_bytes().to_vec();
+        let cfg = import_cfg();
+        let now = Instant::now();
+        let try_import = |b: &[u8]| QuicConnection::import_established(b, &cfg, now).err();
+        assert_eq!(try_import(&blob), None);
+
+        let mut v = blob.clone();
+        v[4] = 0xff;
+        v[5] = 0xfe;
+        assert_eq!(try_import(&v), Some(Error::UnsupportedVersion));
+        let mut m = blob.clone();
+        m[0] ^= 1;
+        assert_eq!(try_import(&m), Some(Error::Decode));
+        for i in [
+            6,
+            blob.len() / 3,
+            blob.len() / 2,
+            blob.len() - 40,
+            blob.len() - 1,
+        ] {
+            let mut x = blob.clone();
+            x[i] ^= 0x40;
+            assert_eq!(try_import(&x), Some(Error::Decode), "flipped byte {i}");
+        }
+        for n in [0, 5, 6, 37, blob.len() - 1] {
+            assert_eq!(
+                try_import(&blob[..n]),
+                Some(Error::Decode),
+                "truncated to {n}"
+            );
+        }
+        let mut long = blob.clone();
+        long.push(0);
+        assert!(try_import(&long).is_some());
+
+        // A config minting CIDs of another length cannot take it over.
+        struct Twelve;
+        impl crate::quic::ConnectionIdGenerator for Twelve {
+            fn cid_len(&self) -> usize {
+                12
+            }
+            fn generate(&self, out: &mut [u8]) {
+                out.fill(7);
+            }
+        }
+        let mut other = import_cfg();
+        other.connection_id_generator = Some(alloc::sync::Arc::new(Twelve));
+        assert_eq!(
+            QuicConnection::import_established(&blob, &other, now).err(),
+            Some(Error::IllegalParameter)
+        );
+    }
+
+    #[test]
+    fn exported_state_debug_is_redacted() {
+        let addr = ip4(192, 0, 2, 12, 4433);
+        let (mut c, mut s) = migration_pair(addr);
+        let state = export_when_quiescent(&mut c, &mut s, addr);
+        let dbg = alloc::format!("{state:?}");
+        assert_eq!(
+            dbg,
+            alloc::format!("ExportedState([REDACTED; {} bytes])", state.len())
+        );
+    }
+
+    #[test]
+    fn quic_server_hands_a_connection_over_to_another_server() {
+        use crate::quic::{EcnCodepoint, QuicServer};
+        let (_, cert) = ed25519_server();
+        let params = TransportParameters {
+            max_idle_timeout_ms: Some(30_000),
+            initial_max_data: Some(1 << 20),
+            initial_max_stream_data_bidi_local: Some(1 << 16),
+            initial_max_stream_data_bidi_remote: Some(1 << 16),
+            initial_max_stream_data_uni: Some(1 << 16),
+            initial_max_streams_bidi: Some(100),
+            initial_max_streams_uni: Some(3),
+            ..TransportParameters::default()
+        };
+        let make = {
+            let params = params.clone();
+            move || {
+                Ok(QuicConfig {
+                    tls: ed25519_server().0,
+                    transport_params: params.clone(),
+                    ..QuicConfig::default()
+                })
+            }
+        };
+        let key = [0x42u8; 32];
+        let mut old = QuicServer::with_reset_key(key, make.clone()).unwrap();
+        let mut new = QuicServer::with_reset_key(key, make).unwrap();
+        let mut roots = crate::tls::RootCertStore::new();
+        roots.add_der(cert).unwrap();
+        let mut c = QuicConnection::client(
+            QuicConfig {
+                tls: crate::tls::Config {
+                    roots,
+                    alpn_protocols: alloc::vec![b"test".to_vec()],
+                    max_version: crate::tls::ProtocolVersion::TLSv1_3,
+                    min_version: crate::tls::ProtocolVersion::TLSv1_3,
+                    ..crate::tls::Config::default()
+                },
+                transport_params: params,
+                ..QuicConfig::default()
+            },
+            "loopback.example",
+        )
+        .unwrap();
+        let ca = ip4(198, 51, 100, 1, 5000);
+        let pump = |srv: &mut QuicServer, c: &mut QuicConnection| {
+            for _ in 0..16 {
+                let mut moved = false;
+                c.expire_ack_delay();
+                loop {
+                    let d = c.pop_datagram();
+                    if d.is_empty() {
+                        break;
+                    }
+                    moved = true;
+                    srv.recv(ca, EcnCodepoint::NotEct, &d).unwrap();
+                }
+                for (_, conn) in srv.connections_mut() {
+                    conn.expire_ack_delay();
+                }
+                while let Some((to, _, d)) = srv.poll_transmit() {
+                    assert_eq!(to, ca);
+                    moved = true;
+                    c.feed_datagram(&d).unwrap();
+                }
+                if !moved {
+                    return;
+                }
+            }
+        };
+        pump(&mut old, &mut c);
+        assert!(c.is_handshake_complete());
+        let id = c.open_uni().unwrap();
+        c.write(id, b"control").unwrap();
+        pump(&mut old, &mut c);
+        let handle = {
+            let (_, conn) = old.connections_mut().next().unwrap();
+            let mut buf = [0u8; 16];
+            assert_eq!(conn.read(id, &mut buf).unwrap(), (7, false));
+            conn.original_dcid().unwrap().to_vec()
+        };
+        pump(&mut old, &mut c);
+
+        let state = old.export_connection(&handle).expect("export");
+        assert_eq!(old.connection_count(), 0);
+        assert_eq!(
+            old.export_connection(&handle).unwrap_err(),
+            Error::InappropriateState
+        );
+        assert_eq!(new.import_connection(state.as_bytes()).unwrap(), handle);
+        assert_eq!(
+            new.import_connection(state.as_bytes()).unwrap_err(),
+            Error::InappropriateState,
+            "the same connection cannot be imported twice"
+        );
+
+        c.write(id, b"+more").unwrap();
+        pump(&mut new, &mut c);
+        let (_, conn) = new.connections_mut().next().unwrap();
+        let mut buf = [0u8; 16];
+        assert_eq!(conn.read(id, &mut buf).unwrap(), (5, false));
+        assert_eq!(&buf[..5], b"+more");
+        assert!(!c.is_closing() && !c.is_closed());
     }
 }

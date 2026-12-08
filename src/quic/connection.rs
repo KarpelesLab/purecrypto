@@ -8212,7 +8212,7 @@ mod tests {
 
     /// Builds a self-signed Ed25519 server `(Config, cert_der)` for use
     /// in loopback tests. Mirrors the Phase-3 `ed25519_server` helper.
-    fn ed25519_server() -> (Config, Vec<u8>) {
+    pub(super) fn ed25519_server() -> (Config, Vec<u8>) {
         let mut rng = HmacDrbg::<Sha256>::new(b"quic-loopback-ed-key", b"nonce", &[]);
         let key = Ed25519PrivateKey::generate(&mut rng);
         let name = DistinguishedName::common_name("loopback.example");
@@ -8339,7 +8339,7 @@ mod tests {
     /// Drives `client ↔ server` until both report
     /// `is_handshake_complete()`, up to `max_round_trips` round trips.
     /// Asserts handshake convergence.
-    fn drive_until_complete(
+    pub(super) fn drive_until_complete(
         client: &mut QuicConnection,
         server: &mut QuicConnection,
         max_round_trips: usize,
@@ -9167,7 +9167,7 @@ mod tests {
     /// Build a loopback pair with small per-stream + per-connection
     /// flow-control limits so the credit replenishment path is
     /// exercised during a long transfer.
-    fn streams_loopback_pair_with_limits(
+    pub(super) fn streams_loopback_pair_with_limits(
         stream_data: u64,
         conn_data: u64,
     ) -> (QuicConnection, QuicConnection) {
@@ -9719,7 +9719,7 @@ mod tests {
 
     /// Drives the handshake with the server fed through `addr`, leaving both
     /// sides complete and the server's `peer_addr` set to it.
-    fn migration_pair(addr: SocketAddr) -> (QuicConnection, QuicConnection) {
+    pub(super) fn migration_pair(addr: SocketAddr) -> (QuicConnection, QuicConnection) {
         let (mut c, mut s) = streams_loopback_pair_with_limits(64 * 1024, 256 * 1024);
         for _ in 0..8 {
             loop {
@@ -9747,7 +9747,7 @@ mod tests {
 
     /// Pumps both directions until neither has anything left to send, so a
     /// subsequently-built datagram carries only what the test puts in it.
-    fn quiesce(c: &mut QuicConnection, s: &mut QuicConnection, addr: SocketAddr) {
+    pub(super) fn quiesce(c: &mut QuicConnection, s: &mut QuicConnection, addr: SocketAddr) {
         for _ in 0..16 {
             let mut moved = false;
             // Delayed ACKs count as expired before each side sends, so the
@@ -9776,7 +9776,7 @@ mod tests {
         }
     }
 
-    fn ip4(a: u8, b: u8, c: u8, d: u8, port: u16) -> SocketAddr {
+    pub(super) fn ip4(a: u8, b: u8, c: u8, d: u8, port: u16) -> SocketAddr {
         use std::net::{IpAddr, Ipv4Addr};
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(a, b, c, d)), port)
     }

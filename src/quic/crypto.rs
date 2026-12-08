@@ -244,7 +244,7 @@ impl PnReplayWindow {
 
     /// The raw window state `(top, low, bits, seeded)`, for connection
     /// handover.
-    pub(crate) fn to_parts(&self) -> (u64, u64, u128, bool) {
+    pub(crate) fn to_parts(self) -> (u64, u64, u128, bool) {
         (self.top, self.low, self.bits, self.seeded)
     }
 
