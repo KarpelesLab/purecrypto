@@ -2407,4 +2407,304 @@ mod server_tests {
             "reset carries the derivable token for the CID"
         );
     }
+
+    /// A QUIC-LB style generator: one routing byte, then random bytes.
+    struct PrefixGen {
+        prefix: u8,
+        len: usize,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl PrefixGen {
+        fn new(prefix: u8, len: usize) -> alloc::sync::Arc<Self> {
+            alloc::sync::Arc::new(Self {
+                prefix,
+                len,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn issued(&self, cid: &[u8]) -> bool {
+            cid.len() == self.len && cid[0] == self.prefix
+        }
+    }
+
+    impl ConnectionIdGenerator for PrefixGen {
+        fn cid_len(&self) -> usize {
+            self.len
+        }
+
+        fn generate(&self, out: &mut [u8]) {
+            assert_eq!(out.len(), self.len, "the engine sizes the buffer");
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            out[0] = self.prefix;
+            OsRng.fill_bytes(&mut out[1..]);
+        }
+    }
+
+    /// #97 — with a [`ConnectionIdGenerator`] installed, every CID the server
+    /// issues carries the generator's routing prefix and length: the SCID of
+    /// its long-header packets (the handshake CID), and the spares it
+    /// announces in NEW_CONNECTION_ID. Every datagram the client sends once
+    /// it has heard from the server is addressed to such a CID — including
+    /// after it rotates onto a spare — so a forwarder reading the shared
+    /// socket can route them all with `peek_destination_cid`. The connection
+    /// carries data both ways throughout.
+    #[test]
+    fn cid_generator_shapes_every_server_issued_cid() {
+        let (_, cert) = server_identity();
+        let cid_gen = PrefixGen::new(0xA5, 12);
+        let mut srv = server([0x71; 32]);
+        srv.set_connection_id_generator(cid_gen.clone()).unwrap();
+        assert_eq!(srv.local_cid_len(), 12);
+        let mut c = QuicConnection::client(
+            QuicConfig {
+                tls: client_config(&cert),
+                transport_params: TransportParameters {
+                    active_connection_id_limit: Some(4),
+                    ..tp()
+                },
+                ..QuicConfig::default()
+            },
+            "loopback.example",
+        )
+        .expect("client build");
+        let (ca, sa) = (addr(41500), addr(443));
+        let cid_len = srv.local_cid_len();
+
+        let mut heard_from_server = false;
+        let mut handshake_cid: Option<Vec<u8>> = None;
+        let mut sid = None;
+        let mut echoed = Vec::new();
+        let mut echo_fin = false;
+        let mut server_rx = Vec::new();
+        let mut server_done = false;
+        for _ in 0..128 {
+            c.expire_ack_delay();
+            if c.is_handshake_complete() && sid.is_none() {
+                let s = c.open_bidi().unwrap();
+                c.write(s, b"ping").unwrap();
+                c.finish(s).unwrap();
+                sid = Some(s);
+            }
+            loop {
+                let d = c.pop_datagram();
+                if d.is_empty() {
+                    break;
+                }
+                if heard_from_server {
+                    let dcid = crate::quic::peek_destination_cid(&d, cid_len).unwrap();
+                    assert!(cid_gen.issued(dcid), "client addresses a generated CID");
+                }
+                srv.recv(ca, EcnCodepoint::NotEct, &d).unwrap();
+            }
+            // The server application echoes the request once it is complete.
+            for (_, conn) in srv.connections_mut() {
+                let ids: Vec<_> = conn.readable_streams().collect();
+                for s in ids {
+                    let mut buf = [0u8; 64];
+                    let (n, fin) = conn.read(s, &mut buf).unwrap();
+                    server_rx.extend_from_slice(&buf[..n]);
+                    if fin && !server_done {
+                        conn.write(s, &server_rx).unwrap();
+                        conn.finish(s).unwrap();
+                        server_done = true;
+                    }
+                }
+            }
+            while let Some((_, _, d)) = srv.poll_transmit() {
+                if d[0] & 0x80 != 0 {
+                    let (_, _, scid) = parse_long_invariant(&d).expect("long header");
+                    assert!(cid_gen.issued(scid), "server SCID is generated");
+                    handshake_cid.get_or_insert_with(|| scid.to_vec());
+                }
+                heard_from_server = true;
+                c.feed_datagram_from(sa, &d).unwrap();
+            }
+            if let Some(s) = sid {
+                let mut buf = [0u8; 64];
+                if let Ok((n, fin)) = c.read(s, &mut buf) {
+                    echoed.extend_from_slice(&buf[..n]);
+                    echo_fin |= fin;
+                }
+            }
+            if echo_fin {
+                break;
+            }
+        }
+        assert!(c.is_handshake_complete(), "handshake must complete");
+        assert_eq!(server_rx, b"ping");
+        assert_eq!(echoed, b"ping", "the echo came back");
+        let handshake_cid = handshake_cid.expect("the server sent a long header");
+
+        // The handshake CID plus the NEW_CONNECTION_ID spares (the client
+        // allows 4 active CIDs) all came from the generator.
+        let (_, conn) = srv.connections_mut().next().expect("hosted");
+        let local = conn.local_cids();
+        assert!(local.len() >= 2, "spare CIDs were issued");
+        for cid in &local {
+            assert!(cid_gen.issued(cid.as_slice()), "{cid:?} is generated");
+        }
+        assert!(cid_gen.calls() >= local.len());
+
+        // The client rotates onto a NEW_CONNECTION_ID-issued CID; the
+        // forwarder still recognises it and the server still answers.
+        c.switch_connection_id().expect("a spare CID");
+        let s2 = c.open_bidi().unwrap();
+        c.write(s2, b"rotated").unwrap();
+        let d = c.pop_datagram();
+        let dcid = crate::quic::peek_destination_cid(&d, cid_len)
+            .unwrap()
+            .to_vec();
+        assert!(cid_gen.issued(&dcid));
+        assert_ne!(
+            dcid, handshake_cid,
+            "the client moved off the handshake CID"
+        );
+        assert!(local.iter().any(|l| l.as_slice() == dcid.as_slice()));
+        srv.recv(ca, EcnCodepoint::NotEct, &d).unwrap();
+        assert!(srv.pending.is_empty(), "no stateless reset");
+        let (_, conn) = srv.connections_mut().next().expect("hosted");
+        let mut buf = [0u8; 16];
+        let (n, _) = conn.read(s2, &mut buf).expect("delivered");
+        assert_eq!(&buf[..n], b"rotated");
+    }
+
+    /// #97 — a Retry's Source Connection ID (RFC 9000 §17.2.5), which the
+    /// client then uses as the DCID of its retried Initial, also comes from
+    /// the generator; the retried handshake completes.
+    #[test]
+    fn cid_generator_shapes_the_retry_scid() {
+        let (_, cert) = server_identity();
+        let cid_gen = PrefixGen::new(0x3C, 5);
+        let mut srv = retry_server();
+        srv.set_connection_id_generator(cid_gen.clone()).unwrap();
+        let mut c = client(&cert);
+        let ca = addr(41600);
+        let retry_scid = exchange_retry(&mut srv, &mut c, ca);
+        assert!(
+            cid_gen.issued(retry_scid.as_slice()),
+            "Retry SCID is generated"
+        );
+        // The retried Initial is addressed to it.
+        let d = c.pop_datagram();
+        assert_eq!(
+            crate::quic::peek_destination_cid(&d, 5),
+            Some(retry_scid.as_slice())
+        );
+        srv.recv(ca, EcnCodepoint::NotEct, &d).unwrap();
+        drive_router(&mut srv, &mut c, ca);
+        let (_, conn) = srv.connections_mut().next().expect("hosted");
+        for cid in conn.local_cids() {
+            assert!(cid_gen.issued(cid.as_slice()));
+        }
+    }
+
+    /// RFC 9000 §17.2 — a generator length outside `1..=20` is refused by both
+    /// the router and a standalone server connection; the boundaries pass.
+    #[test]
+    fn cid_generator_length_is_validated() {
+        for bad in [0usize, 21, 255] {
+            let mut srv = server([0x72; 32]);
+            assert_eq!(
+                srv.set_connection_id_generator(PrefixGen::new(1, bad)),
+                Err(Error::IllegalParameter)
+            );
+            assert_eq!(srv.local_cid_len(), 8, "the default is untouched");
+            let cfg = QuicConfig {
+                tls: server_identity().0,
+                transport_params: tp(),
+                connection_id_generator: Some(PrefixGen::new(1, bad)),
+                ..QuicConfig::default()
+            };
+            assert!(matches!(
+                QuicConnection::server(cfg),
+                Err(Error::IllegalParameter)
+            ));
+        }
+        for good in [1usize, 20] {
+            let mut srv = server([0x72; 32]);
+            srv.set_connection_id_generator(PrefixGen::new(1, good))
+                .unwrap();
+            assert_eq!(srv.local_cid_len(), good);
+            let cfg = QuicConfig {
+                tls: server_identity().0,
+                transport_params: tp(),
+                connection_id_generator: Some(PrefixGen::new(1, good)),
+                ..QuicConfig::default()
+            };
+            assert!(QuicConnection::server(cfg).is_ok());
+        }
+    }
+
+    /// The router's short-header CID length cannot change under hosted
+    /// connections, and a config whose own generator disagrees with the
+    /// router's length is refused rather than hosted unroutably.
+    #[test]
+    fn cid_generator_length_stays_consistent_with_the_router() {
+        let (_, cert) = server_identity();
+        let mut srv = server([0x73; 32]);
+        let mut c = client(&cert);
+        drive_router(&mut srv, &mut c, addr(41700));
+        assert_eq!(
+            srv.set_connection_id_generator(PrefixGen::new(1, 8)),
+            Err(Error::InappropriateState)
+        );
+
+        // No router generator (8-byte routing) but a 12-byte config one.
+        let mut srv = QuicServer::new(|| {
+            Ok(QuicConfig {
+                tls: server_identity().0,
+                transport_params: tp(),
+                connection_id_generator: Some(PrefixGen::new(1, 12)),
+                ..QuicConfig::default()
+            })
+        })
+        .unwrap();
+        let mut c = client(&cert);
+        let d = c.pop_datagram();
+        assert_eq!(
+            srv.recv(addr(41701), EcnCodepoint::NotEct, &d),
+            Err(Error::IllegalParameter)
+        );
+        assert_eq!(srv.connection_count(), 0);
+
+        // The same length is accepted: the config's generator is used.
+        let cid_gen = PrefixGen::new(0x99, 8);
+        let g = cid_gen.clone();
+        let mut srv = QuicServer::new(move || {
+            Ok(QuicConfig {
+                tls: server_identity().0,
+                transport_params: tp(),
+                connection_id_generator: Some(g.clone()),
+                ..QuicConfig::default()
+            })
+        })
+        .unwrap();
+        let mut c = client(&cert);
+        drive_router(&mut srv, &mut c, addr(41702));
+        let (_, conn) = srv.connections_mut().next().expect("hosted");
+        for cid in conn.local_cids() {
+            assert!(cid_gen.issued(cid.as_slice()));
+        }
+    }
+
+    /// Without a generator the server keeps issuing 8-byte CIDs.
+    #[test]
+    fn default_server_cids_are_eight_bytes() {
+        let (_, cert) = server_identity();
+        let mut srv = server([0x74; 32]);
+        assert_eq!(srv.local_cid_len(), 8);
+        let mut c = client(&cert);
+        drive_router(&mut srv, &mut c, addr(41800));
+        let (_, conn) = srv.connections_mut().next().expect("hosted");
+        let local = conn.local_cids();
+        assert!(local.len() >= 2);
+        assert!(local.iter().all(|c| c.len() == 8));
+    }
 }

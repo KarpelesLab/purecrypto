@@ -545,4 +545,44 @@ mod tests {
         // usize) — never a parsed ClientHello, and never a panic.
         assert!(!matches!(peek_initial_sni(&dg), Ok(Some(_))));
     }
+
+    /// RFC 8999 §5.1 — a long header carries its own DCID length, so the
+    /// short-header length is ignored; works for a real client Initial and
+    /// for a version this crate does not speak.
+    #[test]
+    fn destination_cid_of_long_headers() {
+        let dg = client_initial_datagram("example.com", &[b"h3"]);
+        let len = usize::from(dg[5]);
+        assert_eq!(len, 8, "the client's random DCID");
+        for short_len in [0, 8, 20, 99] {
+            assert_eq!(peek_destination_cid(&dg, short_len), Some(&dg[6..6 + len]));
+        }
+        // Unknown version, 3-byte DCID, nothing after it.
+        let pkt = [0xC0, 0x1a, 0x2a, 0x3a, 0x4a, 3, 0xAA, 0xBB, 0xCC];
+        assert_eq!(peek_destination_cid(&pkt, 8), Some(&[0xAA, 0xBB, 0xCC][..]));
+        // Zero-length DCID.
+        assert_eq!(
+            peek_destination_cid(&[0xC0, 0, 0, 0, 1, 0], 8),
+            Some(&[][..])
+        );
+        // Truncated: no length byte, or fewer DCID bytes than announced.
+        assert_eq!(peek_destination_cid(&pkt[..5], 8), None);
+        assert_eq!(peek_destination_cid(&pkt[..8], 8), None);
+        assert_eq!(peek_destination_cid(&[], 8), None);
+    }
+
+    /// RFC 8999 §5.2 / RFC 9000 §17.3 — a short header's DCID is the fixed
+    /// endpoint-chosen length after the first byte.
+    #[test]
+    fn destination_cid_of_short_headers() {
+        let mut pkt = alloc::vec![0x40u8];
+        pkt.extend_from_slice(&[0xA5, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        pkt.extend_from_slice(&[0u8; 30]);
+        assert_eq!(peek_destination_cid(&pkt, 12), Some(&pkt[1..13]));
+        assert_eq!(peek_destination_cid(&pkt, 1), Some(&[0xA5][..]));
+        assert_eq!(peek_destination_cid(&pkt, 0), Some(&[][..]));
+        // Longer than RFC 9000 allows, or than the datagram holds.
+        assert_eq!(peek_destination_cid(&pkt, 21), None);
+        assert_eq!(peek_destination_cid(&pkt[..5], 8), None);
+    }
 }
