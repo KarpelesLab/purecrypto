@@ -26,6 +26,48 @@ use super::pkt::{LongHeader, LongType, remove_header_protection};
 use super::pn::decode_packet_number;
 use super::version::QuicVersion;
 
+/// Returns the Destination Connection ID of the first packet in `datagram`,
+/// or `None` when the datagram is too short to hold one.
+///
+/// Reads only the version-independent invariants of RFC 8999 §5, so it works
+/// for any QUIC version (including ones this crate does not speak) and never
+/// touches keys:
+///
+/// * **Long header** (first bit set) — the DCID is length-prefixed (RFC 8999
+///   §5.1): byte 5 holds its length and the bytes follow. `short_cid_len` is
+///   ignored. RFC 8999 lets a long-header CID be up to 255 bytes, and this
+///   returns whatever length the packet states (QUIC v1 and v2 cap it at 20;
+///   RFC 9000 §17.2).
+/// * **Short header** — the DCID carries no length on the wire (RFC 8999
+///   §5.2, RFC 9000 §17.3): it is the `short_cid_len` bytes after the first
+///   byte, the fixed length the endpoint chose for the CIDs it issues. For a
+///   [`QuicServer`](crate::quic::QuicServer) that is
+///   [`QuicServer::local_cid_len`](crate::quic::QuicServer::local_cid_len) —
+///   the [`ConnectionIdGenerator::cid_len`](crate::quic::ConnectionIdGenerator::cid_len)
+///   of its generator, or 8. `short_cid_len` above 20 yields `None`.
+///
+/// This is the routing primitive for several processes sharing one UDP
+/// socket (QUIC-LB style, see [`ConnectionIdGenerator`](crate::quic::ConnectionIdGenerator)):
+/// the process reading the socket looks at the DCID a server-issued CID
+/// encodes and forwards the datagram to its owner. A client's very first
+/// Initial is addressed to a DCID the *client* picked at random, so it
+/// carries no routing information; route it to whichever process accepts
+/// new connections. Nothing here is authenticated — an attacker can put any
+/// bytes in the DCID.
+pub fn peek_destination_cid(datagram: &[u8], short_cid_len: usize) -> Option<&[u8]> {
+    let first = *datagram.first()?;
+    if first & 0x80 != 0 {
+        // RFC 8999 §5.1: first byte, 32-bit version, DCID length, DCID.
+        let len = usize::from(*datagram.get(5)?);
+        datagram.get(6..6 + len)
+    } else {
+        if short_cid_len > 20 {
+            return None;
+        }
+        datagram.get(1..1 + short_cid_len)
+    }
+}
+
 /// Inspects the first QUIC **Initial** packet in `datagram` and extracts the
 /// ClientHello's SNI + offered ALPN, **without consuming or mutating `datagram`**.
 ///

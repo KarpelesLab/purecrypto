@@ -60,12 +60,13 @@ pub mod transport_params;
 pub(crate) mod varint;
 pub mod version;
 
+pub use cid::ConnectionIdGenerator;
 pub use connection::{
     CloseInfo, CloseInitiator, CloseKind, DEFAULT_MAX_IDLE_TIMEOUT_MS, QuicConfig, QuicConnection,
     QuicSession, Role,
 };
 pub use ecn::EcnCodepoint;
-pub use peek::{peek_initial_sni, peek_initial_sni_datagrams};
+pub use peek::{peek_destination_cid, peek_initial_sni, peek_initial_sni_datagrams};
 // Re-export so callers can name the peek's return type from `quic` directly.
 pub use crate::tls::ClientHelloInfo;
 pub use server::{ClosedConnection, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_HALF_OPEN, QuicServer};

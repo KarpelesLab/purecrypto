@@ -15,7 +15,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::quic::cid::{CidPair, ConnectionId};
+use crate::quic::cid::{CidPair, ConnectionId, ConnectionIdGenerator, LocalCidSource};
 use crate::quic::crypto::{AeadAlg, derive_dir_keys, derive_initial_secrets};
 use crate::quic::endpoint::Endpoint;
 use crate::quic::tls_glue::{HookHandle, build_hooks};
@@ -25,10 +25,6 @@ use crate::rng::OsRng;
 use crate::tls::Error;
 use crate::tls::conn::{ServerConfig, ServerConnection};
 use crate::tls::quic_hooks::Level;
-
-/// Default server-side SCID length. Same value as the client's
-/// [`crate::quic::client::DEFAULT_CID_LEN`] (8 bytes).
-pub(crate) const DEFAULT_SCID_LEN: usize = 8;
 
 /// RFC 9000 §7.2 — the shortest Destination Connection ID a client may put on
 /// an Initial it sends before hearing from the server ("MUST be at least 8
@@ -114,13 +110,6 @@ pub(crate) fn set_cids_from_first_initial(
     our_local: ConnectionId,
 ) {
     endpoint.cids = CidPair::new(peer_scid, our_local);
-}
-
-/// Convenience random-CID helper mirroring
-/// [`crate::quic::client::random_default_cid`].
-pub(crate) fn random_default_scid() -> ConnectionId {
-    let mut rng = OsRng;
-    ConnectionId::random(&mut rng, DEFAULT_SCID_LEN)
 }
 
 use core::time::Duration;
@@ -313,6 +302,10 @@ pub struct QuicServer {
     /// [`QuicConfig::versions`](crate::quic::QuicConfig::versions) the config
     /// factory produces.
     offered_versions: Vec<QuicVersion>,
+    /// The generator installed on every accepted connection's config, and the
+    /// fixed length at which short-header Destination Connection IDs are
+    /// parsed (RFC 9000 §17.3 does not encode it on the wire).
+    local_cids: LocalCidSource,
     next_id: u64,
     now_secs: u64,
 }
@@ -380,9 +373,49 @@ impl QuicServer {
             recently_closed: VecDeque::new(),
             version_negotiations: 0,
             offered_versions: SUPPORTED_VERSIONS.to_vec(),
+            local_cids: LocalCidSource::random(),
             next_id: 0,
             now_secs: 0,
         })
+    }
+
+    /// Installs the [`ConnectionIdGenerator`] that supplies every connection
+    /// ID this server issues — handshake SCIDs, Retry SCIDs and
+    /// NEW_CONNECTION_ID CIDs (RFC 9000 §5.1) — for every connection it
+    /// accepts from now on. It overrides
+    /// [`QuicConfig::connection_id_generator`](crate::quic::QuicConfig::connection_id_generator)
+    /// on each config the factory returns (as `reset_key` is overridden).
+    ///
+    /// The generator's [`cid_len`](ConnectionIdGenerator::cid_len) also
+    /// becomes the length at which the router reads the Destination
+    /// Connection ID of short-header packets, which carry no length on the
+    /// wire (RFC 9000 §17.3). Without a generator that length is 8, and a
+    /// config whose own generator disagrees is refused at accept time with
+    /// [`Error::IllegalParameter`].
+    ///
+    /// Fails with [`Error::IllegalParameter`] when `cid_len` is outside
+    /// `1..=20`, and with [`Error::InappropriateState`] once connections are
+    /// hosted: their CIDs were issued at the old length and must stay
+    /// routable.
+    pub fn set_connection_id_generator(
+        &mut self,
+        generator: alloc::sync::Arc<dyn ConnectionIdGenerator>,
+    ) -> Result<(), Error> {
+        let source = LocalCidSource::new(Some(generator))?;
+        if !self.conns.is_empty() {
+            return Err(Error::InappropriateState);
+        }
+        self.local_cids = source;
+        Ok(())
+    }
+
+    /// The fixed length of every connection ID this server issues — the
+    /// installed generator's [`cid_len`](ConnectionIdGenerator::cid_len), or
+    /// 8 without one. Pass it to
+    /// [`peek_destination_cid`](crate::quic::peek_destination_cid) to route
+    /// short-header datagrams before they reach the server.
+    pub fn local_cid_len(&self) -> usize {
+        self.local_cids.len()
     }
 
     /// Number of live connections currently hosted.
@@ -563,10 +596,11 @@ impl QuicServer {
                 // packet from the server, the client populates the
                 // Destination Connection ID field with an unpredictable
                 // value. This Destination Connection ID MUST be at least 8
-                // bytes in length." Ours are `DEFAULT_SCID_LEN` bytes too, so
-                // nothing shorter can be a retried Initial for one of our
-                // Retries either; it is malformed and cannot be accepted.
-                if hdr.dcid.len() < MIN_INITIAL_DCID_LEN {
+                // bytes in length." A retried Initial is addressed to the
+                // SCID of one of our Retries instead, which is
+                // `local_cids.len()` bytes; anything shorter than both is
+                // malformed and cannot be accepted.
+                if hdr.dcid.len() < MIN_INITIAL_DCID_LEN.min(self.local_cids.len()) {
                     return Ok(());
                 }
                 self.accept(from, ecn, datagram)?;
@@ -576,13 +610,14 @@ impl QuicServer {
                 self.queue_reset(from, &dcid, datagram.len());
             }
         } else {
-            // Short header (1-RTT). Every CID we issue is `DEFAULT_SCID_LEN`
+            // Short header (1-RTT). Every CID we issue is `local_cids.len()`
             // bytes, so the DCID is the bytes immediately after the first byte.
-            let dlen = DEFAULT_SCID_LEN;
-            if datagram.len() < 1 + dlen {
+            let Some(dcid) =
+                crate::quic::peek::peek_destination_cid(datagram, self.local_cids.len())
+                    .and_then(ConnectionId::from_slice)
+            else {
                 return Ok(());
-            }
-            let dcid = ConnectionId::from_slice(&datagram[1..1 + dlen]).expect("len <= 20");
+            };
             if let Some(&id) = self.by_cid.get(&dcid) {
                 self.feed(id, from, ecn, datagram);
             } else if let Some(&id) = self.by_addr.get(&from) {
@@ -871,6 +906,15 @@ impl QuicServer {
         }
         let mut cfg = (self.make_config)()?;
         cfg.reset_key = Some(self.reset_key.clone());
+        // Short-header routing parses DCIDs at `local_cids.len()` bytes, so
+        // every hosted connection must issue CIDs of exactly that length.
+        if self.local_cids.is_custom() {
+            cfg.connection_id_generator = self.local_cids.generator();
+        } else if let Some(g) = &cfg.connection_id_generator
+            && g.cid_len() != self.local_cids.len()
+        {
+            return Err(Error::IllegalParameter);
+        }
         let mut conn = QuicConnection::server(cfg)?;
         conn.set_peer_addr(from);
         conn.set_now_secs(self.now_secs);

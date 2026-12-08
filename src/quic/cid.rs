@@ -118,6 +118,134 @@ impl core::fmt::Debug for ConnectionId {
     }
 }
 
+/// Supplies the bytes of every connection ID a QUIC **server** issues itself.
+///
+/// RFC 9000 §5.1 leaves the choice of connection IDs to the issuing endpoint:
+/// they are opaque to the peer, which echoes them back as the Destination
+/// Connection ID of every packet it sends. A deployment where several
+/// processes (or hosts behind a load balancer) share one UDP address can
+/// therefore encode *routing* information in the CIDs it hands out and recover
+/// it from each inbound packet without any per-connection state — the idea
+/// behind the QUIC-LB draft (draft-ietf-quic-load-balancers). A typical
+/// generator writes a server or process-generation byte followed by random
+/// bytes, so the process reading the shared socket can tell from
+/// [`peek_destination_cid`](crate::quic::peek_destination_cid) which process
+/// owns a datagram, including after the client migrates to a new address.
+///
+/// Set one with
+/// [`QuicConfig::connection_id_generator`](crate::quic::QuicConfig::connection_id_generator)
+/// (a single [`QuicConnection`](crate::quic::QuicConnection)) or
+/// [`QuicServer::set_connection_id_generator`](crate::quic::QuicServer::set_connection_id_generator)
+/// (every connection a router hosts). It is used for **every** locally issued
+/// server CID:
+///
+/// * the Source Connection ID of the server's first flight, which becomes the
+///   handshake CID (sequence 0, RFC 9000 §7.2);
+/// * the Source Connection ID of a Retry packet (RFC 9000 §17.2.5), which the
+///   client uses as the Destination Connection ID of its retried Initial;
+/// * every CID announced in a NEW_CONNECTION_ID frame (RFC 9000 §19.15).
+///
+/// Without a generator the server uses 8 random bytes for each.
+///
+/// # Contract
+///
+/// * [`cid_len`](Self::cid_len) is a **fixed** length in `1..=20` (RFC 9000
+///   §17.2 caps CIDs at 20 bytes in QUIC v1; a zero-length CID cannot carry
+///   routing information and is rejected). Short-header packets do not encode
+///   the DCID length (RFC 9000 §17.3), so every process sharing the socket
+///   must agree on it for the lifetime of the endpoint. The length is read
+///   once, when the connection or server is configured; an out-of-range value
+///   makes configuration fail with
+///   [`Error::IllegalParameter`](crate::tls::Error::IllegalParameter).
+/// * [`generate`](Self::generate) always receives a buffer of exactly that
+///   length and must fill all of it. The engine sizes the buffer itself, so a
+///   generator cannot change the length of the CIDs it produces after
+///   configuration.
+/// * The output must be unique per endpoint and should be unlinkable: RFC
+///   9000 §5.1 requires that CIDs "not contain any information that can be
+///   used by an external observer [...] to correlate them with other
+///   connection IDs for the same connection". Fill everything that is not
+///   routing information from a cryptographically secure RNG, keep the
+///   random part large (QUIC-LB recommends at least 8 bytes of entropy),
+///   and accept that an observer can learn which server a CID routes to. A
+///   generated CID that duplicates one the connection already issued is not
+///   announced.
+pub trait ConnectionIdGenerator: Send + Sync {
+    /// The length of every CID this generator produces, in `1..=20`.
+    fn cid_len(&self) -> usize;
+    /// Fills `out` — exactly [`cid_len`](Self::cid_len) bytes — with a fresh
+    /// connection ID.
+    fn generate(&self, out: &mut [u8]);
+}
+
+/// Length of the server-issued CIDs when no [`ConnectionIdGenerator`] is set.
+pub(crate) const DEFAULT_LOCAL_CID_LEN: usize = 8;
+
+/// Where a server's locally issued CIDs come from: a caller-supplied
+/// [`ConnectionIdGenerator`], whose length is captured (and validated) once,
+/// or the default of [`DEFAULT_LOCAL_CID_LEN`] random bytes.
+#[derive(Clone)]
+pub(crate) struct LocalCidSource {
+    generator: Option<alloc::sync::Arc<dyn ConnectionIdGenerator>>,
+    len: usize,
+}
+
+impl LocalCidSource {
+    /// The default: [`DEFAULT_LOCAL_CID_LEN`] random bytes per CID.
+    pub(crate) fn random() -> Self {
+        Self {
+            generator: None,
+            len: DEFAULT_LOCAL_CID_LEN,
+        }
+    }
+
+    /// Wraps an optional generator, reading its length once. Fails with
+    /// [`Error::IllegalParameter`] unless the length is in `1..=20`.
+    pub(crate) fn new(
+        generator: Option<alloc::sync::Arc<dyn ConnectionIdGenerator>>,
+    ) -> Result<Self, Error> {
+        let Some(generator) = generator else {
+            return Ok(Self::random());
+        };
+        let len = generator.cid_len();
+        if !(1..=MAX_CID_LEN).contains(&len) {
+            return Err(Error::IllegalParameter);
+        }
+        Ok(Self {
+            generator: Some(generator),
+            len,
+        })
+    }
+
+    /// The fixed length of every CID [`Self::mint`] returns.
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The caller-supplied generator, if any.
+    pub(crate) fn generator(&self) -> Option<alloc::sync::Arc<dyn ConnectionIdGenerator>> {
+        self.generator.clone()
+    }
+
+    /// True when a caller-supplied generator is in use.
+    pub(crate) fn is_custom(&self) -> bool {
+        self.generator.is_some()
+    }
+
+    /// A fresh CID of exactly [`Self::len`] bytes.
+    pub(crate) fn mint(&self) -> ConnectionId {
+        let mut storage = [0u8; MAX_CID_LEN];
+        match &self.generator {
+            Some(g) => g.generate(&mut storage[..self.len]),
+            None => crate::rng::OsRng.fill_bytes(&mut storage[..self.len]),
+        }
+        ConnectionId {
+            bytes: storage,
+            len: self.len as u8,
+        }
+    }
+}
+
 /// The two CIDs that pin a connection during the handshake.
 ///
 /// * `peer` — the CID we write into DCID on outbound packets. For a client

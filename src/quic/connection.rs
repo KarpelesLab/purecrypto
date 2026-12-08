@@ -68,7 +68,7 @@ use core::time::Duration;
 use std::net::SocketAddr;
 use std::time::Instant;
 
-use crate::quic::cid::{CidEntry, CidPool, ConnectionId};
+use crate::quic::cid::{CidEntry, CidPool, ConnectionId, ConnectionIdGenerator, LocalCidSource};
 use crate::quic::client::{
     build_initial_endpoint, build_tls_engine as build_client_engine, initial_keys_client,
     random_default_cid,
@@ -95,7 +95,7 @@ use crate::quic::pn::{PnSpaceId, decode_packet_number, encode_packet_number_leng
 use crate::quic::retry::encode_addr as encode_retry_addr;
 use crate::quic::server::{
     build_pending_endpoint, build_tls_engine as build_server_engine, initial_keys, initial_rx_keys,
-    install_initial_keys, random_default_scid, set_cids_from_first_initial,
+    install_initial_keys, set_cids_from_first_initial,
 };
 use crate::quic::stream::{StreamError, StreamId};
 use crate::quic::streams::{ControlHint, Streams};
@@ -304,6 +304,24 @@ pub struct QuicConfig {
     ///
     /// Ignored on the server side.
     pub original_version: Option<QuicVersion>,
+    /// Server-only — the source of every connection ID this server issues
+    /// itself: its handshake Source Connection ID (RFC 9000 §7.2), the Source
+    /// Connection ID of a Retry (§17.2.5), and the CIDs announced in
+    /// NEW_CONNECTION_ID frames (§19.15). `None` (the default) uses 8 random
+    /// bytes for each. See [`ConnectionIdGenerator`] for the contract and the
+    /// QUIC-LB style routing use case.
+    ///
+    /// The generator's [`cid_len`](ConnectionIdGenerator::cid_len) is read
+    /// once by [`QuicConnection::server`], which fails with
+    /// [`Error::IllegalParameter`](crate::tls::Error::IllegalParameter) unless
+    /// it is in `1..=20`. A [`QuicServer`](crate::quic::QuicServer) parses
+    /// short-header Destination Connection IDs at a fixed length, so set the
+    /// generator there with
+    /// [`QuicServer::set_connection_id_generator`](crate::quic::QuicServer::set_connection_id_generator),
+    /// which installs it on every config it builds.
+    ///
+    /// Ignored on the client side.
+    pub connection_id_generator: Option<alloc::sync::Arc<dyn ConnectionIdGenerator>>,
 }
 
 impl Default for QuicConfig {
@@ -327,6 +345,7 @@ impl Default for QuicConfig {
             enable_early_data: false,
             versions: SUPPORTED_VERSIONS.to_vec(),
             original_version: None,
+            connection_id_generator: None,
         }
     }
 }
@@ -836,6 +855,11 @@ pub struct QuicConnection {
     /// connection unless the hosting [`QuicServer`] supplied a shared one).
     /// Every reset token we advertise is `HMAC-SHA256(reset_key, cid)[..16]`.
     reset_key: crate::tls::Secret32,
+    /// Where this side's locally issued CIDs come from: the server's
+    /// [`QuicConfig::connection_id_generator`] (length validated once at
+    /// construction) or 8 random bytes. Used for the handshake SCID, Retry
+    /// SCIDs and NEW_CONNECTION_ID issuance.
+    local_cids: LocalCidSource,
     /// Path-validation state (RFC 9000 §8.2).
     path: PathChallengeState,
     /// RFC 9000 §8.2.2 — PATH_RESPONSEs owed on a path other than the one in
@@ -1373,6 +1397,7 @@ impl QuicConnection {
             retry_scid: None,
             pending_scid: None,
             reset_key,
+            local_cids: LocalCidSource::random(),
             path: PathChallengeState::new(),
             offpath_responses: alloc::collections::VecDeque::new(),
             cid_local: Some(cid_local),
@@ -1489,7 +1514,10 @@ impl QuicConnection {
             OsRng.fill_bytes(&mut k);
             crate::tls::Secret32::from(k)
         });
-        let pending_scid = crate::quic::server::random_default_scid();
+        // Every CID this server issues comes from here (RFC 9000 §5.1); the
+        // generator's length is validated once, now.
+        let local_cids = LocalCidSource::new(cfg.connection_id_generator.clone())?;
+        let pending_scid = local_cids.mint();
         let mut params = cfg.transport_params.clone();
         // RFC 9001 §4.6.1 — a server that requires a client certificate must
         // hold back 0.5-RTT application data (see `build_packet_with_pad`).
@@ -1531,6 +1559,7 @@ impl QuicConnection {
             retry_scid: None,
             pending_scid: Some(pending_scid),
             reset_key,
+            local_cids,
             path: PathChallengeState::new(),
             offpath_responses: alloc::collections::VecDeque::new(),
             cid_local: None,
@@ -2013,8 +2042,7 @@ impl QuicConnection {
             // also key the Initial AEAD off this value (the client
             // re-derives Initial keys from it; the server installs
             // matching keys when processing the retried Initial).
-            let mut rng = OsRng;
-            let retry_scid = ConnectionId::random(&mut rng, crate::quic::server::DEFAULT_SCID_LEN);
+            let retry_scid = self.local_cids.mint();
             // RFC 9369 §4.1: the Retry is sent in the version of the client's
             // Initial (its Chosen Version), and the token records it so the
             // retried Initial cannot switch versions (§5). `first_packet_is_initial`
@@ -5533,7 +5561,7 @@ impl QuicConnection {
             // Retry was emitted / its token validated.
             self.original_dcid = ConnectionId::from_slice(dcid);
         }
-        let our_scid = self.pending_scid.unwrap_or_else(random_default_scid);
+        let our_scid = self.pending_scid.unwrap_or_else(|| self.local_cids.mint());
         set_cids_from_first_initial(&mut self.endpoint, peer_scid, our_scid);
         install_initial_keys(&mut self.endpoint, version, dcid);
         // The DCID a later compatible switch (RFC 9369 §4.1) re-keys from.
@@ -7958,11 +7986,10 @@ impl QuicConnection {
         if to_issue == 0 {
             return true;
         }
-        // Random 8-byte CIDs: type + seq + retire_prior_to + length + CID +
+        // Fixed-length CIDs (8 random bytes unless a ConnectionIdGenerator
+        // says otherwise): type + seq + retire_prior_to + length + CID +
         // reset token, with the varints at their widest.
-        const CID_LEN: usize = 8;
-        const NEW_CID_FRAME_MAX: usize = 1 + 8 + 8 + 1 + CID_LEN + 16;
-        let mut rng = OsRng;
+        let new_cid_frame_max: usize = 1 + 8 + 8 + 1 + self.local_cids.len() + 16;
         // Count from the high-water mark, not the highest *stored* sequence:
         // retiring an entry removes it, and reusing its sequence number for a
         // fresh CID would collide with the peer's own bookkeeping (L-12).
@@ -7971,12 +7998,19 @@ impl QuicConnection {
             // Out of room in this packet (hard cap), or past the soft mark
             // that leaves space for the frames after this batch: the rest
             // is issued by the next packet.
-            if out.len() + NEW_CID_FRAME_MAX > payload_cap || out.len() > 1000 {
+            if out.len() + new_cid_frame_max > payload_cap || out.len() > 1000 {
                 return false;
             }
-            // Random 8-byte CID; its reset token is derived from our static
-            // reset key (RFC 9000 §10.3.1) so a router can recompute it later.
-            let cid = ConnectionId::random(&mut rng, CID_LEN);
+            // A fresh CID; its reset token is derived from our static reset
+            // key (RFC 9000 §10.3.1) so a router can recompute it later.
+            let cid = self.local_cids.mint();
+            // RFC 9000 §19.15: one CID under two sequence numbers is a
+            // PROTOCOL_VIOLATION at the peer. Random CIDs never collide in
+            // practice; a faulty custom generator might, so a repeat is
+            // simply not announced (the next transmission tries again).
+            if pool.entries.values().any(|e| e.cid == cid) {
+                return true;
+            }
             let reset_token =
                 crate::quic::reset::stateless_reset_token(self.reset_key.as_bytes(), &cid);
             let entry = CidEntry {
