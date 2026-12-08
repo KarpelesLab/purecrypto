@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.9](https://github.com/KarpelesLab/purecrypto/compare/v0.10.8...v0.10.9) - 2026-12-08
+
+### Added
+
+- *(quic)* export/import of an established server connection for live handover
+- *(quic)* pluggable generator for server-issued connection IDs
+- *(tls)* export/import established server connections for live handover
+
+### Other
+
+- *(quic)* cover connection export/import for live handover
+- *(quic)* cover the connection-ID generator and peek_destination_cid
+
 ## [0.10.8](https://github.com/KarpelesLab/purecrypto/compare/v0.10.7...v0.10.8) - 2026-12-06
 
 ### Added
