@@ -181,6 +181,39 @@ impl ConnectionCore {
         self.write.as_ref().map(|c| c.seq())
     }
 
+    /// Whether the record layer is at a clean boundary for an established-
+    /// state export (`crate::tls::handover`): both directions keyed, nothing
+    /// half-read, half-written or undelivered, and no deferred obligation
+    /// (a `KeyUpdate` reply, a latched write error, an early-data window).
+    pub(crate) fn is_quiescent(&self) -> bool {
+        self.read.is_some()
+            && self.write.is_some()
+            && self.app_data_allowed
+            && self.in_off == self.inbuf.len()
+            && self.hs_pending.is_empty()
+            && self.outbuf.is_empty()
+            && self.app_in.is_empty()
+            && self.early_in.is_empty()
+            && !self.early_data_routing
+            && !self.sent_close_notify
+            && !self.key_update_reply_pending
+            && self.write_error.is_none()
+            && self.skip_early_data.is_none()
+            && !self.ccs_window_open
+    }
+
+    /// `(read_seq, write_seq)`: the next record's sequence number under each
+    /// installed key, or `None` while either direction is unkeyed.
+    pub(crate) fn record_seqs(&self) -> Option<(u64, u64)> {
+        Some((self.read.as_ref()?.seq(), self.write.as_ref()?.seq()))
+    }
+
+    /// `(peer_record_size_limit, inbound_record_size_limit)` — the RFC 8449
+    /// limits in force on what we send and on what we accept.
+    pub(crate) fn record_size_limits(&self) -> (Option<u16>, Option<u16>) {
+        (self.peer_record_size_limit, self.inbound_record_size_limit)
+    }
+
     /// Arms the RFC 8446 §4.2.10 "skip rejected early data" mode with a
     /// ciphertext-byte budget: records that fail to deprotect are discarded
     /// instead of killing the connection until either one deprotects

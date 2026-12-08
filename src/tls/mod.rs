@@ -84,6 +84,7 @@ mod error;
 #[doc(hidden)]
 pub mod fuzz;
 mod groups;
+mod handover;
 pub(crate) mod keylog;
 #[cfg(feature = "mio")]
 pub mod mio;
@@ -95,6 +96,8 @@ pub(crate) mod quic_hooks;
 mod reneg;
 mod secret;
 mod signer;
+#[cfg(all(test, feature = "std"))]
+mod tests_handover;
 #[cfg(all(test, feature = "std"))]
 mod tests_options;
 #[cfg(all(test, feature = "std"))]
@@ -118,6 +121,7 @@ pub(crate) use connection::{Tls13Transport, tls13_client_config, tls13_server_co
 pub use crypto::HashAlg;
 pub use error::{Alert, AlertDescription, Error};
 pub use groups::NamedGroup;
+pub use handover::ExportedState;
 pub use keylog::KeyLog;
 #[cfg(feature = "std")]
 pub use keylog::{WriterKeyLog, file_keylog};

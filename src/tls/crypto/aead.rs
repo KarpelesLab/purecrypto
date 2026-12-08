@@ -194,6 +194,14 @@ impl RecordCrypter {
         self.seq = seq;
     }
 
+    /// Positions the sequence counter at `seq` — the next record this key
+    /// protects or accepts. Used only to rebuild an established connection
+    /// from an exported snapshot (see `crate::tls::handover`), where the
+    /// counter must resume exactly where the exporting process stopped.
+    pub(crate) fn set_seq(&mut self, seq: u64) {
+        self.seq = seq;
+    }
+
     /// Encrypts one record, returning the complete wire `TLSCiphertext`
     /// (5-byte header included). `content_type` is the true inner content type;
     /// no padding is added.

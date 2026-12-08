@@ -373,6 +373,11 @@ pub enum Error {
     /// A peer that starts a renegotiation and never finishes it can no
     /// longer make the sender buffer without limit.
     RenegotiationBufferFull,
+    /// [`Connection::import_established`](crate::tls::Connection::import_established)
+    /// was handed a state blob whose format version this build does not
+    /// understand (an exporter newer than the importer, or not an exported
+    /// state at all). Nothing was imported; close the connection.
+    UnsupportedExportFormat,
 }
 
 impl core::fmt::Display for Error {
@@ -445,6 +450,9 @@ impl core::fmt::Display for Error {
             }
             Error::PeerCertificateChanged => {
                 f.write_str("peer certificate changed during TLS renegotiation")
+            }
+            Error::UnsupportedExportFormat => {
+                f.write_str("unsupported exported connection-state format version")
             }
             Error::RenegotiationBufferFull => f.write_str(
                 "send queue full while a TLS renegotiation is in flight (retry once it completes)",

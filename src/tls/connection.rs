@@ -1253,6 +1253,101 @@ impl Connection {
         }
     }
 
+    /// Snapshot an established TLS server connection so another process can
+    /// carry it on — live handover during a binary upgrade. Pass
+    /// [`ExportedState::as_bytes`](super::ExportedState::as_bytes) (plus the
+    /// socket itself) to the new process, which rebuilds the connection with
+    /// [`import_established`](Self::import_established). See
+    /// [`ExportedState`](super::ExportedState) for what is carried, and treat
+    /// the blob as the connection's keys.
+    ///
+    /// Succeeds only on a TLS 1.2 or 1.3 **server** whose handshake has
+    /// completed and which is *quiescent*:
+    ///
+    /// * every byte fed has been processed as whole records (no partial
+    ///   record or handshake message buffered);
+    /// * everything queued has been taken with [`pop`](Self::pop), and all
+    ///   received plaintext with [`recv`](Self::recv);
+    /// * no `KeyUpdate` reply, NewSessionTicket, renegotiation, or external
+    ///   signature is pending;
+    /// * `close_notify` has been neither sent nor received.
+    ///
+    /// Otherwise [`Error::InappropriateState`]; flush, drain and retry. A
+    /// client, DTLS, QUIC, or aborted connection, likewise. The TLS 1.0 /
+    /// 1.1 CBC suites of the `tls-legacy` feature fail with
+    /// [`Error::UnsupportedVersion`].
+    ///
+    /// Exporting does not alter this connection. Once the importer has taken
+    /// over, stop using it — and never let both sides write: two writers
+    /// would reuse a sequence number, and with it an AEAD nonce.
+    pub fn export_established(&self) -> Result<super::ExportedState, Error> {
+        if self.aborted || self.active_sign.is_some() || !self.pending_dtls.is_empty() {
+            return Err(Error::InappropriateState);
+        }
+        let st = match &self.inner {
+            Engine::ServerTls13(c) => c.export_established()?,
+            Engine::ServerTls12(c) => c.export_established()?,
+            Engine::ServerTlsAuto(a) => match &a.resolved {
+                Some(ResolvedServer::Tls13(c)) => c.export_established()?,
+                Some(ResolvedServer::Tls12(c)) => c.export_established()?,
+                None => return Err(Error::InappropriateState),
+            },
+            _ => return Err(Error::InappropriateState),
+        };
+        Ok(st.encode())
+    }
+
+    /// Rebuild an established TLS server connection from a state produced by
+    /// [`export_established`](Self::export_established), possibly by another
+    /// process running another (older) purecrypto version. The connection
+    /// resumes exactly where the exporter stopped: [`feed`](Self::feed) the
+    /// peer's next records, [`send`](Self::send) / [`recv`](Self::recv) /
+    /// [`close`](Self::close) as usual; `KeyUpdate`s (TLS 1.3) and — per
+    /// `config`'s policy — renegotiation (TLS 1.2) keep working.
+    ///
+    /// `config` must be a server configuration equivalent to the exporter's:
+    /// it supplies the entropy source, the key log, the renegotiation policy
+    /// and the identity a TLS 1.2 renegotiation would present. Its version
+    /// range and cipher-suite list are not re-checked against the imported
+    /// session, which was negotiated already.
+    ///
+    /// Errors: [`Error::UnsupportedExportFormat`] when the blob's format
+    /// version is unknown to this build (e.g. a newer exporter);
+    /// [`Error::Decode`] when the blob is truncated, corrupted, or
+    /// inconsistent. Either way nothing was imported — close the
+    /// connection.
+    pub fn import_established(state: &[u8], config: &Config) -> Result<Self, Error> {
+        let st = super::handover::Established::decode(state)?;
+        let inner = match st.version {
+            ProtocolVersion::TLSv1_3 => {
+                let sc = tls13_server_config(config, Tls13Transport::Tls)?;
+                Engine::ServerTls13(Box::new(super::conn::ServerConnection::import_established(
+                    sc,
+                    config_rng(config)?,
+                    &st,
+                )?))
+            }
+            ProtocolVersion::TLSv1_2 => {
+                let sc = tls12_server_config(config)?;
+                Engine::ServerTls12(Box::new(
+                    super::conn::ServerConnection12::import_established(
+                        sc,
+                        config_rng(config)?,
+                        &st,
+                    )?,
+                ))
+            }
+            _ => return Err(Error::Decode),
+        };
+        Ok(Connection {
+            inner,
+            pending_dtls: alloc::collections::VecDeque::new(),
+            signer: config.signer.clone(),
+            active_sign: None,
+            aborted: false,
+        })
+    }
+
     /// Close the connection, emitting a close_notify alert (RFC 8446 §6.1 /
     /// RFC 5246 §7.2.1; a protected record on DTLS). The alert is queued
     /// for [`pop`](Self::pop); nothing more can be sent afterwards, but the
@@ -2942,6 +3037,12 @@ fn build_tls13_server(cfg: &Config) -> Result<super::conn::ServerConnection<Conf
 }
 
 fn build_tls12_server(cfg: &Config) -> Result<super::conn::ServerConnection12<ConfigRng>, Error> {
+    let sc = tls12_server_config(cfg)?;
+    Ok(super::conn::ServerConnection12::new(sc, config_rng(cfg)?))
+}
+
+/// The TLS 1.2 engine configuration for a server built from `cfg`.
+fn tls12_server_config(cfg: &Config) -> Result<super::conn::ServerConfig12, Error> {
     let parts = cfg.parts();
     let CommonOpts {
         min_version,
@@ -3085,7 +3186,7 @@ fn build_tls12_server(cfg: &Config) -> Result<super::conn::ServerConnection12<Co
             sc = sc.with_max_version(max_version);
         }
     }
-    Ok(super::conn::ServerConnection12::new(sc, config_rng(cfg)?))
+    Ok(sc)
 }
 
 /// The `Config` options a DTLS client engine consumes, checked once for both

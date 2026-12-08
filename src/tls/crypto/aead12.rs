@@ -196,11 +196,19 @@ impl RecordCrypter12 {
         (client, server)
     }
 
-    /// The current sequence counter (next record's `seq_num`). Test-only
-    /// accessor for asserting the on-wire explicit nonce matches.
-    #[cfg(test)]
+    /// The current sequence counter (next record's `seq_num`). Read by the
+    /// tests (asserting the on-wire explicit nonce) and by the established-
+    /// state export (`crate::tls::handover`).
     pub(crate) fn seq(&self) -> u64 {
         self.seq
+    }
+
+    /// Positions the sequence counter at `seq`, the next record's `seq_num`.
+    /// Only for rebuilding an established connection from an exported
+    /// snapshot: the counter must resume exactly where the exporting process
+    /// stopped, or the GCM explicit nonce / ChaCha20 nonce would repeat.
+    pub(crate) fn set_seq(&mut self, seq: u64) {
+        self.seq = seq;
     }
 
     /// The bytes of explicit nonce at the front of each record fragment for

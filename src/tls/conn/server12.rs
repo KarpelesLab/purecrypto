@@ -3910,6 +3910,146 @@ impl<R: RngCore> super::stream::ConnectionIo for ServerConnection12<R> {
     }
 }
 
+/// Established-state export / import (live process handover, see
+/// `crate::tls::handover`).
+impl<R: RngCore> ServerConnection12<R> {
+    /// Snapshots a connected, quiescent TLS 1.2 server for handover.
+    /// `InappropriateState` unless the handshake completed, neither side has
+    /// closed, no renegotiation is in flight or solicited, and every buffer
+    /// is drained. `UnsupportedVersion` for the `tls-legacy` CBC versions.
+    pub(crate) fn export_established(&self) -> Result<crate::tls::handover::Established, Error> {
+        use crate::tls::handover::{Established, Tls12Detail, VersionDetail};
+        use crate::zeroize::Zeroizing;
+        if self.state != State::Connected
+            || !self.handshake_completed
+            || self.received_close_notify
+            || self.sent_close_notify
+            || self.replaced.is_some()
+            || self.reneg.active
+            || self.reneg.hello_request_pending
+            || self.reneg.close_pending
+            || !self.reneg.pending_app_out.is_empty()
+            || self.in_off != self.inbuf.len()
+            || !self.hs_pending.is_empty()
+            || !self.outbuf.is_empty()
+            || !self.app_in.is_empty()
+            || self.pending_client_crypter.is_some()
+            || self.pending_server_crypter.is_some()
+        {
+            return Err(Error::InappropriateState);
+        }
+        #[cfg(feature = "tls-legacy")]
+        if self.legacy_suite.is_some() {
+            return Err(Error::UnsupportedVersion);
+        }
+        if self.negotiated_version != ProtocolVersion::TLSv1_2 {
+            return Err(Error::UnsupportedVersion);
+        }
+        let suite = self.suite.ok_or(Error::InappropriateState)?;
+        let read_seq = self
+            .client_crypter
+            .as_ref()
+            .and_then(RecordProtection::aead_seq)
+            .ok_or(Error::InappropriateState)?;
+        let write_seq = self
+            .server_crypter
+            .as_ref()
+            .and_then(RecordProtection::aead_seq)
+            .ok_or(Error::InappropriateState)?;
+        let master = self.master.ok_or(Error::InappropriateState)?;
+        let master = Zeroizing::new(master);
+        Ok(Established {
+            version: ProtocolVersion::TLSv1_2,
+            suite: suite.suite.0,
+            read_seq,
+            write_seq,
+            alpn: self.alpn_negotiated.clone(),
+            server_name: self.peer_server_name.clone(),
+            group: self.group.map(|g| g.0),
+            peer_certificates: self.client_cert_chain.clone(),
+            peer_signature_scheme: self.peer_signature_scheme.map(|s| s.0),
+            peer_record_size_limit: self.peer_record_size_limit,
+            inbound_record_size_limit: self.inbound_record_size_limit,
+            record_size_limit_negotiated: self.peer_offered_record_size_limit,
+            resumed: self.resumed,
+            server_cert_type: self.negotiated_server_cert_type,
+            client_cert_type: self.negotiated_client_cert_type,
+            detail: VersionDetail::Tls12(Tls12Detail {
+                master,
+                client_random: self.client_random.ok_or(Error::InappropriateState)?,
+                server_random: self.server_random.ok_or(Error::InappropriateState)?,
+                ems: self.ems_negotiated,
+                client_verify_data: self.reneg.client_verify_data.clone(),
+                server_verify_data: self.reneg.server_verify_data.clone(),
+                peer_offered_reneg_info: self.peer_offered_reneg_info,
+                renegotiations: self.reneg.completed,
+                peer_renegotiation_requests: self.reneg.peer_requests,
+            }),
+        })
+    }
+
+    /// Rebuilds a connected TLS 1.2 server from an exported snapshot: the
+    /// key block is re-derived from the master secret and randoms, and each
+    /// direction resumes at the carried sequence number. The RFC 5746
+    /// binding is restored, so renegotiation follows `config`'s policy as on
+    /// the original connection.
+    pub(crate) fn import_established(
+        config: ServerConfig12,
+        rng: R,
+        st: &crate::tls::handover::Established,
+    ) -> Result<Self, Error> {
+        use crate::tls::handover::VersionDetail;
+        let VersionDetail::Tls12(d) = &st.detail else {
+            return Err(Error::Decode);
+        };
+        let suite = lookup_suite_12(CipherSuite(st.suite)).ok_or(Error::Decode)?;
+        let mut c = Self::new(config, rng);
+        let (mut client, mut server) = RecordCrypter12::derive_pair(
+            suite.hash,
+            suite.aead,
+            suite.key_len,
+            &d.master,
+            &d.server_random,
+            &d.client_random,
+        );
+        client.set_seq(st.read_seq);
+        server.set_seq(st.write_seq);
+        c.client_crypter = Some(client.into());
+        c.server_crypter = Some(server.into());
+        c.master = Some(*d.master);
+        c.client_random = Some(d.client_random);
+        c.server_random = Some(d.server_random);
+        c.negotiated_version = ProtocolVersion::TLSv1_2;
+        c.suite = Some(suite);
+        c.group = st.group.map(NamedGroup);
+        c.alpn_negotiated = st.alpn.clone();
+        c.peer_server_name = st.server_name.clone();
+        c.client_cert_chain = st.peer_certificates.clone();
+        c.peer_signature_scheme = st.peer_signature_scheme.map(SignatureScheme);
+        c.peer_offered_record_size_limit = st.record_size_limit_negotiated;
+        c.peer_record_size_limit = st.peer_record_size_limit;
+        c.inbound_record_size_limit = st.inbound_record_size_limit;
+        c.negotiated_server_cert_type = st.server_cert_type;
+        c.negotiated_client_cert_type = st.client_cert_type;
+        c.resumed = st.resumed;
+        c.ems_negotiated = d.ems;
+        c.peer_offered_reneg_info = d.peer_offered_reneg_info;
+        c.reneg.client_verify_data = d.client_verify_data.clone();
+        c.reneg.server_verify_data = d.server_verify_data.clone();
+        c.reneg.completed = d.renegotiations;
+        c.reneg.peer_requests = d.peer_renegotiation_requests;
+        // The renegotiation rate limiter restarts its clock here, as at the
+        // original handshake's completion.
+        let now = c.reneg_now();
+        c.reneg.limiter.initial_handshake(now);
+        c.ccs_window_open = false;
+        c.ccs_received = true;
+        c.state = State::Connected;
+        c.handshake_completed = true;
+        Ok(c)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3934,6 +3934,142 @@ impl<R: RngCore> ServerConnection<R> {
 
 /// Parses a TLS 1.3 `Certificate` message body into a list of DER
 /// certificates (end-entity first). Mirrors the client-side helper.
+/// Established-state export / import (live process handover, see
+/// `crate::tls::handover`).
+impl<R: RngCore> ServerConnection<R> {
+    /// Snapshots a connected, quiescent TLS 1.3 server for handover.
+    /// `InappropriateState` unless the handshake completed, neither side has
+    /// closed, and the record layer is at a clean boundary (see
+    /// `ConnectionCore::is_quiescent`) with no ticket or signature pending.
+    pub(crate) fn export_established(&self) -> Result<crate::tls::handover::Established, Error> {
+        use crate::tls::handover::{Established, Tls13Detail, VersionDetail};
+        use crate::zeroize::Zeroizing;
+        if self.state != State::Connected
+            || !self.handshake_completed
+            || self.received_close_notify
+            || self.engine_mode != super::super::quic_hooks::EngineMode::Tls
+            || self.pending_flight.is_some()
+            || self.pending_nst
+            || !self.core.is_quiescent()
+        {
+            return Err(Error::InappropriateState);
+        }
+        let suite = self.suite.ok_or(Error::InappropriateState)?;
+        let (read_seq, write_seq) = self.core.record_seqs().ok_or(Error::InappropriateState)?;
+        let secret = |s: &Option<Secret>| -> Result<Zeroizing<Vec<u8>>, Error> {
+            let s = s.as_ref().ok_or(Error::InappropriateState)?;
+            Ok(Zeroizing::new(s.as_slice().to_vec()))
+        };
+        let (peer_limit, inbound_limit) = self.core.record_size_limits();
+        Ok(Established {
+            version: crate::tls::ProtocolVersion::TLSv1_3,
+            suite: suite.suite.0,
+            read_seq,
+            write_seq,
+            alpn: self.alpn_negotiated.clone(),
+            server_name: self.peer_server_name.clone(),
+            group: self.negotiated_group.map(|g| g.0),
+            peer_certificates: self.client_cert_chain.clone(),
+            peer_signature_scheme: self.peer_signature_scheme.map(|s| s.0),
+            peer_record_size_limit: peer_limit,
+            inbound_record_size_limit: inbound_limit,
+            record_size_limit_negotiated: self.peer_offered_record_size_limit,
+            resumed: self.psk_used,
+            server_cert_type: self.negotiated_server_cert_type,
+            client_cert_type: self.negotiated_client_cert_type,
+            detail: VersionDetail::Tls13(Tls13Detail {
+                client_secret: secret(&self.client_app_secret)?,
+                server_secret: secret(&self.server_app_secret)?,
+                exporter_secret: secret(&self.exporter_secret)?,
+                resumption_secret: self
+                    .rms
+                    .as_ref()
+                    .map(|s| Zeroizing::new(s.as_slice().to_vec())),
+                peer_key_updates: self.peer_key_updates,
+                sent_key_updates: self.sent_key_updates,
+                consecutive_key_updates: self.consecutive_key_updates,
+                psk_used: self.psk_used,
+                psk_mode: self.psk_mode.map(|m| m.wire()),
+                external_psk_identity: self.external_psk_identity.clone(),
+                hello_retry: self.hrr_selected_group.is_some(),
+                early_data_offered: self.early_data_offered,
+                early_data_accepted: self.early_data_accepted,
+            }),
+        })
+    }
+
+    /// Rebuilds a connected TLS 1.3 server from an exported snapshot. The
+    /// record layer resumes on the carried traffic secrets at the carried
+    /// sequence numbers; `config` and `rng` serve whatever the connection
+    /// does next (post-handshake messages, alerts).
+    pub(crate) fn import_established(
+        config: ServerConfig,
+        rng: R,
+        st: &crate::tls::handover::Established,
+    ) -> Result<Self, Error> {
+        use crate::tls::handover::VersionDetail;
+        let VersionDetail::Tls13(d) = &st.detail else {
+            return Err(Error::Decode);
+        };
+        let suite = crate::tls::crypto::lookup_suite(CipherSuite(st.suite)).ok_or(Error::Decode)?;
+        let mut c = Self::new(config, rng);
+        let cats = Secret::new(&d.client_secret);
+        let sats = Secret::new(&d.server_secret);
+        let mut read = suite.crypter(&cats);
+        read.set_seq(st.read_seq);
+        let mut write = suite.crypter(&sats);
+        write.set_seq(st.write_seq);
+        c.core.set_read(read)?;
+        c.core.set_write(write);
+        if let Some(l) = st.peer_record_size_limit {
+            c.core.set_peer_record_size_limit(l);
+        }
+        if let Some(l) = st.inbound_record_size_limit {
+            c.core.set_inbound_record_size_limit(l);
+        }
+        c.core.close_ccs_window();
+        c.core.set_early_data_routing(false);
+        c.core.set_app_data_allowed(true);
+        c.core.transcript.set_alg(suite.hash);
+        c.core.transcript.seal();
+
+        c.suite = Some(suite);
+        c.client_app_secret = Some(cats);
+        c.server_app_secret = Some(sats);
+        c.exporter_secret = Some(Secret::new(&d.exporter_secret));
+        c.rms = d.resumption_secret.as_ref().map(|r| Secret::new(r));
+        c.alpn_negotiated = st.alpn.clone();
+        c.peer_server_name = st.server_name.clone();
+        c.negotiated_group = st.group.map(NamedGroup);
+        c.client_cert_chain = st.peer_certificates.clone();
+        c.peer_signature_scheme = st.peer_signature_scheme.map(SignatureScheme);
+        c.peer_offered_record_size_limit = st.record_size_limit_negotiated;
+        c.negotiated_server_cert_type = st.server_cert_type;
+        c.negotiated_client_cert_type = st.client_cert_type;
+        c.psk_used = d.psk_used;
+        c.psk_mode = match d.psk_mode {
+            Some(0) => Some(PskKeyExchangeMode::PskKe),
+            Some(1) => Some(PskKeyExchangeMode::PskDheKe),
+            Some(_) => return Err(Error::Decode),
+            None => None,
+        };
+        c.external_psk_identity = d.external_psk_identity.clone();
+        // `hello_retry_request_sent` reads this slot; the group itself is
+        // the one the ServerHello settled on.
+        if d.hello_retry {
+            c.hrr_selected_group = c.negotiated_group.or(Some(NamedGroup(0)));
+        }
+        c.early_data_offered = d.early_data_offered;
+        c.early_data_accepted = d.early_data_accepted;
+        c.peer_key_updates = d.peer_key_updates;
+        c.sent_key_updates = d.sent_key_updates;
+        c.consecutive_key_updates = d.consecutive_key_updates;
+        c.state = State::Connected;
+        c.handshake_completed = true;
+        Ok(c)
+    }
+}
+
 pub(crate) fn parse_certificate_list(body: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
     let mut c = ReadCursor::new(body);
     // RFC 8446 §4.4.2: the context echoes the `CertificateRequest`'s, which

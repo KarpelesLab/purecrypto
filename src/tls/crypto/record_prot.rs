@@ -142,6 +142,19 @@ impl RecordProtection {
     }
 }
 
+impl RecordProtection {
+    /// The AEAD arm's record sequence counter (the next record's `seq_num`),
+    /// or `None` for the legacy CBC arm, whose per-record state (the TLS 1.0
+    /// chained IV) cannot be captured by a counter alone.
+    pub(crate) fn aead_seq(&self) -> Option<u64> {
+        match self {
+            RecordProtection::Aead(c) => Some(c.seq()),
+            #[cfg(feature = "tls-legacy")]
+            RecordProtection::Cbc(_) => None,
+        }
+    }
+}
+
 impl From<RecordCrypter12> for RecordProtection {
     fn from(c: RecordCrypter12) -> Self {
         RecordProtection::Aead(Box::new(c))
