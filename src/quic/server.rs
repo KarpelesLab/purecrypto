@@ -745,6 +745,94 @@ impl QuicServer {
         self.conns.values_mut().map(|h| (h.addr, &mut h.conn))
     }
 
+    /// Exports the hosted connection whose [`QuicConnection::original_dcid`]
+    /// is `original_dcid` for a live process handover, and on success removes
+    /// it from this server: from then on its packets must go to the process
+    /// that imports the blob (see [`QuicConnection::export_established`] for
+    /// the quiescence conditions and the [`ExportedState`] format).
+    ///
+    /// Fails with [`Error::InappropriateState`] when no such connection is
+    /// hosted or it is not quiescent yet — it then stays hosted, untouched,
+    /// and the caller retries later. The removed connection is not reported
+    /// by [`Self::drain_closed`]: it did not close.
+    ///
+    /// [`ExportedState`]: crate::quic::ExportedState
+    pub fn export_connection(
+        &mut self,
+        original_dcid: &[u8],
+    ) -> Result<crate::quic::ExportedState, Error> {
+        let id = self
+            .conns
+            .iter()
+            .find(|(_, h)| h.conn.original_dcid() == Some(original_dcid))
+            .map(|(&id, _)| id)
+            .ok_or(Error::InappropriateState)?;
+        let state = self.conns[&id].conn.export_established()?;
+        self.remove_conn(id);
+        Ok(state)
+    }
+
+    /// Hosts a connection exported by another process with
+    /// [`QuicConnection::export_established`] /
+    /// [`Self::export_connection`]: it is rebuilt with
+    /// [`QuicConnection::import_established`] from a config produced by this
+    /// server's factory (with the server's stateless-reset key, which should
+    /// be the exporting process's too — see [`Self::with_reset_key`]), and
+    /// datagrams for any of its connection IDs, or from its peer address, are
+    /// routed to it from now on. Returns the connection's
+    /// [`QuicConnection::original_dcid`], the handle the host keys it by.
+    ///
+    /// Handed-over connections are admitted regardless of
+    /// [`Self::max_connections`] — refusing one would drop a live connection
+    /// — but count towards it afterwards.
+    ///
+    /// # Errors
+    ///
+    /// The [`QuicConnection::import_established`] errors —
+    /// [`Error::IllegalParameter`] among them when the connection's CIDs do
+    /// not have this server's [`Self::local_cid_len`] — and
+    /// [`Error::InappropriateState`] when one of the connection's IDs is
+    /// already routed to a hosted connection (the same blob imported twice).
+    pub fn import_connection(&mut self, state: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut cfg = (self.make_config)()?;
+        cfg.reset_key = Some(self.reset_key.clone());
+        // Same CID-length rule as `accept`: short headers are routed by a
+        // fixed DCID length, which the imported connection's CIDs must have.
+        if self.local_cids.is_custom() {
+            cfg.connection_id_generator = self.local_cids.generator();
+        } else if let Some(g) = &cfg.connection_id_generator
+            && g.cid_len() != self.local_cids.len()
+        {
+            return Err(Error::IllegalParameter);
+        }
+        let mut conn = QuicConnection::import_established(state, &cfg, Instant::now())?;
+        conn.set_now_secs(self.now_secs);
+        let cids = conn.local_cids();
+        if cids.iter().any(|c| self.by_cid.contains_key(c)) {
+            return Err(Error::InappropriateState);
+        }
+        let addr = conn.peer_address().ok_or(Error::Decode)?;
+        let handle = conn.original_dcid().unwrap_or_default().to_vec();
+        let validated = conn.is_address_validated();
+        let id = self.next_id;
+        self.next_id += 1;
+        self.conns.insert(
+            id,
+            Hosted {
+                conn,
+                addr,
+                cids: Vec::new(),
+                initial_routes: Vec::new(),
+                half_open: false,
+            },
+        );
+        if validated {
+            self.by_addr.insert(addr, id);
+        }
+        self.refresh_cid_routes(id);
+        Ok(handle)
+    }
+
     // ---- internals ----
 
     /// Queues a connection-less response, dropping it if the queue is already

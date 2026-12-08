@@ -238,6 +238,30 @@ impl CryptoBuf {
         self.outbound.len() + self.rtx.iter().map(|(_, b)| b.len()).sum::<usize>()
     }
 
+    /// True when nothing is buffered in either direction: no outbound bytes
+    /// or retransmissions queued and no out-of-order inbound fragments.
+    /// Sent-but-unacknowledged chunks are tracked by loss recovery, not
+    /// here. Used by connection handover.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.outbound.is_empty() && self.rtx.is_empty() && self.pending.is_empty()
+    }
+
+    /// `(inbound next offset, outbound next offset)` — the whole state of an
+    /// idle buffer (see [`Self::is_idle`]), for connection handover.
+    pub(crate) fn offsets(&self) -> (u64, u64) {
+        (self.next_offset, self.outbound_offset)
+    }
+
+    /// An idle buffer positioned at the given offsets (the inverse of
+    /// [`Self::offsets`]).
+    pub(crate) fn with_offsets(next_offset: u64, outbound_offset: u64) -> Self {
+        Self {
+            next_offset,
+            outbound_offset,
+            ..Self::default()
+        }
+    }
+
     /// Current outbound offset (how many bytes have been carved so far).
     pub(crate) fn outbound_offset_for_test(&self) -> u64 {
         self.outbound_offset

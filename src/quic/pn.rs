@@ -168,6 +168,30 @@ impl AckRanges {
     pub(crate) fn clear(&mut self) {
         self.ranges.clear();
     }
+
+    /// Rebuilds a set from `ranges` as returned by [`Self::ranges`]
+    /// (connection handover). `None` unless the ranges are well formed:
+    /// each `start <= end`, strictly descending, disjoint and not adjacent
+    /// (adjacent ranges would have been coalesced), at most
+    /// [`MAX_ACK_RANGES`] of them.
+    pub(crate) fn from_ranges(ranges: Vec<RangeInclusive<u64>>) -> Option<Self> {
+        if ranges.len() > MAX_ACK_RANGES {
+            return None;
+        }
+        for (i, r) in ranges.iter().enumerate() {
+            if r.start() > r.end() {
+                return None;
+            }
+            if i > 0 {
+                let above = &ranges[i - 1];
+                // `r` lies strictly below `above`, with a gap of at least one.
+                if r.end().checked_add(1)? >= *above.start() {
+                    return None;
+                }
+            }
+        }
+        Some(Self { ranges })
+    }
 }
 
 /// Per-PN-space transmit/receive state.

@@ -113,6 +113,11 @@ use crate::tls::{
     AlertDescription, Error, Tls13Transport, tls13_client_config, tls13_server_config,
 };
 
+// Export / import of an established server connection (live process
+// handover). A child module so it can reach the connection's private state.
+#[path = "handover.rs"]
+pub(crate) mod handover;
+
 /// Maps a TLS encryption level to its QUIC packet-number space
 /// (RFC 9000 §12.3). 0-RTT and 1-RTT share the Application space.
 #[inline]
@@ -988,6 +993,12 @@ pub struct QuicConnection {
     /// idle timer is measured from here; an idle connection is silently closed
     /// once `min(local, peer) max_idle_timeout` (floored at 3×PTO) elapses.
     last_recv_activity: Duration,
+    /// Idle time that had already elapsed, before this connection object
+    /// existed, at `last_recv_activity`: nonzero only on a connection rebuilt
+    /// by [`Self::import_established`] whose peer had been quiet for a while
+    /// in the exporting process. Shortens the idle deadline until the next
+    /// packet is processed, when it is reset.
+    idle_elapsed_before_start: Duration,
     /// IP ECN codepoint of the datagram currently being processed (set per
     /// [`Self::feed_datagram_from_with_ecn`]); each successfully-processed
     /// packet folds it into its space's `rx_ecn` totals (RFC 9000 §13.4).
@@ -1119,6 +1130,11 @@ pub struct QuicConnection {
 enum EngineSide {
     Client(Box<ClientConnection>),
     Server(Box<ServerConnection<OsRng>>),
+    /// A connection rebuilt by [`QuicConnection::import_established`]. The
+    /// handshake finished in another process; QUIC keeps the 1-RTT keys (and
+    /// does its own key updates, RFC 9001 §6), so no TLS engine is needed
+    /// any more — only the negotiated facts the accessors report.
+    Imported(Box<handover::ImportedTls>),
 }
 
 /// Per-packet metadata accumulated during [`QuicConnection::assemble_payload`]
@@ -1431,6 +1447,7 @@ impl QuicConnection {
             peer_ack_params_installed: false,
             peer_packet_seen: false,
             last_recv_activity: Duration::ZERO,
+            idle_elapsed_before_start: Duration::ZERO,
             current_rx_ecn: EcnCodepoint::NotEct,
             ecn_tx: EcnValidation::default(),
             ecn_acked: EcnCounts::default(),
@@ -1593,6 +1610,7 @@ impl QuicConnection {
             peer_ack_params_installed: false,
             peer_packet_seen: false,
             last_recv_activity: Duration::ZERO,
+            idle_elapsed_before_start: Duration::ZERO,
             current_rx_ecn: EcnCodepoint::NotEct,
             ecn_tx: EcnValidation::default(),
             ecn_acked: EcnCounts::default(),
@@ -2659,6 +2677,7 @@ impl QuicConnection {
         match &self.engine {
             EngineSide::Client(c) => c.peer_certificates(),
             EngineSide::Server(s) => s.peer_certificates(),
+            EngineSide::Imported(t) => &t.peer_certificates,
         }
     }
 
@@ -2670,6 +2689,20 @@ impl QuicConnection {
         match &self.engine {
             EngineSide::Client(c) => c.alpn_protocol(),
             EngineSide::Server(s) => s.alpn_protocol(),
+            EngineSide::Imported(t) => t.alpn.as_deref(),
+        }
+    }
+
+    /// The SNI host name the client offered (RFC 6066 §3), on a server once
+    /// the ClientHello has been processed. `None` on a client, and when the
+    /// client sent no `server_name`.
+    ///
+    /// Mirrors [`crate::tls::Connection::peer_server_name`].
+    pub fn peer_server_name(&self) -> Option<&str> {
+        match &self.engine {
+            EngineSide::Client(_) => None,
+            EngineSide::Server(s) => s.peer_server_name(),
+            EngineSide::Imported(t) => t.sni.as_deref(),
         }
     }
 
@@ -2686,10 +2719,14 @@ impl QuicConnection {
     /// Mirrors [`crate::tls::Connection::negotiated_group`].
     pub fn negotiated_group(&self) -> Option<crate::tls::NamedGroup> {
         match &self.engine {
-            EngineSide::Client(c) => c.negotiated_group(),
-            EngineSide::Server(s) => s.negotiated_group(),
+            EngineSide::Client(c) => c
+                .negotiated_group()
+                .and_then(crate::tls::NamedGroup::from_wire),
+            EngineSide::Server(s) => s
+                .negotiated_group()
+                .and_then(crate::tls::NamedGroup::from_wire),
+            EngineSide::Imported(t) => t.group,
         }
-        .and_then(crate::tls::NamedGroup::from_wire)
     }
 
     /// `true` when a HelloRetryRequest was part of this handshake
@@ -2700,6 +2737,7 @@ impl QuicConnection {
         match &self.engine {
             EngineSide::Client(c) => c.hello_retry_request_seen(),
             EngineSide::Server(s) => s.hello_retry_request_sent(),
+            EngineSide::Imported(t) => t.hello_retry_request,
         }
     }
 
@@ -2722,6 +2760,7 @@ impl QuicConnection {
     fn note_peer_packet_processed(&mut self) {
         self.peer_packet_seen = true;
         self.last_recv_activity = self.now_since_start();
+        self.idle_elapsed_before_start = Duration::ZERO;
     }
 
     /// Processes the ECN counts the peer echoed for the application space
@@ -2995,8 +3034,11 @@ impl QuicConnection {
     /// The idle-close deadline, measured from [`Self::start`] like the PTO
     /// surface, or `None` when no idle timeout is in force.
     fn idle_deadline(&self) -> Option<Duration> {
-        self.effective_idle_timeout()
-            .map(|t| self.last_recv_activity.saturating_add(t))
+        self.effective_idle_timeout().map(|t| {
+            self.last_recv_activity
+                .saturating_add(t)
+                .saturating_sub(self.idle_elapsed_before_start)
+        })
     }
 
     /// Time of the next internal event — the earliest of the RFC 9002
@@ -3289,6 +3331,7 @@ impl QuicConnection {
         match &self.engine {
             EngineSide::Client(_) => self.early_data_accepted,
             EngineSide::Server(s) => s.early_data_accepted().then_some(true),
+            EngineSide::Imported(t) => t.early_data_accepted.then_some(true),
         }
     }
 
@@ -3308,6 +3351,7 @@ impl QuicConnection {
         match &self.engine {
             EngineSide::Client(c) => c.psk_accepted(),
             EngineSide::Server(s) => s.psk_used(),
+            EngineSide::Imported(t) => t.psk_used,
         }
     }
 
@@ -4940,6 +4984,7 @@ impl QuicConnection {
                 self.negotiated_suite = match &self.engine {
                     EngineSide::Client(c) => c.negotiated_cipher_suite(),
                     EngineSide::Server(s) => s.negotiated_cipher_suite(),
+                    EngineSide::Imported(_) => None,
                 }
                 .or(match events.first() {
                     Some((_, _, sec)) if sec.len() == 32 => Some(0x1301),
@@ -5261,6 +5306,7 @@ impl QuicConnection {
         let engine_done = match &self.engine {
             EngineSide::Client(c) => !c.is_handshaking(),
             EngineSide::Server(s) => !s.is_handshaking(),
+            EngineSide::Imported(_) => true,
         };
         let keys_done = self.endpoint.crypto.at(Level::OneRtt).tx.is_some()
             && self.endpoint.crypto.at(Level::OneRtt).rx.is_some();
@@ -5310,7 +5356,7 @@ impl QuicConnection {
         }
         let accepted = match &self.engine {
             EngineSide::Client(c) => c.early_data_accepted(),
-            EngineSide::Server(_) => false,
+            EngineSide::Server(_) | EngineSide::Imported(_) => false,
         };
         self.early_data_accepted = Some(accepted);
         let lk = self.endpoint.crypto.at_mut(Level::EarlyData);
@@ -7077,6 +7123,11 @@ impl QuicConnection {
         let result = match &mut self.engine {
             EngineSide::Client(c) => c.process_quic_handshake_bytes(level, bytes),
             EngineSide::Server(s) => s.process_quic_handshake_bytes(level, bytes),
+            // The handshake is over and the engine stayed in the exporting
+            // process. A client sends no post-handshake TLS message over QUIC
+            // (there is no TLS KeyUpdate, RFC 9001 §6), so any CRYPTO byte
+            // that gets this far is unexpected — as the engine would judge.
+            EngineSide::Imported(_) => Err(Error::UnexpectedMessage),
         };
         if let Err(e) = &result {
             // RFC 9001 §4.8 — a TLS failure is reported as CRYPTO_ERROR

@@ -242,6 +242,30 @@ impl PnReplayWindow {
         (self.bits >> dist) & 1 == 0
     }
 
+    /// The raw window state `(top, low, bits, seeded)`, for connection
+    /// handover.
+    pub(crate) fn to_parts(&self) -> (u64, u64, u128, bool) {
+        (self.top, self.low, self.bits, self.seeded)
+    }
+
+    /// Rebuilds a window from [`Self::to_parts`]. An unseeded window is
+    /// always the empty one; a seeded one must have `low <= top` and bit 0
+    /// (the top itself) set.
+    pub(crate) fn from_parts(top: u64, low: u64, bits: u128, seeded: bool) -> Option<Self> {
+        if !seeded {
+            return Some(Self::new());
+        }
+        if low > top || bits & 1 == 0 {
+            return None;
+        }
+        Some(Self {
+            top,
+            low,
+            bits,
+            seeded,
+        })
+    }
+
     /// Records `pn` as accepted. Caller MUST have already checked
     /// [`Self::is_fresh`] returned `true`; otherwise the call is a
     /// no-op (the bit was already set).

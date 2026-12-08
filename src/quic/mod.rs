@@ -61,6 +61,7 @@ pub(crate) mod varint;
 pub mod version;
 
 pub use cid::ConnectionIdGenerator;
+pub use connection::handover::ExportedState;
 pub use connection::{
     CloseInfo, CloseInitiator, CloseKind, DEFAULT_MAX_IDLE_TIMEOUT_MS, QuicConfig, QuicConnection,
     QuicSession, Role,
