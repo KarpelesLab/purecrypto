@@ -269,6 +269,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
             // drain. Best effort — a socket error here is the writer's to
             // surface, and `Pending` keeps the interest armed.
             let _ = this.flush_wbuf(cx);
+            // The peer may keep the transport open after closing its TLS
+            // write side. Once all preceding plaintext is drained, the
+            // close_notify itself is EOF (RFC 8446 §6.1).
+            if this.conn.received_close_notify() {
+                return Poll::Ready(Ok(()));
+            }
             // 4. Need more ciphertext from the socket.
             let mut tmp = [0u8; 16 * 1024];
             let mut rb = ReadBuf::new(&mut tmp);
@@ -276,17 +282,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
                 Poll::Ready(Ok(())) => {
                     let filled = rb.filled();
                     if filled.is_empty() {
-                        // Transport EOF. RFC 8446 §6.1: a TLS peer signals
-                        // end-of-data with a `close_notify` alert. If the
-                        // transport closed WITHOUT one, the stream was
-                        // truncated — possibly by an attacker stripping the
-                        // tail — so we must surface an error rather than a
-                        // clean EOF. Only a received close_notify makes EOF
-                        // clean.
-                        if this.conn.received_close_notify() {
-                            // Orderly close: leave `buf` untouched (0 bytes).
-                            return Poll::Ready(Ok(()));
-                        }
+                        // Transport EOF before close_notify may be truncation.
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "peer closed connection without close_notify (possible truncation attack)",
@@ -533,6 +529,36 @@ mod tests {
             pump_raw_client(&mut client, &mut b)
         );
         (tls.unwrap(), stalls, client, b)
+    }
+
+    #[::tokio::test]
+    async fn close_notify_ends_reads_after_plaintext_with_transport_open() {
+        let (mut tls, _, mut client, mut pipe) = handshaken_pair().await;
+        client.send_application_data(b"bye").unwrap();
+        client.send_close_notify();
+        pipe.write_all(&client.write_tls()).await.unwrap();
+
+        // Keep the transport open while the reader drains the final record
+        // one byte at a time. The TLS alert alone should end the stream.
+        ::tokio::time::timeout(TIMEOUT, async {
+            let mut buf = [0u8; 1];
+            for byte in b"bye" {
+                assert_eq!(tls.read(&mut buf).await.unwrap(), 1);
+                assert_eq!(buf[0], *byte);
+            }
+            assert_eq!(tls.read(&mut buf).await.unwrap(), 0);
+            assert_eq!(tls.read(&mut buf).await.unwrap(), 0);
+        })
+        .await
+        .expect("TLS EOF waited for transport shutdown");
+    }
+
+    #[::tokio::test]
+    async fn transport_eof_without_close_notify_is_unexpected_eof() {
+        let (mut tls, _, _, mut pipe) = handshaken_pair().await;
+        pipe.shutdown().await.unwrap();
+        let err = tls.read(&mut [0u8; 1]).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     /// RFC 8446 §4.6.3: a peer's `KeyUpdate(update_requested)` must be
