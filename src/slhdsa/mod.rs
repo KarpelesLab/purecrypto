@@ -2,9 +2,9 @@
 //! the standardized form of SPHINCS+.
 //!
 //! All twelve parameter sets are supported (SHA-2 / SHAKE × 128/192/256 × s/f)
-//! through a runtime [`ParamSet`]. The scheme is built purely from the hash
-//! primitives this crate already provides; it needs `alloc` for the large
-//! signatures (up to ~50 KB) but no other foreign code.
+//! through a runtime [`ParamSet`]. The `sign_into` methods write signatures
+//! to caller-provided buffers without allocation. The `Vec`-returning
+//! methods require `alloc`. PKCS#8 and SPKI codecs require `der` and `alloc`.
 //!
 //! Signing is hedged by default and has a deterministic variant; both are
 //! validated against the FIPS 205 ACVP vectors.
@@ -45,7 +45,7 @@ fn wipe(v: &mut [u8]) {
 /// key bytes is allocated once at its final size — so no reallocation leaves
 /// an unwiped copy behind — and is wiped on drop. Byte-for-byte the same
 /// encoding as the generic writer.
-#[cfg(feature = "der")]
+#[cfg(all(feature = "alloc", feature = "der"))]
 fn secret_tlv(tag: u8, parts: &[&[u8]]) -> crate::zeroize::Zeroizing<alloc::vec::Vec<u8>> {
     let len: usize = parts.iter().map(|p| p.len()).sum();
     // Length octets of the long form (unused below 0x80).
@@ -2216,11 +2216,13 @@ impl PrivateKey {
         b[..bytes.len()].copy_from_slice(bytes);
         Ok(PrivateKey { set, bytes: b })
     }
+}
 
+#[cfg(all(feature = "alloc", feature = "der"))]
+impl PrivateKey {
     /// Encodes the private key as a PKCS#8 `PrivateKeyInfo` DER (matches the
     /// OpenSSL 3.5 SLH-DSA layout: `privateKey` OCTET STRING holds the raw
     /// `SK.seed ‖ SK.prf ‖ PK.seed ‖ PK.root` bytes).
-    #[cfg(feature = "der")]
     pub fn to_pkcs8_der(&self) -> Vec<u8> {
         use crate::der::{encode_integer, encode_sequence, oid_tlv, tag};
         let algid = encode_sequence(&oid_tlv(self.set.params().oid));
@@ -2235,7 +2237,6 @@ impl PrivateKey {
     }
 
     /// Encodes the private key as a PKCS#8 PEM document.
-    #[cfg(feature = "der")]
     pub fn to_pkcs8_pem(&self) -> alloc::string::String {
         crate::der::pem_encode(
             "PRIVATE KEY",
@@ -2246,7 +2247,6 @@ impl PrivateKey {
     /// Parses a PKCS#8 `PrivateKeyInfo` DER, returning `(set, key)`. The set is
     /// inferred from the embedded OID. Validates the key's root against the
     /// encoded `PK.root`.
-    #[cfg(feature = "der")]
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, Error> {
         use crate::der::{Reader, parse_oid};
         let mut r = Reader::new(der);
@@ -2267,7 +2267,6 @@ impl PrivateKey {
     }
 
     /// Parses a PKCS#8 PEM private key.
-    #[cfg(feature = "der")]
     pub fn from_pkcs8_pem(pem: &str) -> Result<Self, Error> {
         let der = crate::zeroize::Zeroizing::new(
             crate::der::pem_decode(pem, "PRIVATE KEY").map_err(|_| Error::Malformed)?,
@@ -2277,7 +2276,7 @@ impl PrivateKey {
 
     /// Encrypts the PKCS#8 encoding under PBES2 (RFC 5958 §3 + RFC 8018
     /// §6.2), returning the DER-encoded `EncryptedPrivateKeyInfo`.
-    #[cfg(all(feature = "der", feature = "kdf"))]
+    #[cfg(feature = "kdf")]
     pub fn to_pkcs8_der_encrypted(
         &self,
         password: &[u8],
@@ -2293,7 +2292,7 @@ impl PrivateKey {
     }
 
     /// PEM-wrapped variant of [`Self::to_pkcs8_der_encrypted`].
-    #[cfg(all(feature = "der", feature = "kdf"))]
+    #[cfg(feature = "kdf")]
     pub fn to_pkcs8_pem_encrypted(
         &self,
         password: &[u8],
@@ -2310,7 +2309,7 @@ impl PrivateKey {
 
     /// Parses an `EncryptedPrivateKeyInfo` DER and decrypts it back to a
     /// PKCS#8 SLH-DSA private key.
-    #[cfg(all(feature = "der", feature = "kdf"))]
+    #[cfg(feature = "kdf")]
     pub fn from_pkcs8_der_encrypted(der: &[u8], password: &[u8]) -> Result<Self, Error> {
         let inner = crate::zeroize::Zeroizing::new(
             crate::kdf::pbes2::decrypt(der, password).map_err(|_| Error::Malformed)?,
@@ -2319,7 +2318,7 @@ impl PrivateKey {
     }
 
     /// PEM-wrapped variant of [`Self::from_pkcs8_der_encrypted`].
-    #[cfg(all(feature = "der", feature = "kdf"))]
+    #[cfg(feature = "kdf")]
     pub fn from_pkcs8_pem_encrypted(pem: &str, password: &[u8]) -> Result<Self, Error> {
         let inner = crate::zeroize::Zeroizing::new(
             crate::kdf::pbes2::decrypt_pem(pem, password).map_err(|_| Error::Malformed)?,
@@ -2386,10 +2385,12 @@ impl PublicKey {
         b[..bytes.len()].copy_from_slice(bytes);
         Ok(PublicKey { set, bytes: b })
     }
+}
 
+#[cfg(all(feature = "alloc", feature = "der"))]
+impl PublicKey {
     /// Encodes the key as a PKIX `SubjectPublicKeyInfo` DER structure
     /// (draft-ietf-lamps-x509-slhdsa).
-    #[cfg(feature = "der")]
     pub fn to_spki_der(&self) -> Vec<u8> {
         use crate::der::{encode_bit_string, encode_sequence, oid_tlv};
         let algid = encode_sequence(&oid_tlv(self.set.params().oid));
@@ -2397,13 +2398,11 @@ impl PublicKey {
     }
 
     /// Encodes the key as a PKIX PEM document.
-    #[cfg(feature = "der")]
     pub fn to_spki_pem(&self) -> alloc::string::String {
         crate::der::pem_encode("PUBLIC KEY", &self.to_spki_der())
     }
 
     /// Parses a PKIX `SubjectPublicKeyInfo` DER structure for parameter `set`.
-    #[cfg(feature = "der")]
     pub fn from_spki_der(set: ParamSet, der: &[u8]) -> Result<Self, Error> {
         use crate::der::{Reader, parse_oid};
         let mut reader = Reader::new(der);
@@ -2425,7 +2424,6 @@ impl PublicKey {
     }
 
     /// Parses a PKIX PEM public key for parameter `set`.
-    #[cfg(feature = "der")]
     pub fn from_spki_pem(set: ParamSet, pem: &str) -> Result<Self, Error> {
         let der = crate::der::pem_decode(pem, "PUBLIC KEY").map_err(|_| Error::Malformed)?;
         Self::from_spki_der(set, &der)

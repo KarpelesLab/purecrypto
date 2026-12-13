@@ -127,6 +127,13 @@ jobs:
       - name: Build slhdsa without alloc
         run: cargo build --target ${{ matrix.target }} --no-default-features --features slhdsa
 
+      # A dependency can enable the DER reader without enabling the heap-backed
+      # key codecs. Check both feature combinations on each no_std target.
+      - name: Check post-quantum keys with DER
+        run: |
+          cargo check --lib --target ${{ matrix.target }} --no-default-features --features der,mldsa,mlkem,slhdsa
+          cargo check --lib --target ${{ matrix.target }} --no-default-features --features alloc,der,mldsa,mlkem,slhdsa
+
       # `aez` without alloc: encrypt/decrypt into caller buffers.
       - name: Build aez without alloc
         run: cargo build --target ${{ matrix.target }} --no-default-features --features aez

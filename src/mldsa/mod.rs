@@ -2,10 +2,9 @@
 //! standardized form of Dilithium.
 //!
 //! Three security levels are provided — ML-DSA-44, -65, and -87 — built on a
-//! single const-generic core (`K`, `L`) plus a per-level `Params` bundle. The
-//! module needs `alloc`: keys and signatures are returned as `Vec<u8>` (their
-//! sizes are fixed per level), while the heavy polynomial arithmetic stays on
-//! the stack.
+//! single const-generic core (`K`, `L`) plus a per-level `Params` bundle.
+//! Keys and signatures use fixed-size arrays and need no allocator.
+//! PKCS#8 and SPKI codecs require both `der` and `alloc`.
 //!
 //! Signing is hedged by default (32 bytes of fresh randomness) with a
 //! deterministic variant available; both are validated against the FIPS 204
@@ -49,7 +48,7 @@ use sample::{expand_mask_vec, sample_bounded_poly, sample_challenge, sample_ntt_
 /// key bytes is allocated once at its final size — so no reallocation leaves
 /// an unwiped copy behind — and is wiped on drop. Byte-for-byte the same
 /// encoding as the generic writer.
-#[cfg(feature = "der")]
+#[cfg(all(feature = "alloc", feature = "der"))]
 fn secret_tlv(tag: u8, parts: &[&[u8]]) -> crate::zeroize::Zeroizing<alloc::vec::Vec<u8>> {
     let len: usize = parts.iter().map(|p| p.len()).sum();
     // Length octets of the long form (unused below 0x80).
@@ -1049,7 +1048,10 @@ macro_rules! ml_dsa_level {
                 b.copy_from_slice(bytes);
                 Ok($sk(b, None))
             }
+        }
 
+        #[cfg(all(feature = "alloc", feature = "der"))]
+        impl $sk {
             /// Encodes the private key as a PKCS#8 `PrivateKeyInfo` DER.
             ///
             /// The `privateKey` OCTET STRING carries the LAMPS
@@ -1059,7 +1061,6 @@ macro_rules! ml_dsa_level {
             /// known (byte-for-byte identical to OpenSSL 3.5's default
             /// `seed-priv` output), or the `expandedKey` OCTET STRING form for
             /// keys imported from expanded bytes. OpenSSL 3.5 loads both.
-            #[cfg(feature = "der")]
             pub fn to_pkcs8_der(&self) -> Vec<u8> {
                 use crate::der::{encode_integer, encode_sequence, oid_tlv, tag};
                 // Every intermediate holding key bytes is built at its final
@@ -1088,7 +1089,6 @@ macro_rules! ml_dsa_level {
             }
 
             /// Encodes the private key as a PKCS#8 PEM document.
-            #[cfg(feature = "der")]
             pub fn to_pkcs8_pem(&self) -> alloc::string::String {
                 crate::der::pem_encode(
                     "PRIVATE KEY",
@@ -1104,7 +1104,6 @@ macro_rules! ml_dsa_level {
             /// untagged raw-expanded encoding purecrypto previously emitted. For
             /// the `both` form the seed is regenerated and checked against the
             /// supplied expanded key, which is rejected on mismatch.
-            #[cfg(feature = "der")]
             pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, Error> {
                 use crate::der::{Reader, parse_oid};
                 let mut r = Reader::new(der);
@@ -1180,7 +1179,6 @@ macro_rules! ml_dsa_level {
             }
 
             /// Parses a PKCS#8 PEM private key.
-            #[cfg(feature = "der")]
             pub fn from_pkcs8_pem(pem: &str) -> Result<Self, Error> {
                 let der = crate::zeroize::Zeroizing::new(
                     crate::der::pem_decode(pem, "PRIVATE KEY").map_err(|_| Error::Malformed)?,
@@ -1191,7 +1189,7 @@ macro_rules! ml_dsa_level {
             /// Encrypts the PKCS#8 encoding under PBES2 (RFC 5958 §3 +
             /// RFC 8018 §6.2), returning the DER-encoded
             /// `EncryptedPrivateKeyInfo`.
-            #[cfg(all(feature = "der", feature = "kdf"))]
+            #[cfg(feature = "kdf")]
             pub fn to_pkcs8_der_encrypted(
                 &self,
                 password: &[u8],
@@ -1207,7 +1205,7 @@ macro_rules! ml_dsa_level {
             }
 
             /// PEM-wrapped variant of [`Self::to_pkcs8_der_encrypted`].
-            #[cfg(all(feature = "der", feature = "kdf"))]
+            #[cfg(feature = "kdf")]
             pub fn to_pkcs8_pem_encrypted(
                 &self,
                 password: &[u8],
@@ -1224,7 +1222,7 @@ macro_rules! ml_dsa_level {
 
             /// Parses an `EncryptedPrivateKeyInfo` DER and decrypts it
             /// back to a PKCS#8 ML-DSA private key.
-            #[cfg(all(feature = "der", feature = "kdf"))]
+            #[cfg(feature = "kdf")]
             pub fn from_pkcs8_der_encrypted(der: &[u8], password: &[u8]) -> Result<Self, Error> {
                 let inner = crate::zeroize::Zeroizing::new(
                     crate::kdf::pbes2::decrypt(der, password).map_err(|_| Error::Malformed)?,
@@ -1233,7 +1231,7 @@ macro_rules! ml_dsa_level {
             }
 
             /// PEM-wrapped variant of [`Self::from_pkcs8_der_encrypted`].
-            #[cfg(all(feature = "der", feature = "kdf"))]
+            #[cfg(feature = "kdf")]
             pub fn from_pkcs8_pem_encrypted(pem: &str, password: &[u8]) -> Result<Self, Error> {
                 let inner = crate::zeroize::Zeroizing::new(
                     crate::kdf::pbes2::decrypt_pem(pem, password)
@@ -1294,10 +1292,12 @@ macro_rules! ml_dsa_level {
                 crate::ct::declassify(&tr);
                 $pk(pk, tr)
             }
+        }
 
+        #[cfg(all(feature = "alloc", feature = "der"))]
+        impl $pk {
             /// Encodes the key as a PKIX `SubjectPublicKeyInfo` DER structure
             /// (draft-ietf-lamps-dilithium-certificates).
-            #[cfg(feature = "der")]
             pub fn to_spki_der(&self) -> Vec<u8> {
                 use crate::der::{encode_bit_string, encode_sequence, oid_tlv};
                 let algid = encode_sequence(&oid_tlv($oid));
@@ -1305,13 +1305,11 @@ macro_rules! ml_dsa_level {
             }
 
             /// Encodes the key as a PKIX PEM document.
-            #[cfg(feature = "der")]
             pub fn to_spki_pem(&self) -> alloc::string::String {
                 crate::der::pem_encode("PUBLIC KEY", &self.to_spki_der())
             }
 
             /// Parses a PKIX `SubjectPublicKeyInfo` DER structure.
-            #[cfg(feature = "der")]
             pub fn from_spki_der(der: &[u8]) -> Result<Self, Error> {
                 use crate::der::{Reader, parse_oid};
                 let mut reader = Reader::new(der);
@@ -1333,7 +1331,6 @@ macro_rules! ml_dsa_level {
             }
 
             /// Parses a PKIX PEM public key.
-            #[cfg(feature = "der")]
             pub fn from_spki_pem(pem: &str) -> Result<Self, Error> {
                 let der = crate::der::pem_decode(pem, "PUBLIC KEY").map_err(|_| Error::Malformed)?;
                 Self::from_spki_der(&der)
@@ -1343,29 +1340,14 @@ macro_rules! ml_dsa_level {
 }
 
 /// `id-ml-dsa-44` (2.16.840.1.101.3.4.3.17).
-#[cfg(feature = "der")]
+#[cfg(all(feature = "alloc", feature = "der"))]
 const OID_44: &[u64] = &[2, 16, 840, 1, 101, 3, 4, 3, 17];
 /// `id-ml-dsa-65` (2.16.840.1.101.3.4.3.18).
-#[cfg(feature = "der")]
+#[cfg(all(feature = "alloc", feature = "der"))]
 const OID_65: &[u64] = &[2, 16, 840, 1, 101, 3, 4, 3, 18];
 /// `id-ml-dsa-87` (2.16.840.1.101.3.4.3.19).
-#[cfg(feature = "der")]
+#[cfg(all(feature = "alloc", feature = "der"))]
 const OID_87: &[u64] = &[2, 16, 840, 1, 101, 3, 4, 3, 19];
-
-// Without `der` the `ml_dsa_level!` macro never references these (the SPKI
-// methods that use the OID are themselves `#[cfg(feature = "der")]`), but the
-// macro's positional `$oid` argument is always required, so empty placeholders
-// keep the invocations well-formed. They are intentionally unused in this
-// config — e.g. under `hazmat-mldsa` without `der`.
-#[cfg(not(feature = "der"))]
-#[allow(dead_code)]
-const OID_44: &[u64] = &[];
-#[cfg(not(feature = "der"))]
-#[allow(dead_code)]
-const OID_65: &[u64] = &[];
-#[cfg(not(feature = "der"))]
-#[allow(dead_code)]
-const OID_87: &[u64] = &[];
 
 ml_dsa_level!(
     /// An ML-DSA-44 private (signing) key.

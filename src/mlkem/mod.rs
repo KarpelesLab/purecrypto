@@ -7,6 +7,7 @@
 //!
 //! This is a `no_std`, allocation-free implementation: keys, ciphertexts and
 //! all intermediate state live on the stack as fixed-size arrays.
+//! PKCS#8 and SPKI codecs require both `der` and `alloc`.
 //! Randomness is supplied through the [`RngCore`] trait;
 //! deterministic constructors (`from_seeds`, `encapsulate_deterministic`)
 //! expose the FIPS 203 internal functions for known-answer testing.
@@ -52,7 +53,7 @@ use crate::rng::RngCore;
 /// key bytes is allocated once at its final size — so no reallocation leaves
 /// an unwiped copy behind — and is wiped on drop. Byte-for-byte the same
 /// encoding as the generic writer.
-#[cfg(feature = "der")]
+#[cfg(all(feature = "alloc", feature = "der"))]
 fn secret_tlv(tag: u8, parts: &[&[u8]]) -> crate::zeroize::Zeroizing<alloc::vec::Vec<u8>> {
     let len: usize = parts.iter().map(|p| p.len()).sum();
     // Length octets of the long form (unused below 0x80).
@@ -93,7 +94,7 @@ pub const SHARED_SECRET_BYTES: usize = 32;
 #[cfg(feature = "key")]
 mod key_impl;
 
-#[cfg(feature = "der")]
+#[cfg(all(feature = "alloc", feature = "der"))]
 mod oids {
     /// `id-alg-ml-kem-512`  — 2.16.840.1.101.3.4.4.1.
     pub(crate) const ML_KEM_512: &[u64] = &[2, 16, 840, 1, 101, 3, 4, 4, 1];
@@ -384,7 +385,7 @@ macro_rules! ml_kem_set {
 
         /// PKCS#8 for the decapsulation key, using the LAMPS
         /// `ML-KEM-PrivateKey` CHOICE (draft-ietf-lamps-kyber-certificates).
-        #[cfg(feature = "der")]
+        #[cfg(all(feature = "alloc", feature = "der"))]
         impl $dk_name {
             /// Encodes the key as a PKCS#8 `PrivateKeyInfo` DER.
             ///
@@ -528,7 +529,7 @@ macro_rules! ml_kem_set {
             /// Encrypts the PKCS#8 encoding under PBES2 (RFC 5958 §3 +
             /// RFC 8018 §6.2), returning the DER-encoded
             /// `EncryptedPrivateKeyInfo`.
-            #[cfg(all(feature = "kdf", feature = "der"))]
+            #[cfg(feature = "kdf")]
             pub fn to_pkcs8_der_encrypted(
                 &self,
                 password: &[u8],
@@ -544,7 +545,7 @@ macro_rules! ml_kem_set {
             }
 
             /// PEM-wrapped variant of [`Self::to_pkcs8_der_encrypted`].
-            #[cfg(all(feature = "kdf", feature = "der"))]
+            #[cfg(feature = "kdf")]
             pub fn to_pkcs8_pem_encrypted(
                 &self,
                 password: &[u8],
@@ -561,7 +562,7 @@ macro_rules! ml_kem_set {
 
             /// Parses an `EncryptedPrivateKeyInfo` DER and decrypts it
             /// back to a PKCS#8 ML-KEM decapsulation key.
-            #[cfg(all(feature = "kdf", feature = "der"))]
+            #[cfg(feature = "kdf")]
             pub fn from_pkcs8_der_encrypted(
                 der: &[u8],
                 password: &[u8],
@@ -574,7 +575,7 @@ macro_rules! ml_kem_set {
             }
 
             /// PEM-wrapped variant of [`Self::from_pkcs8_der_encrypted`].
-            #[cfg(all(feature = "kdf", feature = "der"))]
+            #[cfg(feature = "kdf")]
             pub fn from_pkcs8_pem_encrypted(
                 pem: &str,
                 password: &[u8],
@@ -588,7 +589,7 @@ macro_rules! ml_kem_set {
         }
 
         /// PKIX `SubjectPublicKeyInfo` for the encapsulation key.
-        #[cfg(feature = "der")]
+        #[cfg(all(feature = "alloc", feature = "der"))]
         impl $ek_name {
             /// Encodes the key as a PKIX `SubjectPublicKeyInfo` DER structure.
             pub fn to_spki_der(&self) -> alloc::vec::Vec<u8> {
