@@ -21,8 +21,8 @@ use purecrypto::zeroize::Zeroizing;
 const USAGE: &str = "\
 purecrypto pkeyutl <subcommand>
 
-  encrypt -inkey FILE [-pubin] -pkeyopt OPT [-in FILE] [-out FILE]
-  decrypt -inkey FILE          -pkeyopt OPT [-in FILE] [-out FILE]
+  encrypt -inkey FILE [-pubin] [-pkeyopt OPT] [-in FILE] [-out FILE]
+  decrypt -inkey FILE          [-pkeyopt OPT] [-in FILE] [-out FILE]
   sign    -inkey FILE          [-pkeyopt OPT] -in FILE -out FILE
   verify  -inkey FILE [-pubin] [-pkeyopt OPT] -sigfile FILE -in FILE
 
@@ -35,46 +35,66 @@ must update a key file. -pubin requires a PUBLIC KEY (SPKI) PEM.
   rsa_padding_mode:pss         RSA-PSS signature
   rsa_oaep_md:NAME             OAEP hash, any `purecrypto hash` name (default sha256)
   rsa_oaep_label:HEX           OAEP label (default empty)
-  digest:sha224|sha256|sha384|sha512|sha1   hash for sign/verify (default sha256)
+  digest:sha224|sha256|sha384|sha512|sha1   RSA/ECDSA only (no SHA-1 with PSS)
+  Defaults to sha384 for P-384, sha512 for P-521, sha256 otherwise.
 
 SM2 (GB/T 32918 / RFC 8998): an SM2 key auto-routes to SM2-DSA (sign/verify,
 DER Ecdsa-Sig-Value) and SM2-PKE (encrypt/decrypt). Use -id STR to override the
 default signer identity (1234567812345678).";
 
-/// Returns all `-pkeyopt key:value` entries.
-fn pkeyopts(args: &Args) -> Vec<(String, String)> {
-    args.values("-pkeyopt")
-        .into_iter()
-        .map(|v| {
-            let (k, val) = v.split_once(':').unwrap_or((v, ""));
-            (k.to_string(), val.to_string())
-        })
-        .collect()
-}
-
 #[derive(Default)]
-struct Opts {
-    padding: Option<String>,
-    oaep_md: Option<String>,
-    oaep_label: Vec<u8>,
-    digest: Option<String>,
+struct Opts<'a> {
+    padding: Option<&'a str>,
+    oaep_md: Option<&'a str>,
+    oaep_label: Option<Vec<u8>>,
+    digest: Option<&'a str>,
+    id: Option<&'a str>,
 }
 
-fn parse_opts(args: &Args) -> Opts {
-    let mut opts = Opts::default();
-    for (k, v) in pkeyopts(args) {
-        match k.as_str() {
-            "rsa_padding_mode" => opts.padding = Some(v),
-            "rsa_oaep_md" => opts.oaep_md = Some(v),
+fn parse_opts<'a>(args: &'a Args, sub: &str) -> Opts<'a> {
+    let mut opts = Opts {
+        id: args.value("-id"),
+        ..Opts::default()
+    };
+    for option in args.values("-pkeyopt") {
+        let (k, v) = option
+            .split_once(':')
+            .unwrap_or_else(|| die("expected -pkeyopt key:value"));
+        let duplicate = match k {
+            "rsa_padding_mode" => opts.padding.replace(v).is_some(),
+            "rsa_oaep_md" => opts.oaep_md.replace(v).is_some(),
             "rsa_oaep_label" => {
-                opts.oaep_label =
-                    crate::util::from_hex(&v).unwrap_or_else(|| die("rsa_oaep_label must be hex"));
+                let label =
+                    crate::util::from_hex(v).unwrap_or_else(|| die("rsa_oaep_label must be hex"));
+                opts.oaep_label.replace(label).is_some()
             }
-            "digest" => opts.digest = Some(v),
+            "digest" => opts.digest.replace(v).is_some(),
             other => die(format!("unknown -pkeyopt key: {other}")),
+        };
+        if duplicate {
+            die(format!("duplicate -pkeyopt key: {k}"));
         }
     }
+
+    let signing = matches!(sub, "sign" | "verify");
+    if !signing && (opts.id.is_some() || opts.digest.is_some()) {
+        die("digest and -id are only valid for sign and verify");
+    }
+    if (opts.oaep_md.is_some() || opts.oaep_label.is_some())
+        && (signing || opts.padding != Some("oaep"))
+    {
+        die("rsa_oaep_md and rsa_oaep_label require rsa_padding_mode:oaep for encrypt or decrypt");
+    }
     opts
+}
+
+impl Opts<'_> {
+    // Stateful signatures and SM2 encryption have no tunable options.
+    fn require_none(&self, algorithm: &str) {
+        if self.padding.is_some() || self.digest.is_some() || self.id.is_some() {
+            die(format!("{algorithm} does not accept -pkeyopt or -id"));
+        }
+    }
 }
 
 // The RSA-2048 / -3072 / -4096 variant dominates the enum size, but the value
@@ -139,19 +159,13 @@ fn load_priv_dyn(raw: &[u8]) -> Box<dyn KeyPriv> {
 
 /// The OAEP digest named by `-pkeyopt rsa_oaep_md:` (default SHA-256),
 /// resolved through the shared `hash::HashAlgorithm` name table.
-fn oaep_md(opts: &Opts) -> HashAlgorithm {
-    let md = opts.oaep_md.as_deref().unwrap_or("sha256");
+fn oaep_md(opts: &Opts<'_>) -> HashAlgorithm {
+    let md = opts.oaep_md.unwrap_or("sha256");
     HashAlgorithm::from_name(md).unwrap_or_else(|| die(format!("unsupported rsa_oaep_md: {md}")))
 }
 
-/// Maps the RSA `-pkeyopt digest:` choice onto a [`KeyHash`], reproducing the
-/// previous per-path validation: SHA-1 is rejected for PSS and (when signing)
-/// warned for PKCS#1 v1.5; unknown digests die.
-fn rsa_digest(opts: &Opts, pss: bool, warn_sha1: bool) -> KeyHash {
-    let name = opts.digest.as_deref().unwrap_or("sha256");
-    // `KeyHash` (= `hash::HashAlgorithm`) names every digest the crate
-    // implements; only the SHA-2 family (plus SHA-1, for non-PSS interop) has
-    // an RSA signature encoding behind the key facade.
+/// The RSA and ECDSA digest choices supported by the key facade.
+fn signature_digest(name: &str, pss: bool, warn_sha1: bool) -> KeyHash {
     match KeyHash::from_name(name) {
         Some(h @ (KeyHash::Sha224 | KeyHash::Sha256 | KeyHash::Sha384 | KeyHash::Sha512)) => h,
         Some(KeyHash::Sha1) if !pss => {
@@ -164,34 +178,46 @@ fn rsa_digest(opts: &Opts, pss: bool, warn_sha1: bool) -> KeyHash {
             KeyHash::Sha1
         }
         _ if pss => die(format!("unsupported RSA-PSS digest: {name}")),
-        _ => die(format!("unsupported RSA digest: {name}")),
+        _ => die(format!("unsupported signature digest: {name}")),
     }
 }
 
-/// Builds the [`SignParams`] for a `sign`/`verify` call from the key's
-/// algorithm and the `-pkeyopt` flags, reproducing the previous dispatch:
-/// curve-implied hash and DER `Ecdsa-Sig-Value` for ECDSA, the SM2 signer id +
-/// DER for SM2, opt-driven hash/padding for RSA, and scheme defaults (ignored
-/// params) for EdDSA / ML-DSA / SLH-DSA. `id` is only read for SM2; `warn_sha1`
-/// is set on the signing path. Used for both `sign` and `verify` (`id` is empty
-/// for verify, where SM2 is handled separately).
-fn build_params<'a>(
-    alg: KeyAlg,
-    opts: &Opts,
-    id: &'a [u8],
-    pss: bool,
-    warn_sha1: bool,
-) -> SignParams<'a> {
+/// Apply the same digest, padding and encoding choices to both operations.
+/// Explicit options take precedence over curve defaults.
+fn build_params<'a>(alg: KeyAlg, opts: &Opts<'a>, warn_sha1: bool) -> SignParams<'a> {
+    if alg != KeyAlg::Rsa && opts.padding.is_some() {
+        die("rsa_padding_mode requires an RSA key");
+    }
+    if alg != KeyAlg::Sm2 && opts.id.is_some() {
+        die("-id requires an SM2 key");
+    }
     let p = SignParams::new();
     match alg {
         KeyAlg::Rsa => {
-            let p = p.hash(rsa_digest(opts, pss, warn_sha1));
+            let pss = match opts.padding {
+                Some("pss") => true,
+                None | Some("pkcs1") => false,
+                Some(other) => die(format!(
+                    "unsupported rsa_padding_mode for sign/verify: {other}"
+                )),
+            };
+            let hash = signature_digest(opts.digest.unwrap_or("sha256"), pss, warn_sha1);
+            let p = p.hash(hash);
             if pss { p } else { p.pkcs1v15() }
         }
-        KeyAlg::P256 | KeyAlg::Secp256k1 => p.hash(KeyHash::Sha256).sig_encoding(SigEncoding::Der),
-        KeyAlg::P384 => p.hash(KeyHash::Sha384).sig_encoding(SigEncoding::Der),
-        KeyAlg::P521 => p.hash(KeyHash::Sha512).sig_encoding(SigEncoding::Der),
-        KeyAlg::Sm2 => p.context(id).sig_encoding(SigEncoding::Der),
+        KeyAlg::P256 | KeyAlg::Secp256k1 | KeyAlg::P384 | KeyAlg::P521 => {
+            let default = match alg {
+                KeyAlg::P384 => "sha384",
+                KeyAlg::P521 => "sha512",
+                _ => "sha256",
+            };
+            let hash = signature_digest(opts.digest.unwrap_or(default), false, warn_sha1);
+            p.hash(hash).sig_encoding(SigEncoding::Der)
+        }
+        _ if opts.digest.is_some() => die("digest requires a supported ECDSA or RSA key"),
+        KeyAlg::Sm2 => p
+            .context(opts.id.map(str::as_bytes).unwrap_or(DEFAULT_ID))
+            .sig_encoding(SigEncoding::Der),
         _ => p,
     }
 }
@@ -396,15 +422,6 @@ fn stateful_verify(raw: &[u8], msg: &[u8], sig: &[u8]) -> Option<bool> {
     Some(ok)
 }
 
-/// The SM2 signer identity `Z_A` (GB/T 32918.2). Defaults to the standard
-/// `1234567812345678`; `-id STR` overrides it with raw UTF-8 bytes.
-fn sm2_id(args: &Args) -> Vec<u8> {
-    match args.value("-id").or_else(|| args.value("--id")) {
-        Some(s) => s.as_bytes().to_vec(),
-        None => DEFAULT_ID.to_vec(),
-    }
-}
-
 /// Input to verification or encryption. SM2 has its own SPKI decoder.
 /// A private key may be raw stateful key bytes or a PEM document.
 #[allow(clippy::large_enum_variant)]
@@ -461,11 +478,10 @@ fn warn_pkcs1_padding(decrypt: bool) {
     }
 }
 
-fn run_encrypt(args: Args) {
+fn run_encrypt(args: &Args, opts: &Opts<'_>) {
     let in_path = args.value("-in").or_else(|| args.value("--in"));
     let pt = read_input(in_path);
-    let opts = parse_opts(&args);
-    let padding = opts.padding.as_deref().unwrap_or("pkcs1");
+    let padding = opts.padding.unwrap_or("pkcs1");
     let inkey = args
         .value("-inkey")
         .or_else(|| args.value("--inkey"))
@@ -473,6 +489,7 @@ fn run_encrypt(args: Args) {
     let out_path = args.value("-out");
     crate::util::protect_key_file(inkey.as_ref(), out_path);
     let encrypt_sm2 = |pk: Sm2PublicKey| {
+        opts.require_none("SM2 encryption");
         let ct = pk
             .encrypt(&pt, &mut OsRng)
             .unwrap_or_else(|e| die(format!("SM2 encrypt failed: {e:?}")));
@@ -492,8 +509,8 @@ fn run_encrypt(args: Args) {
     }
     let ct = match padding {
         "oaep" => {
-            dispatch_digest!(oaep_md(&opts), |D| {
-                rsa.encrypt_oaep::<D, _>(&pt, &opts.oaep_label, &mut OsRng)
+            dispatch_digest!(oaep_md(opts), |D| {
+                rsa.encrypt_oaep::<D, _>(&pt, opts.oaep_label.as_deref().unwrap_or_default(), &mut OsRng)
                     .unwrap_or_else(|e| die(format!("OAEP encrypt failed: {e}")))
             }, _ => die("unsupported rsa_oaep_md"))
         }
@@ -505,11 +522,10 @@ fn run_encrypt(args: Args) {
     write_output(out_path, &ct);
 }
 
-fn run_decrypt(args: Args) {
+fn run_decrypt(args: &Args, opts: &Opts<'_>) {
     let in_path = args.value("-in").or_else(|| args.value("--in"));
     let ct = read_input(in_path);
-    let opts = parse_opts(&args);
-    let padding = opts.padding.as_deref().unwrap_or("pkcs1");
+    let padding = opts.padding.unwrap_or("pkcs1");
     let inkey = args
         .value("-inkey")
         .or_else(|| args.value("--inkey"))
@@ -517,6 +533,7 @@ fn run_decrypt(args: Args) {
     let key = load_priv(inkey);
     // SM2 hybrid PKE decrypt routes to the SM2 private key.
     if let PrivKey::Sm2(sk) = &key {
+        opts.require_none("SM2 decryption");
         // Fixed failure string (see the RSA paths below): the C3 tag check vs
         // malformed-C1 vs length causes must stay indistinguishable.
         let pt = sk.decrypt(&ct).unwrap_or_else(|_| die("decrypt failed"));
@@ -548,8 +565,8 @@ fn run_decrypt(args: Args) {
     // back plaintext that does not decode. That is the point.
     let pt = match padding {
         "oaep" => {
-            dispatch_digest!(oaep_md(&opts), |D| {
-                rsa.decrypt_oaep::<D>(&ct, &opts.oaep_label)
+            dispatch_digest!(oaep_md(opts), |D| {
+                rsa.decrypt_oaep::<D>(&ct, opts.oaep_label.as_deref().unwrap_or_default())
                     .unwrap_or_else(|_| die("decrypt failed"))
             }, _ => die("unsupported rsa_oaep_md"))
         }
@@ -563,13 +580,12 @@ fn run_decrypt(args: Args) {
     write_output_with_mode(out_path, &pt, /* private = */ true);
 }
 
-fn run_sign(args: Args) {
+fn run_sign(args: &Args, opts: &Opts<'_>) {
     let in_path = args
         .value("-in")
         .or_else(|| args.value("--in"))
         .unwrap_or_else(|| die("missing -in FILE"));
     let msg = read_input(Some(in_path));
-    let opts = parse_opts(&args);
     let inkey = args
         .value("-inkey")
         .or_else(|| args.value("--inkey"))
@@ -582,6 +598,7 @@ fn run_sign(args: Args) {
 
     let raw = Zeroizing::new(read_secret_file(inkey));
     if parse_stateful(&raw).is_some() {
+        opts.require_none("stateful signatures");
         if inkey == "-" {
             die("stateful signing (LMS/HSS/XMSS) requires -inkey FILE, not stdin");
         }
@@ -592,16 +609,14 @@ fn run_sign(args: Args) {
     }
 
     let key = load_priv_dyn(&raw);
-    let pss = matches!(opts.padding.as_deref(), Some("pss"));
-    let id = sm2_id(&args);
-    let params = build_params(key.algorithm(), &opts, &id, pss, /* warn_sha1 */ true);
+    let params = build_params(key.algorithm(), opts, /* warn_sha1 */ true);
     let sig = key
         .sign(&msg, &params, &mut OsRng)
         .unwrap_or_else(|e| die(format!("sign failed: {e}")));
     write_output(Some(out_path), &sig);
 }
 
-fn run_verify(args: Args) {
+fn run_verify(args: &Args, opts: &Opts<'_>) {
     let in_path = args
         .value("-in")
         .or_else(|| args.value("--in"))
@@ -616,14 +631,13 @@ fn run_verify(args: Args) {
         .value("-inkey")
         .or_else(|| args.value("--inkey"))
         .unwrap_or_else(|| die("missing -inkey"));
-    let opts = parse_opts(&args);
-    let pss = matches!(opts.padding.as_deref(), Some("pss"));
 
     let pub_key: Box<dyn key::PublicKey> = match read_key_input(inkey, args.flag("-pubin")) {
         KeyInput::Public(pk) => pk.into_dyn(),
         KeyInput::Sm2Public(pk) => Box::new(pk),
         KeyInput::Private(raw) => {
             if let Some(ok) = stateful_verify(&raw, &msg, &sig) {
+                opts.require_none("stateful signatures");
                 report_verify(ok);
                 return;
             }
@@ -632,14 +646,7 @@ fn run_verify(args: Args) {
                 .unwrap_or_else(|e| die(format!("cannot derive public key: {e}")))
         }
     };
-    let id = sm2_id(&args);
-    let params = build_params(
-        pub_key.algorithm(),
-        &opts,
-        &id,
-        pss,
-        /* warn_sha1 */ false,
-    );
+    let params = build_params(pub_key.algorithm(), opts, /* warn_sha1 */ false);
     let ok = pub_key.verify(&msg, &sig, &params).is_ok();
     report_verify(ok);
 }
@@ -662,11 +669,12 @@ pub(crate) fn run(args: Args) {
     if matches!(sub, "sign" | "decrypt") && args.flag("-pubin") {
         die("-pubin is only valid for encrypt and verify");
     }
+    let opts = parse_opts(&args, sub);
     match sub {
-        "encrypt" => run_encrypt(args),
-        "decrypt" => run_decrypt(args),
-        "sign" => run_sign(args),
-        "verify" => run_verify(args),
+        "encrypt" => run_encrypt(&args, &opts),
+        "decrypt" => run_decrypt(&args, &opts),
+        "sign" => run_sign(&args, &opts),
+        "verify" => run_verify(&args, &opts),
         "" => die(USAGE),
         other => die(format!("unknown pkeyutl subcommand '{other}'\n\n{USAGE}")),
     }

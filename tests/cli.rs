@@ -5450,6 +5450,89 @@ fn pkeyutl_rsa_sha1_sign_warns_verify_silent() {
 }
 
 #[test]
+fn pkeyutl_ecdsa_honors_explicit_digest() {
+    use purecrypto::ec::{BoxedEcdsaPrivateKey, BoxedEcdsaSignature};
+    use purecrypto::hash::{Sha256, Sha384};
+
+    let dir = std::env::temp_dir().join(format!("pc_digest_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = |n: &str| dir.join(n).to_str().unwrap().to_string();
+    let msg = b"signature digest";
+    std::fs::write(p("msg"), msg).unwrap();
+    assert!(
+        run(
+            &[
+                "genpkey",
+                "-algorithm",
+                "EC",
+                "-curve",
+                "P-384",
+                "-out",
+                &p("key")
+            ],
+            b""
+        )
+        .1
+    );
+    let sign = |opt: &str| {
+        run_capture(
+            &[
+                "pkeyutl",
+                "sign",
+                "-inkey",
+                &p("key"),
+                "-in",
+                &p("msg"),
+                "-out",
+                &p("sig"),
+                "-pkeyopt",
+                opt,
+            ],
+            b"",
+        )
+    };
+    for opt in [
+        "digest:unknown",
+        "rsa_padding_mode:pss",
+        "rsa_oaep_md:sha256",
+    ] {
+        let (_, err, ok) = sign(opt);
+        assert!(!ok && !dir.join("sig").exists(), "{opt}: {err}");
+    }
+    let (_, err, ok) = sign("digest:sha256");
+    assert!(ok, "{err}");
+    // Verify with an explicit hash outside the CLI's sign/verify dispatch.
+    let key = BoxedEcdsaPrivateKey::from_sec1_pem(&std::fs::read_to_string(p("key")).unwrap())
+        .unwrap()
+        .public_key();
+    let sig = BoxedEcdsaSignature::from_der(&std::fs::read(p("sig")).unwrap()).unwrap();
+    key.verify::<Sha256>(msg, &sig).unwrap();
+    assert!(key.verify::<Sha384>(msg, &sig).is_err());
+    let verify = |opt: &str| {
+        run_capture(
+            &[
+                "pkeyutl",
+                "verify",
+                "-inkey",
+                &p("key"),
+                "-in",
+                &p("msg"),
+                "-sigfile",
+                &p("sig"),
+                "-pkeyopt",
+                opt,
+            ],
+            b"",
+        )
+    };
+    assert!(verify("digest:sha256").2);
+    assert!(!verify("digest:sha512").2);
+    assert!(!verify("digest:unknown").2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn pkeyutl_rsa_pss_sign_verify() {
     let dir = std::env::temp_dir().join(format!("pc_pss_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -5474,6 +5557,28 @@ fn pkeyutl_rsa_pss_sign_verify() {
     assert!(ok);
     std::fs::write(dir.join("rsa.pub"), pub_pem).unwrap();
     std::fs::write(dir.join("msg.bin"), b"pss message").unwrap();
+    for opt in [
+        "rsa_padding_mode:oaep",
+        "rsa_padding_mode:unknown",
+        "rsa_oaep_label:AB",
+    ] {
+        let (_, err, ok) = run_capture(
+            &[
+                "pkeyutl",
+                "sign",
+                "-inkey",
+                &p("rsa.key"),
+                "-in",
+                &p("msg.bin"),
+                "-out",
+                &p("bad.sig"),
+                "-pkeyopt",
+                opt,
+            ],
+            b"",
+        );
+        assert!(!ok && !dir.join("bad.sig").exists(), "{opt}: {err}");
+    }
 
     assert!(
         run(
@@ -7190,6 +7295,22 @@ fn stateful_sign_validates_out_before_advancing() {
         &before,
     );
     assert!(!ok && err.contains("stateful signing"), "{err}");
+    let (_, err, ok) = run_capture(
+        &[
+            "pkeyutl",
+            "sign",
+            "-inkey",
+            &p("lms.key"),
+            "-in",
+            &p("msg.bin"),
+            "-out",
+            &p("msg.sig"),
+            "-pkeyopt",
+            "digest:sha256",
+        ],
+        b"",
+    );
+    assert!(!ok && err.contains("-pkeyopt"), "{err}");
     assert!(!dir.join("msg.sig").exists());
     assert_eq!(
         std::fs::read(dir.join("lms.key")).unwrap(),
