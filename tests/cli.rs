@@ -4749,7 +4749,7 @@ fn output_collisions_leave_key_files_untouched() {
     let ec = p("ec.pem");
     assert!(run(&["genpkey", "-algorithm", "EC", "-out", &ec], b"").1);
     sign(&ec, &ec);
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         fs::hard_link(&ec, dir.join("hard")).unwrap();
         sign(&ec, &p("hard"));

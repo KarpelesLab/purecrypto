@@ -553,8 +553,8 @@ pub(crate) fn read_input(path: Option<&str>) -> Vec<u8> {
     }
 }
 
-/// Compare existing files by identity (including hard links on Unix) and
-/// fresh paths by the resolved parent and file name. In particular, a
+/// Compare existing files by identity (including hard links on Unix and
+/// Windows) and fresh paths by the resolved parent and file name. In particular, a
 /// not-yet-created key and `dir/../key` can denote the same destination.
 fn same_destination(a: &Path, b: &Path) -> std::io::Result<bool> {
     use std::fs;
@@ -579,7 +579,35 @@ fn same_destination(a: &Path, b: &Path) -> std::io::Result<bool> {
             result => result,
         }
     }
-    Ok(resolve(a)? == resolve(b)?)
+    let a = resolve(a)?;
+    let b = resolve(b)?;
+    if a == b {
+        return Ok(true);
+    }
+    #[cfg(windows)]
+    if a.is_file() && b.is_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Windows canonical paths do not collapse hard links. Hold a read
+        // handle that excludes writers and probe the destination WITHOUT
+        // truncation. A conflicting writer cannot safely be used either.
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_DELETE: u32 = 4;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        let _key = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(a)?;
+        if let Err(err) = fs::OpenOptions::new().write(true).open(b) {
+            if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
+                return Err(std::io::Error::new(
+                    err.kind(),
+                    "same file or conflicting file access",
+                ));
+            }
+            return Err(err);
+        }
+    }
+    Ok(false)
 }
 
 /// Check before signing, especially before a stateful key advances. Public
@@ -607,6 +635,15 @@ pub(crate) fn require_distinct_outputs(a: &str, b: &str) {
         die("cannot write both outputs to stdout");
     }
     protect_key_file(Path::new(a), Some(b));
+}
+
+/// Recheck earlier outputs before a truncating write. A case-insensitive
+/// filesystem may treat two fresh names as aliases once one exists.
+pub(crate) fn write_paired_output(previous: &[&str], out: &str, data: &[u8]) {
+    for path in previous {
+        require_distinct_outputs(path, out);
+    }
+    write_output(Some(out), data);
 }
 
 /// Writes `data` to `path` if `Some` and not `"-"`, otherwise to stdout.

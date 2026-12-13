@@ -281,8 +281,8 @@ pub(crate) fn run_generate(args: Args) {
         let list = EchConfigList::new(vec![config.clone()]).encode();
         crate::util::write_output_with_mode(Some(out_key), &sk, true);
         crate::util::zero_buf(&mut sk);
-        crate::util::write_output(Some(out_config), &config.encode());
-        crate::util::write_output(Some(out_list), &list);
+        crate::util::write_paired_output(&[out_key], out_config, &config.encode());
+        crate::util::write_paired_output(&[out_key, out_config], out_list, &list);
         eprintln!(
             "ECHConfigList (base64): {}",
             purecrypto::der::base64_encode(&list)

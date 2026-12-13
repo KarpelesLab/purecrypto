@@ -2,7 +2,7 @@
 
 use crate::util::{
     Args, die, read_input, read_secret_file, reject_extra_positionals, require_distinct_outputs,
-    write_output, write_output_with_mode,
+    write_output, write_output_with_mode, write_paired_output,
 };
 use purecrypto::mlkem::{
     MlKem512Ciphertext, MlKem512DecapsKey, MlKem512EncapsKey, MlKem768Ciphertext,
@@ -65,7 +65,7 @@ fn run_keygen(args: Args) {
         }
     };
     write_output_with_mode(Some(out_sec), sk_pem.as_bytes(), /* private = */ true);
-    write_output(Some(out_pub), ek_pem.as_bytes());
+    write_paired_output(&[out_sec], out_pub, ek_pem.as_bytes());
 }
 
 /// Reads an ML-KEM SPKI from PEM, validating the encapsulation key per
