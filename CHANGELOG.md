@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.10](https://github.com/KarpelesLab/purecrypto/compare/v0.10.9...v0.10.10) - 2026-12-13
+
+### Added
+
+- *(quic)* rotate local connection IDs across process handovers ([#99](https://github.com/KarpelesLab/purecrypto/pull/99))
+
+### Fixed
+
+- *(sqisign)* keep biscalar recoding widths public on AArch64
+- *(quic)* retransmit lost connection ID announcements and retirements
+- *(package)* retain test fixtures when building from a source archive
+- *(cli)* check Windows hard links and recheck paired outputs before writing
+- *(cli)* honor ECDSA digest overrides and reject incompatible key options
+- *(cli)* honor public key input and read stateless signing keys from stdin
+- *(package)* include compile-time test vectors and check the crate archive
+- *(cli)* protect the CA root key from certificate and CRL outputs
+- *(cli)* reject stray inputs and support stdin for PKCS#12 export
+- *(jose)* reject duplicate key operations in the JWK builder
+- *(tokio)* return EOF after draining plaintext on close_notify
+- *(cli)* record the final certificate SAN list in both CA issuance paths
+- *(cli)* reject colliding key and output paths before writing
+- *(cli)* read CA public keys, CSRs and certificate templates from stdin
+- *(no_std)* gate post-quantum DER codecs on alloc
+- *(key)* accept fixed and boxed P-256 peers in ECDH
+
+### Other
+
+- *(quic)* verify and document live route updates during CID rotation
+- *(cli)* handle a closed stdin pipe on early argument rejection
+- *(cli)* explain key input rules, signing parameters and cookbook byte counts
+- correct feature defaults, TLS usage and key decoding coverage
+- cover minimal feature combinations and fix test dependencies
+
 ## [0.10.9](https://github.com/KarpelesLab/purecrypto/compare/v0.10.8...v0.10.9) - 2026-12-08
 
 ### Added
