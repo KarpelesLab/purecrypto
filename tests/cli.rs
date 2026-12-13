@@ -26,12 +26,7 @@ fn run_capture(args: &[&str], stdin: &[u8]) -> (String, String, bool) {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn purecrypto");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin)
-        .expect("write stdin");
+    let write = child.stdin.take().unwrap().write_all(stdin);
     let out = child.wait_with_output().expect("wait");
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     assert_ne!(
@@ -39,6 +34,15 @@ fn run_capture(args: &[&str], stdin: &[u8]) -> (String, String, bool) {
         Some(101),
         "purecrypto {args:?} panicked (exit 101); stderr: {stderr}"
     );
+    // Argument validation can reject the command and close stdin before
+    // the parent gets scheduled to write. Still check the diagnostic below.
+    if let Err(err) = write {
+        assert!(
+            err.kind() == std::io::ErrorKind::BrokenPipe && out.status.code() == Some(1),
+            "writing stdin for {args:?}: {err} ({}), stderr: {stderr}",
+            out.status
+        );
+    }
     (
         String::from_utf8_lossy(&out.stdout).into_owned(),
         stderr,
