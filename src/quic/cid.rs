@@ -324,6 +324,9 @@ pub(crate) struct CidPool {
     /// a RETIRE_CONNECTION_ID for every sequence we previously stored
     /// below N.)
     pub(crate) pending_retire: alloc::vec::Vec<u64>,
+    /// Local pool only. Previously issued IDs to announce again after loss,
+    /// keyed by sequence with the retirement threshold from the original frame.
+    pub(crate) pending_reissue: BTreeMap<u64, u64>,
     /// Highest sequence number ever present in this pool, retired entries
     /// included. RFC 9000 §19.16 makes it a PROTOCOL_VIOLATION for the peer to
     /// RETIRE_CONNECTION_ID a sequence the issuer has never used, and it is
@@ -353,6 +356,7 @@ impl CidPool {
             retire_prior_to: 0,
             limit: 2,
             pending_retire: alloc::vec::Vec::new(),
+            pending_reissue: BTreeMap::new(),
             issued_high: 0,
         }
     }
@@ -378,7 +382,7 @@ impl CidPool {
     /// `pending_retire` cap. Returns [`Error::IllegalParameter`] when the
     /// cap would be exceeded, so the connection closes rather than letting
     /// a peer grow `pending_retire` without bound (F2).
-    fn queue_pending_retire(&mut self, sequence: u64) -> Result<(), Error> {
+    pub(crate) fn queue_pending_retire(&mut self, sequence: u64) -> Result<(), Error> {
         if self.pending_retire.contains(&sequence) {
             // Already owed; dedup so a peer can't inflate the queue by
             // re-announcing the same retired sequence.
@@ -486,6 +490,7 @@ impl CidPool {
                 None => return Err(Error::IllegalParameter),
             }
         }
+        self.pending_reissue.remove(&sequence);
         Ok(self.entries.remove(&sequence))
     }
 

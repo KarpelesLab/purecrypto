@@ -82,7 +82,7 @@ use crate::quic::ecn::{EcnCodepoint, EcnValidation};
 use crate::quic::endpoint::Endpoint;
 use crate::quic::frame::{EcnCounts, Frame, FrameIter, StreamDir, build_ack_ranges_raw};
 use crate::quic::loss::{
-    CryptoHint, K_PTO_PROBES, SentPacket, StreamHint, StreamHints, TimeoutAction,
+    CidHint, CryptoHint, K_PTO_PROBES, SentPacket, StreamHint, StreamHints, TimeoutAction,
     build_retransmit_hint, parse_retransmit_hint,
 };
 use crate::quic::path::{Path, PathChallengeState};
@@ -730,10 +730,9 @@ pub struct CloseInfo {
     pub reason: String,
 }
 
-/// The pieces of outbound state that packet assembly drains destructively
-/// and that no retransmission path would ever recover: DATAGRAM frames (RFC
-/// 9221 §5 forbids retransmitting them), the PATH_CHALLENGE / PATH_RESPONSE
-/// queues, the CID pools and the one-shot NEW_CONNECTION_ID issuance.
+/// Packet construction consumes DATAGRAM and path frames and can commit
+/// changes to both CID pools. Retransmission cannot undo an issuance that
+/// never went on the wire.
 /// Snapshotted around a build that the RFC 9000 §8.1 anti-amplification cap
 /// may discard (L-9).
 struct OneShotState {
@@ -1179,6 +1178,8 @@ pub(crate) struct PacketMeta {
     /// RESET_STREAM, ...) packed into this packet, so loss recovery can
     /// have them sent again (RFC 9000 §13.3).
     pub(crate) control_hints: Vec<ControlHint>,
+    /// NEW_CONNECTION_ID and RETIRE_CONNECTION_ID in this packet.
+    pub(crate) cid_hints: Vec<CidHint>,
 }
 
 /// Rejects locally-advertised transport parameters that QUIC v1 forbids.
@@ -2292,11 +2293,8 @@ impl QuicConnection {
             // still go out.
             let snapshot = self.snapshot_one_shot_state();
             self.pop_datagram_inner(out);
-            // If the inner call rejected (returned empty) but had already
-            // drained state that is never retransmitted — DATAGRAM frames
-            // (RFC 9221 §5), PATH_RESPONSE, RETIRE_CONNECTION_ID and the
-            // one-shot NEW_CONNECTION_ID issuance — put it back. Frames the
-            // loss recovery owns (CRYPTO, STREAM, ACK) need no restoring.
+            // If the inner call rejected (returned empty), put back any
+            // consumed DATAGRAM and path frames and undo CID changes.
             // (`bytes_sent` needs no restoring either — the inner path only
             // charges it on success.)
             if out.is_empty() {
@@ -2307,9 +2305,8 @@ impl QuicConnection {
         self.pop_datagram_inner(out)
     }
 
-    /// Captures the outbound state that [`Self::pop_datagram_inner`] drains
-    /// destructively and that nothing would ever retransmit, so a build the
-    /// anti-amplification cap then discards does not lose it (L-9).
+    /// Captures outbound state for rollback if the anti-amplification cap
+    /// discards a build (L-9).
     fn snapshot_one_shot_state(&self) -> OneShotState {
         OneShotState {
             datagrams: self.datagram_queues.outbound.clone(),
@@ -2637,7 +2634,7 @@ impl QuicConnection {
             {
                 return true;
             }
-            // Post-handshake CID issuance (one-shot).
+            // Post-handshake CID issuance, including retransmissions.
             if self.handshake_complete && !self.new_cids_issued {
                 return true;
             }
@@ -2932,13 +2929,14 @@ impl QuicConnection {
     }
 
     /// Queues the retransmittable contents of `pkt` — CRYPTO ranges, STREAM
-    /// chunks, stream-layer control frames, HANDSHAKE_DONE — for the next
+    /// chunks, stream-layer control frames, CID frames, HANDSHAKE_DONE — for the next
     /// packet build, as a PTO probe
     /// (RFC 9002 §6.2.4). Unlike [`Self::handle_lost_packets`] this is not
     /// a loss event: the packet stays in flight and congestion control is
-    /// not told anything. DATAGRAM, PATH_* and CID frames are never
+    /// not told anything. DATAGRAM and PATH_* frames are never
     /// re-sent (RFC 9221 §5, RFC 9000 §13.3).
     fn requeue_for_probe(&mut self, pkt: &SentPacket) {
+        self.requeue_cid_frames(pkt);
         if !pkt.retransmit_hint.is_empty() {
             // A malformed hint can only come from our own encoder.
             let _ = self.requeue_from_hint(&pkt.retransmit_hint);
@@ -2953,6 +2951,34 @@ impl QuicConnection {
         }
         if pkt.handshake_done && !self.handshake_done_acked {
             self.handshake_done_pending = true;
+        }
+    }
+
+    /// Repeating a CID announcement must never mint a new sequence or token.
+    /// The two queues deduplicate packets selected for both probes and loss.
+    fn requeue_cid_frames(&mut self, pkt: &SentPacket) {
+        for &hint in &pkt.cid_hints {
+            match hint {
+                CidHint::New {
+                    seq,
+                    retire_prior_to,
+                } => {
+                    if let Some(pool) = self.cid_local.as_mut()
+                        && pool.entries.contains_key(&seq)
+                    {
+                        pool.pending_reissue.insert(seq, retire_prior_to);
+                        self.new_cids_issued = false;
+                    }
+                }
+                CidHint::Retire(seq) => {
+                    if let Some(pool) = self.cid_remote.as_mut()
+                        && let Err(err) = pool.queue_pending_retire(seq)
+                    {
+                        self.close_with_transport_error(transport_error_code(&err));
+                        return;
+                    }
+                }
+            }
         }
     }
 
@@ -2989,6 +3015,7 @@ impl QuicConnection {
     fn handle_lost_packets(&mut self, space: PnSpaceId, lost: &[SentPacket], now: Duration) {
         self.feed_lost_to_cc(space, lost, now);
         for pkt in lost {
+            self.requeue_cid_frames(pkt);
             if !pkt.retransmit_hint.is_empty() {
                 // A malformed hint can only come from our own encoder; drop it
                 // rather than tear down the connection from a timer callback.
@@ -6698,6 +6725,7 @@ impl QuicConnection {
                     // 6. Re-queue CRYPTO bytes for each lost packet via
                     //    its retransmit_hint blob.
                     for pkt in &lost {
+                        self.requeue_cid_frames(pkt);
                         if !pkt.retransmit_hint.is_empty() {
                             self.requeue_from_hint(&pkt.retransmit_hint)?;
                         }
@@ -7721,6 +7749,7 @@ impl QuicConnection {
             retransmit_hint,
             stream_hints: meta.stream_hints,
             control_hints: meta.control_hints,
+            cid_hints: meta.cid_hints.into_boxed_slice(),
             handshake_done: meta.handshake_done,
         };
         self.endpoint.loss.on_packet_sent(space_id, sent_pkt);
@@ -7922,6 +7951,7 @@ impl QuicConnection {
                             break;
                         };
                         Frame::RetireConnectionId { seq }.encode(&mut out);
+                        meta.cid_hints.push(CidHint::Retire(seq));
                         meta.ack_eliciting = true;
                         meta.in_flight = true;
                     }
@@ -7936,7 +7966,8 @@ impl QuicConnection {
                 // short by `payload_cap` resumes in the next packet).
                 if full && self.handshake_complete && !self.new_cids_issued {
                     let prev_len = out.len();
-                    let done = self.issue_new_local_cids(&mut out, payload_cap);
+                    let done =
+                        self.issue_new_local_cids(&mut out, payload_cap, &mut meta.cid_hints);
                     if out.len() > prev_len {
                         meta.ack_eliciting = true;
                         meta.in_flight = true;
@@ -8060,7 +8091,7 @@ impl QuicConnection {
         }
     }
 
-    /// Issues fresh local connection-IDs to the peer up to the peer's
+    /// Repeats lost announcements, then issues fresh IDs up to the peer's
     /// `active_connection_id_limit`. Each issued CID carries the 16-byte
     /// stateless-reset token derived from the connection's reset key.
     ///
@@ -8068,7 +8099,12 @@ impl QuicConnection {
     /// a CID is added to the pool only together with its frame, so nothing
     /// is issued silently. Returns `true` once the peer has every CID it is
     /// owed, `false` if some must wait for a packet with more room.
-    fn issue_new_local_cids(&mut self, out: &mut Vec<u8>, payload_cap: usize) -> bool {
+    fn issue_new_local_cids(
+        &mut self,
+        out: &mut Vec<u8>,
+        payload_cap: usize,
+        hints: &mut Vec<CidHint>,
+    ) -> bool {
         // RFC 9000 §18.2 sets only a lower bound (>= 2) on the peer's
         // active_connection_id_limit; the value is otherwise attacker-
         // controlled and unbounded. Clamp it to a sane ceiling so a malicious
@@ -8081,18 +8117,33 @@ impl QuicConnection {
             None => return true,
         };
         pool.set_limit(limit);
-        let to_issue = pool.how_many_to_issue();
-        if to_issue == 0 {
-            return true;
-        }
         // Fixed-length CIDs (8 random bytes unless a ConnectionIdGenerator
         // says otherwise): type + seq + retire_prior_to + length + CID +
         // reset token, with the varints at their widest.
         let new_cid_frame_max: usize = 1 + 8 + 8 + 1 + self.local_cids.len() + 16;
+        let fits = |len: usize| len + new_cid_frame_max <= payload_cap && len <= 1000;
+        while let Some((&seq, &retire_prior_to)) = pool.pending_reissue.first_key_value() {
+            if !fits(out.len()) {
+                return false;
+            }
+            pool.pending_reissue.pop_first();
+            let entry = &pool.entries[&seq];
+            Frame::NewConnectionId {
+                seq,
+                retire_prior_to,
+                cid: entry.cid.as_slice(),
+                reset_token: entry.reset_token.expect("issued ID has a token"),
+            }
+            .encode(out);
+            hints.push(CidHint::New {
+                seq,
+                retire_prior_to,
+            });
+        }
         // Count from the high-water mark, not the highest *stored* sequence:
         // retiring an entry removes it, and reusing its sequence number for a
         // fresh CID would collide with the peer's own bookkeeping (L-12).
-        for _ in 0..to_issue {
+        for _ in 0..pool.how_many_to_issue() {
             if pool.issued_high >= crate::quic::varint::MAX {
                 return true;
             }
@@ -8100,7 +8151,7 @@ impl QuicConnection {
             // Out of room in this packet (hard cap), or past the soft mark
             // that leaves space for the frames after this batch: the rest
             // is issued by the next packet.
-            if out.len() + new_cid_frame_max > payload_cap || out.len() > 1000 {
+            if !fits(out.len()) {
                 return false;
             }
             // A fresh CID; its reset token is derived from our static reset
@@ -8132,6 +8183,10 @@ impl QuicConnection {
                 reset_token,
             }
             .encode(out);
+            hints.push(CidHint::New {
+                seq: next_seq,
+                retire_prior_to: pool.retire_prior_to,
+            });
         }
         true
     }
@@ -10938,6 +10993,7 @@ mod tests {
                     retransmit_hint: Vec::new(),
                     stream_hints: crate::quic::loss::StreamHints::new(),
                     control_hints: Vec::new(),
+                    cid_hints: Default::default(),
                     handshake_done: false,
                 },
             );
@@ -10983,6 +11039,7 @@ mod tests {
                     retransmit_hint: Vec::new(),
                     stream_hints: crate::quic::loss::StreamHints::new(),
                     control_hints: Vec::new(),
+                    cid_hints: Default::default(),
                     handshake_done: false,
                 },
             );
@@ -11053,6 +11110,7 @@ mod tests {
                     retransmit_hint: Vec::new(),
                     stream_hints: crate::quic::loss::StreamHints::new(),
                     control_hints: Vec::new(),
+                    cid_hints: Default::default(),
                     handshake_done: false,
                 },
             );
@@ -13469,6 +13527,41 @@ mod tests {
     }
 
     #[test]
+    fn rotate_local_cids_recovers_lost_announcements_and_retirements() {
+        let addr = ip4(192, 0, 2, 1, 443);
+        let (mut c, mut s) = migration_pair(addr);
+        quiesce(&mut c, &mut s, addr);
+        s.rotate_local_cids().unwrap();
+        // Lose the entire announcement. The probe must repeat the very same
+        // IDs and tokens, without advancing the issuing high-water mark.
+        assert!(!s.pop_datagram().is_empty());
+        let issued = s.cid_local.as_ref().unwrap().entries.clone();
+        assert_eq!(issued.len(), 4);
+        s.on_timeout(Duration::from_secs(5));
+        let probe = s.pop_datagram();
+        assert!(!probe.is_empty());
+        c.feed_datagram(&probe).unwrap();
+        assert_eq!(s.cid_local.as_ref().unwrap().entries, issued);
+        let remote = c.cid_remote.as_ref().unwrap();
+        assert_eq!(remote.retire_prior_to, 2);
+        for seq in [2, 3] {
+            assert_eq!(remote.entries[&seq], issued[&seq]);
+        }
+
+        // Lose the retirement response as well. Neither side has any
+        // application data to drive recovery.
+        assert!(!c.pop_datagram().is_empty());
+        c.on_timeout(Duration::from_secs(5));
+        let probe = c.pop_datagram();
+        assert!(!probe.is_empty());
+        s.feed_datagram_from(addr, &probe).unwrap();
+        assert_eq!(s.local_cids().count(), 2);
+        quiesce(&mut c, &mut s, addr);
+        assert_eq!(s.cid_local.as_ref().unwrap().issued_high, 3);
+        s.rotate_local_cids().expect("the old IDs were retired");
+    }
+
+    #[test]
     fn rotate_local_cids_split_batch_keeps_one_threshold() {
         let addr = ip4(192, 0, 2, 1, 443);
         let (mut c, mut s) = migration_pair(addr);
@@ -15516,6 +15609,7 @@ mod tests {
                     retransmit_hint: alloc::vec::Vec::new(),
                     stream_hints: crate::quic::loss::StreamHints::new(),
                     control_hints: alloc::vec::Vec::new(),
+                    cid_hints: Default::default(),
                     handshake_done: false,
                 },
             );

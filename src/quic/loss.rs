@@ -23,6 +23,7 @@
 //! server's anti-amplification state) live in [`LossContext`], which the
 //! connection refreshes before the timer is recomputed.
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::ops::RangeInclusive;
@@ -55,6 +56,14 @@ pub(crate) const PTO_BACKOFF_CAP: u32 = 16;
 /// packets". RFC 9002 §7.5 exempts these from the congestion window.
 pub(crate) const K_PTO_PROBES: u8 = 2;
 
+/// RFC 9000 §13.3: retransmit the original sequence, even if the issuer has
+/// since requested another rotation. The ID and token live in the local pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CidHint {
+    New { seq: u64, retire_prior_to: u64 },
+    Retire(u64),
+}
+
 /// Bytes-and-metadata for one packet we have sent and are tracking until
 /// ack or loss. Per RFC 9002 §A.1.1 "Sent Packet Fields".
 #[derive(Debug, Clone)]
@@ -83,6 +92,8 @@ pub(crate) struct SentPacket {
     /// MAX_STREAM_DATA, RESET_STREAM, ...). On loss the connection asks
     /// the stream layer to send them again (RFC 9000 §13.3).
     pub(crate) control_hints: Vec<ControlHint>,
+    /// Connection-ID frames to repeat on loss or a probe timeout.
+    pub(crate) cid_hints: Box<[CidHint]>,
     /// True if this packet carried the server's HANDSHAKE_DONE frame
     /// (RFC 9000 §19.20). The connection re-queues the frame if the packet
     /// is declared lost before any copy of it is acknowledged.
@@ -1295,6 +1306,7 @@ mod tests {
             retransmit_hint: Vec::new(),
             stream_hints: StreamHints::new(),
             control_hints: Vec::new(),
+            cid_hints: Default::default(),
             handshake_done: false,
         }
     }

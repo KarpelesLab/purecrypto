@@ -3024,6 +3024,7 @@ mod tests {
                         retransmit_hint: Vec::new(),
                         stream_hints: StreamHints::new(),
                         control_hints: Vec::new(),
+                        cid_hints: Default::default(),
                         handshake_done: false,
                     });
                 }
