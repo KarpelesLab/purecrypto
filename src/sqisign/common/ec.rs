@@ -338,45 +338,36 @@ fn xdblmul(
     // the ladder runs the same way whatever the (possibly secret) points.
     let invalid_input =
         ec_has_zero_coordinate(p) | ec_has_zero_coordinate(q) | ec_has_zero_coordinate(pq);
-    let bitk0 = k.is_odd() as u64;
-    let bitl0 = l.is_odd() as u64;
-    let maskk0 = bitk0.wrapping_neg();
-    let maskl0 = bitl0.wrapping_neg();
+    let maskk0 = k.odd_mask();
+    let maskl0 = l.odd_mask();
+    let bitk0 = maskk0 & 1;
+    let bitl0 = maskl0 & 1;
     let mut sigma = [bitk0 ^ 1, bitl0 ^ 1];
     let evens = sigma[0] + sigma[1];
     let mevens = (evens & 1).wrapping_neg();
     sigma[0] &= mevens;
     sigma[1] = (sigma[1] & mevens) | (1 & !mevens);
 
-    let mut k_t = k.sub(&Ibz::ONE).mod2exp(kbits as u32);
-    let mut l_t = l.sub(&Ibz::ONE).mod2exp(kbits as u32);
-    let mut tmp = *k;
-    Ibz::cswap(&mut k_t, &mut tmp, maskk0);
-    let mut tmp = *l;
-    Ibz::cswap(&mut l_t, &mut tmp, maskl0);
+    let k_t = Ibz::ct_select(maskk0, k, &k.sub(&Ibz::ONE).mod2exp(kbits as u32));
+    let l_t = Ibz::ct_select(maskl0, l, &l.sub(&Ibz::ONE).mod2exp(kbits as u32));
 
     let mut r = [0u64; 2 * TORSION_EVEN_POWER + 8];
-    let mut pre_sigma = 0u64;
     for i in 0..kbits {
-        let maskk = (sigma[0] ^ pre_sigma).wrapping_neg();
-        Ibz::cswap(&mut k_t, &mut l_t, maskk);
-        let (bs1_ip1, bs2_ip1);
-        if i == kbits - 1 {
-            bs1_ip1 = 0;
-            bs2_ip1 = 0;
-        } else {
-            bs1_ip1 = k_t.is_odd() as u64;
-            k_t = k_t.div_2exp(1);
-            k_t.set_bound(NWORDS_ORDER as i32 * 64 + 1);
-            bs2_ip1 = l_t.is_odd() as u64;
-            l_t = l_t.div_2exp(1);
-            l_t.set_bound(NWORDS_ORDER as i32 * 64 + 1);
-        }
-        let bs1_i = k_t.limbs[0] & 1;
-        let bs2_i = l_t.limbs[0] & 1;
-        r[2 * i] = bs1_i ^ bs1_ip1;
-        r[2 * i + 1] = bs2_i ^ bs2_ip1;
-        pre_sigma = sigma[0];
+        // Each digit is the XOR of adjacent bits. Both copy_bits and
+        // mod2exp leave bit kbits clear, including at a limb boundary.
+        // The reference swaps the scalars each time sigma[0] changes, so
+        // sigma[0] itself gives their current order. Swap only the digits:
+        // swapping whole Ibz values also selects their width metadata,
+        // which then controls the shift loops on AArch64.
+        let digit = |s: &Ibz| {
+            let bit = |j: usize| (s.limbs[j / 64] >> (j % 64)) & 1;
+            bit(i) ^ bit(i + 1)
+        };
+        let a = digit(&k_t);
+        let b = digit(&l_t);
+        let swap = (a ^ b) & sigma[0];
+        r[2 * i] = a ^ swap;
+        r[2 * i + 1] = b ^ swap;
         let maskk = r[2 * i + 1].wrapping_neg();
         let temp = ((sigma[0] ^ sigma[1]) & maskk) ^ sigma[0];
         sigma[1] = ((sigma[1] ^ sigma[0]) & maskk) ^ sigma[1];
@@ -1094,6 +1085,29 @@ pub(crate) fn ec_normalize_montgomery(
                 ec_apply_isomorphism(&mut b.pmq, &m);
             }
             true
+        }
+    }
+}
+
+#[test]
+fn biscalar_digits_at_limb_boundaries() {
+    use super::id2iso::CURVE_E0;
+
+    for bits in [63, 64, 65] {
+        let basis = ec_basis_e0_2f(&CURVE_E0, bits);
+        let zero = [0u64; 2];
+        let one = [1, 0];
+        // The excess bits must be ignored. On this basis 2^bits - 1 acts
+        // as -1, and P - Q and Q - P have the same x-coordinate.
+        let minus_one = [u64::MAX; 2];
+        for (k, l, expected) in [
+            (&one, &zero, &basis.p),
+            (&zero, &one, &basis.q),
+            (&one, &minus_one, &basis.pmq),
+            (&minus_one, &one, &basis.pmq),
+        ] {
+            let got = ec_biscalar_mul(k, l, bits, &basis, &CURVE_E0).unwrap();
+            assert_ne!(ec_is_equal(&got, expected), 0, "{bits} bits, {k:?}, {l:?}");
         }
     }
 }
