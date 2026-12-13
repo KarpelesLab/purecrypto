@@ -102,3 +102,70 @@ fn ca_reads_one_input_from_stdin() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("only one input"));
     assert_eq!(ca.read("issued.jsonl"), before);
 }
+
+#[test]
+fn both_issuance_paths_log_the_final_sans_in_certificate_order() {
+    use purecrypto::x509::SanIp;
+
+    let ca = Ca::new("sans");
+    fs::write(
+        ca.0.join("profile.toml"),
+        r#"[subject_alt_name]
+dns = ["common.example", "extra.example"]
+email = ["mail@example.org"]
+uri = ["https://example.org/path"]
+ip = ["192.0.2.1", "2001:db8::1"]
+"#,
+    )
+    .unwrap();
+
+    for mode in [
+        &["issue", "-pubkey", "leaf.pub", "-cn", "test.example"][..],
+        &["sign-csr", "-in", "leaf.csr"][..],
+    ] {
+        for additional in [false, true] {
+            let mut args = mode.to_vec();
+            args.extend(["-template-file", "profile.toml"]);
+            // The common DNS name and IPv4 address appear just once in the
+            // merged list. Never include the CSR's unapproved requested name.
+            let (dns, expected) = if additional {
+                args.extend(["-san", "first.example,IP:192.0.2.1,common.example"]);
+                (
+                    vec!["first.example", "common.example", "extra.example"],
+                    r#""first.example","192.0.2.1","common.example","extra.example","mail@example.org","https://example.org/path","2001:db8::1""#,
+                )
+            } else {
+                (
+                    vec!["common.example", "extra.example"],
+                    r#""common.example","extra.example","mail@example.org","https://example.org/path","192.0.2.1","2001:db8::1""#,
+                )
+            };
+            let cert = Certificate::from_pem(&ca.run(&args, "")).unwrap();
+            assert_eq!(cert.subject_alt_names().unwrap(), dns);
+            assert_eq!(cert.subject_alt_emails().unwrap(), ["mail@example.org"]);
+            assert_eq!(
+                cert.subject_alt_uris().unwrap(),
+                ["https://example.org/path"]
+            );
+            assert_eq!(
+                cert.subject_alt_ips().unwrap(),
+                [
+                    SanIp::V4([192, 0, 2, 1]),
+                    SanIp::V6(
+                        "2001:db8::1"
+                            .parse::<std::net::Ipv6Addr>()
+                            .unwrap()
+                            .octets()
+                    ),
+                ]
+            );
+            let ledger = ca.read("issued.jsonl");
+            let row = ledger.lines().last().unwrap();
+            assert!(
+                row.contains(&format!(r#""sans":[{expected}]"#)),
+                "{args:?}: {row}"
+            );
+        }
+    }
+    assert_eq!(ca.read("issued.jsonl").lines().count(), 4);
+}

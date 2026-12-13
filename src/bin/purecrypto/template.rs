@@ -271,6 +271,18 @@ impl CertTemplate {
         issuer_ski: &[u8],
         subject_spki_bit_string_contents: &[u8],
     ) -> Vec<Extension> {
+        self.extensions_and_sans(csr_sans, issuer_ski, subject_spki_bit_string_contents)
+            .0
+    }
+
+    /// Also return the names encoded into subjectAltName, in wire order,
+    /// so callers can record the issued names without repeating the merge.
+    pub(crate) fn extensions_and_sans(
+        &self,
+        csr_sans: Option<&[GeneralName]>,
+        issuer_ski: &[u8],
+        subject_spki_bit_string_contents: &[u8],
+    ) -> (Vec<Extension>, Vec<GeneralName>) {
         let mut out: Vec<Extension> = Vec::new();
 
         if let Some(bc) = &self.basic_constraints {
@@ -327,7 +339,7 @@ impl CertTemplate {
             let urls: Vec<&str> = self.crldp_urls.iter().map(String::as_str).collect();
             out.push(crl_distribution_points(&urls));
         }
-        out
+        (out, all_sans)
     }
 }
 

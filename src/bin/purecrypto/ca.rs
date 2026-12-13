@@ -142,15 +142,34 @@ fn append_line(path: &Path, line: &str) {
 }
 
 /// Records a certificate that has ALREADY been delivered: allocates its
-/// audit index and appends its `issued.jsonl` row (`row` builds the row
-/// from the index), returning the index.
+/// audit index and appends its `issued.jsonl` row. The SAN list comes
+/// from the same extension builder as the certificate itself.
 ///
 /// If any of that fails the certificate is out there with no record of it,
 /// and its serial is random — so for the duration every `die`, wherever it
 /// fires (the index lock, the counter file, a symlinked or unwritable
 /// ledger), also names the serial, which is what the operator needs to
 /// record or revoke it by hand.
-fn record_issued(ca: &CaDir, serial: u64, row: impl FnOnce(u64) -> String) -> u64 {
+fn record_issued(
+    ca: &CaDir,
+    serial: u64,
+    subject: &DistinguishedName,
+    validity: &Validity,
+    sans: Vec<GeneralName>,
+) {
+    let sans_json = sans
+        .into_iter()
+        .map(|name| {
+            let value = match name {
+                GeneralName::Dns(s) | GeneralName::Email(s) | GeneralName::Uri(s) => s,
+                GeneralName::IpV4(ip) => std::net::Ipv4Addr::from(ip).to_string(),
+                GeneralName::IpV6(ip) => std::net::Ipv6Addr::from(ip).to_string(),
+                GeneralName::DirectoryName(dn) => format_dn(&dn),
+            };
+            format!(r#""{}""#, json_escape(&value))
+        })
+        .collect::<Vec<_>>()
+        .join(",");
     set_die_note(Some(format!(
         "certificate serial {serial} ({serial:#x}) was issued and delivered but is NOT \
          recorded in {}; note the serial (`ca revoke -serial {serial:#x} -force` revokes it)",
@@ -160,10 +179,17 @@ fn record_issued(ca: &CaDir, serial: u64, row: impl FnOnce(u64) -> String) -> u6
     // land in `issued.jsonl` in index order and never interleave.
     let lock = ca_lock(ca);
     let index = allocate_index_locked(ca);
-    append_line(&ca.issued(), &row(index));
+    let row = format!(
+        r#"{{"index":{index},"serial":{serial},"subject":"{}","sans":[{sans_json}],"not_after":"{}","issued_at":{}}}"#,
+        json_escape(&format_dn(subject)),
+        json_escape(validity.not_after.as_str()),
+        now_unix()
+    );
+    append_line(&ca.issued(), &row);
     drop(lock);
     set_die_note(None);
-    index
+    // `ca revoke -serial` accepts either form. Keep PEM on stdout clean.
+    eprintln!("issued serial {serial} ({serial:#x}), index {index}");
 }
 
 /// Loads `DIR/root.crt`.
@@ -503,6 +529,28 @@ fn parse_sans_arg(args: &Args) -> Vec<String> {
     }
 }
 
+/// Both issuance paths pass only operator-approved names here. Templates
+/// may add more, so keep the final list together with the encoded extensions.
+fn issuance_extensions(
+    template: Option<CertTemplate>,
+    is_ca: bool,
+    names: &[String],
+    root: &Certificate,
+    subject_key: &AnyPublicKey,
+) -> (Vec<Extension>, Vec<GeneralName>) {
+    let sans = dns_general_names(names);
+    if let Some(tmpl) = template {
+        tmpl.allowing_csr_sans().extensions_and_sans(
+            Some(&sans),
+            &issuer_ski_bytes(root),
+            &spki_bit_string_contents(subject_key),
+        )
+    } else {
+        let profile = if is_ca { Profile::SubCa } else { Profile::Leaf };
+        (default_extensions(profile, &sans), sans)
+    }
+}
+
 fn run_issue(args: Args) {
     let ca = ca_dir(&args);
     let pub_path = args
@@ -562,77 +610,22 @@ fn run_issue(args: Args) {
     // and is allocated once the certificate has been delivered.
     let serial = random_serial();
 
-    let cert = if let Some(tmpl) = template {
-        let issuer_ski = issuer_ski_bytes(&root_cert);
-        let subj_spki_bits = spki_bit_string_contents(&subject_key);
-        // These SANs come from the operator's own `-sans` / `-addext` flags,
-        // not from a request, so the template is told to take them.
-        let tmpl = tmpl.allowing_csr_sans();
-        let csr_sans: Vec<GeneralName> = dns_general_names(&sans);
-        let exts: Vec<Extension> = tmpl.extensions(Some(&csr_sans), &issuer_ski, &subj_spki_bits);
-        Certificate::issue_with_extensions(
-            &root_key.signer(),
-            &issuer_dn,
-            &subject,
-            &subject_key,
-            &validity,
-            serial,
-            &exts,
-        )
-        .unwrap_or_else(|e| die(format!("cannot issue cert: {e}")))
-    } else {
-        // No template: `default_extensions` supplies a constrained profile
-        // (keyUsage/EKU, pathLen-bounded CA) rather than the "any purpose"
-        // certificate an absent keyUsage would mean under RFC 5280 §4.2.1.3.
-        let profile = if is_ca_flag {
-            Profile::SubCa
-        } else {
-            Profile::Leaf
-        };
-        let exts = default_extensions(profile, &dns_general_names(&sans));
-        Certificate::issue_with_extensions(
-            &root_key.signer(),
-            &issuer_dn,
-            &subject,
-            &subject_key,
-            &validity,
-            serial,
-            &exts,
-        )
-        .unwrap_or_else(|e| die(format!("cannot issue cert: {e}")))
-    };
+    let (exts, issued_sans) =
+        issuance_extensions(template, is_ca_flag, &sans, &root_cert, &subject_key);
+    let cert = Certificate::issue_with_extensions(
+        &root_key.signer(),
+        &issuer_dn,
+        &subject,
+        &subject_key,
+        &validity,
+        serial,
+        &exts,
+    )
+    .unwrap_or_else(|e| die(format!("cannot issue cert: {e}")));
 
-    // Deliver the certificate BEFORE touching the CA's state: a failed `-out`
-    // write must not consume an audit index or leave a ledger row for a
-    // certificate nobody ever received. The reverse failure — delivered but
-    // not recorded — still fails loudly, and `record_issued` makes that
-    // error name the serial (the `issued serial` note at the end is only
-    // reached on success).
+    // Deliver first so a failed write cannot consume an index or leave a ledger row.
     write_output(args.value("-out"), cert.to_pem().as_bytes());
-
-    // Record in issued.jsonl. Every string field goes through `json_escape`
-    // so a control character or `"` in a SAN / subject cannot corrupt the
-    // one-record-per-line invariant the parser depends on.
-    let sans_json = sans
-        .iter()
-        .map(|s| format!("\"{}\"", json_escape(s)))
-        .collect::<Vec<_>>()
-        .join(",");
-    let index = record_issued(&ca, serial, |index| {
-        format!(
-            "{{\"index\":{},\"serial\":{},\"subject\":\"{}\",\"sans\":[{}],\"not_after\":\"{}\",\"issued_at\":{}}}",
-            index,
-            serial,
-            json_escape(&format_dn(&subject)),
-            sans_json,
-            json_escape(validity.not_after.as_str()),
-            now_unix()
-        )
-    });
-    // Serials are random now, so the operator cannot infer one: always say
-    // what was issued (on stderr, so `-out -` piping stays clean). `ca revoke
-    // -serial` accepts either form printed here.
-    eprintln!("issued serial {serial} ({serial:#x}), index {index}");
+    record_issued(&ca, serial, &subject, &validity, issued_sans);
 }
 
 // ---------------------------------------------------------------------------
@@ -731,70 +724,22 @@ fn run_sign_csr(args: Args) {
     let validity = validity_days(days_n);
     let serial = random_serial();
 
-    let cert = if let Some(tmpl) = template {
-        let issuer_ski = issuer_ski_bytes(&root_cert);
-        let subj_spki_bits = spki_bit_string_contents(&subject_key);
-        let tmpl = if sans.is_empty() {
-            tmpl
-        } else {
-            tmpl.allowing_csr_sans()
-        };
-        let csr_sans: Vec<GeneralName> = dns_general_names(&sans);
-        let exts: Vec<Extension> = tmpl.extensions(Some(&csr_sans), &issuer_ski, &subj_spki_bits);
-        Certificate::issue_with_extensions(
-            &root_key.signer(),
-            &issuer_dn,
-            &subject_from_csr,
-            &subject_key,
-            &validity,
-            serial,
-            &exts,
-        )
-        .unwrap_or_else(|e| die(format!("cannot issue cert from CSR: {e}")))
-    } else {
-        // `Certificate::issue_from_csr` would copy the request's SANs and its
-        // `is_ca` bit into a bare basicConstraints; build the extensions here
-        // instead so the vetted SAN list and the default keyUsage/EKU profile
-        // apply.
-        let profile = if is_ca_flag {
-            Profile::SubCa
-        } else {
-            Profile::Leaf
-        };
-        let exts = default_extensions(profile, &dns_general_names(&sans));
-        Certificate::issue_with_extensions(
-            &root_key.signer(),
-            &issuer_dn,
-            &subject_from_csr,
-            &subject_key,
-            &validity,
-            serial,
-            &exts,
-        )
-        .unwrap_or_else(|e| die(format!("cannot issue cert from CSR: {e}")))
-    };
+    let (exts, issued_sans) =
+        issuance_extensions(template, is_ca_flag, &sans, &root_cert, &subject_key);
+    let cert = Certificate::issue_with_extensions(
+        &root_key.signer(),
+        &issuer_dn,
+        &subject_from_csr,
+        &subject_key,
+        &validity,
+        serial,
+        &exts,
+    )
+    .unwrap_or_else(|e| die(format!("cannot issue cert from CSR: {e}")));
 
-    // Deliver before touching CA state (see `run_issue`).
+    // Deliver first so a failed write cannot consume an index or leave a ledger row.
     write_output(args.value("-out"), cert.to_pem().as_bytes());
-
-    let subject = subject_from_csr;
-    let sans_json = sans
-        .iter()
-        .map(|s| format!("\"{}\"", json_escape(s)))
-        .collect::<Vec<_>>()
-        .join(",");
-    let index = record_issued(&ca, serial, |index| {
-        format!(
-            "{{\"index\":{},\"serial\":{},\"subject\":\"{}\",\"sans\":[{}],\"not_after\":\"{}\",\"issued_at\":{}}}",
-            index,
-            serial,
-            json_escape(&format_dn(&subject)),
-            sans_json,
-            json_escape(validity.not_after.as_str()),
-            now_unix()
-        )
-    });
-    eprintln!("issued serial {serial} ({serial:#x}), index {index}");
+    record_issued(&ca, serial, &subject_from_csr, &validity, issued_sans);
 }
 
 /// The subjectAltName list `ca sign-csr` will certify.
