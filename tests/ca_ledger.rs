@@ -169,3 +169,26 @@ ip = ["192.0.2.1", "2001:db8::1"]
     }
     assert_eq!(ca.read("issued.jsonl").lines().count(), 4);
 }
+
+#[test]
+fn public_outputs_cannot_overwrite_the_ca_key() {
+    let ca = Ca::new("collision");
+    let key = ca.read("root.key");
+    let crl_number = ca.read("crlnumber");
+    let serial = ca.read("serial");
+    for mode in [
+        &["issue", "-pubkey", "leaf.pub", "-cn", "Test"][..],
+        &["sign-csr", "-in", "leaf.csr", "-san", "test.example"][..],
+        &["crl"][..],
+    ] {
+        let mut args = mode.to_vec();
+        args.extend(["-out", "root.key"]);
+        let out = ca.output(&args, "");
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("same file"));
+        assert_eq!(ca.read("root.key"), key);
+        assert_eq!(ca.read("crlnumber"), crl_number);
+        assert_eq!(ca.read("serial"), serial);
+        assert!(ca.read("issued.jsonl").is_empty());
+    }
+}

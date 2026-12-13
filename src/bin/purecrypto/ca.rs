@@ -239,11 +239,14 @@ impl RootKey {
 /// `root.crt` was replaced by a leaf, would otherwise mint certificates that
 /// no relying party accepts, with no diagnostic at issuance time.
 fn load_root_identity(ca: &CaDir, args: &Args) -> (Certificate, RootKey) {
+    // The CA key is implicit, but a certificate or CRL output can still
+    // name that file. Check before signing or advancing any counters.
+    let key = ca.root_key();
+    crate::util::protect_key_file(&key, args.value("-out"));
     let root_key = load_root_key(ca);
     let root_cert = load_root_cert(ca);
     let force = args.flag("-force") || args.flag("--force");
     let crt = ca.root_crt();
-    let key = ca.root_key();
     require_ca_issuer(&root_cert, &crt.display().to_string(), force);
     require_key_matches_cert(
         &root_cert,
