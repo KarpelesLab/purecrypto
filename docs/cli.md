@@ -2,24 +2,25 @@
 
 The `purecrypto` binary is built by default (`cargo build`, or
 `cargo build --features cli`). Its subcommands follow OpenSSL's naming where
-one exists. Every subcommand reads `stdin` when no `-in` is given and writes
-to `stdout` when no `-out` is given, so commands compose with pipes. Flags
-accept one or two leading dashes (`-out` and `--out` are the same).
+one exists. Commands with optional `-in` and `-out` generally default to
+stdin and stdout. Some commands require explicit paths, as shown below.
+Flags accept one or two leading dashes (`-out` and `--out` are the same).
 
-Every subcommand prints its usage when run with missing arguments.
+### Files and arguments
 
-Two conventions apply across the tool:
-
-- **Private material is written mode 0600 and never overwrites** an existing
-  file. Raw key bytes are refused on a terminal unless you pass `-out -`.
+- **New private key files** use mode 0600 on Unix and must not already
+  exist. For private output, use `-out PATH` or redirect stdout to a file.
+  Specifying `-out -` still refuses a terminal. Keep output paths distinct
+  from key inputs and from one another.
 - **Secrets on the command line leak** through `/proc/<pid>/cmdline`. Flags
   such as `-key HEX`, `-password STR`, and `-ikm HEX` warn on use; prefer the
   `-keyfile` / `-password-file` forms (`-password-file -` reads stdin).
-- **`-` means stdin for every input flag** — `-in`, `-keyfile`, `-aadfile`,
+- **Use `-` for stdin** with `-in`, `-keyfile`, `-aadfile`,
   `-sigfile`, `-inkey`, `-peer`, `-ct`, `-CAfile`, `-CA`, `-CAkey`,
-  `-password-file`, and the positional file of `hash` / `mac`. There is only
-  one stdin, so at most one input per invocation may be `-` (a second is
-  refused, including the implicit stdin default when `-in` is omitted).
+  `-password-file`, `-template-file`, `ca issue -pubkey`, and the positional
+  file of `hash` / `mac`. Stateful signing requires a writable key file.
+  Only one input can use stdin per invocation. This includes an implicit
+  stdin default when `-in` is omitted.
   Files holding private keys are checked for group/other-readable permissions
   and warned about; public inputs (AAD, peer public keys, certificates) are
   not.
@@ -225,10 +226,11 @@ Output format:
 > `OCTET STRING` form. Public-key SPKI is interoperable for every scheme.
 
 > **Stateful keys.** LMS/HSS and XMSS keys advance an index on every
-> signature. `pkeyutl sign` rewrites the key file in place after signing and
-> refuses to sign if it cannot; never copy a stateful key file. LMS/HSS key
-> files written by this release are not readable by releases that predate
-> the cached form.
+> signature. `pkeyutl sign` requires `-inkey FILE` for these keys. It locks
+> and updates the file before releasing the signature. It rejects `-inkey -`
+> and an output path that points to the key. Never copy a stateful key file.
+> LMS/HSS key files written by this release are not readable by releases
+> that predate the cached form.
 
 ## `pkey`
 
@@ -270,23 +272,31 @@ an existing file.
 ## `pkeyutl`
 
 ```text
-purecrypto pkeyutl encrypt -inkey FILE [-pubin] -pkeyopt OPT [-in FILE] [-out FILE]
-purecrypto pkeyutl decrypt -inkey FILE          -pkeyopt OPT [-in FILE] [-out FILE]
-purecrypto pkeyutl sign    -inkey FILE          [-pkeyopt OPT] -in FILE -out FILE
-purecrypto pkeyutl verify  -inkey FILE [-pubin] [-pkeyopt OPT] -sigfile FILE -in FILE
+purecrypto pkeyutl encrypt -inkey FILE [-pubin] [-pkeyopt OPT] [-in FILE] [-out FILE]
+purecrypto pkeyutl decrypt -inkey FILE          [-pkeyopt OPT] [-in FILE] [-out FILE]
+purecrypto pkeyutl sign    -inkey FILE          [-pkeyopt OPT] [-id STR] -in FILE -out FILE
+purecrypto pkeyutl verify  -inkey FILE [-pubin] [-pkeyopt OPT] [-id STR] -sigfile FILE -in FILE
 ```
 
-`-pkeyopt` values: `rsa_padding_mode:oaep|pkcs1|pss`, `rsa_oaep_md:NAME`,
-`rsa_oaep_label:HEX`, `digest:sha224|sha256|sha384|sha512|sha1`. ECDSA,
-Ed25519/Ed448, ML-DSA, SLH-DSA, LMS/HSS and XMSS keys are routed by key type.
+For `encrypt` and `verify`, `-pubin` requires a `PUBLIC KEY` (SPKI) PEM.
+Without it, both commands also accept a supported private key and derive
+its public half. Pass `-inkey -` to read a key from stdin, except when
+[signing with a stateful key](#genpkey). Use a separate file for the message
+when piping the key.
 
-`-pubin` declares `-inkey` to be a `PUBLIC KEY` (SPKI) PEM: it is read as
-public material (no permission warning) and anything else — a private key
-included — is refused. Without it, `verify` accepts an SPKI PEM or a private
-key (LMS/HSS/XMSS raw, SM2 SEC1, ...) whose public half is derived, with the
-private-key permission warning.
-An SM2 key routes to SM2-DSA for sign/verify and SM2-PKE for
-encrypt/decrypt; `-id STR` overrides the default signer identity.
+Repeat `-pkeyopt NAME:VALUE` for different options. Duplicate, unknown and
+incompatible options are errors.
+
+| Operation | Options and defaults |
+| --- | --- |
+| RSA sign or verify | `rsa_padding_mode:pkcs1` (default) or `rsa_padding_mode:pss`. The default digest is SHA-256. |
+| ECDSA sign or verify | The default digest is SHA-384 for P-384, SHA-512 for P-521 and SHA-256 for P-256 and secp256k1. |
+| RSA or ECDSA sign or verify | Override the digest on both commands with `digest:sha224`, `digest:sha256`, `digest:sha384`, `digest:sha512` or `digest:sha1`. PSS rejects SHA-1. |
+| RSA encrypt or decrypt | `rsa_padding_mode:pkcs1` (default) or `rsa_padding_mode:oaep`. Only OAEP accepts `rsa_oaep_md:NAME` (default SHA-256) and `rsa_oaep_label:HEX` (default empty). |
+
+SM2 uses SM2-DSA for signatures and SM2-PKE for encryption. Use `-id STR`
+with SM2 sign and verify to override the default signer identity.
+Ed25519/Ed448, ML-DSA, SLH-DSA, LMS/HSS and XMSS use their built-in parameters.
 
 RSA encryption defaults to `rsa_padding_mode:pkcs1`, which prints a warning;
 prefer `oaep`. PKCS#1 v1.5 decryption uses implicit rejection (RFC 8017
@@ -297,6 +307,9 @@ you a PKCS#1 decrypt went wrong; validate the recovered plaintext yourself.
 Every other decrypt failure prints the single fixed string `decrypt failed`.
 
 ## `kem`
+
+`keygen` writes a PKCS#8 private key and an SPKI public key in PEM format.
+Each pair of outputs must use distinct destinations. Only one may use stdout.
 
 ```sh
 purecrypto kem keygen -alg ML-KEM-768 -out-secret dk.bin -out-public ek.bin
@@ -420,7 +433,11 @@ excluded_dns    = ["internal.corp.example"]
 `emailAddress` (also `E`). Unknown keys in any template section are errors.
 
 Issued and revoked certificates are appended to JSON-lines ledgers in `DIR`
-(opened without following symlinks). `ca crl` emits a CRL carrying a
+(opened without following symlinks). For both `ca issue` and `ca sign-csr`,
+the `sans` array in `issued.jsonl` records the final certificate names in
+order, including names added by the template. IP addresses use canonical
+text without an `IP:` prefix. Existing rows are unchanged.
+`ca crl` emits a CRL carrying a
 monotonic `cRLNumber` from `DIR/crlnumber`. The same CA-certificate and key
 checks as `x509 -req` apply.
 
@@ -435,8 +452,8 @@ certificate being issued is not a CA: `-ca` is shorthand for
 `-template ca-intermediate`, an explicit `-template` wins over it, and
 `-ca -template tls-server` is therefore a leaf and vetted like one.
 
-Submitted CSRs must also carry a >= 2048-bit RSA key and a signature that is
-not SHA-1/MD5-based.
+If the CSR uses RSA, the key must be at least 2048 bits. SHA-1 and MD5
+signatures are rejected.
 
 ## `crl`
 
@@ -1016,10 +1033,10 @@ purecrypto s_client -connect 127.0.0.1:8443 -CAfile ca.crt \
 ### Encrypt a file with a password-derived key
 
 ```sh
-purecrypto rand 16 -out salt.bin
+purecrypto rand 16 -binary -out salt.bin
 purecrypto kdf argon2 -variant 2id -password-file - -salt "$(xxd -p salt.bin)" \
                       -t-cost 3 -m-cost 65536 -len 32 -binary -out k.bin
-purecrypto rand 12 -out nonce.bin
+purecrypto rand 12 -binary -out nonce.bin
 purecrypto enc -alg AES-256-GCM -keyfile k.bin -nonce "$(xxd -p nonce.bin)" -in secret.txt -out secret.enc
 purecrypto enc -alg AES-256-GCM -keyfile k.bin -nonce "$(xxd -p nonce.bin)" -d -in secret.enc -out secret.dec.txt
 ```
