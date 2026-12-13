@@ -423,6 +423,21 @@ data. The built-in `ReplayWindow` blocks repeated binders within one
 process; cross-process defences are the application's job. Only send
 idempotent requests through `write_early_data`.
 
+### QUIC connection IDs after a live handover
+
+When processes share a UDP socket, each can use a `ConnectionIdGenerator`
+with its own routing prefix. Keep the same ID length across processes.
+After `QuicConnection::import_established`, call `rotate_local_cids()?`
+to advertise IDs from the importing process on the next 1-RTT packets.
+The peer can keep sending packets addressed to old IDs during the switch.
+
+For a custom router, register the imported connection's `local_cids()`
+immediately. Refresh that set after `pop_datagram()` **before sending** its
+output, and after `feed_datagram()` processes retirements. Remove an old
+route only when its ID disappears from the iterator. `QuicServer` updates
+its own routing table automatically. Another rotation can start once all
+IDs from the previous generation have retired.
+
 ### Signature algorithms
 
 X.509 and TLS verification dispatch through a registry of signature

@@ -146,6 +146,9 @@ impl core::fmt::Debug for ConnectionId {
 /// * every CID announced in a NEW_CONNECTION_ID frame (RFC 9000 §19.15).
 ///
 /// Without a generator the server uses 8 random bytes for each.
+/// After importing a connection, use
+/// [`QuicConnection::rotate_local_cids`](crate::quic::QuicConnection::rotate_local_cids)
+/// to advertise IDs from the importing server's generator.
 ///
 /// # Contract
 ///

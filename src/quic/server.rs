@@ -782,6 +782,11 @@ impl QuicServer {
     /// routed to it from now on. Returns the connection's
     /// [`QuicConnection::original_dcid`], the handle the host keys it by.
     ///
+    /// To advertise IDs from the importing server's generator, find the
+    /// connection in [`Self::connections_mut`] and call
+    /// [`QuicConnection::rotate_local_cids`]. The server updates its routes
+    /// as [`Self::poll_transmit`] issues IDs and [`Self::recv`] retires them.
+    ///
     /// Handed-over connections are admitted regardless of
     /// [`Self::max_connections`] — refusing one would drop a live connection
     /// — but count towards it afterwards.
@@ -1688,6 +1693,52 @@ mod server_tests {
             }
         }
         assert!(c.is_handshake_complete(), "handshake must complete");
+    }
+
+    #[test]
+    fn router_tracks_both_generations_during_local_cid_rotation() {
+        let (_, cert) = server_identity();
+        let mut srv = server([0x32; 32]);
+        let mut params = tp();
+        params.active_connection_id_limit = Some(4);
+        let mut c = QuicConnection::client(
+            QuicConfig {
+                tls: client_config(&cert),
+                transport_params: params,
+                ..QuicConfig::default()
+            },
+            "loopback.example",
+        )
+        .unwrap();
+        let ca = addr(41302);
+        drive_router(&mut srv, &mut c, ca);
+        let old = srv.by_cid.clone();
+        assert_eq!(old.len(), 4);
+        let (_, conn) = srv.connections_mut().next().unwrap();
+        conn.rotate_local_cids().unwrap();
+        assert_eq!(srv.by_cid, old);
+        let (_, _, update) = srv.poll_transmit().unwrap();
+        // The new routes exist before the client can learn them, alongside
+        // all the original routes for packets still in flight.
+        assert_eq!(srv.by_cid.len(), 8);
+        assert!(old.iter().all(|(cid, id)| srv.by_cid.get(cid) == Some(id)));
+        c.feed_datagram_from(addr(443), &update).unwrap();
+        let sid = c.open_bidi().unwrap();
+        c.write(sid, b"moved").unwrap();
+        let response = c.pop_datagram();
+        let cid = ConnectionId::from_slice(
+            crate::quic::peek_destination_cid(&response, srv.local_cid_len()).unwrap(),
+        )
+        .unwrap();
+        assert!(!old.contains_key(&cid));
+        assert!(srv.by_cid.contains_key(&cid));
+        srv.recv(ca, EcnCodepoint::NotEct, &response).unwrap();
+        assert_eq!(srv.by_cid.len(), 4);
+        assert!(old.keys().all(|cid| !srv.by_cid.contains_key(cid)));
+        let (_, conn) = srv.connections_mut().next().unwrap();
+        let mut data = [0; 5];
+        assert_eq!(conn.read(sid, &mut data).unwrap().0, 5);
+        assert_eq!(&data, b"moved");
     }
 
     /// RFC 9000 §5.1.1 / §9.5 — a CID minted while building an outbound
