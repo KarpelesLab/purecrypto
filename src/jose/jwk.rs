@@ -331,15 +331,8 @@ impl Jwk {
             None => None,
             Some(items) => {
                 let mut ops = Vec::with_capacity(items.len());
-                // A repeated operation is Malformed (RFC 7517 §4.3);
-                // the set keeps the check linear-logarithmic in the
-                // array length.
-                let mut seen = BTreeSet::new();
                 for item in items {
                     let op = item.as_str().ok_or(Error::Malformed)?;
-                    if !seen.insert(op) {
-                        return Err(Error::Malformed);
-                    }
                     ops.push(String::from(op));
                 }
                 Some(ops)
@@ -534,6 +527,13 @@ impl Jwk {
 
     /// Checks `alg` / `use` / `key_ops` against each other and the key.
     fn check_metadata(&self) -> Result<(), Error> {
+        // RFC 7517 §4.3 requires unique operations in both parsed and built keys.
+        if let Some(ops) = &self.key_ops {
+            let mut seen = BTreeSet::new();
+            if ops.iter().any(|op| !seen.insert(op)) {
+                return Err(Error::Malformed);
+            }
+        }
         if let Some(alg) = self.alg.as_deref() {
             if !known_alg(alg) {
                 return Err(Error::UnsupportedAlgorithm);
@@ -846,7 +846,7 @@ impl Jwk {
         Ok(self)
     }
 
-    /// Sets `key_ops`.
+    /// Sets `key_ops`. Repeated operations return [`Error::Malformed`].
     pub fn with_key_ops(mut self, ops: &[&str]) -> Result<Self, Error> {
         self.key_ops = Some(ops.iter().map(|s| String::from(*s)).collect());
         self.check_metadata()?;
@@ -1456,6 +1456,19 @@ mod tests {
         );
         assert_eq!(set.select(None, |_| true).unwrap_err(), Error::Ambiguous);
         assert!(set.select(None, |k| k.key().kty() == "RSA").is_ok());
+    }
+
+    #[test]
+    fn key_ops_builder_matches_parser() {
+        let key = Jwk::oct(&[0; 32]);
+        assert_eq!(
+            key.clone()
+                .with_key_ops(&["sign", "verify", "sign"])
+                .unwrap_err(),
+            Error::Malformed
+        );
+        let key = key.with_key_ops(&["verify", "sign"]).unwrap();
+        assert_eq!(Jwk::parse(&key.to_json()).unwrap().key_ops(), key.key_ops());
     }
 
     #[test]
