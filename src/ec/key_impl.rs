@@ -267,7 +267,17 @@ impl PrivateKey for EcdhPrivateKey {
         Ok(Box::new(self.public_key()))
     }
     fn agree(&self, peer: &dyn PublicKey) -> Result<Secret, Error> {
-        let peer = downcast_peer::<EcdsaPublicKey>(peer, Algorithm::P256)?;
+        // SPKI decoding returns the boxed representation even for P-256.
+        // Convert just the public point when the two representations differ.
+        let converted;
+        let peer = if let Ok(fixed) = downcast_peer::<EcdsaPublicKey>(peer, Algorithm::P256) {
+            fixed
+        } else {
+            let boxed = downcast_peer::<BoxedEcdsaPublicKey>(peer, Algorithm::P256)?;
+            converted =
+                EcdsaPublicKey::from_sec1(&boxed.to_sec1()).map_err(|_| Error::KeyAgreement)?;
+            &converted
+        };
         let mut shared = self.diffie_hellman(peer).map_err(|_| Error::KeyAgreement)?;
         let secret = Secret::from_bytes(shared.to_vec());
         shared.zeroize();
@@ -587,7 +597,16 @@ impl PrivateKey for BoxedEcdhPrivateKey {
     }
     fn agree(&self, peer: &dyn PublicKey) -> Result<Secret, Error> {
         let alg = boxed_ecdsa_alg(self.boxed_curve()).ok_or(Error::InvalidParams)?;
-        let peer = downcast_peer::<BoxedEcdsaPublicKey>(peer, alg)?;
+        let converted;
+        let peer = if alg == Algorithm::P256
+            && let Ok(fixed) = downcast_peer::<EcdsaPublicKey>(peer, alg)
+        {
+            converted = BoxedEcdsaPublicKey::from_sec1(self.boxed_curve(), &fixed.to_sec1())
+                .map_err(|_| Error::KeyAgreement)?;
+            &converted
+        } else {
+            downcast_peer::<BoxedEcdsaPublicKey>(peer, alg)?
+        };
         let shared = self.diffie_hellman(peer).map_err(|_| Error::KeyAgreement)?;
         Ok(Secret::from_bytes(shared))
     }

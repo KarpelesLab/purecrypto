@@ -256,6 +256,45 @@ fn ecdh_p256_agreement() {
     assert_eq!(s_ab.as_bytes(), s_ba.as_bytes());
 }
 
+#[test]
+fn ecdh_p256_fixed_and_boxed_peers() {
+    use crate::ec::{BoxedEcdhPrivateKey, CurveId, ecdh::EcdhPrivateKey};
+
+    let mut r = rng();
+    let a = EcdhPrivateKey::generate(&mut r);
+    let b = BoxedEcdhPrivateKey::generate(CurveId::P256, &mut r);
+    let a_pub = a.public_key();
+    let b_pub = b.public_key();
+    let b_fixed = crate::ec::ecdsa::EcdsaPublicKey::from_sec1(&b_pub.to_sec1()).unwrap();
+    let expected = a.diffie_hellman(&b_fixed).unwrap();
+    assert_eq!(a.agree(&b_pub).unwrap().as_bytes(), expected);
+    assert_eq!(b.agree(&a_pub).unwrap().as_bytes(), expected);
+
+    #[cfg(feature = "x509")]
+    {
+        let spki = crate::key::AnyPublicKey::Ecdsa(b_pub).to_spki_der();
+        let decoded = crate::key::public_key_from_spki_der(&spki).unwrap();
+        assert_eq!(a.agree(decoded.as_ref()).unwrap().as_bytes(), expected);
+    }
+
+    // An equally wide point on a different curve is still a mismatch.
+    let other = BoxedEcdhPrivateKey::generate(CurveId::Secp256k1, &mut r);
+    assert!(matches!(
+        a.agree(&other.public_key()),
+        Err(Error::AlgorithmMismatch {
+            expected: Algorithm::P256,
+            found: Algorithm::Secp256k1,
+        })
+    ));
+    assert!(matches!(
+        other.agree(&a_pub),
+        Err(Error::AlgorithmMismatch {
+            expected: Algorithm::Secp256k1,
+            found: Algorithm::P256,
+        })
+    ));
+}
+
 // ----------------------------------------------------------------------------
 // ML-KEM: encapsulate -> decapsulate equality via the capability traits
 // ----------------------------------------------------------------------------
