@@ -571,7 +571,7 @@ required-features = ["tls", "std"]
 # (no_std) builds don't try to compile it.
 [[example]]
 name = "bench"
-required-features = ["std", "cipher", "hash", "ec", "rsa", "mlkem", "mldsa", "slhdsa", "aez"]
+required-features = ["std", "cipher", "hash", "ec", "rsa", "dh", "mlkem", "mldsa", "slhdsa", "aez"]
 
 # Valgrind constant-time harness (ctgrind / TIMECOP technique): see the
 # header of `tests/ct_valgrind.rs` and `.github/workflows/ct-valgrind.yml`.

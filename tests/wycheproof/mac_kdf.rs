@@ -446,7 +446,7 @@ fn pbes2_case<D: Digest, C: BlockCipher, const N: usize>(
 /// Wraps a case in an `EncryptedPrivateKeyInfo` with the given PBKDF2 PRF
 /// OID and `aes256-CBC-PAD`, and checks `kdf::pbes2::decrypt` applies its
 /// iteration-count floor (or, should a vector ever clear it, decrypts).
-#[cfg(all(feature = "der", feature = "rng"))]
+#[cfg(all(feature = "alloc", feature = "der", feature = "rng"))]
 fn pbes2_pkcs8_check(prf_oid: &[u64], case: &Fields) {
     use purecrypto::der::{
         encode_integer, encode_null, encode_octet_string, encode_sequence, oid_tlv,
@@ -497,7 +497,7 @@ macro_rules! pbes2_tests {
         fn $test() {
             check(stringify!($test), |_, case| {
                 $(
-                    #[cfg(all(feature = "der", feature = "rng"))]
+                    #[cfg(all(feature = "alloc", feature = "der", feature = "rng"))]
                     pbes2_pkcs8_check($prf, case);
                 )?
                 pbes2_case::<$digest, $cipher, $n>(<$cipher>::new, case)

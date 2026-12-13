@@ -44,13 +44,21 @@
 //!
 //! # Example
 //!
+//! This uses `OsRng` with `std`. On a `no_std` target, supply the platform's
+//! random generator implementing [`CryptoRng`] and [`RngCore`].
+//!
 //! ```
 //! use purecrypto::mldsa::composite::{CompositeAlgorithm, CompositePrivateKey};
+//! # #[cfg(feature = "std")]
 //! use purecrypto::rng::OsRng;
 //!
-//! let sk = CompositePrivateKey::generate(CompositeAlgorithm::MlDsa65EcdsaP384Sha512, &mut OsRng);
+//! # #[cfg(feature = "std")]
+//! let mut rng = OsRng;
+//! # #[cfg(not(feature = "std"))]
+//! # let mut rng = purecrypto::rng::HmacDrbg::<purecrypto::hash::Sha256>::new(&[7; 32], b"doctest", &[]);
+//! let sk = CompositePrivateKey::generate(CompositeAlgorithm::MlDsa65EcdsaP384Sha512, &mut rng);
 //! let pk = sk.public_key();
-//! let sig = sk.sign(&mut OsRng, b"hello", b"").unwrap();
+//! let sig = sk.sign(&mut rng, b"hello", b"").unwrap();
 //! assert!(pk.verify(b"hello", b"", &sig).is_ok());
 //! ```
 

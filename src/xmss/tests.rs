@@ -440,6 +440,7 @@ fn from_bytes_tall_tree_loads_without_recompute() {
     // public data and is trusted on load; structurally-valid garbage seeds
     // load instantly (a tampered root only makes signatures fail to verify —
     // fail-closed, never a forgery).
+    #[cfg(feature = "std")]
     let start = std::time::Instant::now();
 
     // XMSS Sha2_20_256: tree_height = 20 (single tree).
@@ -477,6 +478,7 @@ fn from_bytes_tall_tree_loads_without_recompute() {
 
     // The whole test must complete instantly; the 2^20 recompute it guards
     // against takes minutes. Generous bound for slow CI machines.
+    #[cfg(feature = "std")]
     assert!(
         start.elapsed() < core::time::Duration::from_secs(10),
         "tall-tree from_bytes took {:?} — eager recompute not capped?",

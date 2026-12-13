@@ -155,6 +155,18 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: cargo build --target ${{ matrix.target }} --no-default-features --features tls,dtls,mldsa
 
+      # Exercise test dependencies hidden by both single-feature checks and
+      # all-features builds. Run the doctest without an OS entropy source.
+      - name: Check tests and examples with minimal feature combinations
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          for features in xmss,alloc ec,kdf,der der,rng,kdf key,ec,rsa,mldsa,mlkem,xmss \
+              std,cipher,hash,ec,rsa,mlkem,mldsa,slhdsa,aez; do
+            cargo check --all-targets --no-default-features --features "$features"
+          done
+          cargo test --doc --no-default-features --features mldsa-composite
+          cargo check --example bench --no-default-features --features std,cipher,hash,ec,rsa,dh,mlkem,mldsa,slhdsa,aez
+
   cross_check:
     name: Cross-compile check (${{ matrix.target }})
     runs-on: ubuntu-latest

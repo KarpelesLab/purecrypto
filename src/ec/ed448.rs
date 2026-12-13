@@ -688,7 +688,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "der", feature = "kdf"))]
+    #[cfg(all(feature = "alloc", feature = "der", feature = "kdf"))]
     #[test]
     fn pkcs8_encrypted_roundtrip() {
         use crate::kdf::pbes2::Pbes2Params;

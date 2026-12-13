@@ -402,6 +402,7 @@ fn ed448_oversize_context_is_invalid_params_not_panic() {
 // Generic decoders: PKCS#8 / SPKI -> Box<dyn ...>, then operate
 // ----------------------------------------------------------------------------
 
+#[cfg(feature = "x509")]
 #[test]
 fn decode_pkcs8_private_then_sign() {
     let mut r = rng();
@@ -418,6 +419,7 @@ fn decode_pkcs8_private_then_sign() {
     pub_dyn.verify(b"decoded", &sig, &params).expect("verify");
 }
 
+#[cfg(feature = "x509")]
 #[test]
 fn decode_x25519_pkcs8_and_agree() {
     // X25519 now parses out of PKCS#8 via AnyPrivateKey, and the parsed enum is
@@ -446,6 +448,7 @@ fn decode_x25519_pkcs8_and_agree() {
     assert_eq!(s_ab.as_bytes(), &raw);
 }
 
+#[cfg(feature = "x509")]
 #[test]
 fn decode_spki_public() {
     let pk_der = crate::test_util::rsa_test_key_a()
@@ -455,6 +458,7 @@ fn decode_spki_public() {
     assert_eq!(pub_dyn.algorithm(), Algorithm::Rsa);
 }
 
+#[cfg(feature = "x509")]
 #[test]
 fn any_key_into_dyn_bridge() {
     // The enum world (`key::AnyPrivateKey`, re-exported from x509) crosses into
@@ -477,6 +481,7 @@ fn any_key_into_dyn_bridge() {
         .expect("verify");
 }
 
+#[cfg(feature = "x509")]
 #[test]
 fn any_key_is_a_facade_key_directly() {
     // `AnyPrivateKey` implements `PrivateKey` itself, so the parsed enum is
