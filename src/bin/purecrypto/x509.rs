@@ -308,6 +308,7 @@ pub(crate) fn run(args: Args) {
         "-out",
         "-key",
     ]);
+    crate::util::reject_extra_positionals(&args.positionals(), 0);
     let is_ca = args.flag("--ca") || args.flag("-ca");
 
     // CA-sign a CSR: -req -in csr -CA cert -CAkey key.

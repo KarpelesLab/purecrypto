@@ -7409,6 +7409,18 @@ fn extra_positional_arguments_are_refused() {
             "{args:?}: nothing may be emitted, got {out:?}"
         );
     };
+    refused(&[
+        "genpkey",
+        "-algorithm",
+        "ED448",
+        "-out",
+        &p("new.key"),
+        "stray",
+    ]);
+    assert!(!dir.join("new.key").exists());
+    for cmd in ["pkey", "req", "pkcs12", "x509"] {
+        refused(&[cmd, "stray"]);
+    }
     refused(&["hash", "sha256", &p("a.txt"), "stray"]);
     refused(&["rand", "4", "stray"]);
     refused(&[
@@ -8295,6 +8307,33 @@ fn pkcs12_export_and_unpack_round_trip() {
         "a key that does not match the leaf must be refused"
     );
     assert!(!dir.join("bad.p12").exists());
+    for input in ["leaf.key", "leaf.crt", "ca.crt"] {
+        let path = |name: &str| {
+            if name == input {
+                "-".to_owned()
+            } else {
+                p(name)
+            }
+        };
+        let (_, err, success) = run_capture(
+            &[
+                "pkcs12",
+                "-export",
+                "-inkey",
+                &path("leaf.key"),
+                "-in",
+                &path("leaf.crt"),
+                "-certfile",
+                &path("ca.crt"),
+                "-passout",
+                "pass:secret",
+                "-out",
+                &p(&format!("stdin-{input}.p12")),
+            ],
+            &std::fs::read(p(input)).unwrap(),
+        );
+        assert!(success, "stdin for {input}: {err}");
+    }
     assert!(export("leaf.key", "id.p12").1);
     let (_, ok_twice) = export("leaf.key", "id.p12");
     assert!(!ok_twice, "an existing archive must not be overwritten");

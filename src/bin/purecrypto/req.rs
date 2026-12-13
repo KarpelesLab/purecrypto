@@ -29,6 +29,7 @@ pub(crate) fn run(args: Args) {
         "-template-file",
         "-out",
     ]);
+    crate::util::reject_extra_positionals(&args.positionals(), 0);
     // Inspect mode: -in <csr>.
     if let Some(path) = args.value("-in").or_else(|| args.value("--in")) {
         let raw = read_input(Some(path));

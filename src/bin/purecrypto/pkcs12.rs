@@ -10,8 +10,7 @@
 //! ```
 
 use crate::util::{
-    Args, die, read_secret_file, warn_argv_secret, warn_if_world_readable_key, write_output,
-    write_output_with_mode, zero_buf,
+    Args, die, read_secret_file, warn_argv_secret, write_output, write_output_with_mode, zero_buf,
 };
 use purecrypto::der::{pem_decode, pem_encode};
 use purecrypto::ec::BoxedEcdsaPrivateKey;
@@ -89,8 +88,9 @@ fn pkcs8_from_pem(pem: &str, path: &str) -> Vec<u8> {
 
 /// Every CERTIFICATE block of a PEM file, as DER, in file order.
 fn certs_from_pem(path: &str) -> Vec<Vec<u8>> {
-    let data =
-        std::fs::read_to_string(path).unwrap_or_else(|e| die(format!("cannot read {path}: {e}")));
+    let data = crate::util::read_input(Some(path));
+    let data = core::str::from_utf8(&data)
+        .unwrap_or_else(|_| die(format!("{path}: expected a UTF-8 certificate PEM")));
     let mut out = Vec::new();
     let mut block = String::new();
     let mut in_cert = false;
@@ -123,9 +123,7 @@ fn export(args: &Args) {
     let out = args.value("-out");
     let pw = password(args.value("-passout"), "-passout");
 
-    warn_if_world_readable_key(key_path);
-    let mut key_pem =
-        std::fs::read(key_path).unwrap_or_else(|e| die(format!("cannot read {key_path}: {e}")));
+    let mut key_pem = read_secret_file(key_path);
     let pem = Zeroizing::new(String::from_utf8_lossy(&key_pem).into_owned());
     let mut pkcs8 = pkcs8_from_pem(&pem, key_path);
     zero_buf(&mut key_pem);
@@ -249,6 +247,7 @@ pub(crate) fn run(args: Args) {
         "-name",
         "-passin",
     ]);
+    crate::util::reject_extra_positionals(&args.positionals(), 0);
     if args.flag("-h") || args.flag("--help") {
         println!("{USAGE}");
         return;
