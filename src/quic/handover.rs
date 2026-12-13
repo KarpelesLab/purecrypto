@@ -501,7 +501,7 @@ fn write_cid_pool(w: &mut Writer, p: &CidPool) {
     }
 }
 
-fn read_cid_pool(r: &mut Reader<'_>) -> Result<CidPool, Error> {
+fn read_cid_pool(r: &mut Reader<'_>, local: bool) -> Result<CidPool, Error> {
     let n = r.count(8 + 4 + 1)?;
     if n == 0 {
         return Err(Error::Decode);
@@ -533,10 +533,13 @@ fn read_cid_pool(r: &mut Reader<'_>) -> Result<CidPool, Error> {
     for _ in 0..m {
         pending_retire.push(r.u64()?);
     }
-    // Bounded like a live pool: an entry per active CID, never more than the
-    // largest limit either side will grant.
+    // A rotation can leave one full retiring batch alongside the new one.
+    // The remote pool can retain just its current ID pending a replacement.
+    let retiring = entries.range(..retire_prior_to).count() as u64;
     if limit < 2
-        || entries.len() as u64 > limit.max(2) + 1
+        || retiring > if local { limit } else { 1 }
+        || entries.len() as u64 - retiring > limit
+        || issued_high > crate::quic::varint::MAX
         || entries.keys().any(|&s| s > issued_high)
     {
         return Err(Error::Decode);
@@ -949,7 +952,10 @@ impl QuicConnection {
     ///
     /// The connection answers to every local connection ID it had issued and
     /// sends to the peer address it was using. If the peer was owed an
-    /// acknowledgment, it goes out with the first datagram.
+    /// acknowledgment, it goes out with the first datagram. To replace the
+    /// exporter's IDs with ones from the new generator, call
+    /// [`Self::rotate_local_cids`] and route all [`Self::local_cids`] until
+    /// the peer retires the old ones.
     ///
     /// # Errors
     ///
@@ -1053,8 +1059,8 @@ impl QuicConnection {
         // -- connection IDs -------------------------------------------------
         let local_cid = r.cid()?;
         let peer_cid = r.cid()?;
-        let cid_local = read_cid_pool(r)?;
-        let cid_remote = read_cid_pool(r)?;
+        let cid_local = read_cid_pool(r, true)?;
+        let cid_remote = read_cid_pool(r, false)?;
         if !cid_remote.entries.contains_key(&cid_remote.active_seq)
             || cid_remote.entries[&cid_remote.active_seq].cid != peer_cid
             || !cid_local
@@ -1588,7 +1594,7 @@ mod tests {
         assert_eq!(s2.version(), s.version());
         assert_eq!(s2.original_dcid(), s.original_dcid());
         assert_eq!(s2.peer_address(), Some(addr));
-        assert_eq!(s2.local_cids(), s.local_cids());
+        assert_eq!(s2.local_cid_snapshot(), s.local_cid_snapshot());
         assert!(s2.is_handshake_complete());
         drop(s);
 
@@ -1645,9 +1651,9 @@ mod tests {
         s.switch_connection_id().expect("server switches CID");
         continue_session(&mut c, &mut s, addr, &c_uni, &s_uni, b"churn");
         let state = export_when_quiescent(&mut c, &mut s, addr);
-        let before = s.local_cids();
+        let before = s.local_cid_snapshot();
         let mut s2 = import(&state);
-        assert_eq!(s2.local_cids(), before);
+        assert_eq!(s2.local_cid_snapshot(), before);
         assert_eq!(s2.cid_pair_for_test(), s.cid_pair_for_test());
         assert_eq!(
             s2.cid_remote.as_ref().unwrap().active_seq,
@@ -1663,12 +1669,70 @@ mod tests {
         assert!(before.contains(&dcid), "client uses an exported CID");
         quiesce(&mut c, &mut s2, addr);
         assert!(
-            s2.local_cids().iter().any(|cid| !before.contains(cid)),
+            s2.local_cid_snapshot()
+                .iter()
+                .any(|cid| !before.contains(cid)),
             "the importer issued a fresh CID"
         );
         c.switch_connection_id()
             .expect("client moves to the fresh CID");
         continue_session(&mut c, &mut s2, addr, &c_uni, &s_uni, b"fresh");
+    }
+
+    #[test]
+    fn imported_connection_rotates_with_the_new_generator_and_survives_overlap() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        struct Tagged(u8, AtomicU64);
+        impl crate::quic::ConnectionIdGenerator for Tagged {
+            fn cid_len(&self) -> usize {
+                8
+            }
+            fn generate(&self, out: &mut [u8]) {
+                out.copy_from_slice(&self.1.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+                out[0] = self.0;
+            }
+        }
+        let restore = |state: ExportedState, tag| {
+            let mut cfg = import_cfg();
+            cfg.connection_id_generator =
+                Some(alloc::sync::Arc::new(Tagged(tag, AtomicU64::new(0))));
+            QuicConnection::import_established(state.as_bytes(), &cfg, Instant::now()).unwrap()
+        };
+        let addr = ip4(192, 0, 2, 9, 4433);
+        let (mut c, mut first) = migration_pair(addr);
+        let (c_uni, s_uni) = h3_like_session(&mut c, &mut first, addr);
+        let mut second = restore(export_when_quiescent(&mut c, &mut first, addr), b'B');
+        assert!(second.local_cids().eq(first.local_cids()));
+        drop(first);
+        second.rotate_local_cids().unwrap();
+        assert_eq!(
+            second.export_established().unwrap_err(),
+            Error::InappropriateState
+        );
+        let dg = second.pop_datagram();
+        c.feed_datagram(&dg).unwrap();
+        assert_eq!(c.endpoint.cids.peer.as_slice()[0], b'B');
+        assert_eq!(second.local_cids().count(), 4);
+        assert!(second.local_cids().skip(2).all(|cid| cid[0] == b'B'));
+
+        // ACK the announcement, but let the peer send RETIRE_CONNECTION_ID
+        // in a later packet. The snapshot must preserve both sets of routes.
+        let retires = core::mem::take(&mut c.cid_remote.as_mut().unwrap().pending_retire);
+        assert_eq!(retires.len(), 2);
+        let mut third = restore(export_when_quiescent(&mut c, &mut second, addr), b'C');
+        assert!(third.local_cids().eq(second.local_cids()));
+        drop(second);
+        assert_eq!(third.rotate_local_cids(), Err(Error::InappropriateState));
+        c.cid_remote.as_mut().unwrap().pending_retire = retires;
+        quiesce(&mut c, &mut third, addr);
+        assert_eq!(third.local_cids().count(), 2);
+        assert!(third.local_cids().all(|cid| cid[0] == b'B'));
+        third.rotate_local_cids().unwrap();
+        quiesce(&mut c, &mut third, addr);
+        assert_eq!(c.cid_remote.as_ref().unwrap().retire_prior_to, 4);
+        assert_eq!(third.local_cids().count(), 2);
+        assert!(third.local_cids().all(|cid| cid[0] == b'C'));
+        continue_session(&mut c, &mut third, addr, &c_uni, &s_uni, b"rotated");
     }
 
     #[test]

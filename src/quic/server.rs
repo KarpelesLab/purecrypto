@@ -807,7 +807,7 @@ impl QuicServer {
         }
         let mut conn = QuicConnection::import_established(state, &cfg, Instant::now())?;
         conn.set_now_secs(self.now_secs);
-        let cids = conn.local_cids();
+        let cids = conn.local_cid_snapshot();
         if cids.iter().any(|c| self.by_cid.contains_key(c)) {
             return Err(Error::InappropriateState);
         }
@@ -942,7 +942,7 @@ impl QuicServer {
         let Some(h) = self.conns.get_mut(&id) else {
             return;
         };
-        let cids = h.conn.local_cids();
+        let cids = h.conn.local_cid_snapshot();
         if cids == h.cids {
             return;
         }
@@ -1714,7 +1714,7 @@ mod server_tests {
             c.feed_datagram_from(sa, &d).unwrap();
         }
         let (_, conn) = srv.connections_mut().next().expect("hosted");
-        let local = conn.local_cids();
+        let local = conn.local_cid_snapshot();
         for cid in &local {
             assert!(
                 srv.by_cid.contains_key(cid),
@@ -1883,7 +1883,7 @@ mod server_tests {
             .next()
             .expect("hosted connection")
             .1
-            .local_cids()[0];
+            .local_cid_snapshot()[0];
         let mut forged = alloc::vec![0x40u8];
         forged.extend_from_slice(cid.as_slice());
         forged.extend_from_slice(&[0x5a; 64]);
@@ -2066,7 +2066,7 @@ mod server_tests {
         let (_, conn) = srv.connections_mut().next().expect("hosted");
         assert!(conn.is_handshake_complete() && conn.retry_used());
         assert!(
-            !conn.local_cids().contains(&retry_scid),
+            !conn.local_cid_snapshot().contains(&retry_scid),
             "the Retry SCID is not a connection ID of the server"
         );
         // Whatever the router says about that CID from now on (it is a CID
@@ -2188,7 +2188,7 @@ mod server_tests {
         assert_eq!(srv.connection_count(), 1);
         let (_, conn) = srv.connections_mut().next().expect("hosted");
         assert!(conn.is_handshake_complete() && conn.retry_used());
-        assert!(!conn.local_cids().contains(&retry_scid));
+        assert!(!conn.local_cid_snapshot().contains(&retry_scid));
         assert!(
             !client_reset_tokens(&c).contains(&leaked[0]),
             "the token leaked for the Retry SCID resets the new connection"
@@ -2213,7 +2213,10 @@ mod server_tests {
         assert_eq!(&lost[6..6 + retry_scid.len()], retry_scid.as_slice());
         while !c.pop_datagram().is_empty() {}
         let (_, conn) = srv.connections_mut().next().expect("hosted");
-        assert!(conn.local_cids().is_empty(), "nothing committed yet");
+        assert!(
+            conn.local_cid_snapshot().is_empty(),
+            "nothing committed yet"
+        );
 
         // The client's PTO sends it again; this one arrives, but the
         // server's whole answer is lost.
@@ -2230,7 +2233,7 @@ mod server_tests {
         }
         assert!(answered, "the server answers the retried Initial");
         let (_, conn) = srv.connections_mut().next().expect("hosted");
-        let local = conn.local_cids();
+        let local = conn.local_cid_snapshot();
         assert!(!local.is_empty() && !local.contains(&retry_scid));
 
         // The client, having heard nothing, still addresses the Retry SCID.
@@ -2633,7 +2636,7 @@ mod server_tests {
         // The handshake CID plus the NEW_CONNECTION_ID spares (the client
         // allows 4 active CIDs) all came from the generator.
         let (_, conn) = srv.connections_mut().next().expect("hosted");
-        let local = conn.local_cids();
+        let local = conn.local_cid_snapshot();
         assert!(local.len() >= 2, "spare CIDs were issued");
         for cid in &local {
             assert!(cid_gen.issued(cid.as_slice()), "{cid:?} is generated");
@@ -2688,7 +2691,7 @@ mod server_tests {
         srv.recv(ca, EcnCodepoint::NotEct, &d).unwrap();
         drive_router(&mut srv, &mut c, ca);
         let (_, conn) = srv.connections_mut().next().expect("hosted");
-        for cid in conn.local_cids() {
+        for cid in conn.local_cid_snapshot() {
             assert!(cid_gen.issued(cid.as_slice()));
         }
     }
@@ -2777,7 +2780,7 @@ mod server_tests {
         let mut c = client(&cert);
         drive_router(&mut srv, &mut c, addr(41702));
         let (_, conn) = srv.connections_mut().next().expect("hosted");
-        for cid in conn.local_cids() {
+        for cid in conn.local_cid_snapshot() {
             assert!(cid_gen.issued(cid.as_slice()));
         }
     }
@@ -2791,7 +2794,7 @@ mod server_tests {
         let mut c = client(&cert);
         drive_router(&mut srv, &mut c, addr(41800));
         let (_, conn) = srv.connections_mut().next().expect("hosted");
-        let local = conn.local_cids();
+        let local = conn.local_cid_snapshot();
         assert!(local.len() >= 2);
         assert!(local.iter().all(|c| c.len() == 8));
     }

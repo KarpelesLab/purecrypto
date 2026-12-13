@@ -307,13 +307,12 @@ pub(crate) struct CidPool {
     /// All CIDs in this pool, keyed by sequence. Always non-empty after
     /// construction (the handshake CID is at sequence 0).
     pub(crate) entries: BTreeMap<u64, CidEntry>,
-    /// Sequence of the CID currently in use. Phase 7 keeps this fixed at
-    /// 0 (CID migration is a Phase 8+ concern); future phases will
-    /// advance it when migrating to a new CID.
+    /// Sequence in use for outgoing packets in the remote pool. In the local
+    /// pool the peer chooses which of our live IDs to use.
     pub(crate) active_seq: u64,
-    /// The largest `retire_prior_to` value the peer has signalled. Any
-    /// stored entry with `sequence < retire_prior_to` should be removed
-    /// from this pool and a RETIRE_CONNECTION_ID emitted (per §5.1.2).
+    /// Highest retirement threshold received (remote pool) or requested
+    /// (local pool). Local entries below this threshold stay routable until
+    /// the peer sends RETIRE_CONNECTION_ID for each one (§5.1.2).
     pub(crate) retire_prior_to: u64,
     /// Bound from the peer's `active_connection_id_limit` transport
     /// parameter. We refuse to store more than `limit` non-retired entries

@@ -888,7 +888,7 @@ pub struct QuicConnection {
     /// minted or accepted, and `require_retry` is not enforced (see
     /// `maybe_emit_retry`). Server-only.
     now_secs: u64,
-    /// Server-side — `true` once `cid_local` has issued its post-handshake
+    /// True once `cid_local` has issued its post-handshake
     /// fresh CIDs via NEW_CONNECTION_ID. Suppresses re-issuing on every
     /// outbound packet.
     new_cids_issued: bool,
@@ -4192,16 +4192,66 @@ impl QuicConnection {
         self.rx_dropped_datagrams
     }
 
-    /// The set of local connection IDs the peer may currently address us by
-    /// (the handshake CID at sequence 0 plus any issued via NEW_CONNECTION_ID).
-    /// A [`QuicServer`] uses this to route inbound datagrams to this connection
-    /// by their Destination Connection ID. Empty until the server has chosen
-    /// its SCID (i.e. before the first Initial is processed).
-    pub(crate) fn local_cids(&self) -> Vec<ConnectionId> {
+    /// Live local connection IDs, in sequence order, including the handshake
+    /// ID until the peer retires it. Empty on a server before its first Initial.
+    ///
+    /// A router can refresh its destination-ID table after [`Self::pop_datagram`]
+    /// issues IDs and after [`Self::feed_datagram`] processes retirements.
+    /// During rotation both generations remain routable until the peer sends
+    /// RETIRE_CONNECTION_ID for the old IDs. The iterator borrows the connection.
+    pub fn local_cids(&self) -> impl Iterator<Item = &[u8]> {
+        self.cid_local
+            .iter()
+            .flat_map(|pool| pool.entries.values().map(|entry| entry.cid.as_slice()))
+    }
+
+    /// Owned keys for the server's routing table.
+    pub(crate) fn local_cid_snapshot(&self) -> Vec<ConnectionId> {
         self.cid_local
             .as_ref()
             .map(|p| p.entries.values().map(|e| e.cid).collect())
             .unwrap_or_default()
+    }
+
+    /// Asks the peer to retire all previously issued local connection IDs
+    /// (RFC 9000 §5.1.2). The next available 1-RTT packets advertise a fresh
+    /// batch from the configured generator, up to the peer's active ID limit
+    /// and this implementation's cap of eight. Keep routing every ID returned
+    /// by [`Self::local_cids`] until the peer retires it.
+    ///
+    /// Call this after [`Self::import_established`] to move the peer onto IDs
+    /// issued by the new process. [`Self::switch_connection_id`] changes the
+    /// destination used for packets going in the other direction.
+    ///
+    /// Returns [`Error::InappropriateState`] before handshake confirmation,
+    /// during path validation or migration, while closing, draining or closed,
+    /// while a prior rotation awaits retirements, or if sequence numbers
+    /// cannot accommodate another batch.
+    pub fn rotate_local_cids(&mut self) -> Result<(), Error> {
+        if !self.handshake_confirmed
+            || self.closed
+            || self.draining
+            || self.pending_close.is_some()
+            || self.migration.is_some()
+            || self.path.has_outstanding()
+            || self.path.has_pending_challenge()
+            || self.path.has_pending_response()
+            || !self.offpath_responses.is_empty()
+        {
+            return Err(Error::InappropriateState);
+        }
+        let limit = self.local_cid_limit();
+        let pool = self.cid_local.as_mut().ok_or(Error::InappropriateState)?;
+        // Keep at most one retiring batch alongside the active set. The
+        // watermark is fixed across partial sends and later replenishment.
+        if pool.entries.range(..pool.retire_prior_to).next().is_some()
+            || pool.issued_high > crate::quic::varint::MAX - limit
+        {
+            return Err(Error::InappropriateState);
+        }
+        pool.retire_prior_to = pool.issued_high + 1;
+        self.new_cids_issued = false;
+        Ok(())
     }
 
     /// True once the peer has proven it receives at the address this
@@ -6228,6 +6278,11 @@ impl QuicConnection {
         self.maybe_discard_prev_rx_keys(now);
         let dcid_len = self.endpoint.cids.local.len();
         let hdr = ShortHeader::parse(datagram, dcid_len)?;
+        // Standalone connections must stop accepting a retired destination
+        // just as QuicServer does when it removes that ID from its routes.
+        if !self.local_cids().any(|cid| cid == hdr.dcid) {
+            return Ok(datagram.len());
+        }
         // Sample window: pn_offset + 4..+20.
         let sample_start = hdr.pn_offset.checked_add(4).ok_or(Error::Decode)?;
         let sample_end = sample_start.checked_add(16).ok_or(Error::Decode)?;
@@ -6976,7 +7031,7 @@ impl QuicConnection {
                         // the peer has never seen is a protocol error.
                         // Retiring an already-retired sequence is a soft
                         // ignore (returns Ok(None)).
-                        if pool.retire(seq)?.is_some() {
+                        if pool.retire(seq)?.is_some() && seq >= pool.retire_prior_to {
                             // RFC 9000 §5.1.1: "An endpoint SHOULD supply a
                             // new connection ID when the peer retires a
                             // connection ID." Re-arm issuance; the next
@@ -8006,10 +8061,8 @@ impl QuicConnection {
     }
 
     /// Issues fresh local connection-IDs to the peer up to the peer's
-    /// `active_connection_id_limit`. Each issued CID is given a
-    /// random 16-byte stateless-reset token; the token is stored in
-    /// `cid_local` for future stateless-reset emission (Phase 8 work,
-    /// not exercised by Phase 7).
+    /// `active_connection_id_limit`. Each issued CID carries the 16-byte
+    /// stateless-reset token derived from the connection's reset key.
     ///
     /// Frames are appended to `out` only while they fit `payload_cap` (F6);
     /// a CID is added to the pool only together with its frame, so nothing
@@ -8022,12 +8075,7 @@ impl QuicConnection {
         // peer cannot drive us to issue an unbounded number of local CIDs.
         // The `.max(2)` mirrors the existing defensive lower bound (the parse
         // step already rejects < 2).
-        let limit = self
-            .peer_params
-            .as_ref()
-            .and_then(|p| p.active_connection_id_limit)
-            .unwrap_or(2)
-            .clamp(2, 8);
+        let limit = self.local_cid_limit();
         let pool = match self.cid_local.as_mut() {
             Some(p) => p,
             None => return true,
@@ -8044,8 +8092,11 @@ impl QuicConnection {
         // Count from the high-water mark, not the highest *stored* sequence:
         // retiring an entry removes it, and reusing its sequence number for a
         // fresh CID would collide with the peer's own bookkeeping (L-12).
-        let start_seq = pool.issued_high + 1;
-        for (next_seq, _) in (start_seq..).zip(0..to_issue) {
+        for _ in 0..to_issue {
+            if pool.issued_high >= crate::quic::varint::MAX {
+                return true;
+            }
+            let next_seq = pool.issued_high + 1;
             // Out of room in this packet (hard cap), or past the soft mark
             // that leaves space for the frames after this batch: the rest
             // is issued by the next packet.
@@ -8069,22 +8120,28 @@ impl QuicConnection {
                 sequence: next_seq,
                 reset_token: Some(reset_token),
             };
-            // Insert locally first; if the limit is somehow already
-            // saturated, stop — the peer has as many as the pool allows.
-            if pool.add(entry).is_err() {
-                return true;
-            }
-            // Emit the frame. `retire_prior_to = 0` — we keep all
-            // earlier CIDs alive.
+            // Only the peer's RETIRE_CONNECTION_ID can remove a local ID.
+            // CidPool::add handles received IDs and retires the old active
+            // ID as soon as a replacement arrives, which is wrong here.
+            pool.entries.insert(next_seq, entry);
+            pool.issued_high = next_seq;
             Frame::NewConnectionId {
                 seq: next_seq,
-                retire_prior_to: 0,
+                retire_prior_to: pool.retire_prior_to,
                 cid: cid.as_slice(),
                 reset_token,
             }
             .encode(out);
         }
         true
+    }
+
+    fn local_cid_limit(&self) -> u64 {
+        self.peer_params
+            .as_ref()
+            .and_then(|p| p.active_connection_id_limit)
+            .unwrap_or(2)
+            .clamp(2, 8)
     }
 }
 
@@ -10284,7 +10341,7 @@ mod tests {
         }
         let pa_cid = ConnectionId::from_slice(&pa.connection_id).unwrap();
         assert!(
-            s.local_cids().contains(&pa_cid),
+            s.local_cids().any(|cid| cid == pa_cid.as_slice()),
             "the server answers to (and routes) the preferred-address CID"
         );
         assert_eq!(
@@ -10788,14 +10845,17 @@ mod tests {
     fn client_probe_to_preferred_address_is_charged_but_never_starved() {
         use std::net::{Ipv4Addr, SocketAddrV4};
         let old_addr = ip4(192, 0, 2, 1, 5555);
+        let (mut c, mut s) = migration_pair(old_addr);
+        quiesce(&mut c, &mut s, old_addr);
+        // Model a preferred address with the server's real sequence-1 ID,
+        // so the probe targets one of its live routes.
+        let spare = &s.cid_local.as_ref().unwrap().entries[&1];
         let pa = PreferredAddress {
             ipv4: Some(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 4433)),
             ipv6: None,
-            connection_id: alloc::vec![0xC3; 8],
-            stateless_reset_token: [0x66; 16],
+            connection_id: spare.cid.as_slice().to_vec(),
+            stateless_reset_token: spare.reset_token.unwrap(),
         };
-        let (mut c, mut s) = migration_pair(old_addr);
-        quiesce(&mut c, &mut s, old_addr);
         let server_addr = ip4(198, 51, 100, 1, 443);
         c.set_peer_addr(server_addr);
         c.peer_params
@@ -10810,6 +10870,7 @@ mod tests {
         c.write(sid, b"held back").expect("write");
 
         let target = c.migrate_to_preferred_address().expect("migrate");
+        assert_eq!(c.rotate_local_cids(), Err(Error::InappropriateState));
         assert_eq!(
             c.active_path,
             Path::default(),
@@ -12812,9 +12873,7 @@ mod tests {
             "the Retry SCID must not become the server's connection ID"
         );
         assert!(
-            !s.local_cids()
-                .iter()
-                .any(|c| c.as_slice() == &retry_scid[..]),
+            !s.local_cids().any(|cid| cid == retry_scid),
             "nor any CID the server answers to"
         );
         assert_eq!(c.endpoint.cids.peer, handshake_cid);
@@ -13342,10 +13401,128 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rotate_local_cids_keeps_old_routes_until_the_peer_retires_them() {
+        let (mut c, mut s) = datagram_loopback_pair();
+        drive_until_complete(&mut c, &mut s, 8);
+        for _ in 0..4 {
+            pump(&mut c, &mut s);
+        }
+        let old: Vec<_> = s.local_cids().map(<[u8]>::to_vec).collect();
+        assert_eq!(old.len(), 2);
+        assert_eq!(old[0], s.endpoint.cids.local.as_slice());
+        // Hold two packets sent to the original handshake ID in flight.
+        c.send_datagram(b"before").unwrap();
+        let before = c.pop_datagram();
+        c.send_datagram(b"after").unwrap();
+        let after = c.pop_datagram();
+        for dg in [&before, &after] {
+            assert_eq!(
+                crate::quic::peek_destination_cid(dg, old[0].len()),
+                Some(old[0].as_slice())
+            );
+        }
+
+        s.rotate_local_cids().unwrap();
+        assert!(s.local_cids().eq(&old));
+        assert_eq!(s.rotate_local_cids(), Err(Error::InappropriateState));
+        let update = s.pop_datagram();
+        assert_eq!(s.local_cids().count(), 4);
+        assert!(s.local_cids().take(2).eq(&old));
+        c.feed_datagram(&update).unwrap();
+        let remote = c.cid_remote.as_ref().unwrap();
+        assert_eq!(remote.retire_prior_to, 2);
+        assert_eq!(remote.entries.keys().copied().collect::<Vec<_>>(), [2, 3]);
+        assert!(remote.pending_retire.contains(&0) && remote.pending_retire.contains(&1));
+        assert_eq!(c.endpoint.cids.peer, remote.entries[&2].cid);
+        assert!(
+            s.local_cids()
+                .skip(2)
+                .eq(remote.entries.values().map(|e| e.cid.as_slice()))
+        );
+        for e in remote.entries.values() {
+            assert_eq!(
+                e.reset_token,
+                Some(crate::quic::reset::stateless_reset_token(
+                    s.reset_key.as_bytes(),
+                    &e.cid
+                ))
+            );
+        }
+        s.feed_datagram(&before).unwrap();
+        assert_eq!(s.recv_datagram().as_deref(), Some(&b"before"[..]));
+        assert_eq!(s.rotate_local_cids(), Err(Error::InappropriateState));
+        let retires = c.pop_datagram();
+        assert_eq!(
+            crate::quic::peek_destination_cid(&retires, old[0].len()),
+            Some(c.endpoint.cids.peer.as_slice())
+        );
+        s.feed_datagram(&retires).unwrap();
+        assert_eq!(s.local_cids().count(), 2);
+        assert!(s.local_cids().all(|cid| !old.iter().any(|o| o == cid)));
+        s.feed_datagram(&after).unwrap();
+        assert_eq!(s.recv_datagram(), None);
+        c.send_datagram(b"new").unwrap();
+        s.feed_datagram(&c.pop_datagram()).unwrap();
+        assert_eq!(s.recv_datagram().as_deref(), Some(&b"new"[..]));
+        s.rotate_local_cids().expect("previous batch retired");
+    }
+
+    #[test]
+    fn rotate_local_cids_split_batch_keeps_one_threshold() {
+        let addr = ip4(192, 0, 2, 1, 443);
+        let (mut c, mut s) = migration_pair(addr);
+        quiesce(&mut c, &mut s, addr);
+        // Retire the highest issued sequence before it can be replenished.
+        let pool = s.cid_local.as_mut().unwrap();
+        let high = pool.issued_high;
+        pool.retire(high).unwrap();
+        s.rotate_local_cids().unwrap();
+        // Leave room for just one NEW_CONNECTION_ID per packet, with no ACK.
+        s.endpoint.pn.application.pending_ack = Default::default();
+        for expected in [high + 1, high + 2] {
+            let (bytes, _) = s
+                .assemble_payload(Level::OneRtt, PayloadScope::Full, 48)
+                .unwrap();
+            let frames: Vec<_> = FrameIter::new(&bytes).map(Result::unwrap).collect();
+            assert!(
+                matches!(frames.as_slice(), [Frame::NewConnectionId { seq, retire_prior_to, .. }]
+                if *seq == expected && *retire_prior_to == high + 1)
+            );
+        }
+        assert!(s.new_cids_issued);
+    }
+
+    #[test]
+    fn rotate_local_cids_requires_a_confirmed_stable_connection() {
+        let (mut c, mut s) = loopback_pair();
+        let refused = Err(Error::InappropriateState);
+        assert_eq!(s.rotate_local_cids(), refused);
+        assert_eq!(c.rotate_local_cids(), refused);
+        feed_flight(&mut c, &mut s);
+        feed_flight(&mut s, &mut c);
+        assert!(c.handshake_complete && !c.handshake_confirmed);
+        assert_eq!(c.rotate_local_cids(), refused);
+        feed_flight(&mut c, &mut s);
+        feed_flight(&mut s, &mut c);
+        c.send_path_challenge().unwrap();
+        assert_eq!(c.rotate_local_cids(), refused);
+        feed_flight(&mut c, &mut s);
+        assert_eq!(c.rotate_local_cids(), refused);
+        feed_flight(&mut s, &mut c);
+        c.rotate_local_cids().unwrap();
+        feed_flight(&mut c, &mut s);
+        feed_flight(&mut s, &mut c);
+        s.close(0, b"done").unwrap();
+        assert_eq!(s.rotate_local_cids(), refused);
+        feed_flight(&mut s, &mut c);
+        assert!(c.is_draining());
+        assert_eq!(c.rotate_local_cids(), refused);
+    }
+
     /// Test 12 — advancing the `retire_prior_to` watermark on the
     /// remote CID pool retires older sequences and queues
-    /// RETIRE_CONNECTION_ID frames. We exercise the pool directly,
-    /// since Phase 7 doesn't yet auto-issue with `retire_prior_to > 0`.
+    /// RETIRE_CONNECTION_ID frames.
     #[test]
     fn retire_connection_id_processed() {
         let (mut c, mut s) = loopback_pair();
@@ -16515,7 +16692,7 @@ mod tests {
             "a forged Initial must not pin the ODCID"
         );
         assert!(
-            server.local_cids().is_empty(),
+            server.local_cids().next().is_none(),
             "a forged Initial must not seed the CID pools"
         );
         drive_until_complete(&mut client, &mut server, 8);
