@@ -61,7 +61,9 @@ jobs:
           test "$(stat -c %s "$tmp"/package/*.crate)" -le 10485760
           mkdir "$tmp/crate"
           tar -xzf "$tmp"/package/*.crate --strip-components=1 -C "$tmp/crate"
-          cargo check --all-features --all-targets --target-dir target \
+          # Use a fresh build directory so cached checkout artifacts cannot
+          # mask a missing file in the unpacked archive.
+          cargo check --all-features --all-targets --target-dir "$tmp/checked" \
             --manifest-path "$tmp/crate/Cargo.toml"
 
       # Which SIMD tiers did this runner actually exercise? The differential

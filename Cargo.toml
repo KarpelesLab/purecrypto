@@ -29,6 +29,8 @@ exclude = [
     "testdata/wycheproof/*",
     "!testdata/wycheproof/rsa_three_primes_oaep_2048_sha1_mgf1sha1.txt",
     "tools/**",
+    # Without a Git index Cargo must still descend into the vector directories.
+    "!tools/**/",
     "!tools/zkp-interop/vectors/*.json",
     "!tools/pairing-interop/bls-sig/vectors/gnark.jsonl",
     "!tools/pairing-interop/bn254/vectors/gnark.json",
