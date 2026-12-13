@@ -6,7 +6,7 @@ use crate::util::{
 };
 use purecrypto::dispatch_digest;
 use purecrypto::ec::sm2::DEFAULT_ID;
-use purecrypto::ec::{BoxedEcdsaPrivateKey, Sm2PrivateKey, Sm2PublicKey, Sm2Signature};
+use purecrypto::ec::{BoxedEcdsaPrivateKey, Sm2PrivateKey, Sm2PublicKey};
 use purecrypto::hash::HashAlgorithm;
 use purecrypto::key::{
     self, Algorithm as KeyAlg, Hash as KeyHash, PrivateKey as KeyPriv, SigEncoding, SignParams,
@@ -25,6 +25,9 @@ purecrypto pkeyutl <subcommand>
   decrypt -inkey FILE          -pkeyopt OPT [-in FILE] [-out FILE]
   sign    -inkey FILE          [-pkeyopt OPT] -in FILE -out FILE
   verify  -inkey FILE [-pubin] [-pkeyopt OPT] -sigfile FILE -in FILE
+
+-inkey - reads stdin, except for stateful signing (LMS/HSS/XMSS) which
+must update a key file. -pubin requires a PUBLIC KEY (SPKI) PEM.
 
 -pkeyopt options:
   rsa_padding_mode:oaep        OAEP encrypt/decrypt
@@ -117,9 +120,8 @@ fn load_priv_bytes(raw: &[u8]) -> PrivKey {
 /// SM2-DSA rather than ECDSA-over-the-SM2-curve), and plain ECDSA SEC1; the
 /// generic decoder then covers Ed25519/Ed448/ML-DSA/SLH-DSA and PKCS#8
 /// RSA/ECDSA.
-fn load_priv_dyn(path: &str) -> Box<dyn KeyPriv> {
-    let raw = Zeroizing::new(read_secret_file(path));
-    let pem = core::str::from_utf8(&raw).unwrap_or_else(|_| die("key file is not UTF-8 PEM"));
+fn load_priv_dyn(raw: &[u8]) -> Box<dyn KeyPriv> {
+    let pem = core::str::from_utf8(raw).unwrap_or_else(|_| die("key file is not UTF-8 PEM"));
     if let Ok(k) = BoxedRsaPrivateKey::from_pkcs1_pem(pem) {
         return Box::new(k);
     }
@@ -330,7 +332,6 @@ fn stateful_sign(key_path: &str, msg: &[u8]) -> Vec<u8> {
             .to_str()
             .unwrap_or_else(|| die("stateful key path is not valid UTF-8")),
     );
-    crate::util::warn_if_world_readable_key(key_path);
     // Both the on-disk state and its advanced re-serialization are the
     // plaintext private key: keep them in `Zeroizing` so they are wiped on
     // drop instead of lingering in freed heap memory.
@@ -404,26 +405,38 @@ fn sm2_id(args: &Args) -> Vec<u8> {
     }
 }
 
-/// Parses a `PUBLIC KEY` SPKI PEM from bytes already read (public material:
-/// no permission warning applies).
-fn load_spki(raw: &[u8]) -> AnyPublicKey {
-    let pem = core::str::from_utf8(raw).unwrap_or_else(|_| die("pubkey is not UTF-8 PEM"));
-    AnyPublicKey::from_spki_pem(pem).unwrap_or_else(|e| die(format!("cannot parse SPKI PEM: {e}")))
+/// Input to verification or encryption. SM2 has its own SPKI decoder.
+/// A private key may be raw stateful key bytes or a PEM document.
+#[allow(clippy::large_enum_variant)]
+enum KeyInput {
+    Public(AnyPublicKey),
+    Sm2Public(Sm2PublicKey),
+    Private(Zeroizing<Vec<u8>>),
 }
 
-/// Attempts to read an SM2 public key out of key bytes: a `PUBLIC KEY` SPKI
-/// PEM (preferred for `-pubin`), or the public half of an SM2 SEC1 private
-/// key. Returns `None` if the bytes are not an SM2 key.
-fn try_load_sm2_public(raw: &[u8]) -> Option<Sm2PublicKey> {
-    let pem = core::str::from_utf8(raw).ok()?;
-    if let Ok(der) = purecrypto::der::pem_decode(pem, "PUBLIC KEY")
-        && let Ok(pk) = Sm2PublicKey::from_spki_der(&der)
+/// Read once (possibly from stdin). With `-pubin` no private-key parser
+/// should ever see the input, even for algorithms with special handling.
+fn read_key_input(path: &str, pubin: bool) -> KeyInput {
+    let raw = Zeroizing::new(if pubin {
+        read_input(Some(path))
+    } else {
+        read_secret_file(path)
+    });
+    if let Ok(pem) = core::str::from_utf8(&raw)
+        && let Ok(der) = purecrypto::der::pem_decode(pem, "PUBLIC KEY")
     {
-        return Some(pk);
+        if let Ok(pk) = Sm2PublicKey::from_spki_der(&der) {
+            return KeyInput::Sm2Public(pk);
+        }
+        return KeyInput::Public(
+            AnyPublicKey::from_spki_der(&der)
+                .unwrap_or_else(|e| die(format!("cannot parse SPKI: {e}"))),
+        );
     }
-    Sm2PrivateKey::from_sec1_pem(pem)
-        .ok()
-        .map(|sk| sk.public_key())
+    if pubin {
+        die("-pubin requires a `-----BEGIN PUBLIC KEY-----` (SPKI) PEM in -inkey");
+    }
+    KeyInput::Private(raw)
 }
 
 /// Emits the stderr warning for PKCS#1 v1.5 encryption padding (the
@@ -457,74 +470,38 @@ fn run_encrypt(args: Args) {
         .value("-inkey")
         .or_else(|| args.value("--inkey"))
         .unwrap_or_else(|| die("missing -inkey"));
-    let pubin = args.flag("-pubin") || args.flag("--pubin");
-    crate::util::protect_key_file(inkey.as_ref(), args.value("-out"));
-    // Read the key once (it may be stdin): `-pubin` names public material,
-    // anything else is treated as a private key and gets the permission
-    // warning.
-    // May be a plaintext private key: wiped when it goes out of scope.
-    let raw_key = Zeroizing::new(if pubin {
-        read_input(Some(inkey))
-    } else {
-        read_secret_file(inkey)
-    });
-
-    // SM2 hybrid PKE (GB/T 32918.4 / RFC 8998): detect an SM2 key and route
-    // before the RSA-only padding logic.
-    if let Some(pk) = try_load_sm2_public(&raw_key) {
+    let out_path = args.value("-out");
+    crate::util::protect_key_file(inkey.as_ref(), out_path);
+    let encrypt_sm2 = |pk: Sm2PublicKey| {
         let ct = pk
             .encrypt(&pt, &mut OsRng)
             .unwrap_or_else(|e| die(format!("SM2 encrypt failed: {e:?}")));
-        let out_path = args.value("-out").or_else(|| args.value("--out"));
         write_output(out_path, &ct);
-        return;
-    }
-
-    // From here on the key is RSA, so the padding mode actually applies.
+    };
+    let rsa = match read_key_input(inkey, args.flag("-pubin")) {
+        KeyInput::Sm2Public(pk) => return encrypt_sm2(pk),
+        KeyInput::Public(AnyPublicKey::Rsa(k)) => k,
+        KeyInput::Public(_) => die("RSA encrypt requires an RSA SPKI"),
+        KeyInput::Private(raw) => match load_priv_bytes(&raw) {
+            PrivKey::Rsa(k) => k.public_key(),
+            PrivKey::Sm2(k) => return encrypt_sm2(k.public_key()),
+        },
+    };
     if padding == "pkcs1" {
         warn_pkcs1_padding(/* decrypt = */ false);
     }
-    let ct = if pubin {
-        let any = load_spki(&raw_key);
-        let rsa = match any {
-            AnyPublicKey::Rsa(k) => k,
-            _ => die("RSA encrypt requires an RSA SPKI"),
-        };
-        match padding {
-            "oaep" => {
-                dispatch_digest!(oaep_md(&opts), |D| {
-                    rsa
-                        .encrypt_oaep::<D, _>(&pt, &opts.oaep_label, &mut OsRng)
-                        .unwrap_or_else(|e| die(format!("OAEP encrypt failed: {e}")))
-                }, _ => die("unsupported rsa_oaep_md"))
-            }
-            "pkcs1" => rsa
-                .encrypt_pkcs1v15(&pt, &mut OsRng)
-                .unwrap_or_else(|e| die(format!("PKCS1 encrypt failed: {e}"))),
-            other => die(format!("unsupported rsa_padding_mode for encrypt: {other}")),
+    let ct = match padding {
+        "oaep" => {
+            dispatch_digest!(oaep_md(&opts), |D| {
+                rsa.encrypt_oaep::<D, _>(&pt, &opts.oaep_label, &mut OsRng)
+                    .unwrap_or_else(|e| die(format!("OAEP encrypt failed: {e}")))
+            }, _ => die("unsupported rsa_oaep_md"))
         }
-    } else {
-        let key = load_priv_bytes(&raw_key);
-        let rsa = match key {
-            PrivKey::Rsa(k) => k,
-            _ => die("RSA encrypt requires an RSA key"),
-        };
-        let pub_k = rsa.public_key();
-        match padding {
-            "oaep" => {
-                dispatch_digest!(oaep_md(&opts), |D| {
-                    pub_k
-                        .encrypt_oaep::<D, _>(&pt, &opts.oaep_label, &mut OsRng)
-                        .unwrap_or_else(|e| die(format!("OAEP encrypt failed: {e}")))
-                }, _ => die("unsupported rsa_oaep_md"))
-            }
-            "pkcs1" => pub_k
-                .encrypt_pkcs1v15(&pt, &mut OsRng)
-                .unwrap_or_else(|e| die(format!("PKCS1 encrypt failed: {e}"))),
-            other => die(format!("unsupported rsa_padding_mode: {other}")),
-        }
+        "pkcs1" => rsa
+            .encrypt_pkcs1v15(&pt, &mut OsRng)
+            .unwrap_or_else(|e| die(format!("PKCS1 encrypt failed: {e}"))),
+        other => die(format!("unsupported rsa_padding_mode for encrypt: {other}")),
     };
-    let out_path = args.value("-out").or_else(|| args.value("--out"));
     write_output(out_path, &ct);
 }
 
@@ -597,47 +574,30 @@ fn run_sign(args: Args) {
         .value("-inkey")
         .or_else(|| args.value("--inkey"))
         .unwrap_or_else(|| die("missing -inkey"));
-    if inkey == "-" {
-        die("stateful keys (LMS/XMSS) and signing require -inkey FILE, not stdin");
-    }
-    crate::util::protect_key_file(inkey.as_ref(), args.value("-out"));
+    // Validate the destination before consuming a stateful key index.
+    let out_path = args
+        .value("-out")
+        .unwrap_or_else(|| die("missing -out FILE"));
+    crate::util::protect_key_file(inkey.as_ref(), Some(out_path));
 
-    // Stateful hash-based signature? Detect from the raw key bytes and route to
-    // the special path that rewrites the advanced key file before emitting the
-    // signature. (Reading the file twice is fine; the authoritative parse is in
-    // `stateful_sign`.) Whatever the key turns out to be, these are private-key
-    // bytes: hold them in `Zeroizing` like the neighbouring readers do.
-    if let Ok(raw) = std::fs::read(inkey).map(Zeroizing::new)
-        && parse_stateful(&raw).is_some()
-    {
-        // Resolve `-out` BEFORE signing. A stateful signature consumes a
-        // one-time index irreversibly; dying on a missing `-out` afterwards
-        // would burn that index and hand back nothing.
-        let out_path = args
-            .value("-out")
-            .or_else(|| args.value("--out"))
-            .unwrap_or_else(|| {
-                die("missing -out FILE (required before a stateful LMS/XMSS key is advanced)")
-            });
+    let raw = Zeroizing::new(read_secret_file(inkey));
+    if parse_stateful(&raw).is_some() {
+        if inkey == "-" {
+            die("stateful signing (LMS/HSS/XMSS) requires -inkey FILE, not stdin");
+        }
+        // Re-read under the lock to advance the latest on-disk state.
         let sig = stateful_sign(inkey, &msg);
         write_output(Some(out_path), &sig);
         return;
     }
 
-    // Dispatch through the unified `key::PrivateKey` facade: the per-algorithm
-    // hash / padding / encoding choices that used to be a big `match` are now
-    // encoded in `SignParams`, keyed off the loaded key's `algorithm()`.
-    let key = load_priv_dyn(inkey);
+    let key = load_priv_dyn(&raw);
     let pss = matches!(opts.padding.as_deref(), Some("pss"));
     let id = sm2_id(&args);
     let params = build_params(key.algorithm(), &opts, &id, pss, /* warn_sha1 */ true);
     let sig = key
         .sign(&msg, &params, &mut OsRng)
         .unwrap_or_else(|e| die(format!("sign failed: {e}")));
-    let out_path = args
-        .value("-out")
-        .or_else(|| args.value("--out"))
-        .unwrap_or_else(|| die("missing -out FILE"));
     write_output(Some(out_path), &sig);
 }
 
@@ -659,71 +619,24 @@ fn run_verify(args: Args) {
     let opts = parse_opts(&args);
     let pss = matches!(opts.padding.as_deref(), Some("pss"));
 
-    // `-pubin` (as for `encrypt`) says `-inkey` is a `PUBLIC KEY` SPKI PEM:
-    // it is read like any public input, and a private key handed in under
-    // it is refused rather than quietly used for its public half. Without
-    // the flag `-inkey` may also be a raw LMS/HSS/XMSS or SM2/SEC1 PRIVATE
-    // key file (the public key is derived from it), so it is read with the
-    // group/world-readable warning the other secret-key readers apply.
-    let pubin = args.flag("-pubin") || args.flag("--pubin");
-    // May be a plaintext private key: wiped when it goes out of scope.
-    let raw_key = Zeroizing::new(if pubin {
-        read_input(Some(inkey))
-    } else {
-        read_secret_file(inkey)
-    });
-    let key_pem = core::str::from_utf8(&raw_key).ok();
-    if pubin && !key_pem.is_some_and(|pem| purecrypto::der::pem_decode(pem, "PUBLIC KEY").is_ok()) {
-        die("-pubin requires a `-----BEGIN PUBLIC KEY-----` (SPKI) PEM in -inkey");
-    }
-
-    // Stateful hash-based signatures: the public key is derived from the raw
-    // private-key file (deriving the public key does NOT advance state).
-    if !pubin && let Some(ok) = stateful_verify(&raw_key, &msg, &sig) {
-        report_verify(ok);
-        return;
-    }
-
-    // SM2 verification: accept either a `PUBLIC KEY` SPKI PEM (the SM2 named
-    // curve) or — without `-pubin` — an SM2 SEC1 private key (deriving its
-    // public key, which does not expose the secret). The generic
-    // `AnyPublicKey` parser does not handle SM2, so detect it here and route
-    // to SM2-DSA (`Ecdsa-Sig-Value` signature).
-    if let Some(pem) = key_pem {
-        let pk = purecrypto::der::pem_decode(pem, "PUBLIC KEY")
-            .ok()
-            .and_then(|der| Sm2PublicKey::from_spki_der(&der).ok())
-            .or_else(|| {
-                if pubin {
-                    return None;
-                }
-                Sm2PrivateKey::from_sec1_pem(pem)
-                    .ok()
-                    .map(|sk| sk.public_key())
-            });
-        if let Some(pk) = pk {
-            let id = sm2_id(&args);
-            let ok = Sm2Signature::from_der(&sig)
-                .map(|parsed| pk.verify(&msg, &parsed, &id).is_ok())
-                .unwrap_or(false);
-            report_verify(ok);
-            return;
+    let pub_key: Box<dyn key::PublicKey> = match read_key_input(inkey, args.flag("-pubin")) {
+        KeyInput::Public(pk) => pk.into_dyn(),
+        KeyInput::Sm2Public(pk) => Box::new(pk),
+        KeyInput::Private(raw) => {
+            if let Some(ok) = stateful_verify(&raw, &msg, &sig) {
+                report_verify(ok);
+                return;
+            }
+            load_priv_dyn(&raw)
+                .public_key()
+                .unwrap_or_else(|e| die(format!("cannot derive public key: {e}")))
         }
-    }
-
-    // Unified verify: decode the SPKI public key and check through the
-    // `key::PublicKey` facade. The hash (curve-implied for ECDSA) and DER
-    // signature encoding are selected from the key's `algorithm()`, reproducing
-    // the previous per-type dispatch. SM2 and the stateful schemes are handled
-    // above; everything else flows through here. A malformed signature (wrong
-    // length, bad DER) verifies as a plain failure.
-    let pem = core::str::from_utf8(&raw_key).unwrap_or_else(|_| die("pubkey is not UTF-8 PEM"));
-    let pub_key = key::public_key_from_spki_pem(pem)
-        .unwrap_or_else(|e| die(format!("cannot parse SPKI: {e}")));
+    };
+    let id = sm2_id(&args);
     let params = build_params(
         pub_key.algorithm(),
         &opts,
-        &[],
+        &id,
         pss,
         /* warn_sha1 */ false,
     );
@@ -746,6 +659,9 @@ pub(crate) fn run(args: Args) {
     let pos = args.positionals();
     let sub = pos.first().copied().unwrap_or("");
     reject_extra_positionals(&pos, 1);
+    if matches!(sub, "sign" | "decrypt") && args.flag("-pubin") {
+        die("-pubin is only valid for encrypt and verify");
+    }
     match sub {
         "encrypt" => run_encrypt(args),
         "decrypt" => run_decrypt(args),

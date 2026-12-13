@@ -6910,6 +6910,24 @@ fn sm2_genpkey_sign_verify_encrypt_decrypt() {
     );
     assert!(!bad_ok, "SM2 verify should reject a tampered message");
 
+    // Explicit public-key input must never derive a public key from SEC1.
+    let (_, err, ok) = run_capture(
+        &[
+            "pkeyutl",
+            "encrypt",
+            "-pubin",
+            "-inkey",
+            &p("sm2.key"),
+            "-in",
+            &p("msg.bin"),
+            "-out",
+            &p("ct.bin"),
+        ],
+        b"",
+    );
+    assert!(!ok && err.contains("-pubin requires"), "{err}");
+    assert!(!dir.join("ct.bin").exists());
+
     // Encrypt to the SM2 public key (derived from the private key file) and
     // decrypt back.
     assert!(
@@ -7158,6 +7176,21 @@ fn stateful_sign_validates_out_before_advancing() {
     );
     assert!(!ok);
     assert!(err.contains("-out"), "{err}");
+    let (_, err, ok) = run_capture(
+        &[
+            "pkeyutl",
+            "sign",
+            "-inkey",
+            "-",
+            "-in",
+            &p("msg.bin"),
+            "-out",
+            &p("msg.sig"),
+        ],
+        &before,
+    );
+    assert!(!ok && err.contains("stateful signing"), "{err}");
+    assert!(!dir.join("msg.sig").exists());
     assert_eq!(
         std::fs::read(dir.join("lms.key")).unwrap(),
         before,
@@ -7710,6 +7743,48 @@ fn aadfile_permissions_are_not_warned_about() {
         "the key file warning must remain, got stderr: {err}"
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pkeyutl_sign_from_stdin_and_verify_with_private_key() {
+    let dir = std::env::temp_dir().join(format!("pc_sign_stdin_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = |n: &str| dir.join(n).to_str().unwrap().to_string();
+    std::fs::write(p("msg"), b"message").unwrap();
+    for alg in ["EC", "ED25519"] {
+        let (pem, ok) = run(&["genpkey", "-algorithm", alg, "-out", "-"], b"");
+        assert!(ok);
+        let (_, err, ok) = run_capture(
+            &[
+                "pkeyutl",
+                "sign",
+                "-inkey",
+                "-",
+                "-in",
+                &p("msg"),
+                "-out",
+                &p("sig"),
+            ],
+            pem.as_bytes(),
+        );
+        assert!(ok, "{alg}: {err}");
+        let (_, err, ok) = run_capture(
+            &[
+                "pkeyutl",
+                "verify",
+                "-inkey",
+                "-",
+                "-in",
+                &p("msg"),
+                "-sigfile",
+                &p("sig"),
+            ],
+            pem.as_bytes(),
+        );
+        assert!(ok, "{alg}: {err}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
