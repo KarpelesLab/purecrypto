@@ -7,11 +7,11 @@
 //! load "some key" from PKCS#8 / SPKI bytes and operate on it without knowing
 //! the algorithm at compile time.
 //!
-//! Coverage matches `AnyPrivateKey`/`AnyPublicKey`: RSA, ECDSA (P-256/384/521,
-//! secp256k1), Ed25519, Ed448, ML-DSA, and SLH-DSA. Keys outside that set —
-//! X25519/X448, the stateful hash-based signers, ML-KEM, and SM2 (whose keys
-//! decode as ECDSA over the SM2 curve, not as the SM2 signature scheme) — are
-//! not produced here; construct those through their concrete types.
+//! Coverage follows `AnyPrivateKey` and `AnyPublicKey`, including RSA, ECDSA,
+//! Ed25519, Ed448, X25519 and X448. Optional features add binary curves,
+//! ML-DSA, composite ML-DSA and SLH-DSA. SM2 keys decode as ECDSA over the
+//! SM2 curve. Use the dedicated types for SM2 signatures, stateful hash-based
+//! signers and ML-KEM.
 //!
 //! Requires the `x509` feature (for the SPKI / PKCS#8 parsers).
 

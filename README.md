@@ -57,10 +57,11 @@ let cfg = Config::builder()
     .alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
     .build();
 let mut conn = Connection::client(&cfg).unwrap();
-// Sans-I/O: pop wire bytes from `conn` and send them, feed received bytes
-// back. `tls::Stream` wraps this for blocking TCP; `tokio` / `mio` adapters
-// are behind features of the same name.
+// Write bytes from conn.pop() to the transport and pass incoming bytes to conn.feed().
 ```
+
+For a complete blocking TCP client, see [`examples/tls_get.rs`](examples/tls_get.rs).
+The `tokio` and `mio` features provide adapters for their respective runtimes.
 
 Command line:
 
@@ -162,7 +163,7 @@ known limitations for each row live in [docs/validation.md](docs/validation.md).
 | `chunked` | C2SP chunked encryption (Cobblestone-128/256): streaming, seekable, key-committing AES-GCM (opt-in) |
 | `jose` | JWK / JWK Sets, JWS and JWE (RFC 7515-7518, 8037) with a strict self-contained JSON parser |
 | `ec` | ECDSA/ECDH on P-224, P-256, P-384, P-521, secp256k1, Brainpool (224–512); X25519, X448, Ed25519, Ed448; SM2 signature and encryption (P-256 and secp256k1 ECDSA — with Bitcoin/Ethereum key recovery — need no `alloc`); with `legacy-ec`: P-192, secp160/192/224 (k1/r1/r2) and ECDSA/ECDH on every OpenSSL binary curve (SEC 2 sect113r1–sect571r1, X9.62 c2pnb/c2tnb, WTLS 1/3/4/5/10/11) |
-| `*-table` | Precomputed lookup tables, all on by default, each trading flash for speed: `ed25519-table` (~68 KB; Ed25519 sign 3x, verify 1.2x, ristretto255 / edwards25519 `mul_base`), `p256-table` (~52 KB; P-256 sign / keygen 3x), `secp256k1-table` (~61 KB; secp256k1 ECDSA / BIP340 sign / keygen 2x), `streebog-table` (16 KB; Streebog ~30x), `whirlpool-table` (16 KB; Whirlpool ~4x). Without one, the code recomputes what the table held: same outputs, same constant-time guarantees, slower. Signature verification speed is unaffected |
+| `*-table` | Precomputed lookup tables, on by default, trade flash for speed. `ed25519-table` (~115 KB), `ed448-table` (~98 KB), `p256-table` (~52 KB), `secp256k1-table` (~61 KB), `zkp-h-table` (~61 KB when used), `streebog-table` and `whirlpool-table` (16 KB each). Disabling a table preserves the outputs and constant-time guarantees. Ed25519, Ed448 and P-256 verification also benefit from their tables. |
 | `legacy-ec` | Curves below the 112-bit level or deprecated by SP 800-186: secp160k1/r1/r2, secp192k1, P-192, secp224k1 and the 40 binary-field curves of OpenSSL (`ec::binary`: ECDSA, ECDH, SEC 1 / PKCS#8 / SPKI, X.509); interop with old certificates only (opt-in) |
 | `ec-custom` | ECDSA/ECDH on curves built from explicit parameters (`ec::BoxedCurve::from_params`, prime field up to 576 bits, any cofactor), and SEC1/PKCS#8 keys with explicit `specifiedCurve` parameters: secp112/128, prime192v2/v3, prime239v1–3, WTLS, Brainpool t1, ... (opt-in) |
 | `gost` | GOST R 34.10-2012 signatures (256/512-bit, Streebog; every TC26 / CryptoPro parameter set plus the standard's test curves) and VKO GOST R 34.10-2012 key agreement (RFC 7836), at `ec::gost`; no `alloc` needed (opt-in) |
@@ -212,8 +213,9 @@ known limitations for each row live in [docs/validation.md](docs/validation.md).
 
 ## Cargo features
 
-The default feature set is `std` plus most modules and the CLI. Opt-in
-features are `quic`, `hpke`, `ech`, `falcon`, `ristretto255`, `bip340`, the
+The default feature set includes `std`, most modules and the CLI. The `cli`
+feature enables `quic`. Opt-in features include `hpke`, `ech`, `falcon`,
+`ristretto255`, `bip340`, the
 `zkp-*` set, the `hazmat-*` set, the additional post-quantum schemes (`ntru`,
 `ntruprime`, `frodokem`, `hqc`, `bike`, `mceliece`, `mayo`, `uov`, `cross`,
 `faest`, `sqisign`, `qruov`, `snova`, `sdith`, `mqom`), `dsa`, `bls`, `bn254`,
@@ -224,29 +226,29 @@ for a `no_std` build and re-enable only what you need:
 
 ```toml
 # Bare no_std, no allocator: `ct` plus whatever primitives you turn on.
-purecrypto = { version = "0.8", default-features = false, features = ["hash", "cipher"] }
+purecrypto = { version = "0.10", default-features = false, features = ["hash", "cipher"] }
 
 # no_std ML-KEM-768, no allocator:
-purecrypto = { version = "0.8", default-features = false, features = ["mlkem"] }
+purecrypto = { version = "0.10", default-features = false, features = ["mlkem"] }
 
 # no_std elliptic curves without an allocator: P-256 ECDSA/ECDH, X25519,
 # X448, Ed25519, Ed448. Add `alloc` for the runtime multi-curve path
-# (P-384/P-521/secp256k1/Brainpool), SM2, and the DER/PEM codecs, and
-# `ed25519-table` / `p256-table` for 3x faster signing at ~68 / ~52 KB
-# of flash.
-purecrypto = { version = "0.8", default-features = false, features = ["ec"] }
+# (P-384/P-521/secp256k1/Brainpool) and SM2. Add `der` alongside `alloc`
+# for DER/PEM codecs. The optional tables above speed up signing.
+purecrypto = { version = "0.10", default-features = false, features = ["ec"] }
 
 # Post-quantum signing only:
-purecrypto = { version = "0.8", default-features = false, features = ["mldsa", "slhdsa"] }
+purecrypto = { version = "0.10", default-features = false, features = ["mldsa", "slhdsa"] }
 
 # TLS engine for a no_std target with an allocator:
-purecrypto = { version = "0.8", default-features = false, features = ["tls", "dtls"] }
+purecrypto = { version = "0.10", default-features = false, features = ["tls", "dtls"] }
 ```
 
 Each feature pulls in only what it needs. `alloc` is required by anything
 that must size buffers at runtime (DH, X.509, TLS, the boxed RSA/EC paths);
 `ct`, `hash`, `cipher`, `kdf`, `mlkem`, `mldsa`, `slhdsa`, `lms`, `xmss`,
 `aez`, `rsa` and the fixed-curve half of `ec` build without it.
+Enable both `alloc` and `der` for ML-KEM, ML-DSA and SLH-DSA key codecs.
 
 ## Building
 
@@ -254,11 +256,15 @@ that must size buffers at runtime (DH, X.509, TLS, the boxed RSA/EC paths);
 cargo build                                          # default: std + CLI binary
 cargo build --no-default-features                    # bare no_std
 cargo build --no-default-features --features alloc   # no_std + alloc
-cargo test                                           # full suite
+cargo test                                           # default features
+cargo test --all-features                            # include optional modules
 cargo test --release -- --ignored                    # heavy KATs (SLH-DSA 's' sets, RSA keygen)
 ```
 
-Requires Rust 1.95 or newer (edition 2024); the MSRV is declared in
+Run the Wycheproof tests from a Git checkout. The published crate omits
+the large vector files those tests load at runtime.
+
+Requires Rust 1.95 or newer (edition 2024). The MSRV is declared in
 `Cargo.toml` and enforced in CI, which also builds bare-metal
 (`thumbv7em-none-eabi`), 32-bit ARM, RISC-V, wasm32 and WASI targets.
 
@@ -268,10 +274,10 @@ For WebAssembly, build the `ffi` feature as a `cdylib` for
 
 ## Command-line tool
 
-One binary, OpenSSL-style subcommands. Every subcommand reads `stdin` when
-no `-in` is given and writes to `stdout` when no `-out` is given. Private
-material is written mode 0600 and never overwrites an existing file. The
-full reference with every flag is in [docs/cli.md](docs/cli.md).
+One binary with OpenSSL-style subcommands. Use `-` to pipe data through
+commands that accept stream input or output. New private key files use mode
+0600 on Unix. See [docs/cli.md](docs/cli.md) for required paths and the
+rules for updating stateful keys.
 
 | Subcommand | Purpose | Example |
 | --- | --- | --- |
@@ -280,11 +286,11 @@ full reference with every flag is in [docs/cli.md](docs/cli.md).
 | `kdf` | HKDF, PBKDF2, scrypt, Argon2, KBKDF | `purecrypto kdf argon2 -variant 2id -password-file - -salt HEX -t-cost 3 -m-cost 65536 -len 32` |
 | `enc` | AEAD encrypt/decrypt, AES key wrap | `purecrypto enc -alg AES-256-GCM -keyfile k -nonce HEX -in plain -out ct` |
 | `rand` | OS randomness | `purecrypto rand 32` |
-| `genpkey` | Keys: RSA, EC, SM2, Ed25519/448, ML-DSA, ML-KEM, SLH-DSA, LMS/HSS, XMSS | `purecrypto genpkey -algorithm EC -curve P-256 -out ec.pem` |
+| `genpkey` | Keys: RSA, EC, SM2, Ed25519/448, ML-DSA, ML-KEM, SLH-DSA, LMS/HSS, XMSS | `purecrypto genpkey -algorithm EC -curve P-384 -out ec.pem` |
 | `pkey` | Inspect or convert a key | `purecrypto pkey -in key.pem -pubout` |
 | `pkeyutl` | Sign, verify, encrypt, decrypt with any key | `purecrypto pkeyutl sign -inkey k.pem -in msg -out msg.sig` |
 | `kem` | ML-KEM keygen / encaps / decaps | `purecrypto kem encaps -peer ek.bin -out-ct ct -out-ss ss` |
-| `kex` | X25519, X448, ECDH shared secrets | `purecrypto kex -alg X25519 -key my.pem -peer their.pub.pem` |
+| `kex` | X25519, X448, ECDH shared secrets | `purecrypto kex -alg X25519 -key my.x25519 -peer their.x25519.pub -out ss.bin` |
 | `req` | PKCS#10 CSRs | `purecrypto req -key leaf.pem -subj /CN=leaf -out leaf.csr` |
 | `x509` | Self-signed certs, issue from CSR, inspect | `purecrypto x509 -req -in leaf.csr -CA ca.crt -CAkey ca.pem -san leaf.example -out leaf.crt` |
 | `ca` | A directory-backed development CA with revocation and CRLs | `purecrypto ca init -dir ./myca -cn "My CA"` |
@@ -422,7 +428,8 @@ idempotent requests through `write_early_data`.
 X.509 and TLS verification dispatch through a registry of signature
 algorithms gated by a strict whitelist, `SignaturePolicy`. The default
 (`modern()`) is the IANA-blessed set plus ML-DSA, with RSA keys of 2048 bits
-or more. To accept SHA-1 RSA for a legacy peer, or to go PQC-only:
+or more. These examples configure signature policy for a legacy peer and
+for ML-DSA-65 alone. Supply trust roots and an RNG before connecting.
 
 ```rust
 use purecrypto::signature_registry::SignaturePolicy;
@@ -435,7 +442,7 @@ let legacy = Config::builder()
 
 let pqc_only = Config::builder()
     .roots(RootCertStore::new())
-    .signature_policy(SignaturePolicy::empty().permit("ml-dsa-65").permit("ed25519"))
+    .signature_policy(SignaturePolicy::empty().permit("ml-dsa-65"))
     .build();
 ```
 

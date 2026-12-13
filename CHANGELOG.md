@@ -112,9 +112,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for signatures and an ML-KEM hybrid for key agreement, with P-384 /
   Ed448 / X448 as a classical stopgap. The README quick start, the CLI
   cookbook (P-384 CA, ML-DSA-65 mTLS), the `ec` module docs and the threat
-  model follow. No behaviour changes: every curve is still supported and
-  accepted by the default policies, and `genpkey` / `ca init` still default
-  to P-256.
+  model follow. Existing curves remain supported. The default EC curve
+  for `genpkey` and `ca init` is now P-384.
 - Chrome's block on P-256 CA keys in publicly trusted chains (from
   15 March 2027, Chrome 164) is documented in `recommended-usage.md`,
   `signature-registry.md` and `cli.md`: CA keys should be P-384, RSA ≥
