@@ -22,14 +22,16 @@ categories = ["cryptography", "no-std::no-alloc"]
 # every git-tracked file is published, which is how v0.9.1 hit crates.io's
 # 10 MiB limit: `testdata/wycheproof/` alone is ~79 MiB.
 #
-# The rest of `testdata/` (~3 MiB) stays in, because `tests/cli.rs` and
-# `examples/tls_loopback.rs` pull its PEMs in with `include_str!` and would not
-# compile without them. The Wycheproof harness loads its vectors by path at run
-# time, so it degrades to a failing test rather than a broken build; run it from
-# a git checkout.
+# Keep the PEMs and the interop and Wycheproof fixtures embedded at compile
+# time by tests and examples. Run the full Wycheproof suite from a git checkout
+# since it reads the remaining vectors at runtime.
 exclude = [
-    "testdata/wycheproof",
-    "tools",
+    "testdata/wycheproof/*",
+    "!testdata/wycheproof/rsa_three_primes_oaep_2048_sha1_mgf1sha1.txt",
+    "tools/**",
+    "!tools/zkp-interop/vectors/*.json",
+    "!tools/pairing-interop/bls-sig/vectors/gnark.jsonl",
+    "!tools/pairing-interop/bn254/vectors/gnark.json",
     "web",
     "fuzz",
     ".github",

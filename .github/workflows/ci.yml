@@ -51,6 +51,19 @@ jobs:
       - name: Test (all features)
         run: cargo test --all-features
 
+      # Optional tests embed a few vectors from otherwise excluded directories.
+      - name: Check all targets from the published crate archive
+        if: runner.os == 'Linux'
+        run: |
+          tmp=$(mktemp -d)
+          cargo package --no-verify --target-dir "$tmp"
+          # Keep the compressed package within the 10 MiB registry limit.
+          test "$(stat -c %s "$tmp"/package/*.crate)" -le 10485760
+          mkdir "$tmp/crate"
+          tar -xzf "$tmp"/package/*.crate --strip-components=1 -C "$tmp/crate"
+          cargo check --all-features --all-targets --target-dir target \
+            --manifest-path "$tmp/crate/Cargo.toml"
+
       # Which SIMD tiers did this runner actually exercise? The differential
       # tests print RUNNING / SKIPPED per kernel, but `cargo test` captures
       # that output, so rerun them uncaptured (cheap: already built). Azure
