@@ -251,6 +251,9 @@ pub(crate) fn run_generate(args: Args) {
         if public_name.is_empty() || public_name.len() > 255 {
             die("-public-name must be 1..=255 bytes");
         }
+        crate::util::require_distinct_outputs(out_key, out_config);
+        crate::util::require_distinct_outputs(out_key, out_list);
+        crate::util::require_distinct_outputs(out_config, out_list);
         let kem = HpkeKem::DhkemX25519HkdfSha256;
         let (mut sk, pk) = kem
             .generate_key_pair(&mut purecrypto::rng::OsRng)

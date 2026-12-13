@@ -1,8 +1,8 @@
 //! `purecrypto kem <subcommand>` — ML-KEM keygen / encaps / decaps.
 
 use crate::util::{
-    Args, die, read_input, read_secret_file, reject_extra_positionals, write_output,
-    write_output_with_mode,
+    Args, die, read_input, read_secret_file, reject_extra_positionals, require_distinct_outputs,
+    write_output, write_output_with_mode,
 };
 use purecrypto::mlkem::{
     MlKem512Ciphertext, MlKem512DecapsKey, MlKem512EncapsKey, MlKem768Ciphertext,
@@ -48,6 +48,7 @@ fn run_keygen(args: Args) {
         .value("-out-public")
         .or_else(|| args.value("--out-public"))
         .unwrap_or_else(|| die("missing -out-public FILE"));
+    require_distinct_outputs(out_sec, out_pub);
 
     let (sk_pem, ek_pem) = match set {
         Set::K512 => {
@@ -107,6 +108,7 @@ fn run_encaps(args: Args) {
         .value("-out-ss")
         .unwrap_or_else(|| die("missing -out-ss FILE"));
 
+    require_distinct_outputs(out_ss, out_ct);
     let pem_bytes = read_input(Some(peer_path));
     let pem = core::str::from_utf8(&pem_bytes).unwrap_or_else(|_| die("peer is not valid PEM"));
     let (set, _bytes) = parse_ek_pem(pem).unwrap_or_else(|| {

@@ -4671,6 +4671,102 @@ fn enc_key_and_aad_argv_warn() {
 // ---- KEM / KEX / pkeyutl / CRL subcommand tests (Phase 2) ----
 
 #[test]
+fn output_collisions_leave_key_files_untouched() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("pc_output_collision_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    let p = |n: &str| dir.join(n).to_str().unwrap().to_string();
+    let key = p("test.key");
+    let alias = p("sub/../test.key");
+    let refused = |args: &[&str]| {
+        let (out, err, ok) = run_capture(args, b"");
+        assert!(!ok && out.is_empty(), "{args:?}: {err}");
+        assert!(
+            err.contains("same file")
+                || err.contains("both outputs")
+                || err.contains("symbolic link"),
+            "{args:?}: {err}"
+        );
+    };
+    let keygen = |sk: &str, pk: &str| {
+        refused(&[
+            "kem",
+            "keygen",
+            "-alg",
+            "ML-KEM-768",
+            "-out-secret",
+            sk,
+            "-out-public",
+            pk,
+        ]);
+        assert!(!dir.join("test.key").exists(), "partial key pair");
+    };
+    keygen(&key, &key);
+    keygen(&key, &alias);
+    keygen("-", "-");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&key, dir.join("link")).unwrap();
+        keygen(&key, &p("link"));
+    }
+    #[cfg(feature = "ech")]
+    {
+        refused(&[
+            "generate-ech",
+            "-public-name",
+            "cover.example",
+            "-out-private-key",
+            &key,
+            "-out-ech-config",
+            &p("config"),
+            "-out-ech-config-list",
+            &alias,
+        ]);
+        assert!(!dir.join("test.key").exists() && !dir.join("config").exists());
+    }
+
+    let sign = |sk: &str, out: &str| {
+        let before = fs::read(sk).unwrap();
+        refused(&["pkeyutl", "sign", "-inkey", sk, "-in", "-", "-out", out]);
+        assert_eq!(fs::read(sk).unwrap(), before);
+    };
+    assert!(
+        run(
+            &["genpkey", "-algorithm", "LMS-SHA256-H5", "-out", &key],
+            b""
+        )
+        .1
+    );
+    sign(&key, &key);
+    sign(&key, &alias);
+    #[cfg(unix)]
+    sign(&key, &p("link"));
+    let ec = p("ec.pem");
+    assert!(run(&["genpkey", "-algorithm", "EC", "-out", &ec], b"").1);
+    sign(&ec, &ec);
+    #[cfg(unix)]
+    {
+        fs::hard_link(&ec, dir.join("hard")).unwrap();
+        sign(&ec, &p("hard"));
+    }
+    refused(&["pkey", "-in", &ec, "-pubout", "-out", &ec]);
+    refused(&["req", "-key", &ec, "-subj", "/CN=example", "-out", &ec]);
+    refused(&[
+        "x509",
+        "-new",
+        "-key",
+        &ec,
+        "-subj",
+        "/CN=example",
+        "-out",
+        &ec,
+    ]);
+    assert!(run(&["pkey", "-in", &ec, "-pubout"], b"").1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn kem_mlkem768_round_trip() {
     let dir = std::env::temp_dir().join(format!("pc_kem_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

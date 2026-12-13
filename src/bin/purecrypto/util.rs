@@ -1,7 +1,7 @@
 //! Shared CLI helpers: argument parsing and file/stdin I/O.
 
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
@@ -551,6 +551,62 @@ pub(crate) fn read_input(path: Option<&str>) -> Vec<u8> {
         }
         _ => read_stdin_once(),
     }
+}
+
+/// Compare existing files by identity (including hard links on Unix) and
+/// fresh paths by the resolved parent and file name. In particular, a
+/// not-yet-created key and `dir/../key` can denote the same destination.
+fn same_destination(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::fs;
+    if a == b {
+        return Ok(true);
+    }
+    #[cfg(unix)]
+    if let (Ok(left), Ok(right)) = (fs::metadata(a), fs::metadata(b)) {
+        use std::os::unix::fs::MetadataExt;
+        return Ok(left.dev() == right.dev() && left.ino() == right.ino());
+    }
+    fn resolve(path: &Path) -> std::io::Result<PathBuf> {
+        match fs::canonicalize(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // A dangling output link could start resolving to the key
+                // as soon as key generation creates it.
+                reject_symlink(path);
+                let name = path.file_name().ok_or(e)?;
+                let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+                Ok(fs::canonicalize(parent.unwrap_or(Path::new(".")))?.join(name))
+            }
+            result => result,
+        }
+    }
+    Ok(resolve(a)? == resolve(b)?)
+}
+
+/// Check before signing, especially before a stateful key advances. Public
+/// outputs may otherwise truncate the key that produced them.
+pub(crate) fn protect_key_file(key: &Path, out: Option<&str>) {
+    let Some(out) = out.filter(|p| *p != "-") else {
+        return;
+    };
+    if key == Path::new("-") {
+        return;
+    }
+    let same = same_destination(key, Path::new(out))
+        .unwrap_or_else(|e| die(format!("cannot compare {} and {out}: {e}", key.display())));
+    if same {
+        die(format!(
+            "refusing to overwrite {} with output {out}: same file",
+            key.display()
+        ));
+    }
+}
+
+/// Unlike an input and an output, two output flags cannot both use `-`.
+pub(crate) fn require_distinct_outputs(a: &str, b: &str) {
+    if a == "-" && b == "-" {
+        die("cannot write both outputs to stdout");
+    }
+    protect_key_file(Path::new(a), Some(b));
 }
 
 /// Writes `data` to `path` if `Some` and not `"-"`, otherwise to stdout.

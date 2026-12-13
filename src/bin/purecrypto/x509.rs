@@ -342,6 +342,7 @@ pub(crate) fn run(args: Args) {
         // produces a certificate that no relying party will accept.
         let force = args.flag("-force") || args.flag("--force");
         require_ca_issuer(&ca, &format!("-CA {ca_path}"), force);
+        crate::util::protect_key_file(cakey_path.as_ref(), args.value("-out"));
         let cakey = load_key(cakey_path);
         require_key_matches_cert(
             &ca,
@@ -408,6 +409,7 @@ pub(crate) fn run(args: Args) {
             .value("-key")
             .unwrap_or_else(|| die("missing -key <key.pem>"));
         let subj = args.value("-subj").unwrap_or_else(|| die("missing -subj"));
+        crate::util::protect_key_file(key_path.as_ref(), args.value("-out"));
         let key = load_key(key_path);
         let subject = parse_subject(subj);
         let sans = sans_from_args(&args);

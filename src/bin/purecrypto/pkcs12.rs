@@ -174,6 +174,7 @@ fn unpack(args: &Args) {
         .value("-in")
         .unwrap_or_else(|| die(format!("-in id.p12 is required\n{USAGE}")));
     let pw = password(args.value("-passin"), "-passin");
+    crate::util::protect_key_file(in_path.as_ref(), args.value("-out"));
     let raw = read_secret_file(in_path);
     let parsed = Pfx::parse(&raw, &pw).unwrap_or_else(|e| match e {
         purecrypto::pkcs12::Error::MacMismatch => die(format!(

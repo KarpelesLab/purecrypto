@@ -458,6 +458,7 @@ fn run_encrypt(args: Args) {
         .or_else(|| args.value("--inkey"))
         .unwrap_or_else(|| die("missing -inkey"));
     let pubin = args.flag("-pubin") || args.flag("--pubin");
+    crate::util::protect_key_file(inkey.as_ref(), args.value("-out"));
     // Read the key once (it may be stdin): `-pubin` names public material,
     // anything else is treated as a private key and gets the permission
     // warning.
@@ -599,6 +600,7 @@ fn run_sign(args: Args) {
     if inkey == "-" {
         die("stateful keys (LMS/XMSS) and signing require -inkey FILE, not stdin");
     }
+    crate::util::protect_key_file(inkey.as_ref(), args.value("-out"));
 
     // Stateful hash-based signature? Detect from the raw key bytes and route to
     // the special path that rewrites the advanced key file before emitting the

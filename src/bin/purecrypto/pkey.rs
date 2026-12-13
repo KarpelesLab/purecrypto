@@ -116,6 +116,9 @@ pub(crate) fn run(args: Args) {
     };
 
     let dest = args.value("-out");
+    if let Some(path) = in_path {
+        crate::util::protect_key_file(path.as_ref(), dest);
+    }
 
     if args.flag("-text") || args.flag("--text") {
         let text = match &key {

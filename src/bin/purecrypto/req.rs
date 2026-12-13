@@ -73,6 +73,7 @@ pub(crate) fn run(args: Args) {
         .or_else(|| args.value("--subj"))
         .unwrap_or_else(|| die("missing -subj"));
 
+    crate::util::protect_key_file(key_path.as_ref(), args.value("-out"));
     let key = load_key(key_path);
     let subject = parse_subject(subj);
     let sans = sans_from_args(&args);
