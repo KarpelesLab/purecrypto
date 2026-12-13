@@ -34,8 +34,8 @@ use crate::pki::{
 };
 use crate::template::{CertTemplate, builtin_names};
 use crate::util::{
-    Args, SentinelLock, atomic_overwrite, die, open_nofollow, set_die_note, write_new_file,
-    write_output, write_output_with_mode,
+    Args, SentinelLock, atomic_overwrite, die, open_nofollow, read_input, set_die_note,
+    write_new_file, write_output, write_output_with_mode,
 };
 use purecrypto::ec::{BoxedEcdsaPrivateKey, CurveId, Ed448PrivateKey, Ed25519PrivateKey};
 use purecrypto::rng::OsRng;
@@ -535,7 +535,7 @@ fn run_issue(args: Args) {
         })
         .unwrap_or(365);
 
-    let raw = read_bytes(Path::new(pub_path));
+    let raw = read_input(Some(pub_path));
     let pem = core::str::from_utf8(&raw).unwrap_or_else(|_| die("pubkey is not PEM"));
     let subject_key =
         AnyPublicKey::from_spki_pem(pem).unwrap_or_else(|e| die(format!("bad pubkey: {e}")));
@@ -663,7 +663,7 @@ fn run_sign_csr(args: Args) {
         })
         .unwrap_or(365);
 
-    let raw = read_bytes(Path::new(csr_path));
+    let raw = read_input(Some(csr_path));
     let pem = core::str::from_utf8(&raw).unwrap_or_else(|_| die("CSR is not PEM"));
     let csr = CertificationRequest::from_pem(pem).unwrap_or_else(|e| die(format!("bad CSR: {e}")));
 

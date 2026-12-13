@@ -227,8 +227,14 @@ impl CertTemplate {
         path: Option<&str>,
     ) -> Result<Option<Self>, TemplateError> {
         if let Some(p) = path {
-            let body = std::fs::read_to_string(p)
-                .map_err(|e| TemplateError::Io(format!("cannot read {p}: {e}")))?;
+            let body = if p == "-" {
+                String::from_utf8(crate::util::read_stdin_once()).map_err(|e| {
+                    TemplateError::Io(format!("invalid UTF-8 template on stdin: {e}"))
+                })?
+            } else {
+                std::fs::read_to_string(p)
+                    .map_err(|e| TemplateError::Io(format!("cannot read {p}: {e}")))?
+            };
             return Ok(Some(Self::from_toml(&body)?));
         }
         if let Some(n) = name {
