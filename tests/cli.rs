@@ -6409,6 +6409,52 @@ fn q_client_q_server_roundtrip() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn quic_version_banners_match_the_handshake() {
+    let dir = std::env::temp_dir().join(format!("pc_quic_version_{}", std::process::id()));
+    let (cert, key) = write_dtls_identity(&dir);
+    for version in ["v1", "v2"] {
+        let server = spawn_server_wait_listening(&[
+            "q_server",
+            "-accept",
+            "127.0.0.1:0",
+            "-cert",
+            &cert,
+            "-key",
+            &key,
+            "-alpn",
+            "h3",
+            "-www",
+            "-quic_versions",
+            version,
+        ]);
+        let (body, log, ok) = run_capture(
+            &[
+                "q_client",
+                "-connect",
+                &format!("127.0.0.1:{}", server.port),
+                "-insecure",
+                "-alpn",
+                "h3",
+                "-quic_versions",
+                version,
+            ],
+            b"",
+        );
+        server.finish();
+        assert!(
+            ok && body.contains("hello from purecrypto q_server"),
+            "{log}"
+        );
+        assert!(log.contains(&format!("version={version} ")), "{log}");
+        assert!(
+            log.contains(&format!("connected: QUIC {version} / TLSv1.3")),
+            "{log}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// CLI-3: the CONNECTION_CLOSE reason phrase is peer-supplied (decoded
 /// UTF-8-lossy, which keeps control characters) and `q_server` logs it; it
 /// must be escaped, not written raw to the operator's terminal.

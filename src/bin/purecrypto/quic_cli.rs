@@ -539,7 +539,7 @@ struct ClientSetup<'a> {
 
 impl ClientSetup<'_> {
     fn build(&self, resumption: Option<QuicSession>) -> QuicConnection {
-        // Roots — QUIC v1 is TLS 1.3 only. `-insecure` skips verification;
+        // Roots — QUIC v1 and v2 use TLS 1.3. `-insecure` skips verification;
         // otherwise trust comes from `-CAfile` if supplied, else the
         // embedded `cacrt` bundle (so chain validation works out of the
         // box).
@@ -766,7 +766,8 @@ pub(crate) fn run_client(args: Args) {
         }
         if !quiet {
             eprintln!(
-                "connected: QUIC v1 / TLSv1.3{}",
+                "connected: QUIC {} / TLSv1.3{}",
+                qc.version(),
                 if insecure {
                     "  (certificate NOT verified)"
                 } else {

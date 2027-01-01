@@ -1,4 +1,4 @@
-//! `purecrypto q_server` — run a one-shot QUIC v1 (RFC 9000) server.
+//! `purecrypto q_server` — run a one-shot QUIC v1 or v2 server.
 //!
 //! Thin shim that injects `-quic` into the argument list and dispatches
 //! into [`crate::s_server::run`]. The shared `s_server.rs` dispatcher
@@ -8,6 +8,7 @@
 //! Useful server flags:
 //! - `-cert PEM -key PEM` — server identity (required).
 //! - `-accept host:port` or `-accept PORT` — listen address.
+//! - `-quic_versions v2,v1` — accept both versions and prefer v2.
 //! - `-alpn h3` — ALPN to negotiate.
 //! - `-www` — after the handshake, send a single canned line on the
 //!   peer-initiated bidi stream and close. Useful for integration tests.
