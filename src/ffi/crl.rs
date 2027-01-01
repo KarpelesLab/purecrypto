@@ -148,7 +148,8 @@ pub unsafe extern "C" fn pc_crl_verify_at(
 /// signature, [`PcStatus::Verification`] otherwise.
 ///
 /// An outdated list, or one issued under another name, passes. Use
-/// [`pc_crl_verify_at`] before acting on [`pc_crl_is_revoked`].
+/// [`pc_crl_verify_at`] before acting on [`pc_crl_is_revoked`]. Signature
+/// algorithms and key sizes are held to [`SignaturePolicy::modern`].
 ///
 /// # Safety
 /// Both pointers valid.
@@ -163,7 +164,11 @@ pub unsafe extern "C" fn pc_crl_verify_with(crl: *const PcCrl, issuer: *const Pc
             Ok(k) => k,
             Err(_) => return PcStatus::BadEncoding,
         };
-        match unsafe { &*crl }.0.verify_signature_with(&key) {
+        let policy = SignaturePolicy::modern();
+        match unsafe { &*crl }
+            .0
+            .verify_signature_with_policy(&key, &policy)
+        {
             Ok(()) => PcStatus::Ok,
             Err(_) => PcStatus::Verification,
         }

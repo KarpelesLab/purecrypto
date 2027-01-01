@@ -818,6 +818,103 @@ fn cert_parse_and_verify() {
     unsafe { x509::pc_cert_free(cert) };
 }
 
+/// A certificate, CRL or request names its own signature algorithm, so the
+/// standalone verifiers apply `SignaturePolicy::modern()`. They used to take
+/// whatever the registry can verify: SHA-1, and keys under the size floors.
+#[test]
+fn standalone_verifiers_refuse_weak_signatures() {
+    use super::{crl, csr};
+    use crate::bignum::BoxedUint;
+    use crate::der::{encode_bit_string, encode_sequence};
+    use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
+    use crate::rsa::BoxedRsaPrivateKey;
+    use crate::x509::{
+        CertSigner, Certificate, CertificationRequest, CrlBuilder, DistinguishedName, Time,
+        Validity, algorithm_identifier, cert, oid,
+    };
+    let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::new(b"ffi-weak-sig", b"nonce", &[]);
+    let name = DistinguishedName::common_name("weak.example");
+    let validity = Validity::new(
+        Time::utc(2024, 1, 1, 0, 0, 0),
+        Time::utc(2034, 1, 1, 0, 0, 0),
+    );
+    let cert_status = |cert: &Certificate| {
+        // The signature itself is valid: only the policy refuses it.
+        cert.verify_signature_with(&cert.subject_public_key().unwrap())
+            .unwrap();
+        let der = cert.to_der();
+        unsafe {
+            let handle = x509::pc_cert_from_der(der.as_ptr(), der.len());
+            assert!(!handle.is_null());
+            let st = x509::pc_cert_verify(handle, handle);
+            x509::pc_cert_free(handle);
+            st
+        }
+    };
+
+    // sha1WithRSAEncryption under a 2048-bit key.
+    let rsa = BoxedRsaPrivateKey::from_pkcs1_pem(include_str!("../../testdata/rsa2048_test_a.pem"))
+        .unwrap();
+    let algid = algorithm_identifier(oid::SHA1_WITH_RSA, true);
+    let tbs = cert::build_tbs_raw(
+        1,
+        &name,
+        &name,
+        &validity,
+        &CertSigner::Rsa(&rsa).public_key().to_spki_der(),
+        &algid,
+        &[],
+    );
+    let sig = rsa.sign_pkcs1v15::<crate::hash::Sha1>(&tbs).unwrap();
+    let sha1 = encode_sequence(&[tbs, algid, encode_bit_string(&sig)].concat());
+    assert_eq!(
+        cert_status(&Certificate::from_der(sha1).unwrap()),
+        PcStatus::Verification,
+        "SHA-1"
+    );
+
+    let rsa1024 = BoxedRsaPrivateKey::generate(1024, BoxedUint::from_u64(65537), &mut rng, 8);
+    let p224 = BoxedEcdsaPrivateKey::generate(CurveId::P224, &mut rng);
+    let p256 = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+    for (what, signer, want) in [
+        (
+            "RSA-1024",
+            CertSigner::Rsa(&rsa1024),
+            PcStatus::Verification,
+        ),
+        ("P-224", CertSigner::Ecdsa(&p224), PcStatus::Verification),
+        ("RSA-2048", CertSigner::Rsa(&rsa), PcStatus::Ok),
+        ("P-256", CertSigner::Ecdsa(&p256), PcStatus::Ok),
+    ] {
+        let ca = Certificate::self_signed_general(&signer, &name, &validity, 1, true, &[]).unwrap();
+        assert_eq!(cert_status(&ca), want, "{what} certificate");
+
+        let list = CrlBuilder::new(&name, Time::utc(2026, 1, 1, 0, 0, 0), None)
+            .sign(&signer)
+            .unwrap();
+        list.verify_signature_with(&signer.public_key()).unwrap();
+        let request = CertificationRequest::create(&signer, &name, &[]).unwrap();
+        request.verify_self_signed().unwrap();
+        unsafe {
+            let (ca, list, request) = (ca.to_der(), list.to_der(), request.to_der());
+            let ca = x509::pc_cert_from_der(ca.as_ptr(), ca.len());
+            let list = crl::pc_crl_from_der(list.as_ptr(), list.len());
+            let request = csr::pc_csr_from_der(request.as_ptr(), request.len());
+            assert!(!ca.is_null() && !list.is_null() && !request.is_null());
+            assert_eq!(crl::pc_crl_verify_with(list, ca), want, "{what} CRL");
+            assert_eq!(
+                crl::pc_crl_verify_at(list, ca, 1_800_000_000),
+                want,
+                "{what} CRL"
+            );
+            assert_eq!(csr::pc_csr_verify_self_signed(request), want, "{what} CSR");
+            x509::pc_cert_free(ca);
+            crl::pc_crl_free(list);
+            csr::pc_csr_free(request);
+        }
+    }
+}
+
 /// `pc_crl_verify_with` checks the signature alone, so a replayed stale CRL or
 /// one from a same-key CA of another name passes it. `pc_crl_verify_at` also
 /// requires a current list, the right issuer name and `cRLSign`, and the

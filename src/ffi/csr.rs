@@ -319,7 +319,9 @@ pub unsafe extern "C" fn pc_csr_to_pem(
 
 /// Verifies the CSR's self-signature (the public key inside the request
 /// signs its TBS contents). Returns [`PcStatus::Ok`] iff the signature is
-/// valid.
+/// valid and its algorithm and key size meet the default
+/// [`SignaturePolicy`](crate::signature_registry::SignaturePolicy::modern),
+/// as for `pc_cert_verify`.
 ///
 /// # Safety
 /// `csr` valid.
@@ -329,7 +331,18 @@ pub unsafe extern "C" fn pc_csr_verify_self_signed(csr: *const PcCsr) -> PcStatu
         if csr.is_null() {
             return PcStatus::NullPointer;
         }
-        match unsafe { &*csr }.0.verify_self_signed() {
+        let request = &unsafe { &*csr }.0;
+        // The requester picks both the key and the algorithm.
+        let (Ok(key), Ok(alg)) = (request.public_key(), request.signature_algorithm()) else {
+            return PcStatus::Verification;
+        };
+        let permitted = key.signature_algorithm(&alg).is_some_and(|algo| {
+            crate::signature_registry::SignaturePolicy::modern().permits(algo, &key.to_spki_der())
+        });
+        if !permitted {
+            return PcStatus::Verification;
+        }
+        match request.verify_self_signed() {
             Ok(()) => PcStatus::Ok,
             Err(_) => PcStatus::Verification,
         }

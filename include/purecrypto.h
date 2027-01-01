@@ -543,7 +543,14 @@ pc_status pc_cert_public_key_spki(const PcCert *cert, uint8_t *out,
  * matcher. PC_VERIFICATION means the name could not be verified. Does not
  * check trust, signatures, dates or key usage. */
 pc_status pc_cert_check_host(const PcCert *cert, const char *host, size_t host_len);
-/* Check just the signature with the issuer's public key. */
+/* Check just the signature with the issuer's public key.
+ *
+ * The object being verified names its own signature algorithm, so this,
+ * pc_crl_verify_with, pc_crl_verify_at and pc_csr_verify_self_signed apply the
+ * library's default policy for TLS certificate chains. PC_VERIFICATION also
+ * means a refused algorithm or key: SHA-1, RSA keys under 2048 bits, curves
+ * under 256 bits, binary-field curves, and the schemes that policy leaves out
+ * (RSA PKCS#1 v1.5 with SHA-512, RSA-PSS with SHAKE, SLH-DSA, SM2). */
 pc_status pc_cert_verify(const PcCert *cert, const PcCert *issuer);
 /* Writes a JSON summary of `cert` to `out` (out-buffer convention). Fields:
  * subject/issuer ({cn, o, ou, c, email} — the PKCS#9 emailAddress attribute
@@ -739,7 +746,8 @@ void pc_xmssmt_free(PcXmssMt *k);
 PcCsr *pc_csr_create_rsa(const PcRsaKey *rsa_key, const char *subject_cn,
                          const char *const *dns_names, size_t dns_count);
 /* The PEM and DER constructors check framing. Call pc_csr_verify_self_signed
- * separately before relying on the contents of a request. */
+ * separately before relying on the contents of a request; it refuses the same
+ * algorithms and key sizes as pc_cert_verify. */
 PcCsr *pc_csr_from_der(const uint8_t *der, size_t len);
 pc_status pc_csr_to_der(const PcCsr *csr, uint8_t *out, size_t *out_len);
 /* Extract the original SubjectPublicKeyInfo DER without decoding the key. */

@@ -8,6 +8,7 @@ use core::fmt::Write;
 
 use super::common::{PcStatus, guard, out_write, settle_out_len, slice};
 use crate::ec::CurveId;
+use crate::signature_registry::SignaturePolicy;
 use crate::x509::{AnyPublicKey, Certificate, DistinguishedName, Error, SanIp};
 
 /// An opaque parsed X.509 certificate.
@@ -376,6 +377,11 @@ pub unsafe extern "C" fn pc_cert_analyze(
 /// Returns [`PcStatus::Ok`] iff valid. (This checks the signature only, not the
 /// validity period or name constraints.)
 ///
+/// The certificate names its own signature algorithm, so algorithm and issuer
+/// key are held to [`SignaturePolicy::modern`], as in the TLS chain
+/// validator: SHA-1, RSA keys under 2048 bits and curves under 256 bits are
+/// [`PcStatus::Verification`].
+///
 /// # Safety
 /// Both handles must come from the `pc_cert_*` constructors.
 #[unsafe(no_mangle)]
@@ -388,7 +394,11 @@ pub unsafe extern "C" fn pc_cert_verify(cert: *const PcCert, issuer: *const PcCe
             Ok(k) => k,
             Err(_) => return PcStatus::BadEncoding,
         };
-        match unsafe { &*cert }.0.verify_signature_with(&issuer_key) {
+        let policy = SignaturePolicy::modern();
+        match unsafe { &*cert }
+            .0
+            .verify_signature_with_policy(&issuer_key, &policy)
+        {
             Ok(()) => PcStatus::Ok,
             Err(_) => PcStatus::Verification,
         }
