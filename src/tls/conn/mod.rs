@@ -6341,12 +6341,16 @@ mod loopback_tests {
     /// Negative ECH HRR signal: a man-in-the-middle (modeled here by
     /// flipping a byte of the HRR's `encrypted_client_hello` payload
     /// on the wire between server and client) breaks the
-    /// `hrr_accept_confirmation` HKDF chain. The client MUST surface
-    /// [`Error::EchRejected`] rather than silently retry under a
-    /// tampered HPKE schedule.
+    /// `hrr_accept_confirmation` HKDF chain. Per RFC 9849 §6.1.4 that is
+    /// an ECH *rejection*: the client continues the outer handshake
+    /// (CH2 for `public_name`) and must NOT report
+    /// [`Error::EchRejected`] — that error promises a server
+    /// authenticated for the public name, and nothing has authenticated
+    /// the sender of a plaintext HelloRetryRequest.
     #[cfg(feature = "ech")]
     #[test]
-    fn ech_real_hrr_signal_corruption_rejected() {
+    fn ech_real_hrr_signal_corruption_continues_outer_handshake() {
+        use super::client::EchOutcome;
         use crate::hpke::{HpkeAead, HpkeKdf, HpkeKem};
         use crate::tls::ech::HpkeSymCipherSuite;
         use crate::tls::ech::keys::{EchKeyPair, EchKeyRing};
@@ -6443,13 +6447,39 @@ mod loopback_tests {
         // Flip a bit inside the wire HRR record, in place.
         hrr_record[hrr_rec_start + 5 + off_in_hs] ^= 0x01;
 
-        // Hand the tampered HRR to the client; it must reject ECH.
+        // Hand the tampered HRR to the client: ECH is rejected, which is
+        // not an error at this point — the retry ClientHello goes out
+        // under the outer identity, without the real name in cleartext.
         client.read_tls(&hrr_record);
-        let err = client.process_new_packets().unwrap_err();
+        client
+            .process_new_packets()
+            .expect("a mismatching HRR confirmation must not abort the handshake");
+        assert_eq!(client.ech_outcome(), Some(EchOutcome::Rejected));
+        let ch2 = client.write_tls();
+        assert!(!ch2.is_empty(), "client must send the retry ClientHello");
         assert!(
-            matches!(err, crate::tls::Error::EchRejected(_)),
-            "tampered HRR signal must surface EchRejected, got {err:?}",
+            !ch2.windows(b"secret.example".len())
+                .any(|w| w == b"secret.example"),
+            "CH2 leaks the real (inner) server_name in cleartext"
         );
+
+        // The server (which did accept ECH) is on the inner transcript,
+        // the client on the outer one, so this handshake cannot complete.
+        // However it fails, it is never with the "authenticated rejection"
+        // error: no server Finished has verified.
+        server.read_tls(&ch2);
+        let _ = server.process_new_packets();
+        let flight = server.write_tls();
+        assert!(!flight.is_empty(), "server must answer CH2");
+        client.read_tls(&flight);
+        let err = client
+            .process_new_packets()
+            .expect_err("the two transcripts have diverged");
+        assert!(
+            !matches!(err, crate::tls::Error::EchRejected(_)),
+            "EchRejected surfaced before the server authenticated: {err:?}",
+        );
+        assert!(!client.is_handshake_complete());
     }
 
     /// draft-ietf-tls-esni-22 §6.1.4: the `encrypted_client_hello`

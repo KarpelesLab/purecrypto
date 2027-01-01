@@ -3544,15 +3544,19 @@ impl ClientConnection {
                 &inner_ch1_random,
                 th.as_slice(),
             );
-            if !crate::tls::ech::accept_signal::signals_eq_ct(&expected, &received) {
-                // Signal mismatch: HRR claims ECH accept but the bits
-                // don't match. Aborting with `EchRejected` (no
-                // retry_configs in flight yet) reads cleaner than
-                // illegal_parameter — wave 4 lifts the actual configs
-                // from a subsequent EE on the rejected outer path.
-                return Err(Error::EchRejected(Vec::new()));
-            }
-            ech_signal_accepted = true;
+            // RFC 9849 §6.1.4: a confirmation that does not match means
+            // the server "has rejected ECH" — the same outcome as an HRR
+            // without the extension, so `ech_signal_accepted` stays
+            // `false` and the handshake continues under the outer
+            // identity (§6.1.6) below. It must NOT abort here with
+            // `Error::EchRejected`: a HelloRetryRequest is plaintext and
+            // unauthenticated, so anyone who saw CH1 can forge one, while
+            // `EchRejected` tells the application that a server
+            // authenticated for `public_name` turned ECH down (which
+            // invites a retry without ECH). That error is raised only
+            // from `on_finished`, after CertificateVerify + Finished.
+            ech_signal_accepted =
+                crate::tls::ech::accept_signal::signals_eq_ct(&expected, &received);
         }
 
         // RFC 8446 §4.4.1 transcript rewrite. On real-ECH accept, the
@@ -6660,6 +6664,107 @@ mod tests {
         let outer_random = client.ech_state.as_ref().unwrap().outer_random;
         assert_eq!(ch2.random, outer_random);
         assert_ne!(ch2.random, client.client_random());
+    }
+
+    /// RFC 9849 §6.1.4: a HelloRetryRequest whose 8-byte
+    /// `encrypted_client_hello` confirmation does not match is an ECH
+    /// *rejection*, handled like an HRR without the extension — the client
+    /// carries on with the outer handshake. It used to abort on the spot
+    /// with `Error::EchRejected(vec![])`, the error that tells the
+    /// application "a server authenticated for `public_name` disabled ECH"
+    /// (and so invites a retry without ECH), although a HelloRetryRequest
+    /// is a plaintext message anyone who saw the ClientHello can forge.
+    #[cfg(feature = "ech")]
+    #[test]
+    fn ech_hrr_with_forged_confirmation_continues_outer_handshake() {
+        use crate::hpke::{HpkeAead, HpkeKdf};
+        use crate::tls::codec::{CipherSuite, HRR_RANDOM, ServerHello};
+        use crate::tls::ech::HpkeSymCipherSuite;
+
+        let pair = ech_pair(
+            b"ech-hrr-forged-keygen",
+            0x42,
+            alloc::vec![HpkeSymCipherSuite {
+                kdf_id: HpkeKdf::HkdfSha256.id(),
+                aead_id: HpkeAead::Aes128Gcm.id(),
+            }],
+        );
+        let list = crate::tls::ech::EchConfigList::new(alloc::vec![pair.config().clone()]);
+        let mut cfg = ClientConfig::new(RootCertStore::new());
+        cfg.ech = Some(crate::tls::ech::EchClient::from_config_list(list));
+
+        let inner_sni = "secret.example";
+        let mut rng = HmacDrbg::<Sha256>::new(b"ech-hrr-forged-client", b"nonce", &[]);
+        let mut client = ClientConnection::new(cfg, inner_sni, &mut rng).unwrap();
+        // Drain CH1.
+        let _ = client.write_tls();
+
+        // What an attacker without any key can build from the observed
+        // ClientHelloOuter: TLS 1.3, an offered suite, the echoed (empty)
+        // session id, a cookie, and 8 arbitrary confirmation bytes.
+        let hrr = ServerHello {
+            random: HRR_RANDOM,
+            session_id: alloc::vec![],
+            cipher_suite: CipherSuite::AES_128_GCM_SHA256,
+            extensions: alloc::vec![
+                (ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04]),
+                (
+                    ExtensionType(0x002c),
+                    alloc::vec![0x00, 0x04, 0xde, 0xad, 0xbe, 0xef],
+                ),
+                (
+                    ExtensionType::ENCRYPTED_CLIENT_HELLO,
+                    alloc::vec![0x5a, 0xa5, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06],
+                ),
+            ],
+        };
+        let raw = hrr.encode();
+        client
+            .on_server_hello(hs_type::SERVER_HELLO, &raw[4..], &raw)
+            .expect("a mismatching HRR confirmation is a rejection, not an abort");
+        assert_eq!(client.ech_outcome(), Some(EchOutcome::Rejected));
+        assert!(client.is_handshaking());
+
+        // The retry ClientHello is the OUTER one: `public_name` in the
+        // clear, the extension kept, the real name nowhere in cleartext.
+        let out = client.write_tls();
+        assert!(
+            !out.windows(inner_sni.len())
+                .any(|w| w == inner_sni.as_bytes()),
+            "CH2 leaks the real (inner) server_name in cleartext"
+        );
+        let (ch2, _) = outer_ech_ext(&out);
+        let sni = crate::tls::codec::extension::parse_server_name(
+            ext::find(&ch2.extensions, ExtensionType::SERVER_NAME).expect("CH2 has SNI"),
+        )
+        .unwrap()
+        .expect("CH2 SNI present");
+        assert_eq!(sni, "public.example");
+        assert_eq!(
+            ch2.random,
+            client.ech_state.as_ref().unwrap().outer_random,
+            "CH2 must be the outer hello"
+        );
+        // From here the certificate is checked against `public_name`, and
+        // `EchRejected` can only come out of `on_finished`.
+        assert_eq!(client.reference_name(), "public.example");
+
+        // The forger cannot finish the handshake. Whatever it sends next,
+        // the failure is never the "authenticated rejection" error.
+        let sh = ServerHello {
+            random: [0x11; 32],
+            session_id: alloc::vec![],
+            cipher_suite: CipherSuite::AES_128_GCM_SHA256,
+            extensions: alloc::vec![(ExtensionType::SUPPORTED_VERSIONS, alloc::vec![0x03, 0x04])],
+        };
+        let raw = sh.encode();
+        let err = client
+            .on_server_hello(hs_type::SERVER_HELLO, &raw[4..], &raw)
+            .expect_err("a ServerHello without key_share cannot be accepted");
+        assert!(
+            !matches!(err, Error::EchRejected(_)),
+            "EchRejected before the server authenticated: {err:?}"
+        );
     }
 
     /// Builds a real-ECH client config from `list` and a server key ring
