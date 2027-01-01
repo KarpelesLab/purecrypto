@@ -3676,8 +3676,9 @@ impl QuicConnection {
     ///
     /// Returns [`Error::InappropriateState`] on a server, before the handshake
     /// completes (§9 forbids migrating earlier), when the server advertised no
-    /// preferred address or none in the address family currently in use, or
-    /// while another migration is still being validated.
+    /// preferred address or none in the address family currently in use, when
+    /// the connection ID that came with it has been retired since, or while
+    /// another migration is still being validated.
     pub fn migrate_to_preferred_address(&mut self) -> Result<SocketAddr, Error> {
         if self.role != Role::Client || !self.handshake_complete {
             return Err(Error::InappropriateState);
@@ -3720,13 +3721,18 @@ impl QuicConnection {
                 // when one is advertised, so a *different* CID sitting there
                 // means the server contradicted its own parameter.
                 Some(_) => return Err(Error::IllegalParameter),
-                None => pool
-                    .add(CidEntry {
+                None => {
+                    pool.add(CidEntry {
                         cid,
                         sequence: 1,
                         reset_token: Some(pa.stateless_reset_token),
                     })
-                    .map_err(|_| Error::IllegalParameter)?,
+                    .map_err(|_| Error::IllegalParameter)?;
+                    // Retired since (§5.1.2): there is no going back to it.
+                    if !pool.entries.contains_key(&1) {
+                        return Err(Error::InappropriateState);
+                    }
+                }
             }
             // The pool's notion of the active CID must follow: a
             // NEW_CONNECTION_ID that arrives while the new path is being
@@ -11057,7 +11063,7 @@ mod tests {
             "§5.1.1: a conflicting sequence-1 CID is a protocol violation"
         );
         // Drop it, as a server that actually reserved sequence 1 would have.
-        c.cid_remote.as_mut().expect("pool").entries.remove(&1);
+        c.cid_remote.as_mut().expect("pool").forget_for_test(1);
 
         let target = c.migrate_to_preferred_address().expect("migrate");
         assert_eq!(target, preferred);
@@ -11098,6 +11104,16 @@ mod tests {
             Some(before_cid),
             "F2: the pool's active sequence moves back with it"
         );
+
+        // It is a spare now. Once it is used up and retired, the preferred
+        // address can no longer be addressed by it (§5.1.2).
+        c.cid_remote.as_mut().expect("pool").entries.remove(&1);
+        assert_eq!(
+            c.migrate_to_preferred_address(),
+            Err(Error::InappropriateState)
+        );
+        assert!(!c.is_migrating());
+        assert_eq!(c.endpoint.cids.peer, before_cid);
         let _ = &mut s;
     }
 
@@ -11129,7 +11145,7 @@ mod tests {
             .preferred_address = Some(pa.encode());
         {
             let pool = c.cid_remote.as_mut().expect("pool");
-            pool.entries.remove(&1);
+            pool.forget_for_test(1);
             // Room for the CID the server is about to issue.
             pool.set_limit(4);
         }
@@ -11217,7 +11233,7 @@ mod tests {
             .as_mut()
             .expect("peer params")
             .preferred_address = Some(pa.encode());
-        c.cid_remote.as_mut().expect("pool").entries.remove(&1);
+        c.cid_remote.as_mut().expect("pool").forget_for_test(1);
 
         // Queue application data and make sure an ACK is owed, so a `Full`
         // packet would visibly carry non-probing frames.
@@ -11448,7 +11464,7 @@ mod tests {
             .as_mut()
             .expect("peer params")
             .preferred_address = Some(pa.encode());
-        c.cid_remote.as_mut().expect("pool").entries.remove(&1);
+        c.cid_remote.as_mut().expect("pool").forget_for_test(1);
         let target = c.migrate_to_preferred_address().expect("migrate");
         // Our own probe is exempt and goes out, exhausting the fresh path's
         // (zero) budget.
@@ -11512,7 +11528,7 @@ mod tests {
             .as_mut()
             .expect("peer params")
             .preferred_address = Some(pa.encode());
-        c.cid_remote.as_mut().expect("pool").entries.remove(&1);
+        c.cid_remote.as_mut().expect("pool").forget_for_test(1);
         assert!(c.active_path.validated, "the configured address is trusted");
 
         // Queue non-probing data so the budget has something to hold back.
@@ -12243,7 +12259,7 @@ mod tests {
                 .as_mut()
                 .expect("peer params")
                 .preferred_address = Some(pa.encode());
-            c.cid_remote.as_mut().expect("pool").entries.remove(&1);
+            c.cid_remote.as_mut().expect("pool").forget_for_test(1);
             assert!(
                 c.migrate_to_preferred_address().is_err(),
                 "must not migrate to {bad}"
@@ -14443,6 +14459,41 @@ mod tests {
         c.switch_connection_id().expect("a fresh spare was issued");
         assert_ne!(c.endpoint.cids.peer, after);
         assert!(!c.is_closed() && !s.is_closed());
+    }
+
+    /// RFC 9000 §19.15 — a NEW_CONNECTION_ID the peer sends again (its packet
+    /// was declared lost) after we retired that connection ID does not bring
+    /// it back. It used to, and then the replacement the peer issued exceeded
+    /// `active_connection_id_limit` and closed the connection.
+    #[test]
+    fn retransmitted_new_connection_id_does_not_revive_a_retired_one() {
+        let (mut c, mut s) = loopback_pair();
+        drive_until_complete(&mut c, &mut s, 8);
+        while pump(&mut c, &mut s) {}
+        c.switch_connection_id().expect("a spare is available");
+        while pump(&mut c, &mut s) {}
+        let pool = c.cid_remote.as_ref().unwrap();
+        let (retired, limit) = (pool.active_seq, pool.limit as usize);
+        c.switch_connection_id().expect("the spare was replaced");
+
+        // The server announces it once more before it learns of that.
+        let pool = s.cid_local.as_mut().unwrap();
+        pool.pending_reissue.insert(retired, 0);
+        s.new_cids_issued = false;
+        for dg in drain_datagrams(&mut s) {
+            c.feed_datagram(&dg).expect("client feed");
+        }
+        let pool = c.cid_remote.as_ref().unwrap();
+        let revived = pool.entries.contains_key(&retired);
+
+        for _ in 0..3 {
+            while pump(&mut c, &mut s) {}
+            c.switch_connection_id().expect("the peer replaced it");
+        }
+        while pump(&mut c, &mut s) {}
+        assert!(!revived);
+        assert_eq!(c.cid_remote.as_ref().unwrap().entries.len(), limit);
+        assert!(!c.is_closing() && !c.is_closed() && !s.is_closing() && !s.is_closed());
     }
 
     /// F2 — RFC 9000 §19.15: a NEW_CONNECTION_ID frame whose

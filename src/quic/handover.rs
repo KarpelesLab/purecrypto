@@ -571,6 +571,11 @@ fn read_cid_pool(r: &mut Reader<'_>, local: bool) -> Result<CidPool, Error> {
     pool.retire_prior_to = retire_prior_to;
     pool.limit = limit;
     pool.issued_high = issued_high;
+    // The blob does not say which of the IDs that are not in the pool were
+    // retired and which had yet to arrive. Either way the peer may announce
+    // them again; taken for retired, they are answered by retiring them, and
+    // the peer issues others.
+    pool.announced = AckRanges::from_ranges(alloc::vec![0..=issued_high]).ok_or(Error::Decode)?;
     Ok(pool)
 }
 
@@ -2371,6 +2376,33 @@ mod tests {
                 "{what}"
             );
         }
+    }
+
+    /// RFC 9000 §19.15 — connection IDs the exporter retired stay retired when
+    /// the peer announces them to the importer again.
+    #[test]
+    fn retired_peer_connection_ids_stay_retired() {
+        let addr = ip4(192, 0, 2, 16, 4433);
+        let (mut c, mut s) = migration_pair(addr);
+        quiesce(&mut c, &mut s, addr);
+        s.switch_connection_id().unwrap();
+        quiesce(&mut c, &mut s, addr);
+        let retired = s.cid_remote.as_ref().unwrap().active().unwrap().clone();
+        s.switch_connection_id().unwrap();
+        let mut s = import(&export_when_quiescent(&mut c, &mut s, addr));
+        let mut frame = Vec::new();
+        crate::quic::frame::Frame::NewConnectionId {
+            seq: retired.sequence,
+            retire_prior_to: 0,
+            cid: retired.cid.as_slice(),
+            reset_token: retired.reset_token.unwrap(),
+        }
+        .encode(&mut frame);
+        let pn = s.endpoint.pn.application.largest_rx.unwrap() + 1;
+        s.dispatch_frames(Level::OneRtt, pn, &frame).unwrap();
+        let pool = s.cid_remote.as_ref().unwrap();
+        assert!(!pool.entries.contains_key(&retired.sequence));
+        assert_eq!(pool.pending_retire, [retired.sequence]);
     }
 
     /// RFC 9001 §6.1 — an exporter of an earlier release may have followed a

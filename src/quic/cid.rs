@@ -18,6 +18,7 @@
 
 use alloc::collections::BTreeMap;
 
+use crate::quic::pn::AckRanges;
 use crate::rng::RngCore;
 use crate::tls::Error;
 
@@ -340,6 +341,14 @@ pub(crate) struct CidPool {
     /// also what the issuing side must count from so a retired sequence is
     /// never handed out twice (L-12).
     pub(crate) issued_high: u64,
+    /// Remote pool only. Every sequence ever present in this pool, retired
+    /// entries included, so that a retransmitted NEW_CONNECTION_ID is told
+    /// from one that was merely overtaken by later ones: the latter are the
+    /// gaps, of which a peer that counts up by one (RFC 9000 §5.1.1) leaves
+    /// few. The set holds a fixed number of ranges, drops the lowest beyond
+    /// that, and starts out with sequence 0: what is below its lowest range
+    /// was dropped (see [`Self::was_announced`]).
+    pub(crate) announced: AckRanges,
 }
 
 impl CidPool {
@@ -357,6 +366,8 @@ impl CidPool {
                 reset_token: initial_reset_token,
             },
         );
+        let mut announced = AckRanges::new();
+        announced.insert(0);
         Self {
             entries,
             active_seq: 0,
@@ -365,6 +376,25 @@ impl CidPool {
             pending_retire: alloc::vec::Vec::new(),
             pending_reissue: BTreeMap::new(),
             issued_high: 0,
+            announced,
+        }
+    }
+
+    /// True if `sequence` has been in the pool before, or may have been.
+    fn was_announced(&self, sequence: u64) -> bool {
+        let lowest = self.announced.ranges().last().map_or(0, |r| *r.start());
+        sequence < lowest || self.announced.contains(sequence)
+    }
+
+    /// Test hook: makes it as if `sequence` had never been in the pool.
+    #[cfg(test)]
+    pub(crate) fn forget_for_test(&mut self, sequence: u64) {
+        self.entries.remove(&sequence);
+        let known = core::mem::take(&mut self.announced);
+        for seq in known.ranges().iter().cloned().flatten() {
+            if seq != sequence {
+                self.announced.insert(seq);
+            }
         }
     }
 
@@ -407,6 +437,8 @@ impl CidPool {
     /// "the same sequence number MAY appear in multiple frames, but the
     /// content MUST be identical"). Returns [`Error::IllegalParameter`]
     /// if accepting this entry would exceed `limit` non-retired entries.
+    /// An entry that is retired already is not stored, and its
+    /// RETIRE_CONNECTION_ID queued (again).
     pub(crate) fn add(&mut self, entry: CidEntry) -> Result<(), Error> {
         if let Some(existing) = self.entries.get(&entry.sequence) {
             if existing != &entry {
@@ -414,12 +446,19 @@ impl CidPool {
             }
             return Ok(());
         }
-        if entry.sequence < self.retire_prior_to {
+        if entry.sequence < self.retire_prior_to || self.was_announced(entry.sequence) {
             // RFC 9000 §5.1.2: a newly-received CID with sequence below
             // the retire_prior_to we already announced is immediately
             // retired. We emit the RETIRE for it but don't keep it.
             // `queue_pending_retire` dedups and caps growth so a peer
             // cannot flood distinct low sequences to exhaust memory (F2).
+            //
+            // So is one we retired of our own accord and the peer announces
+            // once more, its packet having been declared lost: it is not to
+            // be used again, and would take the place of the replacement the
+            // peer issues for it. §19.15 makes the RETIRE optional if one was
+            // sent before; repeating it is harmless (§19.16), and right for
+            // the sequences `was_announced` cannot tell.
             return self.queue_pending_retire(entry.sequence);
         }
         let live = self
@@ -432,6 +471,7 @@ impl CidPool {
             return Err(Error::IllegalParameter);
         }
         self.issued_high = self.issued_high.max(entry.sequence);
+        self.announced.insert(entry.sequence);
         self.entries.insert(entry.sequence, entry);
         self.retire_retained_active()
     }
@@ -729,6 +769,64 @@ mod tests {
             reset_token: Some([7u8; 16]),
         };
         assert!(matches!(pool.add(e1_bad), Err(Error::IllegalParameter)));
+    }
+
+    /// RFC 9000 §19.15 — a CID we retired and the peer announces again is
+    /// not stored but retired again, however it was retired; one that was
+    /// merely overtaken by later ones is stored.
+    #[test]
+    fn cidpool_add_does_not_revive_a_retired_entry() {
+        let entry = |n: u8| CidEntry {
+            cid: cid_n(n),
+            sequence: n.into(),
+            reset_token: Some([n; 16]),
+        };
+        let mut pool = CidPool::new(cid_n(0), None);
+        pool.set_limit(3);
+        pool.add(entry(1)).unwrap();
+        pool.add(entry(3)).unwrap();
+        // As when switching to another connection ID.
+        pool.entries.remove(&1);
+        pool.add(entry(1)).unwrap();
+        assert!(!pool.entries.contains_key(&1));
+        assert_eq!(pool.pop_pending_retire(), Some(1));
+        // No place was taken: what the peer may still issue fits.
+        pool.add(entry(2)).unwrap();
+        assert!(pool.entries.keys().eq(&[0, 2, 3]));
+        // Of the ones in the pool, a faithful copy is fine and no other is.
+        pool.add(entry(2)).unwrap();
+        for (cid, token) in [(9, 2), (2, 9)] {
+            let other = CidEntry {
+                cid: cid_n(cid),
+                sequence: 2,
+                reset_token: Some([token; 16]),
+            };
+            assert_eq!(pool.add(other), Err(Error::IllegalParameter));
+        }
+        assert_eq!(pool.pop_pending_retire(), None);
+    }
+
+    /// A peer that leaves gaps in its sequence numbers does not make the
+    /// record of them grow, nor bring a retired CID back that way.
+    #[test]
+    fn cidpool_record_of_announced_entries_is_bounded() {
+        let mut pool = CidPool::new(cid_n(0), None);
+        let entry = |sequence| CidEntry {
+            cid: cid_n(7),
+            sequence,
+            reset_token: None,
+        };
+        for seq in (2..2000).step_by(2) {
+            pool.add(entry(seq)).unwrap();
+            pool.entries.remove(&seq);
+        }
+        assert!(pool.announced.ranges().len() <= 32);
+        for seq in 1..2000 {
+            pool.add(entry(seq)).unwrap();
+            let stored = pool.entries.remove(&seq).is_some();
+            assert!(pool.pop_pending_retire().is_some() != stored);
+            assert!(!stored || seq % 2 == 1, "{seq} came back");
+        }
     }
 
     #[test]
