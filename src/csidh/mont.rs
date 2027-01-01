@@ -10,6 +10,7 @@
 
 use super::fp::{Fe, Params, cswap, is_zero};
 use crate::ct::Choice;
+use crate::zeroize::Zeroize;
 
 /// A projective pair `(x : z)`: a point's x-coordinate, or a curve
 /// coefficient `(A : C)`.
@@ -19,7 +20,7 @@ pub(crate) struct Proj<const N: usize> {
     pub(crate) z: Fe<N>,
 }
 
-impl<const N: usize> crate::zeroize::Zeroize for Proj<N> {
+impl<const N: usize> Zeroize for Proj<N> {
     fn zeroize(&mut self) {
         self.x.zeroize();
         self.z.zeroize();
@@ -124,28 +125,35 @@ impl<const N: usize, const L: usize> Params<N, L> {
     /// `[k]P` for a **public** scalar `k` (Montgomery ladder; branches on the
     /// bits of `k` only). The 2-torsion point `(0 : 1)` and the point at
     /// infinity map to `Z = 0` (infinity) for every even `k`, which is all
-    /// the callers need of them.
+    /// the callers need of them. The point and curve are secret in the group
+    /// action, so the ladder registers are wiped.
     pub(crate) fn xmul(&self, p: &Proj<N>, a: &Proj<N>, k: &[u64; N]) -> Proj<N> {
-        let a24 = self.a24(a);
+        let mut a24 = self.a24(a);
         let mut q = Proj {
             x: self.one,
             z: [0u64; N],
         };
         let mut r = *p;
+        let mut next = (q, r);
         let bits = super::fp::uint_bits(k);
         for i in (0..bits).rev() {
             let bit = (k[i / 64] >> (i % 64)) & 1 == 1;
             if bit {
                 core::mem::swap(&mut q, &mut r);
             }
-            let (q2, r2) = self.xdbladd(&q, &r, p, &a24);
-            q = q2;
-            r = r2;
+            next = self.xdbladd(&q, &r, p, &a24);
+            (q, r) = next;
             if bit {
                 core::mem::swap(&mut q, &mut r);
             }
         }
-        q
+        let out = q;
+        a24.zeroize();
+        q.zeroize();
+        r.zeroize();
+        next.0.zeroize();
+        next.1.zeroize();
+        out
     }
 
     /// `[k]P` for a small public `k`.
@@ -160,7 +168,9 @@ impl<const N: usize, const L: usize> Params<N, L> {
     /// replaces `a` by the codomain `(A' : C')` and maps every point of
     /// `pts` through it. Evaluation follows Costello–Hisil / Renes, the
     /// codomain Moody–Shumow on the twisted Edwards form, exactly as the
-    /// reference's `xISOG`.
+    /// reference's `xISOG`. Everything here is secret in the group action (the
+    /// codomain of the last step is the shared secret), so the working values
+    /// are wiped before returning.
     pub(crate) fn xisog(&self, a: &mut Proj<N>, k: &Proj<N>, l: u64, pts: &mut [Proj<N>]) {
         debug_assert!(l >= 3 && l % 2 == 1);
         const MAXP: usize = 2;
@@ -187,13 +197,15 @@ impl<const N: usize, const L: usize> Params<N, L> {
             z: self.add(&k.x, &k.z),
         };
         let mut m = [*k, self.xdbl(k, a), *k];
+        let mut mminus = [0u64; N];
+        let mut mplus = [0u64; N];
         for i in 1..(l / 2) as usize {
             if i >= 2 {
                 m[i % 3] = self.xadd(&m[(i - 1) % 3], k, &m[(i - 2) % 3]);
             }
-            let mi = m[i % 3];
-            let mminus = self.sub(&mi.x, &mi.z);
-            let mplus = self.add(&mi.x, &mi.z);
+            let mi = &m[i % 3];
+            mminus = self.sub(&mi.x, &mi.z);
+            mplus = self.add(&mi.x, &mi.z);
             for j in 0..n {
                 // montisog_eval_consume
                 let t0 = self.mul(&pm[j], &mplus);
@@ -211,7 +223,7 @@ impl<const N: usize, const L: usize> Params<N, L> {
             pts[j].z = self.mul(&pts[j].z, &self.sqr(&q[j].z));
         }
         // mont2edw: d = (A − 2C : A + 2C)
-        let c2 = self.add(&a.z, &a.z);
+        let mut c2 = self.add(&a.z, &a.z);
         let mut d = Proj {
             x: self.sub(&a.x, &c2),
             z: self.add(&a.x, &c2),
@@ -233,9 +245,21 @@ impl<const N: usize, const L: usize> Params<N, L> {
             e >>= 1;
         }
         // edw2mont: A' = 2(1 + d)/(1 − d)
-        let s = self.add(&nd.z, &nd.x);
+        let mut s = self.add(&nd.z, &nd.x);
         a.x = self.add(&s, &s);
         a.z = self.sub(&nd.z, &nd.x);
+
+        q.zeroize();
+        pm.zeroize();
+        pp.zeroize();
+        prod.zeroize();
+        m.zeroize();
+        mminus.zeroize();
+        mplus.zeroize();
+        c2.zeroize();
+        d.zeroize();
+        nd.zeroize();
+        s.zeroize();
     }
 
     /// Whether `x(P) = X/Z` is the x-coordinate of an `F_p`-rational point

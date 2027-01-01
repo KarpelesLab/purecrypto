@@ -12,6 +12,7 @@
 //! and the Montgomery product needs no extra carry word.
 
 use crate::ct::Choice;
+use crate::zeroize::Zeroize;
 
 /// A field element (Montgomery form), `N` little-endian limbs.
 pub(crate) type Fe<const N: usize> = [u64; N];
@@ -121,6 +122,11 @@ impl<const N: usize, const L: usize> Params<N, L> {
     /// Montgomery product `a·b·R^−1 mod p` (CIOS). Correct for any `a < R`
     /// and `b < p`, so it also converts arbitrary `N`-limb integers into
     /// Montgomery form (`mul(x, r2)`).
+    ///
+    /// The accumulator is deliberately not wiped: this is the innermost
+    /// operation of the group action. That leaves the last product of an
+    /// agreement, which is the shared secret, to the compiler's register
+    /// allocation; what it spills is out of reach of a wipe of `t` anyway.
     #[inline]
     pub(crate) fn mul(&self, a: &Fe<N>, b: &Fe<N>) -> Fe<N> {
         let mut t = [0u64; N];
@@ -161,7 +167,8 @@ impl<const N: usize, const L: usize> Params<N, L> {
     }
 
     /// `a^e` for a **public** exponent `e` (4-bit fixed window; the window
-    /// values index the table, which is fine because `e` is public).
+    /// values index the table, which is fine because `e` is public). `a` may
+    /// be secret, so its powers are wiped.
     pub(crate) fn pow_public(&self, a: &Fe<N>, e: &[u64; N]) -> Fe<N> {
         let mut table = [self.one; 16];
         for i in 1..16 {
@@ -183,7 +190,10 @@ impl<const N: usize, const L: usize> Params<N, L> {
                 }
             }
         }
-        r
+        let out = r;
+        table.zeroize();
+        r.zeroize();
+        out
     }
 
     /// `a^−1` (Fermat; `0^−1 = 0`).

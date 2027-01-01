@@ -60,7 +60,10 @@ impl<const N: usize, const L: usize> Params<N, L> {
 
     /// The affine Montgomery-form coefficient of the curve `(A : C)`.
     fn affine(&self, a: &Proj<N>) -> Fe<N> {
-        self.mul(&a.x, &self.inv(&a.z))
+        let mut zinv = self.inv(&a.z);
+        let out = self.mul(&a.x, &zinv);
+        zinv.zeroize();
+        out
     }
 
     /// Applies the ideal class `∏ ℓi^ei` to the curve with (Montgomery-form,
