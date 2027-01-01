@@ -282,7 +282,9 @@ impl ClientIo {
 
     /// One I/O round: send what the engine queued, then block for at most
     /// the engine's next timer (capped at 50 ms) waiting for one datagram,
-    /// feeding it or ticking the timers. Errors are fatal socket errors.
+    /// feed it and fire the timers that are due — also when one arrived, or
+    /// a stream of worthless ones would hold loss recovery and the idle
+    /// timeout back. Errors are fatal socket errors.
     fn pump(&mut self, qc: &mut QuicConnection) -> Result<(), String> {
         self.drain_outbound(qc)?;
         let wait = quic_wait(qc, self.epoch);
@@ -307,10 +309,8 @@ impl ClientIo {
                 if matches!(
                     e.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                qc.on_timeout(self.epoch.elapsed());
-            }
+                ) => {}
+            Err(e) if crate::net::receive_again(&e) => {}
             // ICMP port-unreachable surfaces here on a connected socket
             // (ECONNREFUSED on Linux, WSAECONNRESET on Windows) when a
             // datagram reached a port nobody is bound to — a peer that is
@@ -322,12 +322,10 @@ impl ClientIo {
                 if matches!(
                     e.kind(),
                     std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
-                ) =>
-            {
-                qc.on_timeout(self.epoch.elapsed());
-            }
+                ) => {}
             Err(e) => return Err(format!("UDP recv failed: {e}")),
         }
+        qc.on_timeout(self.epoch.elapsed());
         Ok(())
     }
 }
@@ -1216,6 +1214,8 @@ struct ServerConnState {
     rotation: LocalRotation,
     last_addr: Option<SocketAddr>,
     ended: bool,
+    /// The last [`ServerApp::pass`] that found the connection hosted.
+    pass: u64,
 }
 
 impl ServerConnState {
@@ -1245,6 +1245,80 @@ const CONN_BACKLOG_CAP: usize = 8 * BACKLOG_CAP;
 /// buffer past [`BACKLOG_CAP`] / [`CONN_BACKLOG_CAP`].
 const CLOSE_BACKLOG_EXCEEDED: u64 = 1;
 
+/// What `-www` answers with.
+const CANNED_REPLY: &[u8] = b"hello from purecrypto q_server\n";
+
+/// The demo application's side of the connections a [`QuicServer`] hosts.
+#[derive(Default)]
+struct ServerApp {
+    /// Keyed by the original destination connection ID: stable across
+    /// connection-ID rotation and migration, unlike the peer address. An
+    /// entry goes when its connection does: every Initial makes one,
+    /// whoever sent it.
+    conns: HashMap<Vec<u8>, ServerConnState>,
+    /// Connections accepted so far, and how many of them have ended.
+    served: usize,
+    ended: usize,
+    pass: u64,
+}
+
+impl ServerApp {
+    fn state(&mut self, original_dcid: Vec<u8>) -> &mut ServerConnState {
+        self.conns.entry(original_dcid).or_insert_with(|| {
+            self.served += 1;
+            ServerConnState::default()
+        })
+    }
+
+    /// One turn of the server after every receive, whatever came of it:
+    /// fires the timers that are due — were that left to a receive that
+    /// times out, a stream of worthless datagrams would suspend loss
+    /// recovery, idle timeouts and the clean-up of half-open connections for
+    /// everybody — and runs the application on each connection.
+    fn pass(&mut self, server: &mut QuicServer, opts: &ServerOpts) {
+        self.pass += 1;
+        let pass = self.pass;
+        server.on_timeout();
+        // Connections the router dropped since the last pass (idle timeout,
+        // stateless reset, or a peer close whose draining period elapsed).
+        for gone in server.drain_closed() {
+            let st = self.state(gone.original_dcid);
+            if !st.ended {
+                st.ended = true;
+                if !opts.quiet && st.announced {
+                    eprintln!("{}", close_info_line(gone.close.as_ref()));
+                }
+                self.ended += 1;
+            }
+        }
+        // Application logic per connection.
+        for (addr, conn) in server.connections_mut() {
+            let Some(key) = conn.original_dcid().map(|c| c.to_vec()) else {
+                continue;
+            };
+            let st = self.state(key);
+            st.pass = pass;
+            let had_ended = st.ended;
+            serve_connection(conn, addr, st, opts, CANNED_REPLY);
+            if st.ended && !had_ended {
+                self.ended += 1;
+            }
+        }
+        // Forget the connections the router no longer hosts. One that never
+        // got through its handshake was discarded without a report, and does
+        // not count as ended; an established one counts even if the report
+        // was lost (the router keeps a limited number).
+        let ended = &mut self.ended;
+        self.conns.retain(|_, st| {
+            let hosted = st.pass == pass;
+            if !hosted && st.announced && !st.ended {
+                *ended += 1;
+            }
+            hosted
+        });
+    }
+}
+
 /// Drives the [`QuicServer`] router I/O loop: receive → route, run the demo
 /// application logic (echo, or a canned `-www` reply) per connection, and
 /// send outbound datagrams (including connection-less resets / Version
@@ -1253,14 +1327,10 @@ const CLOSE_BACKLOG_EXCEEDED: u64 = 1;
 /// `QuicServer` itself stays multi-connection; this CLI demo serves a fixed
 /// number of connections then exits so it composes with the loopback tests.
 fn run_quic_server_loop(server: &mut QuicServer, sock: &UdpSocket, opts: &ServerOpts) {
-    let canned: &[u8] = b"hello from purecrypto q_server\n";
     let mut net_buf = vec![0u8; 1500 + 256];
-    // Keyed by the original destination connection ID: stable across
-    // connection-ID rotation and migration, unlike the peer address.
-    let mut app: HashMap<Vec<u8>, ServerConnState> = HashMap::new();
+    let mut app = ServerApp::default();
     let post_done_grace = Duration::from_millis(500);
     let start = Instant::now();
-    let mut ended = 0usize;
     let mut done_since: Option<Instant> = None;
 
     loop {
@@ -1288,10 +1358,8 @@ fn run_quic_server_loop(server: &mut QuicServer, sock: &UdpSocket, opts: &Server
                 if matches!(
                     e.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                server.on_timeout();
-            }
+                ) => {}
+            Err(e) if crate::net::receive_again(&e) => {}
             // Windows reports an ICMP port-unreachable for an earlier send
             // (a client that has since exited, the readiness probe) as
             // WSAECONNRESET on the next recv, even on this unconnected
@@ -1300,44 +1368,18 @@ fn run_quic_server_loop(server: &mut QuicServer, sock: &UdpSocket, opts: &Server
             Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
             Err(_) => break,
         }
-        // Connections the router dropped since the last pass (idle timeout,
-        // stateless reset, or a peer close whose draining period elapsed).
-        for gone in server.drain_closed() {
-            let st = app.entry(gone.original_dcid.clone()).or_default();
-            if !st.ended {
-                st.ended = true;
-                if !opts.quiet && st.announced {
-                    eprintln!("{}", close_info_line(gone.close.as_ref()));
-                }
-            }
-        }
 
-        // 2. Application logic per connection.
-        for (addr, conn) in server.connections_mut() {
-            let Some(key) = conn.original_dcid().map(|c| c.to_vec()) else {
-                continue;
-            };
-            let st = app.entry(key).or_default();
-            serve_connection(conn, addr, st, opts, canned);
-            if st.ended && !st.announced {
-                // Never completed a handshake: count it, say nothing.
-                st.announced = true;
-            }
-        }
+        // 2. Timers, and the application logic per connection.
+        app.pass(server, opts);
 
         // 3. Drain outbound datagrams to their peers.
         while let Some((to, _ecn, dg)) = server.poll_transmit() {
             let _ = sock.send_to(&dg, to);
         }
 
-        // 4. Count ended connections; exit after `naccept` of them (plus a
-        //    short grace so trailing ACKs / the close land before the socket
-        //    goes away).
-        let now_ended = app.values().filter(|s| s.ended).count();
-        if now_ended > ended {
-            ended = now_ended;
-        }
-        if opts.naccept > 0 && ended >= opts.naccept {
+        // 4. Exit after `naccept` connections have ended (plus a short grace
+        //    so trailing ACKs / the close land before the socket goes away).
+        if opts.naccept > 0 && app.ended >= opts.naccept {
             let since = done_since.get_or_insert_with(Instant::now);
             if since.elapsed() > post_done_grace {
                 break;
@@ -1357,7 +1399,7 @@ fn run_quic_server_loop(server: &mut QuicServer, sock: &UdpSocket, opts: &Server
         let _ = sock.send_to(&dg, to);
     }
     if !opts.quiet {
-        eprintln!("served {} connection(s)", app.len());
+        eprintln!("served {} connection(s)", app.served);
     }
 }
 
@@ -1601,5 +1643,113 @@ fn serve_connection(
     {
         let _ = conn.close(0, b"");
         st.ended = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use purecrypto::ec::{BoxedEcdsaPrivateKey, CurveId};
+    use purecrypto::quic::EcnCodepoint;
+    use purecrypto::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
+
+    fn server() -> QuicServer {
+        let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut OsRng);
+        let cert = Certificate::self_signed_general(
+            &CertSigner::Ecdsa(&key),
+            &DistinguishedName::common_name("test"),
+            &Validity::new(
+                Time::utc(2024, 1, 1, 0, 0, 0),
+                Time::utc(2034, 1, 1, 0, 0, 0),
+            ),
+            1,
+            false,
+            &["test"],
+        )
+        .unwrap();
+        let mut config = QuicConfig::default();
+        config.tls = TlsConfig::builder()
+            .versions(PcVersion::TLSv1_3, PcVersion::TLSv1_3)
+            .identity(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key))
+            .alpn(vec![b"t".to_vec()])
+            .build();
+        config.transport_params = default_transport_params(None);
+        QuicServer::with_reset_key([7; 32], move || Ok(config.clone())).unwrap()
+    }
+
+    fn initial() -> Vec<u8> {
+        let mut config = QuicConfig::default();
+        config.tls = TlsConfig::builder()
+            .versions(PcVersion::TLSv1_3, PcVersion::TLSv1_3)
+            .server_name("test")
+            .verify_certificates(false)
+            .alpn(vec![b"t".to_vec()])
+            // A hello that fits in one datagram.
+            .key_exchange_groups(&[purecrypto::tls::NamedGroup::X25519])
+            .build();
+        config.transport_params = default_transport_params(None);
+        QuicConnection::client(config, "test")
+            .unwrap()
+            .pop_datagram()
+    }
+
+    fn opts() -> ServerOpts {
+        ServerOpts {
+            www: false,
+            quiet: true,
+            key_update: false,
+            switch_cid: false,
+            rotate_cids: false,
+            naccept: 1,
+            deadline: Duration::from_secs(1),
+        }
+    }
+
+    /// The timers of every connection are served on each turn of the loop,
+    /// not only when a receive has timed out: otherwise a datagram from
+    /// anyone, arriving often enough, suspends them. Here the one due is
+    /// the retransmission of a server flight that was lost.
+    #[test]
+    fn a_datagram_does_not_postpone_the_timers() {
+        let mut server = server();
+        let mut app = ServerApp::default();
+        let client = SocketAddr::from(([192, 0, 2, 1], 1000));
+        server
+            .recv(client, EcnCodepoint::NotEct, &initial())
+            .unwrap();
+        app.pass(&mut server, &opts());
+        let mut flight = 0;
+        while server.poll_transmit().is_some() {
+            flight += 1;
+        }
+        assert_ne!(flight, 0, "no answer to the Initial");
+        std::thread::sleep(server.next_timeout().unwrap());
+        let stranger = SocketAddr::from(([192, 0, 2, 2], 1000));
+        server
+            .recv(stranger, EcnCodepoint::NotEct, &[0x40])
+            .unwrap();
+        app.pass(&mut server, &opts());
+        let (to, _, _) = server.poll_transmit().expect("the flight was not resent");
+        assert_eq!(to, client);
+    }
+
+    /// Anyone can send Initials, so what the demo application keeps for the
+    /// connections they open must go when the router drops those: its state
+    /// used to grow with every one of them, and to be searched on every
+    /// turn of the loop. Half-open connections that came to nothing are not
+    /// counted towards `-naccept` either.
+    #[test]
+    fn server_state_goes_with_the_connection() {
+        let mut server = server();
+        server.set_max_half_open(2);
+        let mut app = ServerApp::default();
+        for i in 1..=10u16 {
+            let from = SocketAddr::from(([192, 0, 2, 1], 1000 + i));
+            server.recv(from, EcnCodepoint::NotEct, &initial()).unwrap();
+            app.pass(&mut server, &opts());
+            assert_eq!(app.conns.len(), server.connection_count());
+            assert!(app.conns.len() <= 2, "{} entries", app.conns.len());
+            assert_eq!((app.served, app.ended), (usize::from(i), 0));
+        }
     }
 }
