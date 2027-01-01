@@ -39,6 +39,19 @@ without rereading the file. **Save JSON** exports the filename, size in bytes
 and a list of algorithms, digest lengths in bits and lowercase hex values.
 Processing and export happen locally in the browser.
 
+## Inspect a certificate
+
+Open a DER certificate or a PEM bundle. Select a certificate to see its
+subject, issuer, validity, names, usage constraints, fingerprints and
+SHA-256 public-key pin. Save the selected certificate as PEM or DER, its
+public key as SPKI DER, or the report as JSON. Bundle order is preserved.
+The analyzer uses the original SPKI bytes for the pin.
+
+Enter a DNS name or IP address for a local comparison with the TLS name
+matcher. This check does not validate a chain, consult a trust store or
+check revocation. A self-signed label means the issuer and subject names
+match byte for byte and the certificate signature verifies with its own key.
+
 ## Develop locally
 
 ```sh

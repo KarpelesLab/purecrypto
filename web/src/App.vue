@@ -21,7 +21,7 @@ import SiteFooter from './components/SiteFooter.vue';
   <SiteFooter />
 </template>
 
-<style>
+<style scoped>
 /* Ambient field: a faint lattice that anchors the "post-quantum" motif without
    competing with content. Sits behind everything, fixed. */
 .field {

@@ -1,7 +1,7 @@
 // Validates the JS<->wasm bridge against the real purecrypto.wasm, headless.
 // Run: node web/scripts/smoke.mjs
 import { readFileSync } from 'node:fs';
-import { webcrypto } from 'node:crypto';
+import { webcrypto, X509Certificate, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
@@ -182,6 +182,34 @@ check('analyze: keyUsage = digitalSignature|keyEncipherment', info.key_usage ===
 check('analyze: EKU serverAuth + clientAuth', info.eku?.includes('1.3.6.1.5.5.7.3.1') && info.eku?.includes('1.3.6.1.5.5.7.3.2'));
 check('analyze: SHA-256 fingerprint', /^[0-9a-f]{64}$/.test(info.fingerprints?.sha256 || ''));
 check('analyze: validity window', info.not_before > 0 && info.not_after > info.not_before);
+const reference = new X509Certificate(certPem);
+const referenceSpki = reference.publicKey.export({ type: 'spki', format: 'der' });
+const pin = 'sha256//' + createHash('sha256').update(referenceSpki).digest('base64');
+check('analyze: SPKI pin matches Node', info.spki_pin === pin);
+check('analyze: boolean CA and self-issued flags', info.is_ca === true && info.self_issued === true);
+const leafPem = readFileSync(path.join(here, 'testleaf.pem'), 'utf8');
+const bundlePem = [certPem, leafPem].join('\n').replaceAll('\n', '\r\n');
+const bundle = pc.analyzeCertificates(pc.utf8('preamble\r\n' + bundlePem));
+check('analyze: bundle order and CA flags', bundle.length === 2
+  && bundle[0].info.is_ca && bundle[1].info.is_ca === false && bundle[1].info.subject.cn === 'bundle.example');
+check('analyze: exact DER, SPKI and canonical PEM', eq(bundle[0].der, reference.raw)
+  && eq(bundle[0].spki, referenceSpki) && bundle[0].pem.trim() === certPem.trim());
+const leaf = pc.analyzeCertificates(bundle[1].der)[0];
+check('analyze: DER file, URI and email names', leaf.info.sans_uri[0] === 'https://bundle.example/profile'
+  && leaf.info.sans_email[0] === 'ops@bundle.example');
+check('analyze: DNS, IPv4 and IPv6 reference names', pc.certificateMatchesHost(certPem, 'ANALYZER.example')
+  && pc.certificateMatchesHost(reference.raw, '192.0.2.10')
+  && pc.certificateMatchesHost(leaf.der, '2001:db8::1')
+  && !pc.certificateMatchesHost(leaf.der, '192.0.2.10')
+  && !pc.certificateMatchesHost(certPem, 'wrong.example'));
+for (const [label, suffix] of [['truncated', '-----BEGIN CERTIFICATE-----'],
+  ['nested', '-----BEGIN CERTIFICATE-----\n' + leafPem], ['unpaired', '-----END CERTIFICATE-----'],
+  ['malformed', '-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----']]) {
+  let rejected = false;
+  try { pc.analyzeCertificates(certPem + '\n' + suffix); } catch { rejected = true; }
+  check('analyze: rejects ' + label + ' bundle', rejected);
+}
+
 // Garbage input is rejected, not crashed.
 let certRejected = false;
 try { pc.analyzeCert('-----BEGIN CERTIFICATE-----\nnope\n-----END CERTIFICATE-----'); } catch { certRejected = true; }

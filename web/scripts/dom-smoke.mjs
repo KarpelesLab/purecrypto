@@ -2,7 +2,7 @@
 // + entropy, and assert the app renders and the live demos produce real output.
 import { readFileSync, readdirSync } from 'node:fs';
 import { webcrypto } from 'node:crypto';
-import { createHash } from 'node:crypto';
+import { createHash, X509Certificate } from 'node:crypto';
 import { JSDOM } from 'jsdom';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,6 +17,13 @@ const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></h
   pretendToBeVisual: true,
 });
 const { window } = dom;
+// Load the compiled styles too. Looking at textContent alone cannot catch
+// a global selector that moves certificate metadata behind the background.
+for (const file of readdirSync(path.join(dist, 'assets')).filter((f) => f.endsWith('.css'))) {
+  const style = window.document.createElement('style');
+  style.textContent = readFileSync(path.join(dist, 'assets', file), 'utf8');
+  window.document.head.appendChild(style);
+}
 
 // Browser globals the bundle expects. node 22 already provides read-only
 // `crypto`/`navigator`; only fill what jsdom needs and leave those alone.
@@ -82,7 +89,7 @@ check('ML-DSA re-sign changes the signature (hedged)', sigBefore && sigAfter && 
 check('tools section present', !!$('#tools') && doc.querySelectorAll('#tools .tab').length >= 4);
 check('hash tool shows a digest', /[0-9a-f]{32}/.test($('#tools .digest')?.textContent || ''));
 
-async function setHashValue(id, value) {
+async function setValue(id, value) {
   const control = $('#' + id);
   control.value = value;
   control.dispatchEvent(new window.Event(control.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
@@ -90,33 +97,33 @@ async function setHashValue(id, value) {
 }
 const textDigest = () => $('#tools .digest')?.textContent;
 const digestFor = (data, format = 'hex') => createHash('sha256').update(data).digest(format);
-await setHashValue('hash-input', '🌍');
+await setValue('hash-input', '🌍');
 check('text hashing counts UTF-8 bytes', textDigest() === digestFor('🌍') && $('#hash-size').textContent.includes('4 bytes'));
-await setHashValue('hash-input-format', 'hex');
-await setHashValue('hash-input', '61 zz 62');
+await setValue('hash-input-format', 'hex');
+await setValue('hash-input', '61 zz 62');
 check('invalid hex hides stale digest and copy button', !textDigest()
   && $('#hash-error')?.textContent.includes('hexadecimal') && !$('#tools .mini'));
-await setHashValue('hash-input', '123');
+await setValue('hash-input', '123');
 check('odd hex is refused', !textDigest() && $('#hash-error')?.textContent.includes('two digits'));
-await setHashValue('hash-input', '');
+await setValue('hash-input', '');
 check('empty hex hashes the empty message', textDigest() === digestFor(''));
-await setHashValue('hash-input', '61 62\n63');
+await setValue('hash-input', '61 62\n63');
 check('spaced hex hashes exact bytes', textDigest() === digestFor('abc') && !$('#hash-error'));
-await setHashValue('hash-expected', digestFor('abc').toUpperCase());
+await setValue('hash-expected', digestFor('abc').toUpperCase());
 check('text comparison is case insensitive in hex', $('#hash-comparison').textContent === 'Digest matches.');
-await setHashValue('hash-input-format', 'base64');
-await setHashValue('hash-input', 'YQ=');
+await setValue('hash-input-format', 'base64');
+await setValue('hash-input', 'YQ=');
 check('rejects incomplete base64 padding', !textDigest() && !$('#hash-comparison').textContent);
-await setHashValue('hash-input', 'YQ');
-await setHashValue('hash-output-format', 'base64');
+await setValue('hash-input', 'YQ');
+await setValue('hash-output-format', 'base64');
 check('unpadded input gives standard Base64 output', textDigest() === digestFor('a', 'base64'));
-await setHashValue('hash-expected', digestFor('abc', 'base64'));
+await setValue('hash-expected', digestFor('abc', 'base64'));
 check('comparison identifies a different digest', $('#hash-comparison').textContent === 'Digest does not match.');
-await setHashValue('hash-input-format', 'base64url');
-await setHashValue('hash-input', '-_8');
-await setHashValue('hash-output-format', 'base64url');
+await setValue('hash-input-format', 'base64url');
+await setValue('hash-input', '-_8');
+await setValue('hash-output-format', 'base64url');
 const urlDigest = digestFor(Buffer.from([251, 255]), 'base64url');
-await setHashValue('hash-expected', urlDigest);
+await setValue('hash-expected', urlDigest);
 check('URL-safe Base64 round trip', textDigest() === urlDigest && $('#hash-comparison').textContent === 'Digest matches.');
 
 // Complete a superseded read *after* its replacement. The old reader
@@ -249,7 +256,66 @@ await sleep(200);
 const certText = $('#tools').textContent;
 check('X.509 analyzer parsed the example', /analyzer\.example/.test(certText) && /ECDSA · P-256/.test(certText));
 check('X.509 analyzer shows SANs + usages', /DNS: analyzer\.example/.test(certText) && /TLS server auth/.test(certText));
+const fields = [...doc.querySelectorAll('#tools .report .field')];
+check('certificate fields stay in the report layout', fields.length >= 10 && fields.every((field) => {
+  const css = window.getComputedStyle(field);
+  return css.display === 'flex' && css.position !== 'fixed' && css.zIndex !== '-1';
+}));
 check('X.509 analyzer shows a SHA-256 fingerprint', /[0-9a-f]{64}/.test($('#tools .fp .hex')?.textContent || ''));
+
+check('X.509 analyzer shows CA path length and SPKI pin', certText.includes('Path length')
+  && certText.includes('unlimited') && /sha256\/\/[A-Za-z0-9+/]{43}=/.test(certText));
+const certButton = (label) => [...doc.querySelectorAll('#tools button')].find((b) => b.textContent.trim() === label);
+const paste = async (value) => {
+  const editor = $('#tools textarea');
+  editor.value = value;
+  editor.dispatchEvent(new window.Event('input', { bubbles: true }));
+  await sleep(0);
+};
+const example = $('#tools textarea').value;
+const leaf = readFileSync(path.join(here, 'testleaf.pem'), 'utf8');
+await paste(example + '\n' + leaf);
+check('editing a PEM clears the old analysis', !$('#tools .report'));
+certButton('Analyze').click();
+await sleep(0);
+check('PEM bundle offers both entries', $('#cert-select')?.options.length === 2);
+await setValue('cert-host', '192.0.2.10');
+check('DNS/IP matcher uses the first entry', $('#cert-match').textContent === 'Name matches.');
+await setValue('cert-select', '1');
+check('second certificate updates CA, SANs and match', $('#cert-match').textContent === 'Name does not match.'
+  && !$('#tools .report').textContent.includes('Path length')
+  && $('#tools .report').textContent.includes('ops@bundle.example')
+  && $('#tools .report').textContent.includes('https://bundle.example/profile'));
+await setValue('cert-host', '2001:db8::1');
+check('IPv6 matches on the second entry', $('#cert-match').textContent === 'Name matches.');
+const saves = [...doc.querySelectorAll('#tools .exports a')];
+const downloadBody = (i) => saves[i].getAttribute('href').split(',')[1];
+const refCert = new X509Certificate(leaf);
+check('certificate downloads match selected source', saves.length === 4
+  && decodeURIComponent(downloadBody(0)).trim() === leaf.trim()
+  && Buffer.from(downloadBody(1), 'base64').equals(refCert.raw)
+  && Buffer.from(downloadBody(2), 'base64').equals(refCert.publicKey.export({ type: 'spki', format: 'der' }))
+  && JSON.parse(decodeURIComponent(downloadBody(3))).subject.cn === 'bundle.example');
+function dropCert(promise, size) {
+  const event = new window.Event('drop', { bubbles: true, cancelable: true });
+  event.dataTransfer = { files: [{ size, arrayBuffer: () => promise }] };
+  $('#tools .drop').dispatchEvent(event);
+}
+const slow = pendingReader();
+const later = Buffer.from(example);
+dropCert(slow.read(), later.byteLength);
+dropCert(Promise.resolve(refCert.raw), refCert.raw.byteLength);
+await sleep(0);
+slow.resolve(later);
+await sleep(0);
+check('slow certificate read cannot replace a newer DER selection', $('#tools .lead-cn').textContent === 'bundle.example');
+dropCert(Promise.reject(new Error('file unavailable')), 10);
+await sleep(0);
+check('file failures replace the old report with a diagnostic', !$('#tools .report')
+  && $('#tools .err').textContent === 'file unavailable');
+certButton('Clear').click();
+await sleep(0);
+check('clear resets the analyzer', !$('#tools .report') && !$('#tools textarea').value && !$('#tools .err'));
 
 console.log(fail ? `\n${fail} checks FAILED` : '\nall render + tool checks passed');
 // jsdom keeps timers alive; exit explicitly.

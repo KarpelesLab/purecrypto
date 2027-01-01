@@ -513,33 +513,86 @@ export function csrPem(csrType, handle, cn, sans = []) {
 
 // ---- X.509 analysis ------------------------------------------------------
 
-// Parse a certificate (PEM string or DER bytes) and return a structured
-// summary: subject/issuer, validity, serial, key, SANs, constraints, usages,
-// fingerprints, and whether it is self-signed.
-export function analyzeCert(input) {
+function withCertificate(input, fn) {
+  const pem = typeof input === 'string';
+  const [p, l] = put(pem ? utf8(input) : input);
   let handle;
-  if (typeof input === 'string') {
-    const [p, l] = put(utf8(input));
-    try { handle = wasm.pc_cert_from_pem(p, l); } finally { free(p, l); }
-  } else {
-    const [p, l] = put(input);
-    try { handle = wasm.pc_cert_from_der(p, l); } finally { free(p, l); }
-  }
-  if (!handle) throw new Error('could not parse an X.509 certificate from that input');
   try {
-    const info = JSON.parse(fromUtf8(withOutput(8192, (o, l) => wasm.pc_cert_analyze(handle, o, l))));
-    // from_der is lazy, so structurally-broken input parses to a shell with no
-    // fields. A real certificate always has a decodable public key.
-    if (!info.key) throw new Error('that does not appear to be a valid X.509 certificate');
-    const der = withOutput(8192, (o, l) => wasm.pc_cert_to_der(handle, o, l));
+    handle = pem ? wasm.pc_cert_from_pem(p, l) : wasm.pc_cert_from_der(p, l);
+  } finally {
+    free(p, l);
+  }
+  if (!handle) throw new Error('Could not parse an X.509 certificate from that input.');
+  try {
+    return fn(handle);
+  } finally {
+    wasm.pc_cert_free(handle);
+  }
+}
+
+function inspectCertificate(input) {
+  return withCertificate(input, (handle) => {
+    const info = JSON.parse(fromUtf8(withOutput(4096, (o, l) => wasm.pc_cert_analyze(handle, o, l))));
+    // DER field parsing is lazy. Reject empty certificate shells.
+    if (!info.key) throw new Error('Could not decode the certificate public key.');
+    const der = withOutput(2048, (o, l) => wasm.pc_cert_to_der(handle, o, l));
+    const pem = fromUtf8(withOutput(3072, (o, l) => wasm.pc_cert_to_pem(handle, o, l)));
+    const spki = withOutput(1024, (o, l) => wasm.pc_cert_public_key_spki(handle, o, l));
     info.der_bytes = der.length;
     info.fingerprints = {
       sha256: toHex(digest(HASH.SHA256, der)),
       sha1: toHex(digest(17 /* SHA-1 */, der)),
     };
-    info.self_signed = wasm.pc_cert_verify(handle, handle) === OK;
-    return info;
-  } finally {
-    wasm.pc_cert_free(handle);
+    info.spki_pin = 'sha256//' + btoa(String.fromCharCode(...digest(HASH.SHA256, spki)));
+    info.self_signed = info.self_issued && wasm.pc_cert_verify(handle, handle) === OK;
+    return { info, der, pem, spki };
+  });
+}
+
+// Preserve the single-certificate API for callers that only need the report.
+export function analyzeCert(input) {
+  return inspectCertificate(input).info;
+}
+
+// Keep the original order. Only certificates make it into the results or
+// downloads, even if the input also contains keys or other PEM labels.
+export function analyzeCertificates(input) {
+  if (typeof input !== 'string') {
+    if (input[0] === 0x30) return [inspectCertificate(input)];
+    input = fromUtf8(input);
   }
+  const results = [];
+  let block = null;
+  for (const line of input.split('\n')) {
+    const text = line.trim();
+    if (text === '-----BEGIN CERTIFICATE-----') {
+      if (block) throw new Error('Nested certificate blocks.');
+      block = [text];
+    } else if (text === '-----END CERTIFICATE-----') {
+      if (!block) throw new Error('Unexpected certificate end marker.');
+      block.push(text);
+      results.push(inspectCertificate(block.join('\n')));
+      block = null;
+    } else if (block) {
+      block.push(text);
+    }
+  }
+  if (block) throw new Error('Incomplete certificate block.');
+  if (!results.length) throw new Error('No PEM certificates found.');
+  return results;
+}
+
+// This is the TLS reference-name check alone. It cannot establish trust.
+export function certificateMatchesHost(input, host) {
+  return withCertificate(input, (handle) => {
+    const [p, l] = put(utf8(host));
+    try {
+      const status = wasm.pc_cert_check_host(handle, p, l);
+      if (status === OK) return true;
+      if (status === -4) return false;
+      throw new PcError(status);
+    } finally {
+      free(p, l);
+    }
+  });
 }
