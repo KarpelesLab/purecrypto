@@ -216,8 +216,9 @@ impl Prf for CmacAes128Prf {
         Self::try_init(ki).expect("CMAC-AES-128 key must be 16 bytes")
     }
     fn try_init(ki: &[u8]) -> Result<Self, Error> {
-        let key: [u8; 16] = ki.try_into().map_err(|_| Error::InvalidKeyLength)?;
-        Ok(CmacAes128Prf(CmacPrf::from_cipher(Aes128::new(&key))))
+        // Borrowed, not copied out: `KI` must not be left in this frame.
+        let key: &[u8; 16] = ki.try_into().map_err(|_| Error::InvalidKeyLength)?;
+        Ok(CmacAes128Prf(CmacPrf::from_cipher(Aes128::new(key))))
     }
     fn update(&mut self, data: &[u8]) {
         self.0.update(data);
@@ -233,8 +234,9 @@ impl Prf for CmacAes256Prf {
         Self::try_init(ki).expect("CMAC-AES-256 key must be 32 bytes")
     }
     fn try_init(ki: &[u8]) -> Result<Self, Error> {
-        let key: [u8; 32] = ki.try_into().map_err(|_| Error::InvalidKeyLength)?;
-        Ok(CmacAes256Prf(CmacPrf::from_cipher(Aes256::new(&key))))
+        // Borrowed, not copied out: `KI` must not be left in this frame.
+        let key: &[u8; 32] = ki.try_into().map_err(|_| Error::InvalidKeyLength)?;
+        Ok(CmacAes256Prf(CmacPrf::from_cipher(Aes256::new(key))))
     }
     fn update(&mut self, data: &[u8]) {
         self.0.update(data);
