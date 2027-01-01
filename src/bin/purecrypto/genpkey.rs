@@ -1,10 +1,11 @@
-//! `purecrypto genpkey` — generate an RSA, EC, Ed25519/Ed448, ML-DSA, ML-KEM,
+//! `purecrypto genpkey` — generate an RSA, EC, EdDSA, X25519/X448, ML-DSA, ML-KEM,
 //! or SLH-DSA private key (PEM).
 
 use crate::util::{Args, die, write_output_with_mode};
 use purecrypto::bignum::{BoxedUint, Uint};
 use purecrypto::ec::{
     BoxedEcdsaPrivateKey, CurveId, Ed448PrivateKey, Ed25519PrivateKey, Sm2PrivateKey,
+    X448PrivateKey, X25519PrivateKey,
 };
 use purecrypto::lms::{HssPrivateKey, LmotsType, LmsPrivateKey, LmsType};
 use purecrypto::mldsa::{MlDsa44PrivateKey, MlDsa65PrivateKey, MlDsa87PrivateKey};
@@ -195,7 +196,7 @@ pub(crate) fn run(args: Args) {
         .unwrap_or_else(|| {
             die(
                 "usage: purecrypto genpkey -algorithm ALG [-bits N|-curve NAME] [-out file]\n  \
-                 ALG: RSA | EC | SM2 | ED25519 | ED448 | ML-DSA-{44,65,87} | \
+                 ALG: RSA | EC | SM2 | ED25519 | ED448 | X25519 | X448 | ML-DSA-{44,65,87} | \
                  composite ML-DSA (MLDSA65-ECDSA-P384, MLDSA87-Ed448, ...) | \
                  ML-KEM-{512,768,1024} | SLH-DSA-{SHA2,SHAKE}-{128,192,256}{s,f} | \
                  LMS-SHA256-H{5,10,15,20,25}[-W{1,2,4,8}] | HSS-L{1..8}-SHA256-H..[-W..] | \
@@ -265,6 +266,8 @@ pub(crate) fn run(args: Args) {
             BoxedEcdsaPrivateKey::generate(curve, &mut OsRng).to_sec1_pem()
         }
         "SM2" => Sm2PrivateKey::generate(&mut OsRng).to_sec1_pem(),
+        "X25519" => X25519PrivateKey::generate(&mut OsRng).to_pkcs8_pem(),
+        "X448" => X448PrivateKey::generate(&mut OsRng).to_pkcs8_pem(),
         "ED25519" => Ed25519PrivateKey::generate(&mut OsRng).to_pkcs8_pem(),
         "ED448" => Ed448PrivateKey::generate(&mut OsRng).to_pkcs8_pem(),
         "ML-DSA-44" => MlDsa44PrivateKey::generate(&mut OsRng).0.to_pkcs8_pem(),
@@ -285,7 +288,7 @@ pub(crate) fn run(args: Args) {
                     .to_pkcs8_pem()
             } else {
                 die(format!(
-                    "unknown algorithm: {other} (RSA | EC | SM2 | ED25519 | ED448 | \
+                    "unknown algorithm: {other} (RSA | EC | SM2 | ED25519 | ED448 | X25519 | X448 | \
                      ML-DSA-44/65/87 | ML-KEM-512/768/1024 | \
                      SLH-DSA-{{SHA2,SHAKE}}-{{128,192,256}}{{s,f}} | {})",
                     crate::pki::COMPOSITE_NAMES
@@ -294,5 +297,6 @@ pub(crate) fn run(args: Args) {
         }
     };
 
+    let pem = purecrypto::zeroize::Zeroizing::new(pem);
     write_output_with_mode(dest, pem.as_bytes(), /* private = */ true);
 }

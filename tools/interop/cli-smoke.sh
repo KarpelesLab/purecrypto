@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Local interoperability checks using only the CLI, OpenSSL and temporary files.
+set -euo pipefail
+umask 077
+pc=$(realpath "${1:-target/debug/purecrypto}")
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+
+for alg in X25519 X448; do
+    "$pc" genpkey -algorithm "$alg" -out "$alg.a"
+    openssl genpkey -algorithm "$alg" -out "$alg.b"
+    for who in a b; do
+        "$pc" pkey -in "$alg.$who" -pubout -out "$alg.$who.pub"
+        openssl pkey -in "$alg.$who" -pubout -out expected.pub
+        cmp "$alg.$who.pub" expected.pub
+    done
+    "$pc" kex -alg "$alg" -key "$alg.a" -peer "$alg.b.pub" -out "$alg.ab"
+    "$pc" kex -alg "$alg" -key "$alg.b" -peer "$alg.a.pub" -out "$alg.ba"
+    openssl pkeyutl -derive -inkey "$alg.b" -peerkey "$alg.a.pub" -out expected.bin
+    cmp "$alg.ab" "$alg.ba"
+    cmp "$alg.ab" expected.bin
+    echo "$alg public keys and shared secrets match"
+done
+
+# Mixed SANs survive both issuer paths and retain their ASN.1 name forms.
+"$pc" ca init -dir ca -cn 'Interop CA'
+"$pc" genpkey -algorithm EC -out leaf.pem
+"$pc" req -key leaf.pem -subj /CN=leaf.example -san leaf.example,127.0.0.1,::1 -out leaf.csr
+openssl req -in leaf.csr -noout -verify
+"$pc" ca sign-csr -dir ca -in leaf.csr -copy-csr-san -out ca.crt
+"$pc" x509 -req -CA ca/root.crt -CAkey ca/root.key -in leaf.csr -copy-csr-san -out x509.crt
+for cert in ca.crt x509.crt; do
+    openssl verify -CAfile ca/root.crt -verify_hostname leaf.example "$cert"
+    openssl verify -CAfile ca/root.crt -verify_ip 127.0.0.1 "$cert"
+    openssl verify -CAfile ca/root.crt -verify_ip ::1 "$cert"
+done

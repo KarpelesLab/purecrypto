@@ -5232,6 +5232,126 @@ fn kex_x448_round_trip() {
 }
 
 #[test]
+fn kex_agrees_across_pem_and_raw_encodings() {
+    let dir = std::env::temp_dir().join(format!("pc_formats_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let check = |args: &[&str]| {
+        let (out, err, ok) = run_capture(args, b"");
+        assert!(ok, "{args:?}: {err}");
+        out
+    };
+    for (alg, len) in [("X25519", 32), ("X448", 56)] {
+        let path = |file: &str| {
+            dir.join(format!("{alg}.{file}"))
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
+        for who in ["a", "b"] {
+            let private = path(who);
+            check(&["genpkey", "-algorithm", alg, "-out", &private]);
+            assert!(check(&["pkey", "-in", &private, "-text"]).starts_with(alg));
+            check(&[
+                "pkey",
+                "-in",
+                &private,
+                "-pubout",
+                "-out",
+                &path(&format!("{who}.pub")),
+            ]);
+        }
+        let a = path("a");
+        let raw = path("raw");
+        let rawpub = path("raw.pub");
+        check(&["pkey", "-in", &a, "-rawout", "-out", &raw]);
+        check(&[
+            "pkey", "-in", &raw, "-rawin", alg, "-pubout", "-rawout", "-out", &rawpub,
+        ]);
+        for file in [&raw, &rawpub] {
+            assert_eq!(std::fs::metadata(file).unwrap().len(), len);
+        }
+        let converted = check(&["pkey", "-in", &raw, "-rawin", alg, "-pubout"]);
+        assert_eq!(converted, std::fs::read_to_string(path("a.pub")).unwrap());
+        for (key, peer, out) in [
+            (&a, &path("b.pub"), "ab"),
+            (&path("b"), &rawpub, "ba"),
+            (&raw, &path("b.pub"), "raw-ab"),
+        ] {
+            check(&[
+                "kex",
+                "-alg",
+                alg,
+                "-key",
+                key,
+                "-peer",
+                peer,
+                "-out",
+                &path(out),
+            ]);
+        }
+        let want = std::fs::read(path("ab")).unwrap();
+        assert_eq!(want.len() as u64, len);
+        assert_eq!(want, std::fs::read(path("ba")).unwrap());
+        assert_eq!(want, std::fs::read(path("raw-ab")).unwrap());
+    }
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+    let bad = path("mismatch");
+    assert!(
+        !run(
+            &[
+                "kex",
+                "-alg",
+                "X448",
+                "-key",
+                &path("X448.a"),
+                "-peer",
+                &path("X25519.b.pub"),
+                "-out",
+                &bad
+            ],
+            b""
+        )
+        .1
+    );
+    assert!(!std::path::Path::new(&bad).exists());
+    let (ec, pkcs8, peer) = (path("ec"), path("pkcs8"), path("peer"));
+    check(&[
+        "genpkey",
+        "-algorithm",
+        "EC",
+        "-curve",
+        "P-256",
+        "-out",
+        &ec,
+    ]);
+    check(&["pkey", "-in", &ec, "-pkcs8", "-out", &pkcs8]);
+    assert!(
+        std::fs::read_to_string(&pkcs8)
+            .unwrap()
+            .starts_with("-----BEGIN PRIVATE KEY-----")
+    );
+    check(&["pkey", "-in", &ec, "-pubout", "-out", &peer]);
+    for (input, out) in [(&ec, "sec1.ss"), (&pkcs8, "pkcs8.ss")] {
+        check(&[
+            "kex",
+            "-alg",
+            "ECDH-P256",
+            "-key",
+            input,
+            "-peer",
+            &peer,
+            "-out",
+            &path(out),
+        ]);
+    }
+    assert_eq!(
+        std::fs::read(path("sec1.ss")).unwrap(),
+        std::fs::read(path("pkcs8.ss")).unwrap()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn kex_ecdh_p256_round_trip() {
     let dir = std::env::temp_dir().join(format!("pc_ecdh_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

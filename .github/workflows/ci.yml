@@ -51,6 +51,10 @@ jobs:
       - name: Test (all features)
         run: cargo test --all-features
 
+      - name: CLI agreement and certificate round trips with OpenSSL
+        if: runner.os == 'Linux'
+        run: bash tools/interop/cli-smoke.sh target/debug/purecrypto
+
       # Optional tests embed a few vectors from otherwise excluded directories.
       - name: Check all targets from the published crate archive
         if: runner.os == 'Linux'

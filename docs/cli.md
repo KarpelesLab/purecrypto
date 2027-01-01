@@ -196,9 +196,10 @@ purecrypto rand 32 -out seed.bin
 
 ```sh
 # Classical
-purecrypto genpkey -algorithm RSA -bits 2048   -out rsa.pem    # any even size, 512..=65536
+purecrypto genpkey -algorithm RSA -bits 2048   -out rsa.pem    # even sizes from 2048 through 65536
 purecrypto genpkey -algorithm EC  -curve P-384 -out ec.pem     # or P-521; P-256, secp256k1 for interop
 purecrypto genpkey -algorithm SM2              -out sm2.pem
+purecrypto genpkey -algorithm X25519           -out x.pem       # or X448
 purecrypto genpkey -algorithm ED448            -out ed.pem     # or ED25519 for interop
 
 # Post-quantum signatures (FIPS 204 / FIPS 205)
@@ -217,6 +218,9 @@ purecrypto genpkey -algorithm HSS-L2-SHA256-H10-W4    -out hss.key
 purecrypto genpkey -algorithm XMSS-SHA2_10_256        -out xmss.key
 purecrypto genpkey -algorithm XMSSMT-SHA2_20/2_256    -out xmssmt.key
 ```
+
+RSA defaults to 2048 bits. For compatibility with older systems,
+`--allow-weak` permits even sizes from 512 through 2046 bits.
 
 The full SLH-DSA matrix is `SLH-DSA-{SHA2,SHAKE}-{128,192,256}{s,f}`.
 
@@ -280,9 +284,16 @@ Output format:
 purecrypto pkey -in key.pem -text     # describe the key
 purecrypto pkey -in key.pem -pubout   # emit the SPKI public-key PEM
 purecrypto pkey < key.pem             # re-emit the private key (round-trip)
+purecrypto pkey -in ec.pem -pkcs8 -out ec.pk8.pem  # convert a SEC1 key
+purecrypto pkey -rawin X25519 -in scalar.bin -out private.pem
+purecrypto pkey -in private.pem -pubout -rawout -out public.bin
 ```
 
-`pkey` auto-detects RSA PKCS#1, EC SEC1, and every PKCS#8 type above.
+`pkey` auto-detects RSA PKCS#1, EC SEC1 and the supported PKCS#8 PEM
+types. Use `-pkcs8` to convert traditional RSA or EC private keys to
+unencrypted PKCS#8 PEM. For X25519 and X448, `-rawin ALGORITHM` reads a
+binary or hex private scalar. `-rawout` writes binary bytes, private by
+default or public with `-pubout`.
 `req`, `x509`, `ca`, `s_server` and `s_client -key` load ML-DSA-44/65/87
 PKCS#8 keys as well as RSA, EC, Ed25519 and Ed448 ones.
 
@@ -362,15 +373,29 @@ cmp ss_a.bin ss_b.bin
 
 ## `kex`
 
+Generate two X25519 key pairs, exchange the public keys, and check that
+both parties derive the same shared secret. Run in a fresh directory.
+Substitute `X448` for `X25519` throughout to use X448.
+
 ```sh
-purecrypto kex -alg X25519      -key my.x25519 -peer their.x25519.pub -out ss.bin   # or X448
-purecrypto kex -alg ECDH-P256   -key my.pem -peer their.pub.pem -out ss.bin       # or P384, P521
+purecrypto genpkey -algorithm X25519 -out alice.pem
+purecrypto genpkey -algorithm X25519 -out bob.pem
+purecrypto pkey -in alice.pem -pubout -out alice.pub
+purecrypto pkey -in bob.pem -pubout -out bob.pub
+purecrypto kex -alg X25519 -key alice.pem -peer bob.pub -out alice.bin
+purecrypto kex -alg X25519 -key bob.pem -peer alice.pub -out bob.bin
+cmp alice.bin bob.bin
 ```
 
-`ECDH-*` takes a SEC1 private-key PEM and the peer's SPKI PEM. `X25519` /
-`X448` have no PEM plumbing in the CLI: `-key` is the raw 32- / 56-byte
-scalar (or its hex), `-peer` the raw public key (or hex) — e.g. `purecrypto
-rand 32 -binary -out my.x25519`.
+`X25519` and `X448` accept a PKCS#8 private key and SPKI public key
+in PEM format. Either input can also be raw bytes or hex (32 bytes
+for X25519 and 56 for X448). `ECDH-P256`, `ECDH-P384`, `ECDH-P521`
+and `ECDH-SECP256K1` take a SEC1 or PKCS#8 private key and an SPKI
+public key on the same curve, all in PEM.
+
+`-out FILE` writes the raw shared secret. An application must authenticate
+the peer and use its protocol's key derivation step before using that
+secret as key material.
 
 ## `req`
 
