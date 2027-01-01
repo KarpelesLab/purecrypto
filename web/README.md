@@ -15,6 +15,17 @@ Deployed to GitHub Pages by [`.github/workflows/pages.yml`](../.github/workflows
   bridge: it wires `purecrypto.random_get` to `crypto.getRandomValues`, marshals
   bytes through the allocator, and wraps the `pc_*` calls in an ergonomic API.
 
+## Hash text or bytes
+
+Choose UTF-8, hex, Base64 or Base64url input. The size shown is the number
+of bytes hashed after decoding. Hex allows whitespace and requires two
+digits per byte. Base64 accepts complete or omitted padding. Invalid input
+clears the previous result. Empty input hashes the empty message.
+
+Display the digest as hex, standard Base64 or unpadded Base64url. Paste an
+expected digest in the selected output format for a local comparison.
+Changing the display or expected value reuses the computed digest.
+
 ## Hash a file
 
 Choose a single digest, SHA-256 and BLAKE3 together, or the full available

@@ -25,6 +25,32 @@ function check(name, cond, detail = '') {
   else { fail++; console.log(`  FAIL ${name} ${detail}`); }
 }
 
+// Run with and without recent Uint8Array codecs. The browser fallback
+// must accept the same inputs, including optional Base64 padding.
+function checkCodecs(label) {
+  const values = Uint8Array.from({ length: 256 }, (_, i) => i);
+  const expected = Buffer.from(values);
+  check(label + ' hex encode and decode', pc.toHex(values) === expected.toString('hex')
+    && eq(pc.fromHex(expected.toString('hex').toUpperCase()), values));
+  check(label + ' Base64 with whitespace', eq(pc.fromBase64(expected.toString('base64') + '\n'), values));
+  check(label + ' Base64url without padding', eq(pc.fromBase64(expected.toString('base64url'), true), values));
+  const refuses = (f) => { try { f(); return false; } catch { return true; } };
+  check(label + ' reject invalid hex and Base64', ['0', 'ab!cd', '0x00'].every(s => refuses(() => pc.fromHex(s)))
+    && ['YQ=', 'YR==', 'a', 'YWJj===', '-_8'].every(s => refuses(() => pc.fromBase64(s)))
+    && refuses(() => pc.fromBase64('+/8=', true)));
+}
+checkCodecs('built-in');
+const codecMethods = [[Uint8Array, 'fromHex'], [Uint8Array, 'fromBase64'], [Uint8Array.prototype, 'toHex']];
+const descriptors = codecMethods.map(([obj, name]) => Object.getOwnPropertyDescriptor(obj, name));
+try {
+  for (const [obj, name] of codecMethods) delete obj[name];
+  checkCodecs('fallback');
+} finally {
+  codecMethods.forEach(([obj, name], i) => {
+    if (descriptors[i]) Object.defineProperty(obj, name, descriptors[i]);
+  });
+}
+
 // SHA-256("abc") known-answer.
 const sha = pc.toHex(pc.digest(pc.HASH.SHA256, pc.utf8('abc')));
 check('SHA-256("abc")', sha === 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad', sha);

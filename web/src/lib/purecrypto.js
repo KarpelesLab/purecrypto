@@ -165,7 +165,45 @@ const enc = new TextEncoder();
 const dec = new TextDecoder();
 export const utf8 = (s) => enc.encode(s);
 export const fromUtf8 = (b) => dec.decode(b);
-export const toHex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+const hexByte = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+export function toHex(bytes) {
+  if (typeof bytes.toHex === 'function') return bytes.toHex();
+  let hex = '';
+  for (const b of bytes) hex += hexByte[b];
+  return hex;
+}
+
+// Let users group bytes with spaces or line breaks. Never drop a typo
+// and silently compute the digest of a different input.
+export function fromHex(s) {
+  const clean = s.replace(/\s+/g, '');
+  if (/[^0-9a-f]/i.test(clean)) throw new Error('Use only hexadecimal digits and whitespace.');
+  if (clean.length % 2) throw new Error('Hex input needs two digits per byte.');
+  if (Uint8Array.fromHex) return Uint8Array.fromHex(clean);
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+export function fromBase64(s, url = false) {
+  const clean = s.replace(/\s+/g, '');
+  const invalid = () => new Error('Invalid ' + (url ? 'Base64url' : 'Base64') + ' input or padding.');
+  if (url && /[+/]/.test(clean)) throw invalid();
+  let b64 = url ? clean.replace(/-/g, '+').replace(/_/g, '/') : clean;
+  // Accept omitted padding, but reject partial padding and nonzero tail bits.
+  if (!b64.includes('=')) b64 = b64.padEnd(Math.ceil(b64.length / 4) * 4, '=');
+  if (b64.length % 4) throw invalid();
+  try {
+    if (Uint8Array.fromBase64) return Uint8Array.fromBase64(b64, { lastChunkHandling: 'strict' });
+    const bin = atob(b64);
+    if (btoa(bin) !== b64) throw invalid();
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch {
+    throw invalid();
+  }
+}
 
 // Strip a PEM envelope to its raw DER bytes.
 function pemToDer(pem) {

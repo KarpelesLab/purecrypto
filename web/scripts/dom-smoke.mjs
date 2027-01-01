@@ -82,6 +82,43 @@ check('ML-DSA re-sign changes the signature (hedged)', sigBefore && sigAfter && 
 check('tools section present', !!$('#tools') && doc.querySelectorAll('#tools .tab').length >= 4);
 check('hash tool shows a digest', /[0-9a-f]{32}/.test($('#tools .digest')?.textContent || ''));
 
+async function setHashValue(id, value) {
+  const control = $('#' + id);
+  control.value = value;
+  control.dispatchEvent(new window.Event(control.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
+  await sleep(0);
+}
+const textDigest = () => $('#tools .digest')?.textContent;
+const digestFor = (data, format = 'hex') => createHash('sha256').update(data).digest(format);
+await setHashValue('hash-input', '🌍');
+check('text hashing counts UTF-8 bytes', textDigest() === digestFor('🌍') && $('#hash-size').textContent.includes('4 bytes'));
+await setHashValue('hash-input-format', 'hex');
+await setHashValue('hash-input', '61 zz 62');
+check('invalid hex hides stale digest and copy button', !textDigest()
+  && $('#hash-error')?.textContent.includes('hexadecimal') && !$('#tools .mini'));
+await setHashValue('hash-input', '123');
+check('odd hex is refused', !textDigest() && $('#hash-error')?.textContent.includes('two digits'));
+await setHashValue('hash-input', '');
+check('empty hex hashes the empty message', textDigest() === digestFor(''));
+await setHashValue('hash-input', '61 62\n63');
+check('spaced hex hashes exact bytes', textDigest() === digestFor('abc') && !$('#hash-error'));
+await setHashValue('hash-expected', digestFor('abc').toUpperCase());
+check('text comparison is case insensitive in hex', $('#hash-comparison').textContent === 'Digest matches.');
+await setHashValue('hash-input-format', 'base64');
+await setHashValue('hash-input', 'YQ=');
+check('rejects incomplete base64 padding', !textDigest() && !$('#hash-comparison').textContent);
+await setHashValue('hash-input', 'YQ');
+await setHashValue('hash-output-format', 'base64');
+check('unpadded input gives standard Base64 output', textDigest() === digestFor('a', 'base64'));
+await setHashValue('hash-expected', digestFor('abc', 'base64'));
+check('comparison identifies a different digest', $('#hash-comparison').textContent === 'Digest does not match.');
+await setHashValue('hash-input-format', 'base64url');
+await setHashValue('hash-input', '-_8');
+await setHashValue('hash-output-format', 'base64url');
+const urlDigest = digestFor(Buffer.from([251, 255]), 'base64url');
+await setHashValue('hash-expected', urlDigest);
+check('URL-safe Base64 round trip', textDigest() === urlDigest && $('#hash-comparison').textContent === 'Digest matches.');
+
 // Complete a superseded read *after* its replacement. The old reader
 // deliberately ignores cancellation to exercise the component's job guard.
 [...doc.querySelectorAll('#tools .tab')].find((t) => /Hash a file/.test(t.textContent)).click();
