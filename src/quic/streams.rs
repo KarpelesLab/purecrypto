@@ -1184,7 +1184,7 @@ impl Streams {
         }
         let threshold = window * REPLENISH_RATIO_NUM / REPLENISH_RATIO_DEN.max(1);
         if self.conn_consumed + threshold > self.conn_recv_max_announced {
-            let new_max = self.conn_consumed.saturating_add(window);
+            let new_max = self.conn_consumed.saturating_add(window).min(varint::MAX);
             if new_max > self.conn_recv_max {
                 self.conn_recv_max = new_max;
                 self.max_data_pending = true;
@@ -1435,7 +1435,7 @@ impl Streams {
         if r_window > 0 && matches!(recv.state, RecvState::Recv) {
             let r_threshold = r_window * REPLENISH_RATIO_NUM / REPLENISH_RATIO_DEN.max(1);
             if recv.read_off + r_threshold > recv.max_data_announced {
-                let new_max = recv.read_off.saturating_add(r_window);
+                let new_max = recv.read_off.saturating_add(r_window).min(varint::MAX);
                 if new_max > recv.max_data {
                     recv.max_data = new_max;
                     recv.max_data_pending = true;
@@ -2195,6 +2195,38 @@ mod tests {
         s.self_max_bidi_announced = 0;
         s.maybe_replenish_streams(true);
         assert_eq!(s.self_max_bidi, crate::quic::frame::MAX_STREAMS_LIMIT);
+    }
+
+    /// Likewise for MAX_DATA and MAX_STREAM_DATA: the credit stops at the
+    /// largest value a varint holds, also with an "unlimited" window.
+    #[test]
+    fn flow_control_credit_is_clamped_to_the_varint_limit() {
+        let our = params_with(varint::MAX, varint::MAX, 8);
+        let peer = params_with(1 << 16, 1 << 24, 8);
+        let mut s = Streams::new(Role::Server, &our, &peer);
+        let near = varint::MAX - 8;
+        s.on_stream(0, 0, false, b"").unwrap();
+        let recv = s.map.get_mut(&0).unwrap().recv.as_mut().unwrap();
+        recv.window = 1 << 20;
+        (recv.next_offset, recv.read_off, recv.conn_fc_credited) = (near, near, near);
+        (recv.max_data, recv.max_data_announced) = (near + 1, near + 1);
+        s.stream_high_offset.insert(0, near);
+        s.conn_recv_window = 1 << 20;
+        (s.conn_recv_used, s.conn_consumed) = (near, near);
+        (s.conn_recv_max, s.conn_recv_max_announced) = (near + 1, near + 1);
+
+        s.on_stream(0, near, false, b"x").unwrap();
+        assert_eq!(s.read(StreamId(0), &mut [0; 4]).unwrap(), (1, false));
+        assert_eq!(s.pop_frame(1200), Some(PoppedFrame::MaxData(varint::MAX)));
+        let limit = varint::MAX;
+        assert_eq!(
+            s.pop_frame(1200),
+            Some(PoppedFrame::MaxStreamData { id: 0, limit })
+        );
+        // Nothing left to grant: reading on raises no limit again.
+        s.on_stream(0, near + 1, false, b"y").unwrap();
+        assert_eq!(s.read(StreamId(0), &mut [0; 4]).unwrap(), (1, false));
+        assert_eq!(s.pop_frame(1200), None);
     }
 
     /// QUIC-A2 regression: a STREAM frame with `LEN=1, length=0, FIN=0`
