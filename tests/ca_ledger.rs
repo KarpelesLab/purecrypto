@@ -171,26 +171,46 @@ ip = ["192.0.2.1", "2001:db8::1"]
 }
 
 #[test]
-fn public_outputs_cannot_overwrite_the_ca_key() {
+fn public_outputs_cannot_overwrite_the_ca_files() {
     let ca = Ca::new("collision");
-    let key = ca.read("root.key");
-    let crl_number = ca.read("crlnumber");
-    let serial = ca.read("serial");
+    ca.run(&["revoke", "-serial", "5", "-force"], "");
+    ca.run(&["crl"], "");
+    let files = [
+        "root.key",
+        "root.crt",
+        "serial",
+        "crlnumber",
+        "issued.jsonl",
+        "revoked.jsonl",
+        "crl.pem",
+    ];
+    let before = files.map(|name| ca.read(name));
+    fs::create_dir(ca.0.join("sub")).unwrap();
     for mode in [
         &["issue", "-pubkey", "leaf.pub", "-cn", "Test"][..],
         &["sign-csr", "-in", "leaf.csr", "-san", "test.example"][..],
         &["crl"][..],
     ] {
-        let mut args = mode.to_vec();
-        args.extend(["-out", "root.key"]);
-        let out = ca.output(&args, "");
-        assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("same file"));
-        assert_eq!(ca.read("root.key"), key);
-        assert_eq!(ca.read("crlnumber"), crl_number);
-        assert_eq!(ca.read("serial"), serial);
-        assert!(ca.read("issued.jsonl").is_empty());
+        for target in files.iter().chain(&["serial.lock"]) {
+            if (mode, *target) == (&["crl"][..], "crl.pem") {
+                continue; // where the CRL goes anyway
+            }
+            let alias = ca.0.join("sub/..").join(target);
+            let direct = ca.0.join(target);
+            for path in [target, direct.to_str().unwrap(), alias.to_str().unwrap()] {
+                let mut args = mode.to_vec();
+                args.extend(["-out", path]);
+                let out = ca.output(&args, "");
+                assert!(!out.status.success(), "{args:?}");
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert!(err.contains("same file"), "{args:?}: {err}");
+                assert_eq!(files.map(|name| ca.read(name)), before, "{args:?}");
+                assert!(!ca.0.join("serial.lock").exists());
+            }
+        }
     }
+    ca.run(&["crl", "-out", "crl.pem"], "");
+    assert_ne!(ca.read("crl.pem"), before[6]);
 }
 
 /// A row cut short by a crash used to swallow the next one: the append landed

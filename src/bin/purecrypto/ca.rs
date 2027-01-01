@@ -80,6 +80,9 @@ impl CaDir {
     fn crl_number(&self) -> PathBuf {
         self.dir.join("crlnumber")
     }
+    fn lock(&self) -> PathBuf {
+        self.dir.join("serial.lock")
+    }
 }
 
 /// Unix mode for the non-secret CA state files (everything but `root.key`).
@@ -185,12 +188,34 @@ fn require_complete_last_row(f: &mut std::fs::File, path: &Path) {
     }
 }
 
-/// Checks the issuance ledger before anything is signed: [`append_line`]
-/// refuses a torn one too, but only once the certificate has been delivered.
-/// Under the CA lock, so that a row another process is writing is not taken
-/// for a torn one. A missing or irregular file is `append_line`'s business.
-fn require_recordable_issuance(ca: &CaDir) {
+/// Refuses an `-out` that names one of the CA's own files: writing the
+/// certificate or CRL there would truncate a ledger or counter. (`root.key`
+/// is checked by [`load_root_identity`], and `crl.pem` by the issuance paths
+/// only, since it is where a CRL belongs.) The caller must hold [`ca_lock`]:
+/// on Windows the comparison opens the file so that it shuts out writers.
+fn protect_state_files(ca: &CaDir, out: Option<&str>) {
+    for path in [
+        ca.root_crt(),
+        ca.serial(),
+        ca.crl_number(),
+        ca.issued(),
+        ca.revoked(),
+        ca.lock(),
+    ] {
+        crate::util::protect_key_file(&path, out);
+    }
+}
+
+/// Checks, before anything is signed, that a certificate written to `out`
+/// will leave the CA's files alone and can be recorded: [`append_line`]
+/// refuses a torn ledger too, but only once the certificate has been
+/// delivered. Under the CA lock, so that a row another process is writing is
+/// not taken for a torn one. A missing or irregular file is `append_line`'s
+/// business.
+fn require_recordable_issuance(ca: &CaDir, out: Option<&str>) {
     let _lock = ca_lock(ca);
+    protect_state_files(ca, out);
+    crate::util::protect_key_file(&ca.crl_pem(), out);
     let path = ca.issued();
     if std::fs::symlink_metadata(&path).is_ok_and(|md| md.is_file()) {
         let mut f = std::fs::File::open(&path)
@@ -364,7 +389,7 @@ fn bump_serial(ca: &CaDir, current: u64) {
 /// The CA directory's inter-process lock (`DIR/serial.lock`). Guards the
 /// counters and every append to the JSONL ledgers. Not re-entrant.
 fn ca_lock(ca: &CaDir) -> SentinelLock {
-    SentinelLock::acquire(ca.dir.join("serial.lock"), "`purecrypto ca`")
+    SentinelLock::acquire(ca.lock(), "`purecrypto ca`")
 }
 
 /// Reads the current issuance index, hands it back, and bumps the on-disk
@@ -666,7 +691,7 @@ fn run_issue(args: Args) {
         .subject_der()
         .unwrap_or_else(|e| die(format!("bad CA subject: {e}")));
 
-    require_recordable_issuance(&ca);
+    require_recordable_issuance(&ca, args.value("-out"));
 
     // Validate the request-derived inputs BEFORE touching CA state: a refused
     // `-days` must not consume an audit index (see `run_sign_csr`).
@@ -729,7 +754,7 @@ fn run_sign_csr(args: Args) {
         .subject_der()
         .unwrap_or_else(|e| die(format!("bad CA subject: {e}")));
 
-    require_recordable_issuance(&ca);
+    require_recordable_issuance(&ca, args.value("-out"));
 
     // The CSR's self-signature MUST verify before we trust its subject/key,
     // and the request must clear the issuance policy (no SHA-1/MD5 signature,
@@ -1137,6 +1162,7 @@ fn run_crl(args: Args) {
     // a concurrent `revoke` either lands in this CRL or after it, and CRL
     // numbers are handed out in publication order.
     let _lock = ca_lock(&ca);
+    protect_state_files(&ca, args.value("-out"));
     let rows = load_revoked_ledger(&ca);
     require_previous_crl_covered(&ca, &rows);
     let mut seen: Vec<u64> = Vec::with_capacity(rows.len());

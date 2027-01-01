@@ -580,14 +580,10 @@ fn parse_san(tbl: &TomlTable) -> Result<(bool, Vec<GeneralName>), TemplateError>
     )?;
     let from_csr = bool_field(tbl, "from_csr", false)?;
     let mut out: Vec<GeneralName> = Vec::new();
-    for s in string_array_field(tbl, "dns")? {
-        out.push(GeneralName::Dns(s));
-    }
-    for s in string_array_field(tbl, "email")? {
-        out.push(GeneralName::Email(s));
-    }
-    for s in string_array_field(tbl, "uri")? {
-        out.push(GeneralName::Uri(s));
+    for (key, kind) in [("dns", "DNS"), ("email", "email"), ("uri", "URI")] {
+        for s in string_array_field(tbl, key)? {
+            out.push(parse_name(kind, &s, &format!("subject_alt_name.{key}"))?);
+        }
     }
     for s in string_array_field(tbl, "ip")? {
         out.push(parse_ip(&s)?);
@@ -595,15 +591,28 @@ fn parse_san(tbl: &TomlTable) -> Result<(bool, Vec<GeneralName>), TemplateError>
     Ok((from_csr, out))
 }
 
+/// Holds a template string to what `-san KIND:VALUE` accepts: non-empty
+/// ASCII without control characters. TOML escapes can spell anything, and an
+/// IA5String with a NUL or a UTF-8 sequence in it would go straight into
+/// every certificate issued from the template.
+fn parse_name(kind: &str, s: &str, field: &str) -> Result<GeneralName, TemplateError> {
+    format!("{kind}:{s}")
+        .parse()
+        .or_else(|e| bad(field, &format!("`{s}`: {e}")))
+}
+
 /// Parses an IP literal with the standard library's strict parsers. The
 /// hand-rolled ones they replace accepted `+1.2.3.4` (via `u8::from_str`)
-/// and `1:2:3:4:5:6:7:8::` / `1:+2::3`, and rejected the RFC 4291 embedded
-/// IPv4 form `::ffff:1.2.3.4`.
+/// and `1:2:3:4:5:6:7:8::` / `1:+2::3`. As with `-san`, an IPv4-mapped
+/// address (`::ffff:1.2.3.4`) is refused: certificate parsers reject it in an
+/// iPAddress, which has a form of its own for IPv4.
 fn parse_ip(s: &str) -> Result<GeneralName, TemplateError> {
     match s.parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V4(v4)) => Ok(GeneralName::IpV4(v4.octets())),
-        Ok(std::net::IpAddr::V6(v6)) => Ok(GeneralName::IpV6(v6.octets())),
-        Err(_) => bad("subject_alt_name.ip", &format!("invalid IP literal `{s}`")),
+        Ok(std::net::IpAddr::V6(v6)) if v6.to_ipv4_mapped().is_none() => {
+            Ok(GeneralName::IpV6(v6.octets()))
+        }
+        _ => bad("subject_alt_name.ip", &format!("invalid IP literal `{s}`")),
     }
 }
 
@@ -686,7 +695,11 @@ fn parse_policies(tbl: &TomlTable) -> Result<Vec<Vec<u64>>, TemplateError> {
 
 fn parse_crldp(tbl: &TomlTable) -> Result<Vec<String>, TemplateError> {
     reject_unknown_keys(tbl, "crl_distribution_points", &["urls"])?;
-    string_array_field(tbl, "urls")
+    let urls = string_array_field(tbl, "urls")?;
+    for url in &urls {
+        parse_name("URI", url, "crl_distribution_points.urls")?;
+    }
+    Ok(urls)
 }
 
 #[cfg(test)]
@@ -924,6 +937,38 @@ additional = ["1.3.6.1.4.1.99999.1"]
         let t = CertTemplate::from_toml(src).unwrap();
         assert_eq!(t.san_explicit.len(), 5);
         assert_eq!(t.extended_key_usage.len(), 2);
+    }
+
+    /// Names and URLs are checked as `-san` values are, when the template is
+    /// loaded: `check-template` used to pass a NUL or a UTF-8 dNSName.
+    #[test]
+    fn rejects_names_that_san_would_refuse() {
+        for (section, field, values) in [
+            (
+                "subject_alt_name",
+                "dns",
+                &["", "a\\u0000.example", "\\u00fc.example", "a:b"][..],
+            ),
+            ("subject_alt_name", "email", &["", "a@b\\n"]),
+            ("subject_alt_name", "uri", &["", "https://h\\u00f6st/"]),
+            ("subject_alt_name", "ip", &["::ffff:1.2.3.4", "+1.2.3.4"]),
+            (
+                "crl_distribution_points",
+                "urls",
+                &["", "http://x/\\u0007", "http://\\u202e/"],
+            ),
+        ] {
+            for value in values {
+                let src = format!("[{section}]\n{field} = [\"{value}\"]\n");
+                let want = format!("{section}.{field}");
+                match CertTemplate::from_toml(&src) {
+                    Err(TemplateError::BadValue { field, .. }) => assert_eq!(field, want),
+                    other => panic!("{src:?}: {other:?}"),
+                }
+            }
+        }
+        let ok = "[subject_alt_name]\ndns = [\"*.a.example\"]\nip = [\"64:ff9b::1.2.3.4\"]\n";
+        assert_eq!(CertTemplate::from_toml(ok).unwrap().san_explicit.len(), 2);
     }
 
     /// C-2: no built-in template may copy a CSR's requested SANs by default.
