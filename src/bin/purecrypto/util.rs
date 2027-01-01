@@ -1056,9 +1056,30 @@ pub(crate) fn from_hex(s: &str) -> Option<Vec<u8>> {
 }
 
 /// Parses a CLI flag value as hex bytes, exiting with an error message
-/// referencing the flag if invalid.
+/// referencing the flag if invalid (see [`hex_flag_error`]).
 pub(crate) fn parse_hex_flag(value: &str, flag: &str) -> Vec<u8> {
-    from_hex(value).unwrap_or_else(|| die(format!("invalid hex value for {flag}: {value}")))
+    from_hex(value).unwrap_or_else(|| die(hex_flag_error(value, flag)))
+}
+
+/// Says what is wrong with a `value` that [`from_hex`] refused, without
+/// quoting any of it: `flag` may be `-key` or `-psk`, and stderr tends to
+/// end up in logs that outlive the process and have more readers.
+fn hex_flag_error(value: &str, flag: &str) -> String {
+    let bad = value
+        .chars()
+        .position(|c| !c.is_ascii_hexdigit() && !c.is_ascii_whitespace());
+    let what = match bad {
+        Some(i) => format!(
+            "character {} of {} is not a hex digit",
+            i + 1,
+            value.chars().count()
+        ),
+        None => format!(
+            "odd number of hex digits ({})",
+            value.bytes().filter(u8::is_ascii_hexdigit).count()
+        ),
+    };
+    format!("invalid hex value for {flag}: {what}")
 }
 
 /// The `-cid HEX` / `-cid_len N` options of `s_client` / `s_server`
@@ -1382,6 +1403,23 @@ mod tests {
             "a\\u{202e}b\\u{200b}c"
         );
         assert_eq!(terminal_safe("\u{9b}31m"), "\\u{9b}31m"); // C1 CSI
+    }
+
+    /// The message locates the mistake and quotes none of the value.
+    #[test]
+    fn hex_flag_errors_do_not_quote_the_value() {
+        for (value, what) in [
+            ("00ffzz11", "character 5 of 8 is not a hex digit"),
+            ("q83vEjRWeJA=", "character 1 of 12 is not a hex digit"),
+            ("00 ff\u{e9}", "character 6 of 6 is not a hex digit"),
+            ("00 ff f", "odd number of hex digits (5)"),
+        ] {
+            assert!(from_hex(value).is_none(), "{value}");
+            assert_eq!(
+                hex_flag_error(value, "-key"),
+                format!("invalid hex value for -key: {what}")
+            );
+        }
     }
 
     #[test]

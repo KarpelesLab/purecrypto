@@ -5894,6 +5894,42 @@ fn enc_keyfile_and_aadfile_roundtrip() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A secret that is not clean hex — one bad character, an odd digit, a
+/// Base64 key passed by mistake — used to be printed back on stderr in
+/// full, which is how it ends up in a CI log.
+#[test]
+fn hex_secrets_are_not_echoed_on_a_parse_error() {
+    let key32 = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f";
+    for (args, flag) in [
+        (&["enc", "-alg", "AES-256-GCM"][..], "-key"),
+        (&["mac", "-alg", "hmac-sha256"], "-key"),
+        (&["kdf", "hkdf", "-hash", "sha256", "-len", "32"], "-ikm"),
+        (&["kdf", "kbkdf", "-len", "32"], "-ki"),
+        (&["s_client", "-connect", "[::1]:1", "-insecure"], "-psk"),
+        (
+            &["q_server", "-cert", "no", "-key", "no", "-alpn", "x"],
+            "-reset-key",
+        ),
+    ] {
+        for (bad, what) in [
+            (
+                format!("{key32}9g"),
+                "character 64 of 64 is not a hex digit",
+            ),
+            (format!("{key32}9"), "odd number of hex digits (63)"),
+        ] {
+            let args = [args, &[flag, &bad]].concat();
+            let (_out, err, ok) = run_capture(&args, b"");
+            assert!(!ok, "{args:?} was accepted");
+            assert!(
+                err.contains(&format!("invalid hex value for {flag}: {what}")),
+                "{args:?}: {err}"
+            );
+            assert!(!err.contains(&key32[..8]), "{flag} was echoed: {err}");
+        }
+    }
+}
+
 /// Using `-key HEX` or `-aad HEX` must emit a stderr deprecation warning,
 /// pointing the caller at the argv-safe `-keyfile` / `-aadfile` flags.
 #[test]
