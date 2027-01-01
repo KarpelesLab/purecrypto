@@ -659,8 +659,15 @@ impl LossState {
         // matching ones can be removed without holding the iterator.
         // The walk re-enters the map after each visited key — one `O(log n)`
         // probe per candidate — so it needs no scratch allocation.
+        //
+        // `BTreeMap::range` panics on a start above its end, which is where
+        // the cursor ends up if `largest_acked` itself is still tracked. No
+        // ACK leaves it so (an ACK removes the packets it names), but nothing
+        // else here enforces that.
         let mut cursor = 0u64;
-        while let Some((&pn, p)) = ps.sent_packets.range(cursor..=largest_acked).next() {
+        while cursor <= largest_acked
+            && let Some((&pn, p)) = ps.sent_packets.range(cursor..=largest_acked).next()
+        {
             cursor = match pn.checked_add(1) {
                 Some(c) => c,
                 None => break,
@@ -1343,6 +1350,22 @@ mod tests {
         assert_eq!(ps.sent_packets.len(), 2 + (11..10_000).count());
         assert!(ps.sent_packets.contains_key(&8) && ps.sent_packets.contains_key(&9));
         assert!(ps.loss_time.is_some(), "the survivors still arm loss_time");
+    }
+
+    /// The walk stops at `largest_acked` even if that packet is still
+    /// tracked. An ACK never leaves it so, but the cursor then sits one past
+    /// the end of the range, and `BTreeMap::range` panics on such a range.
+    #[test]
+    fn detect_lost_tolerates_a_tracked_largest_acked() {
+        let mut s = LossState::new();
+        let app = PnSpaceId::Application;
+        for pn in 5..=6u64 {
+            s.on_packet_sent(app, mk_packet(pn, true, true, ms(100)));
+        }
+        s.per_space[app as usize].largest_acked_packet = Some(5);
+        assert!(s.detect_lost(app, ms(110)).is_empty());
+        assert_eq!(s.detect_lost_visits, 1, "only packet 5 is eligible");
+        assert_eq!(s.per_space[app as usize].sent_packets.len(), 2);
     }
 
     /// Test 1 — RFC 9002 §6.2.2: `pto = smoothed_rtt + max(4 × rttvar,

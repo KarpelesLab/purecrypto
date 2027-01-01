@@ -797,6 +797,11 @@ pub(crate) fn build_ack_ranges_raw(ranges: &super::pn::AckRanges) -> Option<(u64
 
 /// Reconstructs a [`super::pn::AckRanges`] from an ACK frame's encoded
 /// fields.
+///
+/// Test-only: it inserts packet numbers one at a time, so a hostile frame
+/// naming a range of 2^62 of them would never finish. The connection walks
+/// the ranges themselves ([`AckRangeIter`]).
+#[cfg(test)]
 pub(crate) fn parse_ack_ranges(
     largest: u64,
     first_range: u64,
