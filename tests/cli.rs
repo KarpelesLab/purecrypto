@@ -7334,6 +7334,165 @@ fn crl_inspect_verify_serial() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `s_client` / `s_server` declare the options of the TLS / DTLS driver and
+/// of the QUIC one together. The QUIC driver used to drop every TLS-only one
+/// without a word: `q_server -Verify ca.pem` served unauthenticated clients
+/// and `q_client -ech-config-list` sent the name it was to hide as a
+/// cleartext SNI. Each driver now refuses what only the other implements,
+/// before it reads a file or opens a socket (the files here do not exist).
+#[test]
+fn q_and_s_commands_refuse_each_others_options() {
+    let quic_server = &[
+        "q_server", "-cert", "no.pem", "-key", "no.pem", "-alpn", "x",
+    ][..];
+    let quic_client = &["q_client", "-connect", "[::1]:1", "-CAfile", "no.pem"][..];
+    let tls_server = &["s_server", "-cert", "no.pem", "-key", "no.pem"][..];
+    let tls_client = &["s_client", "-connect", "[::1]:1", "-CAfile", "no.pem"][..];
+    let psk: &[&[&str]] = &[
+        &["-psk_modes", "psk_ke"],
+        &["-psk_identity", "id"],
+        &["-psk", "00"],
+        &["-psk_file", "no.psk"],
+        &["-psk_hash", "sha384"],
+        &["-psk_context", "ctx"],
+        &["-psk_import"],
+    ];
+    let cases: [(&[&str], &[&[&str]]); 4] = [
+        (
+            quic_server,
+            &[
+                &["-Verify", "no.pem"],
+                &["--Verify=no.pem"],
+                &["-enable_client_rpk"],
+                &["-enable_server_rpk"],
+                &["-rpk_peer_key", "no.pub"],
+                &["-ech-key", "no.key"],
+                &["-ech-config", "no.cfg"],
+                &["-no_ticket"],
+                &["-no_cookie"],
+                &["-early_data"],
+                &["-max_early_data", "1"],
+                &["-key_update"],
+                &["-min_protocol", "TLSv1.3"],
+                &["-prefer-group", "x25519"],
+                &["-status_file", "no.der"],
+                &["-record_size_limit", "512"],
+                &["-cid", "01"],
+                &["-cid_len", "4"],
+                &["-mtu", "1200"],
+                &["-no_cert_comp"],
+                &["-cert_comp", "zlib"],
+                &["-cert_comp_own", "zlib"],
+            ],
+        ),
+        (
+            quic_client,
+            &[
+                &["-ech-config-list", "no.list"],
+                &["-ech-grease"],
+                &["-ech-retry-configs-out", "no.out"],
+                &["-enable_server_rpk"],
+                &["-enable_client_rpk"],
+                &["-rpk_peer_key", "no.pub"],
+                &["-cert", "no.crt"],
+                &["-key", "no.key"],
+                &["-early_data", "no.txt"],
+                &["-key_update"],
+                &["-min_protocol", "TLSv1.3"],
+                &["-record_size_limit", "512"],
+                &["-read_timeout", "1"],
+                &["-resend", "1"],
+                &["-cid", "01"],
+                &["-cid_len", "4"],
+                &["-rebind"],
+                &["-showcerts"],
+                &["-mtu", "1200"],
+                &["-no_cert_comp"],
+                &["-cert_comp", "zlib"],
+                &["-cert_comp_own", "zlib"],
+            ],
+        ),
+        (
+            tls_server,
+            &[
+                &["-early-data"],
+                &["-key-update"],
+                &["-retry"],
+                &["-switch-cid"],
+                &["-rotate-cids"],
+                &["-idle-timeout", "1"],
+                &["-quic_versions", "v1"],
+                &["-timeout", "1"],
+                &["-reset-key", "00"],
+                &["-reset-key-file", "no.key"],
+            ],
+        ),
+        (
+            tls_client,
+            &[
+                &["-early-data"],
+                &["-key-update"],
+                &["-datagram"],
+                &["-uni"],
+                &["-migrate"],
+                &["-switch-cid"],
+                &["-rotate-cids"],
+                &["-close-code", "1"],
+                &["-close-reason", "x"],
+                &["-idle-timeout", "1"],
+                &["-linger", "1"],
+                &["-exchanges", "2"],
+                &["-pause", "1"],
+                &["-timeout", "1"],
+                &["-quic_versions", "v1"],
+            ],
+        ),
+    ];
+    let refused = |base: &[&str], extra: &[&str]| {
+        let args = [base, extra].concat();
+        let (out, err, ok) = run_capture(&args, b"");
+        assert!(!ok && out.is_empty(), "{args:?} was accepted: {err}");
+        let over = if base[0].starts_with('q') {
+            "QUIC"
+        } else {
+            "TLS / DTLS"
+        };
+        let flag = extra[0].split('=').next().unwrap();
+        assert!(
+            err.contains(&format!("purecrypto: {flag} is a "))
+                && err.contains(&format!("not implemented over {over}, ")),
+            "{args:?}: {err}"
+        );
+    };
+    for (base, options) in cases {
+        for extra in options {
+            refused(base, extra);
+        }
+        if base[0].starts_with('q') {
+            for extra in psk {
+                refused(base, extra);
+            }
+        }
+    }
+    // `-quic` on the unified commands is the same driver, and DTLS the same
+    // side as TLS.
+    for (args, flag) in [
+        (&["s_server", "-quic", "-Verify", "no.pem"][..], "-Verify"),
+        (&["s_client", "-quic", "-ech-grease"], "-ech-grease"),
+        (&["s_server", "-dtls1_3", "-retry"], "-retry"),
+        (&["s_dtls_client", "-migrate"], "-migrate"),
+    ] {
+        let (_out, err, ok) = run_capture(args, b"");
+        assert!(!ok, "{args:?} was accepted");
+        assert!(err.contains(&format!("{flag} is a ")), "{args:?}: {err}");
+    }
+    // The last protocol flag picks the driver, so this is a TLS server and
+    // gets as far as its missing certificate.
+    let args = [quic_server, &["-tls1_3", "-Verify", "no.pem"]].concat();
+    let (_out, err, ok) = run_capture(&args, b"");
+    assert!(!ok && err.contains("cannot read no.pem"), "{err}");
+}
+
 /// QUIC v1 (RFC 9000) round-trip: `q_server -www` sends a canned
 /// payload over the peer-initiated bidi stream; `q_client` reads it and
 /// prints it to stdout. End-to-end exercise of the UDP loopback,

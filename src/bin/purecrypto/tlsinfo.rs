@@ -299,6 +299,34 @@ pub(crate) fn apply_cert_compression(
     builder
 }
 
+/// Refuses the options only the *other* driver of `s_client` / `s_server`
+/// implements. Both commands declare the TLS / DTLS and the QUIC options
+/// together (argv must be classified before `-quic` can pick the driver), so
+/// each driver is handed options it never reads. Dropping them silently
+/// would serve unauthenticated clients under `-Verify`, forget a raw-key pin
+/// or send the name `-ech-config-list` was to hide in the clear.
+pub(crate) fn refuse_foreign_options(args: &Args, quic: bool, foreign: &[&str]) {
+    let Some(flag) = args.first_given(foreign) else {
+        return;
+    };
+    let (this, other) = if quic {
+        ("QUIC", "TLS / DTLS")
+    } else {
+        ("TLS / DTLS", "QUIC")
+    };
+    // Two options exist on both sides, one character apart.
+    let name = flag.trim_start_matches('-');
+    let hint = match name {
+        "early_data" | "key_update" => format!(" (over QUIC: -{})", name.replace('_', "-")),
+        "early-data" | "key-update" => format!(" (over TLS / DTLS: -{})", name.replace('-', "_")),
+        _ => String::new(),
+    };
+    die(format!(
+        "{flag} is a {other} option: it is not implemented over {this}, and is refused rather \
+         than ignored{hint}"
+    ))
+}
+
 /// `-groups x25519:secp256r1` (colon- or comma-separated, as `openssl
 /// -groups` takes it), in preference order.
 pub(crate) fn parse_groups(list: &str, flag: &str) -> Vec<NamedGroup> {

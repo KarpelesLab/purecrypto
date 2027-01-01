@@ -380,6 +380,23 @@ impl Args {
             .find(|&i| self.kinds[i] == Kind::Flag && Self::is_flag(&self.tokens[i], name))
     }
 
+    /// The first token that names one of `flags`, as spelled in argv and
+    /// without an attached value; `flags` may mix boolean and value-taking
+    /// ones. For a command that has to refuse a whole group of options.
+    pub(crate) fn first_given(&self, flags: &[&str]) -> Option<&str> {
+        if !self.declared {
+            die("internal error: arguments queried before the value-taking flags were declared");
+        }
+        self.tokens.iter().zip(&self.kinds).find_map(|(t, kind)| {
+            let name = match *kind {
+                Kind::Flag | Kind::ValueFlag => t.as_str(),
+                Kind::Inline(eq) => &t[..eq],
+                Kind::Value | Kind::Positional | Kind::Terminator => return None,
+            };
+            flags.iter().any(|f| Self::is_flag(name, f)).then_some(name)
+        })
+    }
+
     /// Positional arguments — tokens that are neither a flag nor a flag's
     /// value, plus everything after a `--` terminator.
     pub(crate) fn positionals(&self) -> Vec<&str> {
@@ -1402,6 +1419,21 @@ mod tests {
             assert!(Args::classify(vec![bad.into()], &[], &["-text"]).is_err());
         }
         assert!(a.positionals().is_empty());
+    }
+
+    /// `first_given` sees a flag in every spelling and form, and never a
+    /// flag's value or a positional.
+    #[test]
+    fn first_given_finds_flags_only() {
+        let a = args(
+            &["-cn", "-quic", "--out=x", "-text", "--", "-binary"],
+            &["-cn", "-out"],
+        );
+        assert_eq!(a.first_given(&["-quic", "-binary"]), None);
+        assert_eq!(a.first_given(&["-text", "-out"]), Some("--out"));
+        assert_eq!(a.first_given(&["--text"]), Some("-text"));
+        assert_eq!(a.first_given(&["-ca", "-cn"]), Some("-cn"));
+        assert_eq!(a.first_given(&[]), None);
     }
 
     #[test]

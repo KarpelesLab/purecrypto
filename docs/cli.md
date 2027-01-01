@@ -1198,6 +1198,12 @@ purecrypto q_server -cert cert.pem -key key.pem -accept host:port -alpn proto [-
                     [-keylogfile keys.log] [-quiet]
 ```
 
+These are all the options the QUIC driver has. The TLS / DTLS options it
+does not implement — `-Verify`, raw public keys, `-psk*`, ECH, the client's
+`-cert` / `-key`, `-no_ticket`, `-early_data` and `-key_update` (spelled
+`-early-data` and `-key-update` here), … — are refused rather than ignored,
+as are the QUIC-only ones over TLS and DTLS.
+
 ```sh
 purecrypto q_server -accept 0.0.0.0:4434 -cert cert.pem -key key.pem -alpn h3
 purecrypto q_client -connect localhost:4434 -alpn h3

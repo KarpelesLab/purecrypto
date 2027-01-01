@@ -101,62 +101,91 @@ fn load_client_identity(cert_path: &str, key_path: &str) -> (Vec<Vec<u8>>, Signi
     (chain, key)
 }
 
+/// The value-taking options that both the TLS / DTLS driver below and
+/// [`crate::quic_cli::run_client`] implement. An option only one of them
+/// reads goes into that driver's own list instead (for a value-taking QUIC
+/// one, [`crate::quic_cli::CLIENT_VALUE_FLAGS`]), which makes the other
+/// refuse it: see [`tlsinfo::refuse_foreign_options`].
+const SHARED_VALUE_FLAGS: [&str; 8] = [
+    "-connect",
+    "-servername",
+    "-CAfile",
+    "-alpn",
+    "-keylogfile",
+    "-key-shares",
+    "-groups",
+    "-ciphersuites",
+];
+/// Like [`SHARED_VALUE_FLAGS`], for the switches.
+const SHARED_SWITCHES: [&str; 3] = ["-insecure", "-quiet", "-reconnect"];
+/// The TLS / DTLS driver's own value-taking options, besides the `-ech-*`
+/// and `-psk*` ones.
+const TLS_VALUE_FLAGS: [&str; 13] = [
+    "-cert",
+    "-key",
+    "-mtu",
+    "-early_data",
+    "-rpk_peer_key",
+    "-record_size_limit",
+    "-min_protocol",
+    "-read_timeout",
+    "-resend",
+    "-cid",
+    "-cid_len",
+    "-cert_comp",
+    "-cert_comp_own",
+];
+/// The TLS / DTLS driver's own switches.
+const TLS_SWITCHES: [&str; 8] = [
+    "-enable_client_rpk",
+    "-enable_server_rpk",
+    "-key_update",
+    "-rebind",
+    "-showcerts",
+    "-ech-grease",
+    "-no_cert_comp",
+    "-psk_import",
+];
+/// The QUIC driver's own switches.
+const QUIC_SWITCHES: [&str; 7] = [
+    "-datagram",
+    "-early-data",
+    "-key-update",
+    "-migrate",
+    "-switch-cid",
+    "-rotate-cids",
+    "-uni",
+];
+
 pub(crate) fn run(args: Args) {
     // Every value-taking flag of the TLS/DTLS driver *and* of the QUIC one:
     // argv must be classified before `-quic` (a flag, never some other
     // flag's value) can pick the driver.
-    let mut value_flags = vec![
-        "-connect",
-        "-servername",
-        "-CAfile",
-        "-alpn",
-        "-keylogfile",
-        "-cert",
-        "-key",
-        "-mtu",
-        "-key-shares",
-        "-groups",
-        "-ciphersuites",
-        "-early_data",
-        "-rpk_peer_key",
-        "-record_size_limit",
-        "-min_protocol",
-        "-read_timeout",
-        "-resend",
-        "-cid",
-        "-cid_len",
-        "-cert_comp",
-        "-cert_comp_own",
-    ];
-    value_flags.extend(crate::ech::CLIENT_VALUE_FLAGS);
-    value_flags.extend(tlsinfo::PSK_VALUE_FLAGS);
-    value_flags.extend(crate::quic_cli::CLIENT_VALUE_FLAGS);
-    let mut switches = crate::net::PROTOCOL_FLAGS.to_vec();
-    switches.extend([
-        "-enable_client_rpk",
-        "-enable_server_rpk",
-        "-insecure",
-        "-key_update",
-        "-quiet",
-        "-rebind",
-        "-reconnect",
-        "-showcerts",
-        "-ech-grease",
-        "-no_cert_comp",
-        "-psk_import",
-        "-datagram",
-        "-early-data",
-        "-key-update",
-        "-migrate",
-        "-switch-cid",
-        "-rotate-cids",
-        "-uni",
-    ]);
+    let tls_values = [
+        &TLS_VALUE_FLAGS[..],
+        &crate::ech::CLIENT_VALUE_FLAGS,
+        &tlsinfo::PSK_VALUE_FLAGS,
+    ]
+    .concat();
+    let mut quic_values = crate::quic_cli::CLIENT_VALUE_FLAGS.to_vec();
+    quic_values.retain(|f| !SHARED_VALUE_FLAGS.contains(f) && !tls_values.contains(f));
+    let value_flags = [&SHARED_VALUE_FLAGS[..], &tls_values, &quic_values].concat();
+    let switches = [
+        &net::PROTOCOL_FLAGS[..],
+        &SHARED_SWITCHES,
+        &TLS_SWITCHES,
+        &QUIC_SWITCHES,
+    ]
+    .concat();
     let args = args.declare(&value_flags, &switches, "usage: purecrypto s_client -connect HOST:PORT [-servername NAME] [-CAfile FILE]\n       purecrypto q_client -connect HOST:PORT -alpn ALPN");
     let Some(version) = net::tls_version(&args) else {
+        let tls_only = [&tls_values[..], &TLS_SWITCHES].concat();
+        tlsinfo::refuse_foreign_options(&args, /* quic = */ true, &tls_only);
         crate::quic_cli::run_client(args);
         return;
     };
+    let quic_only = [&quic_values[..], &QUIC_SWITCHES].concat();
+    tlsinfo::refuse_foreign_options(&args, /* quic = */ false, &quic_only);
     let connect = args
         .value("-connect")
         .or_else(|| args.positionals().first().copied())
