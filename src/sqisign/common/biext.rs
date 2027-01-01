@@ -371,7 +371,9 @@ fn compute_shared_difference_points(pd: &mut PairingDlogParams, curve: &EcCurve)
 
 type Scal = [u64; NWORDS_ORDER];
 
-fn tate_dlog_partial(pd: &PairingDlogParams) -> (Scal, Scal, Scal, Scal) {
+/// The four logarithms, and whether all of them exist (secret; see
+/// [`pairing_dlog_2_tate`]).
+fn tate_dlog_partial(pd: &PairingDlogParams) -> ((Scal, Scal, Scal, Scal), bool) {
     let e_full = TORSION_EVEN_POWER as u32;
     let e_diff = e_full - pd.e;
     let mut np = pd.pq.p;
@@ -447,11 +449,11 @@ fn tate_dlog_partial(pd: &PairingDlogParams) -> (Scal, Scal, Scal, Scal) {
         }
     }
     let e = pd.e as i32;
-    let (r2, _) = fp2_dlog_2e(&w1[1], &w1[0], e);
-    let (r1, _) = fp2_dlog_2e(&w1[2], &w1[0], e);
-    let (s2, _) = fp2_dlog_2e(&w1[3], &w1[0], e);
-    let (s1, _) = fp2_dlog_2e(&w1[4], &w1[0], e);
-    (r1, r2, s1, s2)
+    let (r2, ok_r2) = fp2_dlog_2e(&w1[1], &w1[0], e);
+    let (r1, ok_r1) = fp2_dlog_2e(&w1[2], &w1[0], e);
+    let (s2, ok_s2) = fp2_dlog_2e(&w1[3], &w1[0], e);
+    let (s1, ok_s1) = fp2_dlog_2e(&w1[4], &w1[0], e);
+    ((r1, r2, s1, s2), ok_r1 & ok_r2 & ok_s1 & ok_s2)
 }
 
 /// Given a full `E[2^TORSION_EVEN_POWER]` basis `PQ` and a basis `RS` of
@@ -459,12 +461,14 @@ fn tate_dlog_partial(pd: &PairingDlogParams) -> (Scal, Scal, Scal, Scal) {
 /// `S = [s1]P + [s2]Q` (up to `2^(e_full − e)` scaling of `P, Q`).
 ///
 /// Like the reference, normalises the curve in place (`A24`, then `C = 1`).
+/// `None` if `PQ` and `RS` are not such bases, so that a pairing value has no
+/// logarithm (the reference returns zeros there).
 pub(crate) fn pairing_dlog_2_tate(
     pq: &EcBasis,
     rs: &EcBasis,
     curve: &mut EcCurve,
     e: i32,
-) -> (Scal, Scal, Scal, Scal) {
+) -> Option<(Scal, Scal, Scal, Scal)> {
     ec_curve_normalize_a24(curve);
     let mut pd = PairingDlogParams {
         e: e as u32,
@@ -482,7 +486,12 @@ pub(crate) fn pairing_dlog_2_tate(
     };
     compute_shared_difference_points(&mut pd, curve);
     cubical_normalization_dlog(&mut pd, curve);
-    tate_dlog_partial(&pd)
+    let (dlogs, ok) = tate_dlog_partial(&pd);
+    // Declassified verdict: every pairing value is a power of the basis's own
+    // (an element of order `2^e`) whenever `PQ` and `RS` are bases, so this
+    // fails only on a malformed basis, and the caller aborts the whole
+    // operation.
+    crate::ct::declassify_value(ok).then_some(dlogs)
 }
 
 #[cfg(test)]

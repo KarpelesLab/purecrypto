@@ -130,7 +130,7 @@ fn biext_matches_reference_digest() {
             };
             let rs = ec_dbl_iter_basis(&rs, f - e, &mut ec);
             let mut e2 = ec;
-            let (r1, r2, s1, s2) = pairing_dlog_2_tate(&pq, &rs, &mut e2, e as i32);
+            let (r1, r2, s1, s2) = pairing_dlog_2_tate(&pq, &rs, &mut e2, e as i32).unwrap();
             le(&r1, &mut h);
             le(&r2, &mut h);
             le(&s1, &mut h);

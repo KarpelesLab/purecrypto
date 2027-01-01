@@ -115,7 +115,10 @@
 //! Private keys are checked for structural validity on import (see
 //! [`SqisignL1PrivateKey::from_bytes`]), and the randomised searches of
 //! signing are capped, so a corrupted private key makes signing return
-//! [`Error::SigningFailed`] instead of panicking or looping forever.
+//! [`Error::SigningFailed`] instead of panicking or looping forever. Every
+//! signature is verified under the public key embedded in the private key
+//! before it is returned; one that does not verify (a mismatched key, a
+//! computation fault) is discarded and reported the same way.
 //!
 //! # Signatures are malleable (not SUF-CMA)
 //!
@@ -237,7 +240,9 @@ pub enum Error {
     Malformed,
     /// Signing failed. The reference implementation treats this as an
     /// internal error that "should never happen" (a negligible-probability
-    /// event for a valid key); retrying with fresh randomness is safe.
+    /// event for a valid key); retrying with fresh randomness is safe. A
+    /// private key whose secret part does not match its public key always
+    /// fails this way.
     SigningFailed,
 }
 
@@ -328,7 +333,7 @@ macro_rules! sqisign_level {
             /// public key's canonicity and the secret part's structure (a
             /// well-formed secret ideal of odd norm and an invertible
             /// basis-change matrix) are checked; whether the secret matches
-            /// the public key is not.
+            /// the public key is not (signing fails if it does not).
             pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
                 if bytes.len() != Self::LEN {
                     return Err(Error::InvalidLength);

@@ -1286,7 +1286,9 @@ on a secret is a bug:
   (never true for a well-formed key) and its three coprimality verdicts
   on ideal norms (a shared factor between a ~half-size prime and a
   public or random norm has negligible probability for a well-formed
-  key); each failure aborts the signature or the import. In the
+  key); each failure aborts the signature or the import. The finished
+  signature is declassified before the signer verifies it (one that does
+  not verify is zeroed and reported as a signing failure). In the
   big-integer layer: the primality test's per-stage verdicts (small
   cases and trial division, each Miller–Rabin round, the strong Lucas
   test with its perfect-square check), where the reference returns
@@ -1301,18 +1303,21 @@ on a secret is a bug:
     the operation or, in key generation, restarts the attempt with fresh
     randomness): a zero norm or a zero shortest vector
     (`quat_ideal_shortest_equivalent`, `quat_ideal_intersect_o0`,
-    `quat_response_element`, the challenge ideal's norm in `sign`), a zero
-    denominator of the translation's endomorphisms, Qlapoty's "norm too
-    low" and `λ`-bound failures, a box with a zero side in the ball
-    sampler, a zero representation, a non-cyclic generator in
+    `quat_response_element`), a challenge kernel generator of too low an
+    order, a pairing value without a logarithm or a singular matrix in a
+    change of torsion basis, an even degree or norm where its inverse
+    modulo a power of two is needed (the translation's `d1`, the two norms
+    `sign` inverts), a zero denominator of the translation's endomorphisms,
+    Qlapoty's "norm too low" and `λ`-bound failures, a box with a zero side
+    in the ball sampler, a zero representation, a non-cyclic generator in
     `quat_ideal_create_o0_pow_two`, an `s` still sharing a factor with the
     norm after `quat_ideal_create_o0_inert_odd`'s fix-up, the 2-part
     reduction loop of `quat_ideal_create_o0_inert` (it never runs for a
-    generator of a minimal-norm ideal), a zero divisor in the Gaussian
-    gcd, Cornacchia on `p ≤ 2`, the representation search's counter
-    running out (probability below e^−80), the Gaussian Euclid not
-    finishing within its fixed budget (more than 10 standard deviations),
-    and which test the coprime enumeration applies (fixed by the caller).
+    generator of a minimal-norm ideal), a zero divisor in the Gaussian gcd,
+    Cornacchia on `p ≤ 2`, the representation search's counter running out
+    (probability below e^−80), the Gaussian Euclid not finishing within its
+    fixed budget (more than 10 standard deviations), and which test the
+    coprime enumeration applies (fixed by the caller).
   - *Fresh-randomness rejection with a public acceptance rate*: the
     prime-norm ideal sampler's per-draw verdict (the norm is the public key
     or commitment degree), and the enumeration's all-zero coefficient draw.

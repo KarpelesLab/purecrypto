@@ -724,7 +724,8 @@ fn quat_lattice_sample_finish(
 
 /// `quat_ideal_shortest_equivalent`: returns `(gn, equiv, red)`, or `None`
 /// for a degenerate input ideal (zero norm or zero shortest vector, only
-/// reachable from a corrupted secret key).
+/// reachable from a corrupted secret key) and when the coprime enumeration
+/// finds nothing.
 pub(crate) fn quat_ideal_shortest_equivalent(
     prng_default: &mut PrngDomain,
     ideal: &QuatIdeal,
@@ -761,8 +762,6 @@ pub(crate) fn quat_ideal_shortest_equivalent(
     }
     n.set_bound(pbits + 1);
     let gcd = Ibz::gcd(&n, &ideal.norm);
-    let mut tmp = QuatAlgElem::new();
-    tmp.denom = lat.denom;
     elem = quat_alg_conj(&elem);
     // Declassified: whether the shortest equivalent norm shares a factor
     // with the ideal's norm, which decides whether the coprime enumeration
@@ -782,8 +781,8 @@ pub(crate) fn quat_ideal_shortest_equivalent(
             Some(&prod),
             None,
         );
-        tmp = g.unwrap_or(tmp);
-        elem = quat_alg_mul(&tmp, &elem);
+        // No generator: the enumeration ran out of trials.
+        elem = quat_alg_mul(&g?, &elem);
         elem.denom = elem.denom.mul(&ideal.norm);
         quat_alg_normalize(&mut elem);
         elem = quat_mod_o0(&elem, &n);

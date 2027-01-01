@@ -409,8 +409,7 @@ fn corrupted_secret_keys_fail_cleanly() {
 }
 
 /// A structurally valid secret key that does not match its public key
-/// (secret ideal of norm 3) signs without panicking; any signature it
-/// produces does not verify.
+/// (secret ideal of norm 3) fails to sign, without panicking.
 #[test]
 fn mismatched_secret_key_does_not_panic() {
     use crate::hash::Sha256;
@@ -422,7 +421,31 @@ fn mismatched_secret_key_does_not_panic() {
     skb[PUBLICKEY_BYTES] = 3;
     let sk = SqisignL1PrivateKey::from_bytes(&skb).unwrap();
     let mut rng = HmacDrbg::<Sha256>::new(b"sqisign mismatched key", &[], &[]);
-    if let Ok(sig) = sk.sign(&mut rng, b"m") {
-        assert!(!sk.public_key().verify(b"m", &sig));
-    }
+    assert_eq!(sk.sign(&mut rng, b"m"), Err(Error::SigningFailed));
+}
+
+/// Two honest key pairs with their secret parts exchanged: every step of
+/// signing succeeds and only the check of the finished signature can tell
+/// that it does not verify. It must not be released.
+#[test]
+fn unverifiable_signatures_are_not_released() {
+    use crate::hash::Sha256;
+    use crate::rng::HmacDrbg;
+    use lvl1::params::{PUBLICKEY_BYTES, SIGNATURE_BYTES};
+    let recs = parse_kat(KAT1);
+    let mut skb = recs[0].sk.clone();
+    skb[..PUBLICKEY_BYTES].copy_from_slice(&recs[1].sk[..PUBLICKEY_BYTES]);
+    let sk = SqisignL1PrivateKey::from_bytes(&skb).unwrap();
+    let mut rng = HmacDrbg::<Sha256>::new(b"sqisign swapped keys", &[], &[]);
+    assert_eq!(sk.sign(&mut rng, b"m"), Err(Error::SigningFailed));
+    let mut sig = [0xaau8; SIGNATURE_BYTES];
+    assert!(!lvl1::sign::sign(&[7; SEED_SIZE], &skb, b"m", &mut sig));
+    assert_eq!(sig, [0u8; SIGNATURE_BYTES]);
+    // The same secret part with its own public key signs.
+    assert!(lvl1::sign::sign(
+        &[7; SEED_SIZE],
+        &recs[0].sk,
+        b"m",
+        &mut sig
+    ));
 }

@@ -527,6 +527,9 @@ in [validation.md](validation.md#declassification-points). In particular:
   is in the public key or the signature or is recomputed by the verifier
   from them; the commitment curve `E_com` is published only through the
   challenge hash and is not declassified;
+- the finished signature is declassified, and then verified under the
+  key's own public part before `sign` releases it; one that does not verify
+  is zeroed and signing fails;
 - a search's per-trial verdict is declassified only where the reference's
   random draws or iteration count depend on it, after the trial's body has
   run in constant time, and only if a rejected trial is discarded; the site

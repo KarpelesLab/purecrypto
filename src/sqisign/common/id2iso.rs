@@ -34,6 +34,9 @@ fn digit_array(x: &Ibz) -> [u64; NWORDS_ORDER] {
 }
 
 /// Applies `mat` (reduced mod `2^f` in place) to a basis of `E[2^f]`.
+/// `false` if `bas` is not such a basis (see [`ec_biscalar_mul`]); it is then
+/// left partly updated and the caller must abort.
+#[must_use]
 pub(crate) fn id2iso_matrix_application_even_basis(
     bas: &mut EcBasis,
     e: &EcCurve,
@@ -50,35 +53,39 @@ pub(crate) fn id2iso_matrix_application_even_basis(
     }
     let s0 = digit_array(&mat.m[0][0]);
     let s1 = digit_array(&mat.m[1][0]);
-    if let Some(p) = ec_biscalar_mul(&s0, &s1, f, &tmp_bas, e) {
-        bas.p = p;
+    match ec_biscalar_mul(&s0, &s1, f, &tmp_bas, e) {
+        Some(p) => bas.p = p,
+        None => return false,
     }
     let s0 = digit_array(&mat.m[0][1]);
     let s1 = digit_array(&mat.m[1][1]);
-    if let Some(q) = ec_biscalar_mul(&s0, &s1, f, &tmp_bas, e) {
-        bas.q = q;
+    match ec_biscalar_mul(&s0, &s1, f, &tmp_bas, e) {
+        Some(q) => bas.q = q,
+        None => return false,
     }
     if last_point {
         let t = Ibz::modulo(&mat.m[0][0].sub(&mat.m[0][1]), &pow_two);
         let s0 = digit_array(&t);
         let t = Ibz::modulo(&mat.m[1][0].sub(&mat.m[1][1]), &pow_two);
         let s1 = digit_array(&t);
-        if let Some(pmq) = ec_biscalar_mul(&s0, &s1, f, &tmp_bas, e) {
-            bas.pmq = pmq;
+        match ec_biscalar_mul(&s0, &s1, f, &tmp_bas, e) {
+            Some(pmq) => bas.pmq = pmq,
+            None => return false,
         }
     }
     true
 }
 
 /// Applies an endomorphism of `E0` (given as a quaternion) to a basis of
-/// `E0[2^f]`.
+/// `E0[2^f]`. `false` as for [`id2iso_matrix_application_even_basis`].
+#[must_use]
 pub(crate) fn id2iso_endomorphism_application_even_basis(
     bas: &mut EcBasis,
     e: &EcCurve,
     theta: &QuatAlgElem,
     f: usize,
     last_point: bool,
-) {
+) -> bool {
     let two_e = Ibz::ONE.mul_2exp(f as u32);
     let (mut coeffs, content) = quat_alg_make_primitive(theta, &MAXORD_O0);
     for i in 0..4 {
@@ -100,15 +107,16 @@ pub(crate) fn id2iso_endomorphism_application_even_basis(
             mat.m[i][j] = Ibz::modulo(&mat.m[i][j].mul(&content), &two_e);
         }
     }
-    id2iso_matrix_application_even_basis(bas, e, &mut mat, f, last_point);
+    id2iso_matrix_application_even_basis(bas, e, &mut mat, f, last_point)
 }
 
 /// The ideal of the `2^f`-isogeny from `E0` with kernel
-/// `vec2[0]·B0[0] + vec2[1]·B0[1]`; returns `(ideal, split)`.
+/// `vec2[0]·B0[0] + vec2[1]·B0[1]`; returns `(ideal, split)`, or `None` if
+/// that point does not have order `2^f`.
 pub(crate) fn id2iso_kernel_dlogs_to_ideal_even(
     vec2: &IbzVec2,
     f: usize,
-) -> (QuatIdeal, QuatAlgElem) {
+) -> Option<(QuatIdeal, QuatAlgElem)> {
     let mut two_pow = if f == CHALLENGE_BITS {
         TWO_TO_CHALLENGE_BITS
     } else {
@@ -127,7 +135,15 @@ pub(crate) fn id2iso_kernel_dlogs_to_ideal_even(
         mat.m[1][1] = mat.m[1][1].add(&vec.v[1]);
         mat.m[0][1] = Ibz::modulo(&mat.m[0][1], &two_pow);
         mat.m[1][1] = Ibz::modulo(&mat.m[1][1], &two_pow);
-        let (inv, _) = ibz_mat_2x2_inv_mod(&mat, &two_pow);
+        let (inv, exists) = ibz_mat_2x2_inv_mod(&mat, &two_pow);
+        // Declassified: always true. The columns are `vec2` and its image
+        // by `j + (1 + ij)/2`, whose trace 1 and odd norm leave it without
+        // an eigenvector modulo 2, so they are independent for every point
+        // of order `2^f`. `vec2` is one: the image of `(1, c)` by the key's
+        // matrix, which the import checks to be invertible.
+        if !crate::ct::declassify_value(exists) {
+            return None;
+        }
         vec = ibz_mat_2x2_eval(&ACTION_I, vec2);
         vec = ibz_mat_2x2_eval(&inv, &vec);
         vec.v[0] = Ibz::modulo(&vec.v[0], &two_pow);
@@ -161,8 +177,7 @@ pub(crate) fn id2iso_kernel_dlogs_to_ideal_even(
         &QuatAlgElem::set(1, 1, 0, 0, 0),
     );
     two_pow = Ibz::ct_select(even, &Ibz::ONE.mul_2exp(f as u32 - 1), &two_pow);
-    let ideal = quat_ideal_create_o0_pow_two(&gn, &two_pow).unwrap_or_else(QuatIdeal::new);
-    (ideal, split)
+    Some((quat_ideal_create_o0_pow_two(&gn, &two_pow)?, split))
 }
 
 fn change_of_basis_matrix_tate_impl(
@@ -171,11 +186,11 @@ fn change_of_basis_matrix_tate_impl(
     e: &mut EcCurve,
     f: usize,
     invert: bool,
-) -> IbzMat2x2 {
+) -> Option<IbzMat2x2> {
     let (x1, x2, x3, x4) = if invert {
-        pairing_dlog_2_tate(b1, b2, e, f as i32)
+        pairing_dlog_2_tate(b1, b2, e, f as i32)?
     } else {
-        pairing_dlog_2_tate(b2, b1, e, f as i32)
+        pairing_dlog_2_tate(b2, b1, e, f as i32)?
     };
     let mut mat = IbzMat2x2 {
         m: [
@@ -191,19 +206,25 @@ fn change_of_basis_matrix_tate_impl(
     };
     if invert {
         let [[mut a, mut c], [mut b, mut d]] = mat.m;
-        Ibz::invmat(&mut a, &mut b, &mut c, &mut d, f as i32);
+        // Declassified: the determinant of a change of basis is odd, so this
+        // fails only on a malformed basis, and the caller aborts.
+        let exists = Ibz::invmat(&mut a, &mut b, &mut c, &mut d, f as i32);
+        if !crate::ct::declassify_value(exists) {
+            return None;
+        }
         mat.m = [[a, c], [b, d]];
     }
-    mat
+    Some(mat)
 }
 
-/// `mat` with `(mat·v)·B2 = v·B1` (`B2` full `2^TORSION_EVEN_POWER` torsion).
+/// `mat` with `(mat·v)·B2 = v·B1` (`B2` full `2^TORSION_EVEN_POWER` torsion);
+/// `None` if `B1` and `B2` are not such bases.
 pub(crate) fn id2iso_change_of_basis_matrix_tate(
     b1: &EcBasis,
     b2: &EcBasis,
     e: &mut EcCurve,
     f: usize,
-) -> IbzMat2x2 {
+) -> Option<IbzMat2x2> {
     change_of_basis_matrix_tate_impl(b1, b2, e, f, false)
 }
 
@@ -213,7 +234,7 @@ pub(crate) fn id2iso_change_of_basis_matrix_tate_invert(
     b2: &EcBasis,
     e: &mut EcCurve,
     f: usize,
-) -> IbzMat2x2 {
+) -> Option<IbzMat2x2> {
     change_of_basis_matrix_tate_impl(b1, b2, e, f, true)
 }
 
@@ -233,16 +254,23 @@ pub(crate) fn dim2id2iso_ideal_to_isogeny_qlapoty(
     }
 
     let two_e = Ibz::ONE.mul_2exp(TORSION_EVEN_POWER as u32);
-    let (d1_inv, _) = Ibz::invmod(&d1, &two_e);
+    let (d1_inv, exists) = Ibz::invmod(&d1, &two_e);
+    // Declassified: always true. The two degrees of a solution of Qlapoty's
+    // norm equation are odd; a failure aborts.
+    if !crate::ct::declassify_value(exists) {
+        return None;
+    }
     let apply = quat_alg_elem_scalar_mul(&d1_inv, &theta);
     let mut basis_temp = BASIS_EVEN;
-    id2iso_endomorphism_application_even_basis(
+    if !id2iso_endomorphism_application_even_basis(
         &mut basis_temp,
         &CURVE_E0,
         &apply,
         TORSION_EVEN_POWER,
         false,
-    );
+    ) {
+        return None;
+    }
     let ker = theta_copy_bases_to_kernel(&basis_temp, &BASIS_EVEN);
     let mut e0e0 = ThetaCoupleCurve {
         e1: CURVE_E0,
@@ -250,13 +278,15 @@ pub(crate) fn dim2id2iso_ideal_to_isogeny_qlapoty(
     };
     let mut basis_temp = BASIS_EVEN;
     let apply = quat_alg_elem_scalar_mul(&d1_inv, &beta1);
-    id2iso_endomorphism_application_even_basis(
+    if !id2iso_endomorphism_application_even_basis(
         &mut basis_temp,
         &CURVE_E0,
         &apply,
         TORSION_EVEN_POWER,
         true,
-    );
+    ) {
+        return None;
+    }
     let mut push = [
         ThetaCouplePoint {
             p1: basis_temp.p,
@@ -291,4 +321,51 @@ pub(crate) fn dim2id2iso_arbitrary_isogeny_evaluation(
     ideal: &QuatIdeal,
 ) -> Option<(EcBasis, EcCurve)> {
     dim2id2iso_ideal_to_isogeny_qlapoty(prng_default, ideal).map(|(_, _, c, b)| (b, c))
+}
+
+/// Malformed bases and points are reported, not skipped over.
+#[test]
+fn malformed_bases_are_errors() {
+    let f = TORSION_EVEN_POWER;
+    let mut e0 = CURVE_E0;
+    let apply = |bas: &mut EcBasis, [a, b, c, d]: [i64; 4]| {
+        let mut mat = IbzMat2x2 {
+            m: [
+                [Ibz::set(a, 4), Ibz::set(b, 4)],
+                [Ibz::set(c, 4), Ibz::set(d, 4)],
+            ],
+        };
+        id2iso_matrix_application_even_basis(bas, &CURVE_E0, &mut mat, f, true)
+    };
+    let one = QuatAlgElem::set(1, 1, 0, 0, 0);
+
+    let mut good = BASIS_EVEN;
+    assert!(apply(&mut good, [3, 1, 2, 5]));
+    assert!(id2iso_change_of_basis_matrix_tate(&good, &BASIS_EVEN, &mut e0, f).is_some());
+    assert!(id2iso_change_of_basis_matrix_tate_invert(&BASIS_EVEN, &good, &mut e0, f).is_some());
+    for i in 0..3 {
+        let mut bad = BASIS_EVEN;
+        *[&mut bad.p, &mut bad.q, &mut bad.pmq][i] = EcPoint::INF;
+        let mut b = bad;
+        assert!(!apply(&mut b, [3, 1, 2, 5]), "point {i}");
+        assert!(
+            !id2iso_endomorphism_application_even_basis(&mut bad, &CURVE_E0, &one, f, false),
+            "point {i}"
+        );
+    }
+
+    // `(2P, Q)` does not generate `E0[2^f]`: there is no matrix from it to a
+    // basis, and the one from the basis to it has no inverse.
+    let mut index_two = BASIS_EVEN;
+    assert!(apply(&mut index_two, [2, 0, 0, 1]));
+    assert!(id2iso_change_of_basis_matrix_tate(&BASIS_EVEN, &index_two, &mut e0, f).is_none());
+    assert!(
+        id2iso_change_of_basis_matrix_tate_invert(&BASIS_EVEN, &index_two, &mut e0, f).is_none()
+    );
+
+    // A kernel generator of order below `2^f`.
+    let low_order = IbzVec2 {
+        v: [Ibz::set(2, 4), Ibz::set(4, 4)],
+    };
+    assert!(id2iso_kernel_dlogs_to_ideal_even(&low_order, CHALLENGE_BITS).is_none());
 }

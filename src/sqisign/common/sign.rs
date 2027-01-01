@@ -30,12 +30,13 @@ use super::params::{
 };
 use super::quat::*;
 use super::verify::{
-    PublicKey, Signature, hash_to_challenge, public_key_from_bytes, public_key_to_bytes,
-    signature_to_bytes,
+    PublicKey, Signature, hash_to_challenge, protocols_verify, public_key_from_bytes,
+    public_key_to_bytes, signature_from_bytes, signature_to_bytes,
 };
 use crate::sqisign::prng::{
     DS_COMMITMENT_DOMAIN, DS_KEYGEN_DOMAIN, DS_RESPONSE_DOMAIN, PRNG_SEED_BYTES, Prng,
 };
+use crate::zeroize::Zeroize;
 
 /// Decoded secret key (reference `secret_key_t`).
 pub(crate) struct SecretKey {
@@ -155,7 +156,7 @@ pub(crate) fn secret_key_from_bytes(enc: &[u8]) -> Option<(SecretKey, PublicKey)
 pub(crate) fn keygen(seed: &[u8; PRNG_SEED_BYTES], pk_out: &mut [u8], sk_out: &mut [u8]) -> bool {
     let mut prng = Prng::new(seed);
     let mut keygen_domain = prng.domain(DS_KEYGEN_DOMAIN);
-    let (mut secret_ideal, b_0_two, mut curve, canonical_basis, hint_pk);
+    let (mut secret_ideal, mut mat, curve, hint_pk);
     loop {
         let ideal = quat_random_ideal_o0_given_prime_norm(
             &mut prng.default,
@@ -172,7 +173,8 @@ pub(crate) fn keygen(seed: &[u8; PRNG_SEED_BYTES], pk_out: &mut [u8], sk_out: &m
         if !found {
             continue;
         }
-        let Some((b, mut c)) = dim2id2iso_arbitrary_isogeny_evaluation(&mut prng.default, &ideal)
+        let Some((b_0_two, mut c)) =
+            dim2id2iso_arbitrary_isogeny_evaluation(&mut prng.default, &ideal)
         else {
             continue;
         };
@@ -180,23 +182,24 @@ pub(crate) fn keygen(seed: &[u8; PRNG_SEED_BYTES], pk_out: &mut [u8], sk_out: &m
         // here makes the torsion-basis hint search below (whose loop count is
         // the published `hint_pk`) a computation on public data.
         ec_normalize_published_curve(&mut c);
-        if let Some((basis, hint)) =
+        let Some((canonical_basis, hint)) =
             ec_curve_to_basis_2f_to_hint(&mut c, CHALLENGE_BITS + EC_EXTRA_TORSION, 0)
-        {
+        else {
+            continue;
+        };
+        if let Some(m) = id2iso_change_of_basis_matrix_tate(
+            &canonical_basis,
+            &b_0_two,
+            &mut c,
+            CHALLENGE_BITS + EC_EXTRA_TORSION,
+        ) {
             secret_ideal = ideal;
-            b_0_two = b;
+            mat = m;
             curve = c;
-            canonical_basis = basis;
             hint_pk = hint;
             break;
         }
     }
-    let mut mat = id2iso_change_of_basis_matrix_tate(
-        &canonical_basis,
-        &b_0_two,
-        &mut curve,
-        CHALLENGE_BITS + EC_EXTRA_TORSION,
-    );
     for i in 0..2 {
         for j in 0..2 {
             mat.m[i][j] = mat.m[i][j].mod2exp(CHALLENGE_BITS as u32);
@@ -296,7 +299,8 @@ struct ThetaCoupleCurveWithBasis {
 }
 
 /// `false` if a torsion-basis hint search finds nothing (see
-/// [`ec_curve_to_basis_2f_to_hint`]).
+/// [`ec_curve_to_basis_2f_to_hint`]) or a basis turns out to be malformed.
+#[must_use]
 fn compute_and_set_basis_change_matrix(
     sig: &mut Signature,
     b_aux_2: &EcBasis,
@@ -324,9 +328,18 @@ fn compute_and_set_basis_change_matrix(
         return false;
     };
     sig.hint_aux = hint_aux;
-    let mut mat_aux = id2iso_change_of_basis_matrix_tate_invert(&b_aux_2_can, b_aux_2, e_aux_2, f);
-    id2iso_matrix_application_even_basis(b_chall_2, e_chall, &mut mat_aux, f, true);
-    let mut mat = id2iso_change_of_basis_matrix_tate(b_chall_2, &b_can_chall, e_chall, f);
+    let Some(mut mat_aux) =
+        id2iso_change_of_basis_matrix_tate_invert(&b_aux_2_can, b_aux_2, e_aux_2, f)
+    else {
+        return false;
+    };
+    if !id2iso_matrix_application_even_basis(b_chall_2, e_chall, &mut mat_aux, f, true) {
+        return false;
+    }
+    let Some(mut mat) = id2iso_change_of_basis_matrix_tate(b_chall_2, &b_can_chall, e_chall, f)
+    else {
+        return false;
+    };
     ibz_mat_2x2_normalize(&mut mat, f as i32);
     for i in 0..2 {
         for j in 0..2 {
@@ -337,7 +350,41 @@ fn compute_and_set_basis_change_matrix(
 }
 
 /// `protocols_sign` from the 48-byte `prng_seed()` draw.
+///
+/// The finished signature is verified under the key's own public part before
+/// it is released (not in the reference): a fault, a defect in a rarely
+/// taken branch, or a private key that does not match its public key gives
+/// `false` and a zeroed `sig_out` instead of an invalid signature computed
+/// from the secret.
 pub(crate) fn sign(
+    seed: &[u8; PRNG_SEED_BYTES],
+    sk_bytes: &[u8],
+    m: &[u8],
+    sig_out: &mut [u8],
+) -> bool {
+    let sig_out = &mut sig_out[..SIGNATURE_BYTES];
+    if !sign_unverified(seed, sk_bytes, m, sig_out) {
+        sig_out.zeroize();
+        return false;
+    }
+    // The finished signature is public: it is about to be published. One that
+    // does not verify is discarded, and never arises from a well-formed key.
+    crate::ct::declassify(sig_out);
+    let ok = match (
+        public_key_from_bytes(&sk_bytes[..PUBLICKEY_BYTES]),
+        signature_from_bytes(sig_out),
+    ) {
+        (Some(pk), Some(sig)) => protocols_verify(&sig, &pk, m),
+        _ => false,
+    };
+    if !ok {
+        sig_out.zeroize();
+    }
+    ok
+}
+
+/// [`sign`] without the check of the result.
+fn sign_unverified(
     seed: &[u8; PRNG_SEED_BYTES],
     sk_bytes: &[u8],
     m: &[u8],
@@ -378,14 +425,11 @@ pub(crate) fn sign(
         ],
     };
     vec = ibz_mat_2x2_eval(&sk.mat_bacan_to_ba0_two, &vec);
-    let (ideal_chall_two, chall_split) = id2iso_kernel_dlogs_to_ideal_even(&vec, CHALLENGE_BITS);
-    // Declassified: a zero norm marks the (never occurring) failure of the
-    // challenge ideal's construction (see `quat_ideal_create_o0_pow_two`,
-    // which declassifies the same verdict); the norm is otherwise `2^f` or
-    // `2^(f−1)`, never zero.
-    if crate::ct::declassify_value(ideal_chall_two.norm.zero_mask()) != 0 {
+    let Some((ideal_chall_two, chall_split)) =
+        id2iso_kernel_dlogs_to_ideal_even(&vec, CHALLENGE_BITS)
+    else {
         return false;
-    }
+    };
 
     let mut resp_domain = prng.domain(DS_RESPONSE_DOMAIN);
     let (ideal_skchall, resp_quat, deg_odd, sk_chall_quat) = match quat_response_element(
@@ -450,19 +494,27 @@ pub(crate) fn sign(
         };
     ecom_eaux.e2 = e2;
     ecom_eaux.b2 = b2;
-    let (degree_resp_inv, _) = Ibz::invmod(&ideal_skchall.norm, &remain);
+    // Declassified: always true here and for `deg_odd` below. Both norms are
+    // odd (a prime, and one the ball sampler checked), the modulus is a power
+    // of two; a failure aborts.
+    let (degree_resp_inv, exists) = Ibz::invmod(&ideal_skchall.norm, &remain);
+    if !crate::ct::declassify_value(exists) {
+        return false;
+    }
     aux_split.coord.v[0] = Ibz::modulo(&aux_split.coord.v[0].mul(&degree_resp_inv), &remain);
     aux_split.coord.v[1] = Ibz::modulo(&aux_split.coord.v[1].mul(&degree_resp_inv), &remain);
     aux_split.coord.v[2].set_bound(remain.get_bound());
     aux_split.coord.v[3].set_bound(remain.get_bound());
     let resp_aux_quat = quat_alg_mul(&aux_split, &resp_quat);
-    id2iso_endomorphism_application_even_basis(
+    if !id2iso_endomorphism_application_even_basis(
         &mut ecom_eaux.b2,
         &ecom_eaux.e2,
         &resp_aux_quat,
         TORSION_EVEN_POWER,
         false,
-    );
+    ) {
+        return false;
+    }
     ecom_eaux.b1 = ec_dbl_iter_basis(
         &ecom_eaux.b1,
         TORSION_EVEN_POWER - reduced_order,
@@ -473,7 +525,10 @@ pub(crate) fn sign(
         TORSION_EVEN_POWER - reduced_order,
         &mut ecom_eaux.e2,
     );
-    let (degree_resp_inv, _) = Ibz::invmod(&deg_odd, &remain);
+    let (degree_resp_inv, exists) = Ibz::invmod(&deg_odd, &remain);
+    if !crate::ct::declassify_value(exists) {
+        return false;
+    }
     let mut eaux2_echall2 = match compute_dim2_isogeny_challenge(&ecom_eaux, &degree_resp_inv) {
         Some(x) => x,
         None => return false,
