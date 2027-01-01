@@ -162,8 +162,12 @@ impl crate::zeroize::ZeroizeOnDrop for BoxedRsaPrivateKey {}
 
 /// Computes `φ(n) − 1 = ∏(rᵢ − 1) − 1` from the primes (if all are nonzero)
 /// and the blinding HMAC key (always). `primes` is `p`, `q`, then any extra
-/// primes of a multi-prime key.
-fn derive_blinding_boxed(primes: &[&BoxedUint], d: &BoxedUint) -> (Option<BoxedUint>, [u8; 32]) {
+/// primes of a multi-prime key; `k` is the modulus length in octets.
+fn derive_blinding_boxed(
+    primes: &[&BoxedUint],
+    d: &BoxedUint,
+    k: usize,
+) -> (Option<BoxedUint>, [u8; 32]) {
     // "Does the key carry its primes" is a public property of the key (it
     // selects the blinded or the plain private path); the zero test itself
     // scans every limb of every prime.
@@ -183,11 +187,20 @@ fn derive_blinding_boxed(primes: &[&BoxedUint], d: &BoxedUint) -> (Option<BoxedU
 
     let mut h = Sha256::new();
     h.update(b"purecrypto-rsa-blinding-seed-v1");
-    // Serialize `d` at the fixed width of its limb storage: sizing it by
-    // `bit_len()` would make the hashed length (and the top-down limb scan)
-    // depend on the leading zero bits of the private exponent.
-    let mut d_bytes = d.to_be_bytes(d.limbs() * 8);
-    h.update(&d_bytes);
+    // Hash `d` as exactly `k` octets, whatever its limb storage: the seed
+    // also keys PKCS#1 v1.5 implicit rejection, so it has to be a function of
+    // the key alone, and the storage width is an artefact of the import path
+    // (a DER INTEGER's sign octet adds a limb). `k` is public; sizing by
+    // `bit_len()` would instead make the hashed length depend on the leading
+    // zero bits of the private exponent. Every validated key has `d < n`, so
+    // the octets beyond `k` are zero. They are OR-ed together and only that
+    // verdict is tested; an unvalidated `d ≥ 2^(8k)` is hashed at its storage
+    // width.
+    let mut d_bytes = d.to_be_bytes(k.max(d.limbs() * 8));
+    let excess = d_bytes.len() - k;
+    let high = d_bytes[..excess].iter().fold(0u8, |acc, &b| acc | b);
+    let fits = crate::ct::declassify_value(high == 0);
+    h.update(&d_bytes[if fits { excess } else { 0 }..]);
     // `d_bytes` is the private exponent in the clear: wipe it before the
     // `Vec` is freed.
     super::wipe(&mut d_bytes);
@@ -1187,7 +1200,7 @@ impl BoxedRsaPrivateKey {
         let mont = BoxedMontModulus::new(&n);
         let p = BoxedUint::zero(1);
         let q = BoxedUint::zero(1);
-        let (phi_n_minus_1, blinding_seed) = derive_blinding_boxed(&[&p, &q], &d);
+        let (phi_n_minus_1, blinding_seed) = derive_blinding_boxed(&[&p, &q], &d, k);
         BoxedRsaPrivateKey {
             n,
             e,
@@ -1266,7 +1279,7 @@ impl BoxedRsaPrivateKey {
         let (phi_n_minus_1, blinding_seed) = {
             let mut all: Vec<&BoxedUint> = alloc::vec![&p, &q];
             all.extend(other_primes.iter());
-            derive_blinding_boxed(&all, &d)
+            derive_blinding_boxed(&all, &d, k)
         };
         let crt = derive_crt_boxed(&p, &q, &other_primes, &d);
         BoxedRsaPrivateKey {
@@ -2373,8 +2386,10 @@ impl BoxedRsaPrivateKey {
 #[cfg(all(test, feature = "der"))]
 mod tests {
     use super::*;
+    use crate::bignum::Uint;
     use crate::hash::{Sha1, Sha256};
     use crate::rng::HmacDrbg;
+    use crate::rsa::RsaPrivateKey;
     use crate::test_util::rsa_test_key_a;
 
     /// Builds a boxed private key from the const-generic test key's parts.
@@ -3395,6 +3410,56 @@ mod tests {
         let a = key.decrypt_pkcs1v15_session(&bogus_ct, 48).unwrap();
         let b = key.decrypt_pkcs1v15_session(&bogus_ct, 48).unwrap();
         assert_eq!(a, b);
+    }
+
+    /// The synthetic plaintext is a function of the key, not of how `d`
+    /// happens to be stored: a `d` with its top bit set carries a sign octet
+    /// in DER and parses one limb wider than the generated one, and a key
+    /// built from components may hold any number of leading zero limbs. All
+    /// of them, and the fixed-width form, answer a bad ciphertext alike.
+    #[test]
+    fn implicit_rejection_does_not_depend_on_the_import_path() {
+        let mut r = HmacDrbg::<Sha256>::new(b"boxed-implicit-import", b"nonce", &[]);
+        let key = loop {
+            let key = BoxedRsaPrivateKey::generate(512, BoxedUint::from_u64(65537), &mut r, 12);
+            if key.d.bit_len() == 512 {
+                break key;
+            }
+        };
+        let imported = BoxedRsaPrivateKey::from_pkcs8_der_insecure(&key.to_pkcs8_der()).unwrap();
+        assert_eq!(key.d, imported.d);
+        assert!(
+            imported.d.limbs() > key.d.limbs(),
+            "the DER sign octet must widen `d`, or this test checks nothing"
+        );
+        let mut wide = key.d.as_limbs().to_vec();
+        wide.extend_from_slice(&[0; 5]);
+        let wide = BoxedRsaPrivateKey::from_components(
+            key.n.clone(),
+            key.e.clone(),
+            BoxedUint::from_limbs(wide),
+        );
+        let fix = |v: &BoxedUint| Uint::<8>::from_be_bytes(&v.to_be_bytes(64));
+        let fixed = RsaPrivateKey::<8>::from_components_with_primes(
+            fix(&key.n),
+            fix(&key.e),
+            fix(&key.d),
+            fix(&key.p),
+            fix(&key.q),
+        );
+
+        for fill in [0x42u8, 0x13, 0x77] {
+            let bad = [fill; 64];
+            assert!(key.decrypt_pkcs1v15(&bad).is_err());
+            let synthetic = key.decrypt_pkcs1v15_implicit(&bad).unwrap();
+            let session = key.decrypt_pkcs1v15_session(&bad, 48).unwrap();
+            for other in [&imported, &wide, &fixed.to_boxed()] {
+                assert_eq!(other.decrypt_pkcs1v15_implicit(&bad).unwrap(), synthetic);
+                assert_eq!(other.decrypt_pkcs1v15_session(&bad, 48).unwrap(), session);
+            }
+            assert_eq!(fixed.decrypt_pkcs1v15_implicit(&bad).unwrap(), synthetic);
+            assert_eq!(fixed.decrypt_pkcs1v15_session(&bad, 48).unwrap(), session);
+        }
     }
 
     /// `InvalidLength` is the only externally observable error: ciphertext

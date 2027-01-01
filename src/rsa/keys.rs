@@ -257,6 +257,8 @@ fn derive_blinding<const LIMBS: usize>(
     h.update(b"purecrypto-rsa-blinding-seed-v1");
     // Stream `d` limb-by-limb (BE) so we don't need a const-generic stack
     // buffer of `LIMBS * 8` bytes.
+    // For a modulus that fills the type this is `d` as `k` octets — the same
+    // seed the runtime-sized form of the key derives.
     for i in 0..LIMBS {
         let limb_bytes = d.as_limbs()[LIMBS - 1 - i].to_be_bytes();
         h.update(&limb_bytes);
