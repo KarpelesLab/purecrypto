@@ -633,10 +633,14 @@ mod arm {
                 // (none for the first group), the current input group when
                 // decrypting.
                 let hash = !encrypt || off >= 128;
+                // `wrapping_*` because on an encryption's first group this
+                // points before the buffer: merely computing that address
+                // with `add` would be undefined behaviour, dereferenced or
+                // not. Whenever `hash` holds it is in bounds.
                 let src = if encrypt {
-                    base.add(off.wrapping_sub(128))
+                    base.wrapping_add(off).wrapping_sub(128)
                 } else {
-                    base.add(off)
+                    base.wrapping_add(off)
                 };
                 let mut lo = zero;
                 let mut hi = zero;
