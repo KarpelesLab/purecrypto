@@ -53,7 +53,9 @@
 //!   are checked against the ROCA (CVE-2017-15361) fingerprint. EC and OKP
 //!   coordinates must have exactly the field width, points must lie on the
 //!   named curve, and a private key must match its public part. HMAC keys
-//!   must be at least as long as the hash output.
+//!   must be at least as long as the hash output. A [`Jwk`] converted from
+//!   one of the crate's RSA keys or from raw symmetric key bytes is held to
+//!   the same rules when it is used ([`Error::InvalidKey`]).
 //! * Every JWS verification failure is [`Error::Verification`] and every
 //!   JWE decryption failure after key selection is [`Error::Decryption`];
 //!   in particular `RSA1_5` uses implicit rejection so a padding failure and
