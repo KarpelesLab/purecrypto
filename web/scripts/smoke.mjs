@@ -1,7 +1,7 @@
 // Validates the JS<->wasm bridge against the real purecrypto.wasm, headless.
 // Run: node web/scripts/smoke.mjs
 import { readFileSync } from 'node:fs';
-import { webcrypto, X509Certificate, createHash } from 'node:crypto';
+import { webcrypto, X509Certificate, createHash, createPublicKey } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
@@ -30,6 +30,8 @@ function check(name, cond, detail = '') {
 function checkCodecs(label) {
   const values = Uint8Array.from({ length: 256 }, (_, i) => i);
   const expected = Buffer.from(values);
+  const long = Uint8Array.from({ length: 16385 }, (_, i) => i);
+  check(label + ' Base64 encode across chunks', pc.toBase64(long) === Buffer.from(long).toString('base64'));
   check(label + ' hex encode and decode', pc.toHex(values) === expected.toString('hex')
     && eq(pc.fromHex(expected.toString('hex').toUpperCase()), values));
   check(label + ' Base64 with whitespace', eq(pc.fromBase64(expected.toString('base64') + '\n'), values));
@@ -40,7 +42,7 @@ function checkCodecs(label) {
     && refuses(() => pc.fromBase64('+/8=', true)));
 }
 checkCodecs('built-in');
-const codecMethods = [[Uint8Array, 'fromHex'], [Uint8Array, 'fromBase64'], [Uint8Array.prototype, 'toHex']];
+const codecMethods = [[Uint8Array, 'fromHex'], [Uint8Array, 'fromBase64'], [Uint8Array.prototype, 'toHex'], [Uint8Array.prototype, 'toBase64']];
 const descriptors = codecMethods.map(([obj, name]) => Object.getOwnPropertyDescriptor(obj, name));
 try {
   for (const [obj, name] of codecMethods) delete obj[name];
@@ -160,8 +162,22 @@ for (const [kind, param] of [['ed25519', 0], ['ecdsa', 1], ['mldsa', 2], ['slhds
 // CSR generation for ed25519 / ec, and a load-your-own-key round-trip.
 for (const [kind, param, csr] of [['ed25519', 0, 'ed25519'], ['ecdsa', 2, 'ec']]) {
   const k = pc.generateKey(kind, param);
-  const csrPem = pc.csrPem(csr, k.handle, 'example.com', ['example.com', 'www.example.com']);
+  const csrPem = pc.csrPem(csr, k.handle, 'example.com', [
+    'example.com', 'www.example.com', '::1', 'IP:192.0.2.1', 'email:user@example.org', 'URI:urn:example:service',
+  ]);
   check(`${kind} CSR PEM`, /-----BEGIN CERTIFICATE REQUEST-----/.test(csrPem));
+  const inspected = pc.inspectCsr(csrPem);
+  const expectedKey = createPublicKey(k.publicPem()).export({ type: 'spki', format: 'der' });
+  check(kind + ' CSR signature and SPKI', inspected.cn === 'example.com' && eq(inspected.spki, expectedKey)
+    && inspected.pin === 'sha256//' + createHash('sha256').update(expectedKey).digest('base64'));
+  check(kind + ' CSR DER round trip', pc.inspectCsr(inspected.der).pem === csrPem);
+  inspected.der[inspected.der.length - 1] ^= 1;
+  let refused = false;
+  try { pc.inspectCsr(inspected.der); } catch { refused = true; }
+  check(kind + ' CSR invalid signature is rejected', refused);
+  let badName = false;
+  try { pc.csrPem(csr, k.handle, 'example.com', ['IP:bad']); } catch (e) { badName = e.status === -3; }
+  check(kind + ' CSR invalid IP is rejected', badName);
   // reload the private key from its PEM and sign a CSR with it
   const reloaded = pc.loadPrivatePem(csr, k.privatePem());
   const csr2 = pc.csrPem(csr, reloaded.handle, 'example.com', []);

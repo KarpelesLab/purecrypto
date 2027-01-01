@@ -240,12 +240,29 @@ const toolsText = $('#tools').textContent;
 check('keygen tool produced a private key PEM', /BEGIN PRIVATE KEY/.test(toolsText));
 check('keygen tool produced a public key PEM', /BEGIN PUBLIC KEY/.test(toolsText));
 
-// Switch to CSR tab and build a CSR (default Ed25519 + example.com).
+// Build and verify a CSR with DNS, IP, email and URI entries.
 [...doc.querySelectorAll('#tools .tab')].find((t) => /^CSR|CSR$/.test(t.textContent) || /PKCS#10/.test(t.textContent))?.click();
 await sleep(60);
+await setValue('csr-sans', 'example.com, ::1, IP:192.0.2.1, email:ops@example.com, URI:urn:example:service');
 [...doc.querySelectorAll('#tools button')].find((b) => /Create CSR/.test(b.textContent))?.click();
 await sleep(250);
 check('CSR tool produced a certificate request', /BEGIN CERTIFICATE REQUEST/.test($('#tools').textContent));
+
+const signedRequest = $('#tools .results pre').textContent;
+const requestPin = $('#tools .summary code').textContent;
+check('CSR reports verified signature and public key pin', $('#tools .summary').textContent.includes('Signature verified')
+  && requestPin.startsWith('sha256//'));
+[...doc.querySelectorAll('#tools button')].find((b) => b.textContent.trim() === 'Verify a request').click();
+await sleep(0);
+await setValue('csr-text', signedRequest);
+$('#tools .build').click();
+await sleep(0);
+check('inspect CSR without private key', $('#tools .summary code')?.textContent === requestPin
+  && !$('#tools .results pre') && $('#tools .exports a')?.download === 'request.der');
+await setValue('csr-text', 'malformed CSR');
+$('#tools .build').click();
+await sleep(0);
+check('invalid CSR clears verification and exports', !!$('#tools .err') && !$('#tools .summary') && !$('#tools .exports'));
 
 // Switch to the X.509 analyzer, load the example, verify the report renders.
 check('tools now has 5 tabs', doc.querySelectorAll('#tools .tab').length === 5);

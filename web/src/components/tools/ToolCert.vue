@@ -114,14 +114,10 @@ const downloads = computed(() => {
   // The canonical PEM body already encodes the exact DER, without any
   // argument-count limit from passing large byte arrays to fromCharCode.
   const body = pem.split('\n').filter((l) => !l.startsWith('-----')).join('');
-  let publicKey = '';
-  for (let i = 0; i < spki.length; i += 8192) {
-    publicKey += String.fromCharCode(...spki.subarray(i, i + 8192));
-  }
   return [
     ['PEM', name + '.pem', 'data:application/x-pem-file,' + encodeURIComponent(pem)],
     ['DER', name + '.der', 'data:application/pkix-cert;base64,' + body],
-    ['Public key', name + '.spki.der', 'data:application/octet-stream;base64,' + btoa(publicKey)],
+    ['Public key', name + '.spki.der', 'data:application/octet-stream;base64,' + pc.toBase64(spki)],
     ['JSON', name + '.json', 'data:application/json,' + encodeURIComponent(JSON.stringify(info, null, 2) + '\n')],
   ];
 });

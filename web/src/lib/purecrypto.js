@@ -185,6 +185,15 @@ export function fromHex(s) {
   return out;
 }
 
+export function toBase64(bytes) {
+  if (typeof bytes.toBase64 === 'function') return bytes.toBase64();
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 8192) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  }
+  return btoa(binary);
+}
+
 export function fromBase64(s, url = false) {
   const clean = s.replace(/\s+/g, '');
   const invalid = () => new Error('Invalid ' + (url ? 'Base64url' : 'Base64') + ' input or padding.');
@@ -503,12 +512,51 @@ const CSR_FN = {
 };
 export function csrPem(csrType, handle, cn, sans = []) {
   const [cp, cl] = put(utf8(cn));
-  const [sp, sl] = put(utf8(sans.join('\n')));
   try {
-    return fromUtf8(withOutput(4096, (o, l) => CSR_FN[csrType](handle, cp, cl, sp, sl, o, l)));
+    const [sp, sl] = put(utf8(sans.join('\n')));
+    try {
+      return fromUtf8(withOutput(4096, (o, l) => CSR_FN[csrType](handle, cp, cl, sp, sl, o, l)));
+    } finally {
+      free(sp, sl);
+    }
   } finally {
-    free(cp, cl); free(sp, sl);
+    free(cp, cl);
   }
+}
+
+// Check proof of possession before exposing any of the request fields.
+// The signature covers the requested names but does not authorize them.
+export function inspectCsr(input) {
+  const bytes = typeof input === 'string' ? utf8(input) : input;
+  const [p, l] = put(bytes);
+  let request;
+  try {
+    request = bytes[0] === 0x30 ? wasm.pc_csr_from_der(p, l) : wasm.pc_csr_from_pem(p, l);
+  } finally {
+    free(p, l);
+  }
+  if (!request) throw new Error('Could not parse a PKCS#10 request.');
+  try {
+    if (wasm.pc_csr_verify_self_signed(request) !== OK) {
+      throw new Error('Could not verify the request signature.');
+    }
+    let cn = '';
+    try {
+      cn = fromUtf8(withOutput(128, (o, l) => wasm.pc_csr_subject_cn(request, o, l)));
+    } catch (e) {
+      if (e.status !== -3) throw e; // A common name is optional.
+    }
+    const der = withOutput(2048, (o, l) => wasm.pc_csr_to_der(request, o, l));
+    const pem = fromUtf8(withOutput(3072, (o, l) => wasm.pc_csr_to_pem(request, o, l)));
+    const spki = withOutput(1024, (o, l) => wasm.pc_csr_public_key_spki(request, o, l));
+    return { cn, der, pem, spki, pin: publicKeyPin(spki) };
+  } finally {
+    wasm.pc_csr_free(request);
+  }
+}
+
+function publicKeyPin(spki) {
+  return 'sha256//' + toBase64(digest(HASH.SHA256, spki));
 }
 
 // ---- X.509 analysis ------------------------------------------------------
@@ -543,7 +591,7 @@ function inspectCertificate(input) {
       sha256: toHex(digest(HASH.SHA256, der)),
       sha1: toHex(digest(17 /* SHA-1 */, der)),
     };
-    info.spki_pin = 'sha256//' + btoa(String.fromCharCode(...digest(HASH.SHA256, spki)));
+    info.spki_pin = publicKeyPin(spki);
     info.self_signed = info.self_issued && wasm.pc_cert_verify(handle, handle) === OK;
     return { info, der, pem, spki };
   });

@@ -35,8 +35,7 @@ const shown = computed(() => {
     const hex = pc.toHex(digest);
     return upper.value ? hex.toUpperCase() : hex;
   }
-  // Fixed-size digests are at most 64 bytes.
-  const b64 = btoa(String.fromCharCode(...digest));
+  const b64 = pc.toBase64(digest);
   return format.value === 'base64' ? b64 : b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 });
 

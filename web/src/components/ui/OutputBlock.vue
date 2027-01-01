@@ -45,12 +45,19 @@ function download() {
 }
 .out-head {
   display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   margin-bottom: 10px;
 }
+.out-head .tag {
+  border-radius: var(--radius-sm);
+  overflow-wrap: anywhere;
+}
 .acts {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
 }
 .mini {

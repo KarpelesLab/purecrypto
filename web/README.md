@@ -39,6 +39,17 @@ without rereading the file. **Save JSON** exports the filename, size in bytes
 and a list of algorithms, digest lengths in bits and lowercase hex values.
 Processing and export happen locally in the browser.
 
+## Create or verify a certificate request
+
+The CSR tab accepts DNS names, IPv4 and IPv6 literals, `email:` addresses and
+`URI:` values. Separate entries with commas. You can generate a new key or
+supply a private key. Save any generated private key before leaving the tab.
+
+To check a request without a private key, choose **Verify a request** and
+paste the PEM or select a PEM or DER file. The tool verifies the signature
+and shows the common name and SHA-256 public-key pin. Save the request or
+its public key as DER. A valid signature does not authorize the names.
+
 ## Inspect a certificate
 
 Open a DER certificate or a PEM bundle. Select a certificate to see its

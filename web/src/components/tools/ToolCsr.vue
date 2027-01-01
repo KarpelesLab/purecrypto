@@ -1,8 +1,35 @@
 <script setup>
-import { ref, computed, nextTick } from 'vue';
+import { ref, computed, nextTick, onBeforeUnmount } from 'vue';
 import { state, pc } from '../../store.js';
 import OutputBlock from '../ui/OutputBlock.vue';
 
+const inspecting = ref(false);
+const supplied = ref('');
+const checked = ref(null);
+const inspectError = ref('');
+let revision = 0;
+
+function clearInspection() {
+  revision++;
+  checked.value = null;
+  inspectError.value = '';
+}
+onBeforeUnmount(clearInspection);
+
+async function inspect(file) {
+  clearInspection();
+  const job = revision;
+  if (file) supplied.value = '';
+  try {
+    const input = file ? new Uint8Array(await file.arrayBuffer()) : supplied.value.trim();
+    if (job !== revision) return;
+    if (file && input.length !== file.size) throw new Error('Incomplete request file.');
+    checked.value = pc.inspectCsr(input);
+    supplied.value = checked.value.pem;
+  } catch (e) {
+    if (job === revision) inspectError.value = String(e.message || e);
+  }
+}
 const source = ref('generate'); // generate | provide
 const cn = ref('example.com');
 const sansRaw = ref('example.com, www.example.com');
@@ -33,7 +60,7 @@ const sans = () =>
   sansRaw.value.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
 
 async function build() {
-  if (state.status !== 'ready') return;
+  if (busy.value || state.status !== 'ready') return;
   error.value = '';
   if (!cn.value.trim()) {
     error.value = 'Enter a subject common name (CN).';
@@ -54,7 +81,6 @@ async function build() {
     } else {
       if (!/-----BEGIN/.test(provPem.value)) {
         error.value = 'Paste a PEM private key (-----BEGIN … PRIVATE KEY-----).';
-        busy.value = false;
         return;
       }
       key = pc.loadPrivatePem(provType.value, provPem.value.trim());
@@ -62,80 +88,114 @@ async function build() {
       handle = key.handle;
     }
     const csr = pc.csrPem(csrType, handle, cn.value.trim(), sans());
-    out.value = { csr, priv };
+    out.value = { ...pc.inspectCsr(csr), priv };
   } catch (e) {
-    error.value = String(e.message || e);
-    out.value = null;
+    error.value = e.status === -3
+      ? 'Check the key encoding, IP addresses and name prefixes.'
+      : String(e.message || e);
   } finally {
     if (key) key.free();
     busy.value = false;
   }
 }
+const result = computed(() => inspecting.value ? checked.value : out.value);
+const derUrl = computed(() => result.value ? 'data:application/pkcs10;base64,' + pc.toBase64(result.value.der) : '');
+const spkiUrl = computed(() => result.value ? 'data:application/octet-stream;base64,' + pc.toBase64(result.value.spki) : '');
 </script>
 
 <template>
   <div class="tool">
-    <div class="grid">
-      <div>
-        <label>Common name (CN)</label>
-        <input type="text" v-model="cn" spellcheck="false" placeholder="example.com" />
-      </div>
-      <div>
-        <label>Subject alternative names (DNS)</label>
-        <input type="text" v-model="sansRaw" spellcheck="false" placeholder="example.com, www.example.com" />
-      </div>
-    </div>
-
     <div class="seg">
-      <button :class="{ on: source === 'generate' }" @click="source = 'generate'">Generate a new key</button>
-      <button :class="{ on: source === 'provide' }" @click="source = 'provide'">Use my own key</button>
+      <button :class="{ on: !inspecting }" @click="inspecting = false">Create</button>
+      <button :class="{ on: inspecting }" @click="inspecting = true">Verify a request</button>
     </div>
-
-    <div v-if="source === 'generate'" class="keybox">
-      <div class="algos">
-        <button
-          v-for="g in GEN"
-          :key="g.kind"
-          class="algo"
-          :class="{ active: genKind === g.kind }"
-          @click="pickGen(g)"
-        >
-          {{ g.name }}
-        </button>
+    <template v-if="inspecting">
+      <div>
+        <label for="csr-file">Open a PEM or DER request</label>
+        <input type="file" id="csr-file" accept=".csr,.pem,.der,.p10" @change="inspect($event.target.files?.[0]); $event.target.value = ''" />
       </div>
-      <div v-if="genCur.params" class="ctl">
-        <label>Parameters</label>
-        <select v-model.number="genParam">
-          <option v-for="p in genCur.params" :key="p[0]" :value="p[0]">{{ p[1] }}</option>
-        </select>
+      <div>
+        <label for="csr-text">Paste a PEM request</label>
+        <textarea id="csr-text" v-model="supplied" @input="clearInspection" rows="5" spellcheck="false"></textarea>
       </div>
-      <p v-if="genCur.slow" class="note mono">RSA keygen runs on the main thread and can take a few seconds.</p>
-    </div>
+      <button class="btn btn-primary build" :disabled="!supplied.trim() || state.status !== 'ready'" @click="inspect()">Verify signature</button>
+      <p v-if="inspectError" role="alert" class="err mono">{{ inspectError }}</p>
+    </template>
 
-    <div v-else class="keybox">
-      <div class="ctl">
-        <label>Key type</label>
-        <select v-model="provType">
-          <option value="ec">ECDSA (SEC1 / PKCS#8)</option>
-          <option value="ed25519">Ed25519 (PKCS#8)</option>
-          <option value="rsa">RSA (PKCS#8 / PKCS#1)</option>
-        </select>
+    <template v-else>
+      <div class="grid">
+        <div>
+          <label for="csr-cn">Common name (CN)</label>
+          <input type="text" id="csr-cn" v-model="cn" spellcheck="false" placeholder="example.com" />
+        </div>
+        <div>
+          <label for="csr-sans">Subject alternative names</label>
+          <input type="text" id="csr-sans" v-model="sansRaw" spellcheck="false" placeholder="example.com, 192.0.2.1, ::1" />
+        </div>
       </div>
-      <label>Private key PEM</label>
-      <textarea v-model="provPem" rows="5" spellcheck="false" placeholder="-----BEGIN PRIVATE KEY-----&#10;…&#10;-----END PRIVATE KEY-----"></textarea>
-    </div>
 
-    <button class="btn btn-primary build" :disabled="busy" @click="build">
-      <span v-if="busy" class="spinner"></span>
-      {{ busy ? 'Building…' : 'Create CSR' }}
-    </button>
+      <p class="hint">Separate names with commas. Use DNS names, IPv4 or IPv6 addresses,
+        <code>email:ops@example.com</code> or <code>URI:https://example.com/</code>.</p>
+      <div class="seg">
+        <button :class="{ on: source === 'generate' }" @click="source = 'generate'">Generate a new key</button>
+        <button :class="{ on: source === 'provide' }" @click="source = 'provide'">Use my own key</button>
+      </div>
 
-    <p v-if="error" class="err mono">{{ error }}</p>
+      <div v-if="source === 'generate'" class="keybox">
+        <div class="algos">
+          <button
+            v-for="g in GEN"
+            :key="g.kind"
+            class="algo"
+            :class="{ active: genKind === g.kind }"
+            @click="pickGen(g)"
+          >
+            {{ g.name }}
+          </button>
+        </div>
+        <div v-if="genCur.params" class="ctl">
+          <label>Parameters</label>
+          <select v-model.number="genParam">
+            <option v-for="p in genCur.params" :key="p[0]" :value="p[0]">{{ p[1] }}</option>
+          </select>
+        </div>
+        <p v-if="genCur.slow" class="note mono">RSA keygen runs on the main thread and can take a few seconds.</p>
+      </div>
 
-    <div v-if="out" class="results">
-      <OutputBlock label="certificate signing request" tone="public" :value="out.csr" filename="request.csr" />
-      <div v-if="out.priv">
-        <OutputBlock label="private key — save this, it is not recoverable" tone="secret" :value="out.priv" filename="private.pem" />
+      <div v-else class="keybox">
+        <div class="ctl">
+          <label for="csr-key-type">Key type</label>
+          <select id="csr-key-type" v-model="provType">
+            <option value="ec">ECDSA (SEC1 / PKCS#8)</option>
+            <option value="ed25519">Ed25519 (PKCS#8)</option>
+            <option value="rsa">RSA (PKCS#8 / PKCS#1)</option>
+          </select>
+        </div>
+        <label for="csr-key">Private key PEM</label>
+        <textarea id="csr-key" v-model="provPem" rows="5" spellcheck="false" placeholder="-----BEGIN PRIVATE KEY-----&#10;…&#10;-----END PRIVATE KEY-----"></textarea>
+      </div>
+
+      <button class="btn btn-primary build" :disabled="busy" @click="build">
+        <span v-if="busy" class="spinner"></span>
+        {{ busy ? 'Building…' : 'Create CSR' }}
+      </button>
+
+      <p v-if="error" role="alert" class="err mono">{{ error }}{{ out ? ' The previous result is shown below.' : '' }}</p>
+    </template>
+
+    <div v-if="result" class="results">
+      <div class="summary">
+        <strong>Signature verified</strong> · {{ result.cn || '(no common name)' }}
+        <p class="hint">The signature proves possession of the key. It does not establish ownership of the requested names.</p>
+        <code class="hex public">{{ result.pin }}</code>
+      </div>
+      <div class="exports">
+        <a class="btn" :href="derUrl" download="request.der">Save DER</a>
+        <a class="btn" :href="spkiUrl" download="request.spki.der">Save public key</a>
+      </div>
+      <OutputBlock v-if="!inspecting" label="certificate signing request" tone="public" :value="result.pem" filename="request.csr" />
+      <div v-if="result.priv">
+        <OutputBlock label="private key — save this, it is not recoverable" tone="secret" :value="result.priv" filename="private.pem" />
       </div>
     </div>
   </div>
@@ -233,6 +293,29 @@ async function build() {
   color: #ff9c9c;
   font-size: 0.82rem;
   margin: 0;
+}
+.summary, .hint {
+  overflow-wrap: anywhere;
+}
+.summary strong {
+  color: var(--teal-2);
+}
+.hint {
+  color: var(--dim);
+  font-size: 0.85rem;
+  margin: 4px 0;
+}
+.exports {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.exports a {
+  text-decoration: none;
+  font-size: 0.8rem;
+}
+.seg, input[type=file] {
+  max-width: 100%;
 }
 .results {
   display: flex;
