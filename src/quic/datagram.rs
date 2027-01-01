@@ -35,6 +35,20 @@ pub(crate) const MAX_INBOUND_DATAGRAMS: usize = 64;
 /// [`crate::quic::crypto_buf::MAX_PENDING_CRYPTO_BYTES`].
 pub(crate) const MAX_INBOUND_DATAGRAM_BYTES: usize = 1024 * 1024;
 
+/// The largest encoded DATAGRAM frame — type, length and payload — the packet
+/// builder has room for. A DATAGRAM frame cannot be fragmented (RFC 9221 §5)
+/// and the queue is FIFO, so a larger one would sit at its head forever, with
+/// everything queued later stuck behind it. The peer's
+/// `max_datagram_frame_size` does not rule such a payload out: 65535 is a
+/// common value.
+pub(crate) const MAX_DATAGRAM_FRAME_LEN: usize = 1100;
+
+/// Cap on the number of outbound DATAGRAM payloads waiting for a packet, a
+/// little over a megabyte of the largest. They leave only as fast as the
+/// congestion window allows, which is the peer's doing as much as ours, so an
+/// application producing them faster must be told rather than buffered for.
+pub(crate) const MAX_OUTBOUND_DATAGRAMS: usize = 1024;
+
 /// Per-connection outbound + inbound DATAGRAM queues.
 ///
 /// Outbound: the application calls
@@ -87,8 +101,9 @@ impl DatagramQueues {
 
     /// Queue `data` for the next outbound 1-RTT packet. Returns
     /// [`Error::InappropriateState`] if the peer hasn't advertised
-    /// support; returns [`Error::IllegalParameter`] if the resulting
-    /// frame would exceed the peer's declared max size.
+    /// support or [`MAX_OUTBOUND_DATAGRAMS`] are queued already; returns
+    /// [`Error::IllegalParameter`] if the resulting frame would exceed the
+    /// peer's declared max size or [`MAX_DATAGRAM_FRAME_LEN`].
     ///
     /// Encoded frame layout (RFC 9221 §4):
     ///   1 byte frame type (0x31, length-prefixed form) ||
@@ -104,8 +119,11 @@ impl DatagramQueues {
             return Err(Error::InappropriateState);
         }
         let frame_len = 1 + varint::encoded_len(data.len() as u64) + data.len();
-        if (frame_len as u64) > self.peer_max_frame_size {
+        if (frame_len as u64) > self.peer_max_frame_size || frame_len > MAX_DATAGRAM_FRAME_LEN {
             return Err(Error::IllegalParameter);
+        }
+        if self.outbound.len() >= MAX_OUTBOUND_DATAGRAMS {
+            return Err(Error::InappropriateState);
         }
         self.outbound.push_back(data.to_vec());
         Ok(())
@@ -182,6 +200,33 @@ mod tests {
         assert!(matches!(r, Err(Error::IllegalParameter)));
         // Small one fits.
         assert!(q.send(b"ok").is_ok());
+    }
+
+    /// The peer's limit says nothing about what fits in a packet; a payload
+    /// that never would must not enter the FIFO.
+    #[test]
+    fn send_rejects_payload_no_packet_can_hold() {
+        let mut q = DatagramQueues::new(Some(65_535), None);
+        let largest = MAX_DATAGRAM_FRAME_LEN - 3;
+        let r = q.send(&alloc::vec![0u8; largest + 1]);
+        assert!(matches!(r, Err(Error::IllegalParameter)));
+        assert!(q.outbound.is_empty());
+        q.send(&alloc::vec![0u8; largest]).expect("fits exactly");
+        assert!(q.pop_outbound(MAX_DATAGRAM_FRAME_LEN).is_some());
+    }
+
+    #[test]
+    fn outbound_queue_is_bounded() {
+        let mut q = DatagramQueues::new(Some(1200), None);
+        for _ in 0..MAX_OUTBOUND_DATAGRAMS {
+            q.send(b"x").expect("below the cap");
+        }
+        let r = q.send(b"y");
+        assert!(matches!(r, Err(Error::InappropriateState)));
+        assert_eq!(q.outbound.len(), MAX_OUTBOUND_DATAGRAMS);
+        // Sending one makes room for another.
+        assert!(q.pop_outbound(1100).is_some());
+        q.send(b"y").expect("a slot is free again");
     }
 
     #[test]

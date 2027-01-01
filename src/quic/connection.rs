@@ -77,7 +77,7 @@ use crate::quic::crypto::{
     AeadAlg, PnReplayWindow, aead_open, aead_seal, derive_dir_keys, derive_dir_keys_preserve_hp,
     derive_hp_key_bytes, derive_next_application_secret,
 };
-use crate::quic::datagram::DatagramQueues;
+use crate::quic::datagram::{DatagramQueues, MAX_DATAGRAM_FRAME_LEN};
 use crate::quic::ecn::{EcnCodepoint, EcnValidation};
 use crate::quic::endpoint::Endpoint;
 use crate::quic::frame::{EcnCounts, Frame, FrameIter, StreamDir, build_ack_ranges_raw};
@@ -4528,10 +4528,14 @@ impl QuicConnection {
 
     /// Queues `data` for transmission as an unreliable DATAGRAM frame
     /// (RFC 9221). Returns:
-    /// * [`Error::InappropriateState`] if the handshake hasn't completed
-    ///   or the peer didn't advertise `max_datagram_frame_size`.
+    /// * [`Error::InappropriateState`] if the handshake hasn't completed,
+    ///   the peer didn't advertise `max_datagram_frame_size`, or 1024
+    ///   datagrams are already waiting to be sent (send some with
+    ///   [`Self::pop_datagram`] first).
     /// * [`Error::IllegalParameter`] if the resulting frame size would
-    ///   exceed the peer's advertised maximum.
+    ///   exceed the peer's advertised maximum, or what fits in one packet
+    ///   whatever that maximum is: a DATAGRAM frame is never fragmented
+    ///   (RFC 9221 §5), so a payload of more than 1097 bytes is refused.
     ///
     /// DATAGRAM frames are sent on the 1-RTT level; they are
     /// ack-eliciting but NOT retransmitted on loss.
@@ -8252,9 +8256,8 @@ impl QuicConnection {
             // empty. Each frame is encoded via the standard codec which
             // emits the length-prefixed 0x31 form (so frames can be
             // followed by other frames without ambiguity).
-            const ONERTT_PAYLOAD_CAP_DG: usize = 1100;
             while full && !self.datagram_queues.outbound.is_empty() {
-                let remaining = ONERTT_PAYLOAD_CAP_DG
+                let remaining = MAX_DATAGRAM_FRAME_LEN
                     .min(payload_cap)
                     .saturating_sub(out.len());
                 if remaining < 2 {
@@ -14946,6 +14949,33 @@ mod tests {
         assert!(matches!(r, Err(Error::IllegalParameter)));
         // Small payload fits.
         assert!(c.send_datagram(b"ok").is_ok());
+    }
+
+    /// A payload the peer would take but no packet can hold is refused at
+    /// once. It used to be queued, where it stayed at the head of the FIFO
+    /// for good with every later datagram stuck behind it.
+    #[test]
+    fn datagram_larger_than_a_packet_is_refused() {
+        let (mut c, mut s) = datagram_loopback_pair();
+        drive_until_complete(&mut c, &mut s, 8);
+        for _ in 0..4 {
+            let _ = pump(&mut c, &mut s);
+        }
+        c.datagram_queues.peer_max_frame_size = 65_535;
+        assert_eq!(
+            c.send_datagram(&[1u8; 1098]),
+            Err(Error::IllegalParameter),
+            "a frame of 1101 bytes"
+        );
+        c.send_datagram(&[2u8; 1097])
+            .expect("the largest that fits");
+        c.send_datagram(b"small").expect("and one behind it");
+        for _ in 0..4 {
+            let _ = pump(&mut c, &mut s);
+        }
+        assert_eq!(s.recv_datagram().as_deref(), Some(&[2u8; 1097][..]));
+        assert_eq!(s.recv_datagram().as_deref(), Some(&b"small"[..]));
+        assert!(c.datagram_queues.outbound.is_empty());
     }
 
     /// Test — a DATAGRAM frame in a dropped packet is NOT retransmitted
