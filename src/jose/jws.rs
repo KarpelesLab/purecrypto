@@ -3,7 +3,7 @@
 
 use super::OkpCurve;
 use super::json::{self, Object};
-use super::{Error, Jwk, JwkSet, SigAlg, base64url};
+use super::{Error, Jwk, JwkSet, SigAlg, base64url, check_crit};
 use crate::bignum::BoxedUint;
 use crate::ec::{BoxedEcdsaSignature, Ed448Signature, Ed25519Signature};
 use crate::hash::{Digest, Hmac, Sha256, Sha384, Sha512};
@@ -56,11 +56,8 @@ impl JwsSignature {
     /// no extension is understood — absent.
     fn check_header(&self) -> Result<(), Error> {
         if let Some(h) = &self.header {
-            for (name, _) in h.iter() {
-                if self.protected.contains(name) {
-                    return Err(Error::Malformed);
-                }
-            }
+            let mut names: Vec<&str> = self.protected.names().chain(h.names()).collect();
+            json::sort_unique(&mut names)?;
             // The algorithm must be under the signature's protection.
             if h.contains("alg") {
                 return Err(Error::Malformed);
@@ -73,15 +70,8 @@ impl JwsSignature {
         {
             obj.get_str("kid")?;
             if let Some(crit) = obj.get_array("crit")? {
-                if crit.is_empty() {
-                    return Err(Error::Malformed);
-                }
-                for item in crit {
-                    let name = item.as_str().ok_or(Error::Malformed)?;
-                    if REGISTERED_HEADERS.contains(&name) || !obj.contains(name) {
-                        return Err(Error::Malformed);
-                    }
-                }
+                let names: Vec<&str> = obj.names().collect();
+                check_crit(crit, &names, &REGISTERED_HEADERS)?;
                 return Err(Error::CriticalHeader);
             }
             if obj.contains("b64") {
@@ -750,6 +740,36 @@ mod tests {
         );
     }
 
+    /// Large headers: the overlap check still finds a single shared name,
+    /// and a `crit` naming every other member is well-formed.
+    #[test]
+    fn large_headers() {
+        let members = |prefix: &str, n: usize| {
+            (0..n)
+                .map(|i| alloc::format!(r#""{prefix}{i}":0"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let parse = |protected: &str, header: &str| {
+            Jws::parse(&alloc::format!(
+                r#"{{"payload":"Zm9v","protected":"{}","header":{header},"signature":"AA"}}"#,
+                base64url::encode(protected.as_bytes())
+            ))
+        };
+        let n = json::MAX_MEMBERS - 2;
+        let protected = alloc::format!(r#"{{"alg":"HS256",{}}}"#, members("p", n));
+        let header = alloc::format!("{{{}}}", members("u", n));
+        assert!(parse(&protected, &header).is_ok());
+        let header = alloc::format!(r#"{{{},"p{}":0}}"#, members("u", n), n - 1);
+        assert_eq!(parse(&protected, &header).unwrap_err(), Error::Malformed);
+        let crit = (0..n)
+            .map(|i| alloc::format!(r#""p{i}""#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let all = alloc::format!(r#"{{"alg":"HS256","crit":[{crit}],{}}}"#, members("p", n));
+        assert_eq!(parse(&all, "{}").unwrap_err(), Error::CriticalHeader);
+    }
+
     #[test]
     fn malformed_and_crit() {
         assert!(Jws::parse("").is_err());
@@ -783,6 +803,25 @@ mod tests {
             Jws::parse(&alloc::format!("{hdr}.Zm9v.AA")).unwrap_err(),
             Error::Malformed
         );
+        // `crit` lists distinct names of header members. A longer list is
+        // refused before its items are compared with the header: every item
+        // used to cost a scan of up to `MAX_MEMBERS` names.
+        for (crit, expected) in [
+            (r#"["a","b"]"#, Error::CriticalHeader),
+            (r#"["b"]"#, Error::CriticalHeader),
+            (r#"["a","a"]"#, Error::Malformed),
+            (r#"["a","b","a","b","a"]"#, Error::Malformed),
+            (r#"["a","c"]"#, Error::Malformed),
+            (r#"["a",1]"#, Error::Malformed),
+        ] {
+            let hdr = alloc::format!(r#"{{"alg":"HS256","crit":{crit},"a":1,"b":2}}"#);
+            let hdr = base64url::encode(hdr.as_bytes());
+            assert_eq!(
+                Jws::parse(&alloc::format!("{hdr}.Zm9v.AA")).unwrap_err(),
+                expected,
+                "{crit}"
+            );
+        }
         // Header must be an object with a string alg.
         let hdr = base64url::encode(br#"{"alg":5}"#);
         assert_eq!(

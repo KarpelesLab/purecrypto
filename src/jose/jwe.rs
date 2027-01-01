@@ -2,7 +2,7 @@
 //! JSON and general JSON serializations, and compact encryption.
 
 use super::json::{self, Object, Value};
-use super::{Enc, Error, Jwk, JwkKey, JwkSet, KeyAlg, OkpCurve, base64url, cbc_hmac};
+use super::{Enc, Error, Jwk, JwkKey, JwkSet, KeyAlg, OkpCurve, base64url, cbc_hmac, check_crit};
 use crate::cipher::{Aes128, Aes192, Aes256, AesKw, Gcm};
 use crate::ec::{BoxedEcdsaPrivateKey, X448PrivateKey, X25519PrivateKey};
 use crate::hash::{Sha1, Sha256, Sha384, Sha512};
@@ -260,15 +260,8 @@ impl Jwe {
             header.require_str("alg")?;
             header.get_str("kid")?;
             if let Some(crit) = header.get_array("crit")? {
-                if crit.is_empty() {
-                    return Err(Error::Malformed);
-                }
-                for item in crit {
-                    let name = item.as_str().ok_or(Error::Malformed)?;
-                    if REGISTERED_HEADERS.contains(&name) || header.get(name).is_none() {
-                        return Err(Error::Malformed);
-                    }
-                }
+                let names: Vec<&str> = header.objects().flat_map(Object::names).collect();
+                check_crit(crit, &names, &REGISTERED_HEADERS)?;
                 return Err(Error::CriticalHeader);
             }
         }
@@ -1652,6 +1645,24 @@ mod tests {
             Jwe::parse(&alloc::format!("{hdr}.AA.AA.AA.AA")).unwrap_err(),
             Error::CriticalHeader
         );
+        // A `crit` name may sit in any of the three header locations, but
+        // must occur there, once, and not be a registered parameter.
+        for (crit, expected) in [
+            (r#"["p","u","h"]"#, Error::CriticalHeader),
+            (r#"["h"]"#, Error::CriticalHeader),
+            (r#"["p","p"]"#, Error::Malformed),
+            (r#"["p","p","p","p","p","p","p"]"#, Error::Malformed),
+            (r#"["p","x"]"#, Error::Malformed),
+            (r#"["p2s"]"#, Error::Malformed),
+            ("[]", Error::Malformed),
+        ] {
+            let hdr = alloc::format!(r#"{{"alg":"dir","enc":"A128GCM","crit":{crit},"p":1}}"#);
+            let text = alloc::format!(
+                r#"{{"protected":"{}","unprotected":{{"u":1}},"header":{{"h":1}},"iv":"","ciphertext":"","tag":""}}"#,
+                base64url::encode(hdr.as_bytes())
+            );
+            assert_eq!(Jwe::parse(&text).unwrap_err(), expected, "{crit}");
+        }
         let hdr = base64url::encode(br#"{"alg":"A128KW","enc":"A128GCM","zip":"GZIP"}"#);
         assert_eq!(
             Jwe::parse(&alloc::format!("{hdr}.AA.AA.AA.AA")).unwrap_err(),

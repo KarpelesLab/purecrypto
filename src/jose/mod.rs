@@ -72,6 +72,7 @@ pub use jwk::{EcCurve, Jwk, JwkKey, JwkSet, OkpCurve, RsaPrivateParts};
 pub use jws::{Jws, JwsSignature, MAX_SIGNATURES};
 
 use crate::ec::CurveId;
+use alloc::vec::Vec;
 
 /// Errors from JWK, JWS and JWE processing.
 ///
@@ -475,6 +476,40 @@ impl EcCurve {
     pub(crate) fn order_len(self) -> usize {
         self.curve_id().order_len()
     }
+}
+
+/// Checks that `crit` is a well-formed critical-parameter list (RFC 7515
+/// §4.1.11, RFC 7516 §4.1.13) for a header with the members `names`: a
+/// non-empty list of distinct strings, each naming a member of the header
+/// and none of them a `registered` parameter.
+///
+/// This runs on unauthenticated input before any key is involved, so the
+/// list is bounded by the header and sorted instead of scanning the header
+/// once per item.
+fn check_crit(crit: &[json::Value], names: &[&str], registered: &[&str]) -> Result<(), Error> {
+    // Distinct names that all occur in the header cannot outnumber its
+    // members.
+    if crit.is_empty() || crit.len() > names.len() {
+        return Err(Error::Malformed);
+    }
+    let mut listed = Vec::with_capacity(crit.len());
+    for item in crit {
+        let name = item.as_str().ok_or(Error::Malformed)?;
+        if registered.contains(&name) {
+            return Err(Error::Malformed);
+        }
+        listed.push(name);
+    }
+    json::sort_unique(&mut listed)?;
+    // `names` are distinct as well, so each listed name is counted once.
+    let present = names
+        .iter()
+        .filter(|name| listed.binary_search(name).is_ok())
+        .count();
+    if present != listed.len() {
+        return Err(Error::Malformed);
+    }
+    Ok(())
 }
 
 /// Whether `name` is any registered algorithm identifier this module
