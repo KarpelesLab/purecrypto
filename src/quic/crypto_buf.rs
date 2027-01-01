@@ -267,6 +267,14 @@ impl CryptoBuf {
         self.outbound_offset
     }
 
+    /// The offset the next [`Self::carve`] stamps on its chunk, so the
+    /// caller can size the frame header before it carves.
+    pub(crate) fn next_carve_offset(&self) -> u64 {
+        self.rtx
+            .front()
+            .map_or(self.outbound_offset, |&(offset, _)| offset)
+    }
+
     /// Hands out the next chunk to be wrapped in a CRYPTO frame, as
     /// `(offset, chunk)` of at most `cap` bytes: a queued retransmission
     /// first (at the offset it was originally sent at, split if it exceeds

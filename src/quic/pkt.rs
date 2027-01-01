@@ -331,7 +331,15 @@ pub(crate) fn build_long_header_into(
         out.extend_from_slice(token);
     }
 
-    varint::encode(payload_len_for_field, out);
+    // Never one byte, even where that would do (RFC 9000 §16 lets a varint
+    // be longer than it has to be): with a width that depends on the payload,
+    // one header size would be out of reach of a sender padding the packet to
+    // an exact length.
+    if payload_len_for_field < 64 {
+        out.extend_from_slice(&[0x40, payload_len_for_field as u8]);
+    } else {
+        varint::encode(payload_len_for_field, out);
+    }
     let pn_offset = out.len();
     // The PN is encoded big-endian truncated to `pn_len` bytes.
     let pn_bytes = pn_value.to_be_bytes();

@@ -619,6 +619,10 @@ enum PayloadScope {
     NoApplicationData,
 }
 
+/// Least payload for which coalescing another packet into a datagram is worth
+/// its header and tag — see [`QuicConnection::coalesce_room`].
+const MIN_COALESCED_PAYLOAD: usize = 32;
+
 /// RFC 9000 §20.1 — `APPLICATION_ERROR`, the transport error code used when an
 /// application close has to be sent in an Initial or Handshake packet, where
 /// the application close frame type (0x1d) is forbidden (§10.2.3).
@@ -2411,9 +2415,14 @@ impl QuicConnection {
         // draft-ietf-tls-ecdhe-mlkem) then crosses in two Initial-bearing
         // datagrams rather than one oversized one.
         let budget = self.datagram_budget();
+        // What a packet that leaves the §14.1 padding to a later one must
+        // leave it to work with: enough for a packet at any level. With less,
+        // even an empty packet would take the datagram past the budget.
+        let tail_room = self.packet_overhead(Level::Initial) + MIN_COALESCED_PAYLOAD;
         let initial_fills_datagram = initial_will_emit
             && self.endpoint.bufs.at(Level::Initial).outbound_len()
                 + self.packet_overhead(Level::Initial)
+                + tail_room
                 >= budget;
         let handshake_will_emit =
             !initial_fills_datagram && self.level_has_pending(Level::Handshake);
@@ -2430,12 +2439,11 @@ impl QuicConnection {
             && (self.role == Role::Client
                 || self.endpoint.bufs.at(Level::Initial).outbound_pending());
 
-        // Where the PADDING goes: inside the Initial packet itself when it
-        // travels alone; inside the Handshake packet when one is coalesced
-        // behind it; and as a PADDING-only trailer at the 0-RTT level when a
-        // 0-RTT packet follows (padding the Initial first would push the
-        // datagram past the MTU). Padding lives inside an AEAD-sealed payload
-        // so it shares that packet's authentication tag.
+        // Where the PADDING goes: inside the last packet of the datagram —
+        // the Initial itself when it travels alone, otherwise the 0-RTT or
+        // Handshake packet coalesced behind it — or, should that packet not
+        // materialise, in a PADDING-only trailer. Padding lives inside an
+        // AEAD-sealed payload so it shares that packet's authentication tag.
         let initial_pad_target = if need_initial_pad
             && (initial_fills_datagram || (!zero_rtt_will_emit && !handshake_will_emit))
         {
@@ -2445,10 +2453,15 @@ impl QuicConnection {
         };
 
         // Initial-level packet (may carry CRYPTO + ACK + PADDING).
+        let initial_room = if need_initial_pad && initial_pad_target.is_none() {
+            budget.saturating_sub(tail_room)
+        } else {
+            budget
+        };
         self.build_packet_with_pad(
             Level::Initial,
             initial_pad_target.map(|t| (t, 0)),
-            budget,
+            initial_room,
             datagram,
         );
         let initial_emitted = !datagram.is_empty();
@@ -2458,11 +2471,18 @@ impl QuicConnection {
         // the Initial in the same datagram (§12.2). Only the client emits
         // these, only while its early keys are live.
         let mut zero_rtt_emitted = false;
+        let pad_owed = need_initial_pad && initial_emitted;
+        let (zero_rtt_pad, zero_rtt_budget) = match (pad_owed, handshake_will_emit) {
+            (true, false) => (Some((1200usize, datagram.len())), budget),
+            (true, true) => (None, budget.saturating_sub(tail_room)),
+            (false, _) => (None, budget),
+        };
         if self.role == Role::Client
             && !self.early_keys_discarded
-            && let Some(room) = self.coalesce_room(Level::EarlyData, budget, datagram.len())
+            && let Some(room) =
+                self.coalesce_room(Level::EarlyData, zero_rtt_budget, datagram.len())
             && self
-                .build_packet_with_pad(Level::EarlyData, None, room, datagram)
+                .build_packet_with_pad(Level::EarlyData, zero_rtt_pad, room, datagram)
                 .is_some()
         {
             zero_rtt_emitted = true;
@@ -2470,11 +2490,7 @@ impl QuicConnection {
 
         // Handshake-level packet. It absorbs the §14.1 padding when it rides
         // behind an Initial (PADDING is legal at every level, §12.4).
-        let handshake_pad = if need_initial_pad && initial_emitted && !zero_rtt_emitted {
-            Some((1200usize, datagram.len()))
-        } else {
-            None
-        };
+        let handshake_pad = pad_owed.then_some((1200usize, datagram.len()));
         if let Some(room) = self.coalesce_room(Level::Handshake, budget, datagram.len())
             && self
                 .build_packet_with_pad(Level::Handshake, handshake_pad, room, datagram)
@@ -2530,12 +2546,11 @@ impl QuicConnection {
             return;
         }
         // RFC 9000 §14.1 — Initial-bearing datagrams must be at least 1200
-        // bytes. With a 0-RTT packet coalesced in, the Initial was built
-        // unpadded, so top the datagram up here with a PADDING-only trailer
-        // at the 0-RTT level (PADDING is a legal 0-RTT frame and stays inside
-        // that packet's AEAD). The same trailer, at the Handshake level,
-        // covers a Handshake packet we expected but did not build; failing
-        // that, a second Initial packet made only of PADDING is legal too.
+        // bytes. If the packet that was to carry the padding was not built
+        // after all, a PADDING-only trailer does (the packets ahead of it
+        // left it `tail_room`). Its level is one the peer has keys for:
+        // 0-RTT if such a packet went out, else Handshake; failing that, a
+        // second Initial packet made only of PADDING is legal too.
         if need_initial_pad && initial_emitted && datagram.len() < 1200 {
             // While Initial CRYPTO is still owed the peer cannot have
             // Handshake keys yet (they follow the complete ServerHello), so
@@ -2644,7 +2659,6 @@ impl QuicConnection {
     /// waits for the next datagram. A datagram with nothing in it yet always
     /// has room, so a packet is never starved.
     fn coalesce_room(&self, level: Level, budget: usize, used: usize) -> Option<usize> {
-        const MIN_COALESCED_PAYLOAD: usize = 32;
         if used == 0 {
             return Some(budget);
         }
@@ -7733,12 +7747,8 @@ impl QuicConnection {
             } else {
                 4
             };
-            // Pick length-field width based on the final payload size we
-            // are about to commit to: assume 2 bytes, which holds for any
-            // payload up to ~16 KiB, and correct below for the one case
-            // where it does not — a PADDING-only trailer so small that the
-            // Length field fits one byte, which would leave the datagram a
-            // byte short of the target.
+            // The Length field is two bytes for any payload up to ~16 KiB;
+            // `build_long_header_into` never uses fewer.
             let length_field_bytes = 2;
             // A 1-RTT packet uses the short header (RFC 9000 §17.3): first
             // byte + DCID + PN, with no version, SCID, token, or Length
@@ -7759,12 +7769,7 @@ impl QuicConnection {
             };
             let pn_and_tag = pn_len as usize + 16;
             let needed_pkt_len = target_total.saturating_sub(already_in_datagram);
-            let mut payload_needed = needed_pkt_len.saturating_sub(header_overhead + pn_and_tag);
-            if !matches!(level, Level::OneRtt)
-                && pn_and_tag + payload.len().max(payload_needed) < 64
-            {
-                payload_needed += 1;
-            }
+            let payload_needed = needed_pkt_len.saturating_sub(header_overhead + pn_and_tag);
             if payload.len() < payload_needed {
                 let extra = payload_needed - payload.len();
                 payload.extend(core::iter::repeat_n(0u8, extra));
@@ -7958,6 +7963,16 @@ impl QuicConnection {
             self.endpoint.cc.on_packet_sent(sent_bytes as u64);
         }
 
+        // RFC 9000 §14 — the payload was carved to fit, so this is only a
+        // backstop: a packet that outgrew the path all the same is left out
+        // of the datagram. It has been registered as sent, so loss recovery
+        // repeats what it carried.
+        let fits = out.len() <= self.datagram_budget();
+        debug_assert!(fits, "{level:?} packet outgrew the datagram budget");
+        if !fits {
+            out.truncate(base);
+            return None;
+        }
         Some(packet_len)
     }
 
@@ -8059,7 +8074,13 @@ impl QuicConnection {
         // minimum §18.2 permits). The stream path below already does this.
         // `payload_cap` is what the datagram has left for this packet (RFC
         // 9000 §14): a packet coalesced behind a full Initial carves less.
-        let crypto_room = CRYPTO_CHUNK_CAP.min(payload_cap).saturating_sub(out.len());
+        // The frame's own header comes out of it too: type, offset and a
+        // Length of at most two bytes for a chunk this size.
+        let crypto_offset = self.endpoint.bufs.at(level).next_carve_offset();
+        let crypto_header = 1 + crate::quic::varint::encoded_len(crypto_offset) + 2;
+        let crypto_room = CRYPTO_CHUNK_CAP
+            .min(payload_cap.saturating_sub(crypto_header))
+            .saturating_sub(out.len());
         if full
             && crypto_room > 0
             && let Some((offset, data)) = self.endpoint.bufs.at_mut(level).carve(crypto_room)
@@ -10021,6 +10042,48 @@ mod tests {
         assert!(c.endpoint.crypto.at(Level::EarlyData).tx.is_none());
     }
 
+    /// However much early data there is, the datagram carrying the tail of
+    /// the ClientHello is exactly full: at least the 1200 bytes RFC 9000
+    /// §14.1 asks for, and no more than the budget. When the 0-RTT packet
+    /// left only a few bytes, the padding used to go into one more packet
+    /// whose header and tag alone did not fit them: the datagram outgrew the
+    /// buffer `pop_datagram_into` asks for, and was cut short there.
+    #[test]
+    fn zero_rtt_flight_is_padded_within_the_budget() {
+        let (client_cfg, server_cfg, params) = zero_rtt_configs();
+        let session = obtain_session(&client_cfg, &server_cfg, &params, true);
+        for len in (1..1500usize).step_by(37) {
+            let mut c = QuicConnection::client(
+                QuicConfig {
+                    tls: client_cfg.clone(),
+                    transport_params: params.clone(),
+                    enable_early_data: true,
+                    resumption: Some(session.clone()),
+                    ..QuicConfig::default()
+                },
+                "loopback.example",
+            )
+            .expect("client build");
+            let mut s = zero_rtt_server(server_cfg.clone(), params.clone(), true);
+            let id = c.open_bidi().expect("open");
+            assert_eq!(c.write(id, &alloc::vec![7u8; len]).expect("write"), len);
+            let mut out = alloc::vec![0u8; c.max_datagram_size()];
+            assert_eq!(out.len(), 1200);
+            loop {
+                let n = c.pop_datagram_into(&mut out);
+                if n == 0 {
+                    break;
+                }
+                if first_packet_is_initial(&out[..n]) {
+                    assert_eq!(n, 1200, "{len} bytes of early data");
+                }
+                s.feed_datagram(&out[..n]).expect("server feed");
+            }
+            let mut buf = alloc::vec![0u8; 2048];
+            assert_eq!(s.read(id, &mut buf).expect("read").0, len);
+        }
+    }
+
     /// A server that did not opt into early data still resumes the handshake
     /// via PSK but rejects the 0-RTT. RFC 9001 §4.6: nothing is lost — the
     /// engine retransmits the rejected bytes at the 1-RTT level without the
@@ -10344,6 +10407,56 @@ mod tests {
             FrameIter::new(&payload).any(|f| matches!(f, Ok(Frame::Ack { .. }))),
             "the deferred ACK is emitted once there is room"
         );
+    }
+
+    /// The header of a CRYPTO frame — 4 bytes early in the stream, up to 11
+    /// far into it — comes out of `payload_cap` like its data. It used to be
+    /// written on top, so a carve that filled the room left behind another
+    /// packet took the datagram past its budget.
+    #[test]
+    fn crypto_payload_never_exceeds_the_room_left_for_it() {
+        let (mut c, mut s) = loopback_pair();
+        feed_flight(&mut c, &mut s);
+        for offset in [0u64, 16_384, 1 << 30] {
+            let mut buf = crate::quic::crypto_buf::CryptoBuf::with_offsets(0, offset);
+            buf.enqueue_outbound(&alloc::vec![0x42u8; 256 * 1024]);
+            *s.endpoint.bufs.at_mut(Level::Handshake) = buf;
+            for cap in (MIN_COALESCED_PAYLOAD..1200).step_by(7) {
+                let (payload, meta) = s
+                    .assemble_payload(Level::Handshake, PayloadScope::Full, cap)
+                    .expect("CRYPTO is pending");
+                assert!(
+                    payload.len() <= cap,
+                    "{} bytes at offset {} for a room of {cap}",
+                    payload.len(),
+                    meta.crypto_hints[0].offset,
+                );
+                assert!(payload.len() + 8 >= cap.min(1100), "the room is used");
+            }
+        }
+    }
+
+    /// A packet that owes the datagram its §14.1 padding brings it to
+    /// exactly 1200 bytes whatever is in front of it. One packet size used
+    /// to be out of reach: where the Length field went from one byte to two,
+    /// the datagram came out at 1201.
+    #[test]
+    fn coalesced_padding_is_exact() {
+        let (mut c, mut s) = loopback_pair();
+        feed_flight(&mut c, &mut s);
+        let least = s.packet_overhead(Level::Handshake) + MIN_COALESCED_PAYLOAD;
+        for used in 0..=1200 - least {
+            let mut buf = crate::quic::crypto_buf::CryptoBuf::new();
+            buf.enqueue_outbound(&[0x42]);
+            *s.endpoint.bufs.at_mut(Level::Handshake) = buf;
+            let room = s
+                .coalesce_room(Level::Handshake, 1200, used)
+                .expect("room for a Handshake packet");
+            let mut dg = alloc::vec![0u8; used];
+            s.build_packet_with_pad(Level::Handshake, Some((1200, used)), room, &mut dg)
+                .expect("a packet");
+            assert_eq!(dg.len(), 1200, "behind {used} bytes");
+        }
     }
 
     /// RFC 9000 §8.2.1 — a datagram carrying a PATH_CHALLENGE is expanded to
