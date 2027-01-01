@@ -1210,7 +1210,9 @@ fn enforce_name_constraints(
 ///   * rfc822Name — the SAN rfc822Name entries, or, when there are none, the
 ///     PKCS#9 `emailAddress` attributes of the subject DN (§4.2.1.10).
 ///   * uniformResourceIdentifier — the SAN URI entries; the constraint
-///     applies to each URI's host component ([`uri_in_subtree`]).
+///     applies to each URI's host component ([`uri_in_subtree`],
+///     [`uri_excluded_hit`]). A URI whose host parsers may disagree on is
+///     refused under any excluded subtree of this form.
 ///   * directoryName — the subject DN (unless empty) plus every SAN
 ///     directoryName entry, matched by RDN prefix ([`dn_in_subtree`]).
 ///   * otherName / x400Address / ediPartyName / registeredID — forms this
@@ -1493,8 +1495,9 @@ fn email_in_subtree(mailbox: &str, base: &str) -> bool {
 /// RFC 3986 does not allow it there (so a lenient parser keeps it in the
 /// userinfo/host), while WHATWG URL parsing treats it as `/` for the special
 /// schemes (`https://evil.example\@victim.example/` is a request to
-/// `evil.example`). Name-constraint checks evaluate both readings
-/// ([`uri_in_subtree`], [`uri_excluded_hit`]).
+/// `evil.example`). A permitted subtree must cover both readings
+/// ([`uri_in_subtree`]); an excluded one does not use this lenient reader at
+/// all ([`uri_excluded_hit`]).
 fn uri_host(uri: &str, backslash_ends_authority: bool) -> Option<&str> {
     let (scheme, rest) = uri.split_once(':')?;
     // RFC 3986 §3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
@@ -1535,13 +1538,115 @@ fn uri_in_subtree(uri: &str, base: &str) -> bool {
         && uri_host(uri, false).is_some_and(|host| host_in_subtree(host, base))
 }
 
+/// What [`strict_uri_host`] finds in a URI.
+#[derive(Debug, PartialEq, Eq)]
+enum UriHost<'a> {
+    /// A host name every URI parser agrees on.
+    Name(&'a str),
+    /// Certainly no host name: an IP-literal host, or a scheme that carries
+    /// no authority (`mailto:`, `urn:`).
+    NoName,
+    /// Anything else: parsers may disagree about the host.
+    Unclear,
+}
+
+/// The host of `uri`, when it is spelled so that every parser reads the same
+/// one: `scheme://[userinfo@]host[:port]` followed by `/`, `?`, `#` or the
+/// end, with a plain host name (letters, digits, `-`, `.`, no empty label)
+/// or an IP literal, and nothing but RFC 3986 characters — percent-escapes
+/// excepted — in the userinfo.
+///
+/// The WHATWG URL parser (browsers, Node, the Rust `url` crate) resolves a
+/// real host out of much more. For the schemes it calls special it ignores
+/// the number and direction of the slashes (`https:\\host/`, `https:/host/`,
+/// `https:host`, `https:///host/`) and percent-decodes the host
+/// (`host%2Eexample`), and it strips spaces around any URI. All of those are
+/// [`UriHost::Unclear`].
+fn strict_uri_host(uri: &str) -> UriHost<'_> {
+    let Some((scheme, rest)) = uri.split_once(':') else {
+        return UriHost::Unclear;
+    };
+    // RFC 3986 §3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
+    if !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+    {
+        return UriHost::Unclear;
+    }
+    let Some(rest) = rest.strip_prefix("//") else {
+        // No authority at all — unless a parser would look for one anyway:
+        // after any slash, and always under a WHATWG special scheme.
+        let special = ["http", "https", "ws", "wss", "ftp", "file"];
+        return if rest.starts_with(['/', '\\'])
+            || special.iter().any(|s| scheme.eq_ignore_ascii_case(s))
+        {
+            UriHost::Unclear
+        } else {
+            UriHost::NoName
+        };
+    };
+    // A `\` ends the authority for WHATWG only; it is valid in none of the
+    // parts below, so it makes the host unclear.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let hostport = match authority.split_once('@') {
+        None => authority,
+        // RFC 3986 §3.2.1: unreserved / sub-delims / ":". A second `@` lands
+        // in the host part, which refuses it.
+        Some((userinfo, hostport))
+            if userinfo
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:".contains(&b)) =>
+        {
+            hostport
+        }
+        Some(_) => return UriHost::Unclear,
+    };
+    let (host, port) = match hostport.strip_prefix('[') {
+        // `[…]` must hold an IPv6 address and nothing may sit between the
+        // bracket and the port.
+        Some(literal) => match literal.split_once(']') {
+            Some((address, port)) if parse_ipv6(address).is_some() => (None, port),
+            _ => return UriHost::Unclear,
+        },
+        None => {
+            let (host, port) = hostport.split_at(hostport.find(':').unwrap_or(hostport.len()));
+            (Some(host), port)
+        }
+    };
+    if !port.is_empty()
+        && !port
+            .strip_prefix(':')
+            .is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return UriHost::Unclear;
+    }
+    match host {
+        None => UriHost::NoName,
+        Some(host)
+            if host
+                .bytes()
+                .any(|b| !(b.is_ascii_alphanumeric() || b == b'-' || b == b'.'))
+                || crate::x509::cert::has_empty_dns_label(host) =>
+        {
+            UriHost::Unclear
+        }
+        Some(host) if looks_like_ip(host) => UriHost::NoName,
+        Some(host) => UriHost::Name(host),
+    }
+}
+
 /// Whether `uri` falls within the `excluded` URI subtree `base`. Fails
-/// closed: it is a hit when *either* reading of an ambiguous (`\`-bearing)
-/// authority falls within `base` (see [`uri_host`]); without a backslash the
-/// two readings coincide and this is [`uri_in_subtree`].
+/// closed: a URI whose host is not spelled unambiguously
+/// ([`strict_uri_host`]) may resolve to the excluded host in the application
+/// that consumes it, so it is a hit for every subtree. Only an empty `base`,
+/// which excludes nothing ([`host_in_subtree`]), has no hits at all.
 fn uri_excluded_hit(uri: &str, base: &str) -> bool {
-    uri_host(uri, true).is_some_and(|host| host_in_subtree(host, base))
-        || uri_host(uri, false).is_some_and(|host| host_in_subtree(host, base))
+    match strict_uri_host(uri) {
+        UriHost::Name(host) => host_in_subtree(host, base),
+        UriHost::NoName => false,
+        UriHost::Unclear => !base.is_empty(),
+    }
 }
 
 /// One `AttributeTypeAndValue` of an RDN: the type OID body, and the value's
@@ -6095,18 +6200,20 @@ mod tests {
 
     /// A URI whose host is an IP address, or which has no host at all,
     /// falls within no host-name subtree: refused under a permitted list,
-    /// untouched by an excluded one.
+    /// untouched by an excluded one. Where a parser could still find a host
+    /// (an empty authority, a missing scheme), the excluded list refuses it
+    /// too.
     #[test]
     fn nc_uri_without_host_name_matches_no_subtree() {
         use crate::x509::GeneralName::Uri;
         let cn = DistinguishedName::common_name("svc");
-        for uri in [
-            "https://10.0.0.1/",
-            "https://[2001:db8::1]:443/",
-            "mailto:alice@example.com",
-            "urn:example:foo",
-            "https:///nohost",
-            "//example.com/no-scheme",
+        for (uri, unclear) in [
+            ("https://10.0.0.1/", false),
+            ("https://[2001:db8::1]:443/", false),
+            ("mailto:alice@example.com", false),
+            ("urn:example:foo", false),
+            ("https:///nohost", true),
+            ("//example.com/no-scheme", true),
         ] {
             let pm = nc_ext(&[Uri("example.com".into())], &[], true);
             assert!(
@@ -6117,8 +6224,13 @@ mod tests {
                 "permitted: {uri}"
             );
             let ex = nc_ext(&[], &[Uri("example.com".into())], true);
-            leaf_under(ex, &cn, &[Uri(uri.into())])
-                .unwrap_or_else(|e| panic!("excluded: {uri}: {e:?}"));
+            match leaf_under(ex, &cn, &[Uri(uri.into())]) {
+                Ok(()) => assert!(!unclear, "excluded: {uri}"),
+                Err(e) => assert!(
+                    unclear && matches!(e, Error::BadCertificate),
+                    "excluded: {uri}: {e:?}"
+                ),
+            }
         }
     }
 
@@ -6956,6 +7068,96 @@ mod tests {
         }
         let nc = nc_ext(&[Uri(".example".into())], &[], true);
         leaf_under(nc, &cn, &ambiguous()).unwrap();
+    }
+
+    /// Regression: spellings `uri_host` cannot parse counted as "no host"
+    /// and so as outside every excluded subtree, while a WHATWG URL parser
+    /// resolves each of them to `victim.example`.
+    #[test]
+    fn nc_uri_whatwg_spellings_cannot_escape_excluded_subtree() {
+        use crate::x509::GeneralName::Uri;
+        let cn = DistinguishedName::common_name("uri");
+        let check = |uri: &str| {
+            let nc = nc_ext(&[], &[Uri("victim.example".into())], true);
+            leaf_under(nc, &cn, &[Uri(uri.into())])
+        };
+        for uri in [
+            "https:\\\\victim.example/",
+            "https:/victim.example/",
+            "https:\\victim.example/",
+            "https:victim.example",
+            "https:///victim.example/",
+            " https://victim.example/",
+            "https://victim%2Eexample/",
+            "https://victim.example /",
+            "HTTPS:/victim.example/",
+        ] {
+            assert!(
+                matches!(check(uri), Err(Error::BadCertificate)),
+                "{uri:?} accepted"
+            );
+        }
+        // Unambiguous URIs outside the subtree are unaffected.
+        for uri in [
+            "https://ok.example/a b\\c%20d?u=https:\\\\victim.example",
+            "https://user:pw@ok.example:8443/",
+            "spiffe://ok.example/ns/prod",
+            "urn:uuid:f81d4fae-7dec-11d0-a765-00a0c91e6bf6",
+            "mailto:a@victim.example",
+        ] {
+            check(uri).unwrap_or_else(|e| panic!("{uri:?}: {e:?}"));
+        }
+    }
+
+    #[test]
+    fn strict_uri_host_semantics() {
+        use super::UriHost::{Name, NoName, Unclear};
+        for (uri, want) in [
+            ("https://example.com", Name("example.com")),
+            ("https://example.com/p", Name("example.com")),
+            ("https://example.com?x", Name("example.com")),
+            ("https://example.com#x", Name("example.com")),
+            ("ldap://Example.COM.:389/dc=x", Name("Example.COM.")),
+            ("https://u:p@example.com:/", Name("example.com")),
+            ("https://10.0.0.1:8443/", NoName),
+            ("https://[::1]", NoName),
+            ("https://[::ffff:10.0.0.1]:443/", NoName),
+            ("mailto:a@example.com", NoName),
+            ("urn:isbn:123", NoName),
+            // Not an absolute URI.
+            ("", Unclear),
+            ("example.com", Unclear),
+            ("1http://example.com/", Unclear),
+            ("ht tp://example.com/", Unclear),
+            ("://example.com/", Unclear),
+            // Authority-less, but a parser may look for a host.
+            ("file:example.com", Unclear),
+            ("foo:/example.com", Unclear),
+            ("foo:\\\\example.com", Unclear),
+            // Empty or malformed hosts.
+            ("https://", Unclear),
+            ("https://u@/", Unclear),
+            ("https://.example.com/", Unclear),
+            ("https://example.com../", Unclear),
+            ("https://ex_ample.com/", Unclear),
+            ("https://example.com%2f/", Unclear),
+            ("https://example.com\\/", Unclear),
+            // Userinfo, port and bracket tricks.
+            ("https://a@b@example.com/", Unclear),
+            ("https://a%40b@example.com/", Unclear),
+            ("https://a\\@example.com/", Unclear),
+            ("https://example.com:80a/", Unclear),
+            ("https://example.com:80:80/", Unclear),
+            ("https://[example.com]/", Unclear),
+            ("https://[::1]example.com/", Unclear),
+            ("https://[::1/", Unclear),
+        ] {
+            assert_eq!(super::strict_uri_host(uri), want, "{uri:?}");
+        }
+        // An unclear URI is a hit for any subtree but the empty one.
+        assert!(super::uri_excluded_hit("https:/a.example/", "b.example"));
+        assert!(!super::uri_excluded_hit("https:/a.example/", ""));
+        assert!(!super::uri_excluded_hit("https://a.example/", ""));
     }
 
     #[test]
