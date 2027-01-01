@@ -33,12 +33,19 @@
 //! they are distinct [`BinaryCurveId`]s (a key keeps the OID it was loaded
 //! with), so keys on two aliases of the same curve do not agree.
 //!
+//! The example uses `OsRng` with `std`. On `no_std`, supply
+//! a platform generator implementing [`crate::rng::CryptoRngCore`].
+//!
 //! ```
 //! use purecrypto::ec::binary::{BinaryCurveId, BinaryPrivateKey};
 //! use purecrypto::hash::Sha256;
+//! # #[cfg(feature = "std")]
 //! use purecrypto::rng::OsRng;
 //!
+//! # #[cfg(feature = "std")]
 //! let mut rng = OsRng;
+//! # #[cfg(not(feature = "std"))]
+//! # let mut rng = purecrypto::rng::HmacDrbg::<purecrypto::hash::Sha256>::new(&[7; 32], b"doctest", &[]);
 //! let alice = BinaryPrivateKey::generate(BinaryCurveId::Sect283k1, &mut rng);
 //! let bob = BinaryPrivateKey::generate(BinaryCurveId::Sect283k1, &mut rng);
 //! let z1 = alice.diffie_hellman(&bob.public_key()).unwrap();

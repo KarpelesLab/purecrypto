@@ -43,12 +43,20 @@
 //!   [`chunk_offset`]). This is a hazmat primitive; the header-mode API above
 //!   is what applications should use.
 //!
+//! The example uses `OsRng` with `std`. On `no_std`, supply
+//! a platform generator implementing [`crate::rng::CryptoRngCore`].
+//!
 //! ```
 //! use purecrypto::chunked::{Cobblestone128, decrypt, encrypt};
+//! # #[cfg(feature = "std")]
 //! use purecrypto::rng::OsRng;
 //!
+//! # #[cfg(feature = "std")]
+//! let mut rng = OsRng;
+//! # #[cfg(not(feature = "std"))]
+//! # let mut rng = purecrypto::rng::HmacDrbg::<purecrypto::hash::Sha256>::new(&[7; 32], b"doctest", &[]);
 //! let key = [0x42u8; 16];
-//! let ct = encrypt::<Cobblestone128>(&key, b"app context", b"hello", &mut OsRng).unwrap();
+//! let ct = encrypt::<Cobblestone128>(&key, b"app context", b"hello", &mut rng).unwrap();
 //! assert_eq!(ct.len(), 56 + 5 + 16);
 //! assert_eq!(decrypt::<Cobblestone128>(&key, b"app context", &ct).unwrap(), b"hello");
 //! assert!(decrypt::<Cobblestone128>(&key, b"other context", &ct).is_err());

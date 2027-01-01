@@ -78,15 +78,23 @@
 //!
 //! # Example
 //!
+//! The example uses `OsRng` with `std`. On `no_std`, supply
+//! a platform generator implementing [`crate::rng::CryptoRngCore`].
+//!
 //! ```
 //! use purecrypto::dsa::{DsaParams, DsaPrivateKey, DsaSignature};
 //! use purecrypto::hash::Sha256;
+//! # #[cfg(feature = "std")]
 //! use purecrypto::rng::OsRng;
 //!
 //! # fn main() -> Result<(), purecrypto::dsa::Error> {
+//! # #[cfg(feature = "std")]
+//! let mut rng = OsRng;
+//! # #[cfg(not(feature = "std"))]
+//! # let mut rng = purecrypto::rng::HmacDrbg::<purecrypto::hash::Sha256>::new(&[7; 32], b"doctest", &[]);
 //! # let params = purecrypto::dsa::test_params_2048_256();
 //! // `params` is a (p, q, g) triple, typically parsed from a key file.
-//! let key = DsaPrivateKey::generate(params, &mut OsRng);
+//! let key = DsaPrivateKey::generate(params, &mut rng);
 //! let sig = key.sign::<Sha256>(b"message")?;
 //! let der = sig.to_der();
 //! key.public_key()

@@ -13,11 +13,18 @@
 //!
 //! # Quick start
 //!
-//! ```ignore
+//! The example uses `OsRng` with `std`. On `no_std`, supply
+//! a platform generator implementing [`crate::rng::CryptoRngCore`].
+//!
+//! ```
 //! use purecrypto::dh::{DhPrivateKey, group14};
+//! # #[cfg(feature = "std")]
 //! use purecrypto::rng::OsRng;
 //!
+//! # #[cfg(feature = "std")]
 //! let mut rng = OsRng;
+//! # #[cfg(not(feature = "std"))]
+//! # let mut rng = purecrypto::rng::HmacDrbg::<purecrypto::hash::Sha256>::new(&[7; 32], b"doctest", &[]);
 //! let alice = DhPrivateKey::generate(group14(), &mut rng);
 //! let alice_pub = alice.public_key();
 //! // ... send alice_pub.to_bytes() to Bob, receive bob_pub_bytes back ...
@@ -28,7 +35,7 @@
 //!     &bob_pub_bytes,
 //! )?;
 //! let shared = alice.shared_secret(&bob_pub)?;
-//! // Hash `shared.as_bytes()` (SHA-256 for group14, SHA-512 for group16+).
+//! # assert_eq!(shared.as_bytes(), bob.shared_secret(&alice_pub)?.as_bytes());
 //! # Ok::<_, purecrypto::dh::Error>(())
 //! ```
 //!
