@@ -1624,7 +1624,9 @@ impl ClientConnection {
     /// Errors with [`Error::NoUsableCipherSuites`] when a non-empty
     /// [`ClientConfig::cipher_suites`] restriction excludes every TLS 1.3
     /// suite — failing closed at construction instead of silently widening
-    /// the offer back to the defaults.
+    /// the offer back to the defaults — and with [`Error::IllegalParameter`]
+    /// when `server_name` or an ALPN protocol cannot be encoded (see
+    /// `check_client_names`).
     pub fn new<R: RngCore>(
         config: ClientConfig,
         server_name: &str,
@@ -1788,6 +1790,7 @@ impl ClientConnection {
         engine_mode: super::super::quic_hooks::EngineMode,
         hooks: Option<super::super::quic_hooks::BoxedHooks>,
     ) -> Result<Self, Error> {
+        super::common::check_client_names(server_name, &config.alpn_protocols)?;
         // An explicit `share_groups` (test drivers) wins; otherwise the
         // configured `key_share_groups`, then the default shares.
         let configured_shares = config.key_share_groups.clone();
@@ -2121,25 +2124,10 @@ impl ClientConnection {
                 });
                 outer_ch
             }
-            None => conn
-                .build_client_hello(
-                    random,
-                    String::from(server_name),
-                    &effective_suites,
-                    groups,
-                    share_groups,
-                    &[],
-                    None,
-                    None,
-                )
-                // Every input to CH1 is locally configured — the resumption
-                // ticket is length-checked before the session is adopted, so
-                // nothing a peer controls can overflow the encoder here.
-                .expect("locally configured ClientHello exceeds the TLS wire limits"),
-        };
-        #[cfg(not(feature = "ech"))]
-        let hello = conn
-            .build_client_hello(
+            // Fields that fit on their own (a long ALPN list, a ticket, the
+            // key shares) can still add up to an extension block past the
+            // wire limit: an error, like every other unusable configuration.
+            None => conn.build_client_hello(
                 random,
                 String::from(server_name),
                 &effective_suites,
@@ -2148,10 +2136,19 @@ impl ClientConnection {
                 &[],
                 None,
                 None,
-            )
-            // See the `ech` arm above: CH1 carries only locally configured
-            // material, so this cannot be driven by a peer.
-            .expect("locally configured ClientHello exceeds the TLS wire limits");
+            )?,
+        };
+        #[cfg(not(feature = "ech"))]
+        let hello = conn.build_client_hello(
+            random,
+            String::from(server_name),
+            &effective_suites,
+            groups,
+            share_groups,
+            &[],
+            None,
+            None,
+        )?;
 
         // Pre-set the transcript alg so the CH update settles the
         // ClientEarlyTrafficSecret derivation below at the right hash.
@@ -5976,6 +5973,44 @@ mod tests {
                 )]),
             )
             .unwrap();
+    }
+
+    /// A `server_name` or ALPN list the ClientHello cannot carry is refused
+    /// at construction. Each used to trip an encoder assertion (or an
+    /// `expect`) and panic, although host names commonly come from request
+    /// data.
+    #[test]
+    fn unencodable_names_are_an_error_not_a_panic() {
+        fn build(name: &str, alpn: Vec<Vec<u8>>) -> Result<(), Error> {
+            let mut config = ClientConfig::new(RootCertStore::new());
+            config.alpn_protocols = alpn;
+            let mut rng = HmacDrbg::<Sha256>::new(b"long-names", b"nonce", &[]);
+            ClientConnection::new(config, name, &mut rng).map(drop)
+        }
+        let refused = Err(Error::IllegalParameter);
+
+        assert_eq!(build(&"a".repeat(70_000), Vec::new()), refused);
+        assert_eq!(build(&"a".repeat(256), Vec::new()), refused);
+        build(&"a".repeat(255), Vec::new()).unwrap();
+        build("", Vec::new()).unwrap();
+
+        let h2 = b"h2".to_vec();
+        assert_eq!(
+            build("h", alloc::vec![h2.clone(), alloc::vec![b'x'; 256]]),
+            refused
+        );
+        assert_eq!(build("h", alloc::vec![h2.clone(), Vec::new()]), refused);
+        build("h", alloc::vec![h2, alloc::vec![b'x'; 255]]).unwrap();
+        // Entries that are fine one by one, but not as a list.
+        assert_eq!(
+            build("h", alloc::vec![alloc::vec![b'x'; 255]; 256]),
+            refused
+        );
+        // A list that fits its own extension, but not next to the others.
+        assert_eq!(
+            build("h", alloc::vec![alloc::vec![b'x'; 255]; 255]),
+            Err(Error::HandshakeFailure)
+        );
     }
 
     /// RFC 6066 §3: an IP-literal reference identity never goes out as SNI,

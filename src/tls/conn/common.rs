@@ -40,6 +40,31 @@ pub(crate) fn sni_host_name(server_name: &str) -> Option<&str> {
     (!server_name.is_empty() && !crate::tls::pki::is_ip_literal(server_name)).then_some(server_name)
 }
 
+/// Checks that the host name and ALPN protocols a client is configured with
+/// fit a ClientHello, whose encoders assert on a length that overflows its
+/// wire prefix. Both often come from request data (a URL, a proxy target)
+/// rather than trusted configuration, so they must be refused as an error
+/// before the hello is built.
+///
+/// * `server_name`: at most 255 bytes, the longest a DNS name can be
+///   (RFC 1035 §3.1). An empty name (no SNI) is fine.
+/// * ALPN (RFC 7301 §3.1): `opaque ProtocolName<1..2^8-1>` entries in a
+///   `ProtocolNameList` that, with its own length prefix, fits the
+///   extension body.
+///
+/// Errors with [`Error::IllegalParameter`].
+pub(crate) fn check_client_names(server_name: &str, alpn: &[Vec<u8>]) -> Result<(), Error> {
+    const MAX_SERVER_NAME_LEN: usize = 255;
+    const MAX_PROTOCOL_NAME_LIST_LEN: usize = u16::MAX as usize - 2;
+    let names_ok = alpn.iter().all(|p| (1..=255).contains(&p.len()));
+    let list_len: usize = alpn.iter().map(|p| 1 + p.len()).sum();
+    if server_name.len() > MAX_SERVER_NAME_LEN || !names_ok || list_len > MAX_PROTOCOL_NAME_LIST_LEN
+    {
+        return Err(Error::IllegalParameter);
+    }
+    Ok(())
+}
+
 /// A decoded inbound message handed to the state machine.
 pub(crate) enum Incoming {
     /// A complete handshake message, including its 4-byte header.
