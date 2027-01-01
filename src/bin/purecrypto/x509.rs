@@ -337,12 +337,7 @@ fn inspect(args: &Args, cert: &Certificate, out_form: Option<Form>, fields: bool
             [0, rest @ ..] if !rest.is_empty() => rest,
             _ => serial,
         };
-        writeln!(
-            text,
-            "serial={}",
-            crate::util::to_hex(magnitude).to_ascii_uppercase()
-        )
-        .unwrap();
+        writeln!(text, "serial={}", purecrypto::hex::encode_upper(magnitude)).unwrap();
     }
     if args.flag("-dates") {
         let validity = cert

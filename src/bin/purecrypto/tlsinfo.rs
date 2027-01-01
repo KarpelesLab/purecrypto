@@ -226,7 +226,7 @@ fn cid_hex(cid: &[u8]) -> String {
     if cid.is_empty() {
         "empty".to_string()
     } else {
-        crate::util::to_hex(cid)
+        purecrypto::hex::encode(cid)
     }
 }
 

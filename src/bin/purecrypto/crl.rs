@@ -10,7 +10,7 @@
 //! mistake an unreadable or forged CRL for an answer.
 
 use crate::pki::display_dn;
-use crate::util::{Args, die, from_hex, read_input, set_error_exit_status, terminal_safe, to_hex};
+use crate::util::{Args, die, from_hex, read_input, set_error_exit_status, terminal_safe};
 use purecrypto::x509::extension::KeyUsageBits;
 use purecrypto::x509::{Certificate, CertificateRevocationList};
 
@@ -52,7 +52,7 @@ fn magnitude(bytes: &[u8]) -> &[u8] {
 /// hex magnitude. The prefix is what makes it unambiguous — an unprefixed
 /// all-digit `-serial` is decimal.
 fn serial_display(serial: &[u8]) -> String {
-    format!("0x{}", to_hex(magnitude(serial)))
+    format!("0x{}", purecrypto::hex::encode(magnitude(serial)))
 }
 
 /// Parses `-serial`: `0x…` hex (the form `crl -text` and `ca issue` print;
@@ -105,7 +105,7 @@ fn text(crl: &CertificateRevocationList) {
     // RFC 5280 §5.2.3 cRLNumber: an unsigned big-endian magnitude of up to
     // 20 octets, so print it as hex rather than squeezing it into a u64.
     match crl.crl_number() {
-        Ok(Some(n)) => println!("    CRL Number:  0x{}", to_hex(&n)),
+        Ok(Some(n)) => println!("    CRL Number:  0x{}", purecrypto::hex::encode(&n)),
         Ok(None) => println!("    CRL Number:  (absent)"),
         Err(e) => die(format!("bad cRLNumber: {e}")),
     }

@@ -6,7 +6,7 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 
 use crate::util::{
-    Args, STREAM_BUFFER, claim_stdin, die, hex_pair, protect_key_file, reject_extra_positionals,
+    Args, STREAM_BUFFER, claim_stdin, die, protect_key_file, reject_extra_positionals,
     stream_with_buffer, terminal_safe, write_output,
 };
 use purecrypto::der::Base64;
@@ -47,7 +47,7 @@ fn record(sum: HashOutput, file: &str, format: Format<'_>, base64: bool, zero: b
     let digest = if base64 {
         Base64::Standard.encode(sum.as_slice())
     } else {
-        crate::util::to_hex(sum.as_slice())
+        purecrypto::hex::encode(sum.as_slice())
     };
     let mut path = Cow::Borrowed(file);
     let mut prefix = "";
@@ -81,9 +81,7 @@ fn parse<'a>(line: &'a str, label: &str, zero: bool, expected: &mut [u8]) -> Opt
         (first, rest.strip_prefix([' ', '*'])?)
     };
     if digest.len() == expected.len() * 2 {
-        for (&[a, b], dst) in digest.as_bytes().as_chunks::<2>().0.iter().zip(expected) {
-            *dst = hex_pair(a, b)?;
-        }
+        purecrypto::hex::decode_into(digest.as_bytes(), expected).ok()?;
     } else if digest.len() == Base64::Standard.encoded_len(expected.len())? {
         let len = expected.len();
         if Base64::Standard

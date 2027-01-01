@@ -143,6 +143,7 @@ known limitations for each row live in [docs/validation.md](docs/validation.md).
 | Feature | What it provides |
 | --- | --- |
 | `ct` (always on) | Branchless equality, selection, ordering, and `Choice` |
+| `hex` (always on) | Lowercase and uppercase hexadecimal, strict decoding into caller buffers, owned conversions with `alloc` |
 | `zeroize` (always on) | `Zeroize` / `ZeroizeOnDrop` traits and the `Zeroizing<T>` guard: volatile-store secret wiping, a drop-in for the `zeroize` crate |
 | `hash` | SHA-2, SHA-3 / Keccak, SHAKE, cSHAKE, KMAC, TupleHash, ParallelHash, TurboSHAKE, KangarooTwelve, BLAKE2b/2s/2X, BLAKE3, SM3, Whirlpool, Streebog, MD2/4/5, SHA-1, RIPEMD-160; HMAC and the `Mac` trait |
 | `legacy-hashes` | The rest of PHP `hash()`'s digests: RIPEMD-128/256/320, Tiger (3/4 passes, 128/160/192-bit), Snefru-256, GOST R 34.11-94 (test and CryptoPro S-boxes), HAVAL (128–256-bit × 3/4/5 passes); byte-compatible with PHP 8, interop only (opt-in) |

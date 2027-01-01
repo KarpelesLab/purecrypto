@@ -150,7 +150,7 @@ fn parse_num(args: &Args, flag: &str) -> Option<u64> {
 }
 
 fn sha256_hex(data: &[u8]) -> String {
-    crate::util::to_hex(&Sha256::digest(data))
+    purecrypto::hex::encode(Sha256::digest(data))
 }
 
 /// One line describing what the handshake negotiated — the interop matrix
@@ -1391,7 +1391,7 @@ fn serve_connection(
                     "stream {}: {} bytes received sha256={} from {addr} (no FIN before close)",
                     id.value(),
                     count,
-                    crate::util::to_hex(&hasher.finalize())
+                    purecrypto::hex::encode(hasher.finalize())
                 );
             }
             eprintln!("{}", ecn_line(conn));
@@ -1515,7 +1515,7 @@ fn serve_connection(
                     "stream {}: {} bytes received sha256={} from {addr}",
                     id.value(),
                     count,
-                    crate::util::to_hex(&hasher.finalize())
+                    purecrypto::hex::encode(hasher.finalize())
                 );
             }
             if n == 0 || fin {

@@ -72,7 +72,9 @@ impl core::error::Error for UnknownHashAlgorithm {}
 /// [`HashAlgorithm::MAX_OUTPUT_LEN`] bytes plus the actual length.
 ///
 /// Returned by [`HashAlgorithm::digest`] and [`Hasher::finalize`] so a
-/// runtime-selected hash can be taken without allocating.
+/// runtime-selected hash can be taken without allocating. Display, Debug
+/// and `{:x}` produce lowercase hexadecimal. Use `{:X}` for uppercase.
+/// Both hex formats keep leading zeros and support the alternate `0x` prefix.
 #[derive(Clone, Copy)]
 pub struct HashOutput {
     bytes: [u8; HashAlgorithm::MAX_OUTPUT_LEN],
@@ -123,16 +125,36 @@ impl Eq for HashOutput {}
 
 impl core::fmt::Debug for HashOutput {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        for b in self.as_slice() {
-            write!(f, "{b:02x}")?;
-        }
-        Ok(())
+        core::fmt::Display::fmt(self, f)
     }
 }
 
 impl core::fmt::Display for HashOutput {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        core::fmt::Debug::fmt(self, f)
+        let mut buf = [0u8; 2 * HashAlgorithm::MAX_OUTPUT_LEN];
+        f.write_str(crate::hex::encode_into(self, &mut buf).expect("digest fits"))
+    }
+}
+
+impl core::fmt::LowerHex for HashOutput {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut buf = [0u8; 2 * HashAlgorithm::MAX_OUTPUT_LEN];
+        f.pad_integral(
+            true,
+            "0x",
+            crate::hex::encode_into(self, &mut buf).expect("digest fits"),
+        )
+    }
+}
+
+impl core::fmt::UpperHex for HashOutput {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut buf = [0u8; 2 * HashAlgorithm::MAX_OUTPUT_LEN];
+        f.pad_integral(
+            true,
+            "0x",
+            crate::hex::encode_upper_into(self, &mut buf).expect("digest fits"),
+        )
     }
 }
 
@@ -1296,6 +1318,15 @@ mod tests {
             HashAlgorithm::Sha256.digest(alloc::vec![b'h', b'e', b'l', b'l', b'o']),
             expected
         );
+        for &alg in HashAlgorithm::ALL {
+            let digest = alg.digest("hello");
+            let lower = crate::hex::encode(digest);
+            assert_eq!(alloc::format!("{digest}"), lower);
+            assert_eq!(alloc::format!("{digest:?}"), lower);
+            assert_eq!(alloc::format!("{digest:x}"), lower);
+            assert_eq!(alloc::format!("{digest:#x}"), alloc::format!("0x{lower}"));
+            assert_eq!(alloc::format!("{digest:X}"), lower.to_ascii_uppercase());
+        }
         // `HashOutput` displays as lowercase hex.
         assert_eq!(
             alloc::format!("{expected}"),

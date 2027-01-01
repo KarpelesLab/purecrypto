@@ -67,6 +67,7 @@ mod readme_examples {}
 mod signature_policy_examples {}
 
 pub mod ct;
+pub mod hex;
 
 // Run-time CPU feature detection for the hardware backends (`no_std`-capable).
 mod cpu;

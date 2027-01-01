@@ -1023,44 +1023,19 @@ pub(crate) fn atomic_overwrite(path: &std::path::Path, data: &[u8], mode: u32) {
     }
 }
 
-pub(crate) fn encode_hex(bytes: &[u8], out: &mut [u8], upper: bool) {
-    let digits = if upper {
-        b"0123456789ABCDEF"
-    } else {
-        b"0123456789abcdef"
-    };
-    debug_assert_eq!(bytes.len() * 2, out.len());
-    for (&b, pair) in bytes.iter().zip(out.as_chunks_mut::<2>().0) {
-        pair[0] = digits[(b >> 4) as usize];
-        pair[1] = digits[(b & 15) as usize];
-    }
-}
-
-pub(crate) fn hex_pair(a: u8, b: u8) -> Option<u8> {
-    let hi = (a as char).to_digit(16)?;
-    let lo = (b as char).to_digit(16)?;
-    Some(((hi << 4) | lo) as u8)
-}
-
-/// Lowercase hex encoding.
-pub(crate) fn to_hex(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push(char::from_digit((b >> 4) as u32, 16).unwrap());
-        s.push(char::from_digit((b & 0xf) as u32, 16).unwrap());
-    }
-    s
-}
-
 /// Decodes a hex string (any case, ASCII whitespace ignored). Returns `None`
 /// on a non-hex character or odd length.
 pub(crate) fn from_hex(s: &str) -> Option<Vec<u8>> {
-    let mut digits = s.bytes().filter(|b| !b.is_ascii_whitespace());
-    let mut out = Vec::with_capacity(s.len() / 2);
-    while let Some(a) = digits.next() {
-        out.push(hex_pair(a, digits.next()?)?);
+    if s.as_bytes().iter().any(u8::is_ascii_whitespace) {
+        let digits = purecrypto::zeroize::Zeroizing::new(
+            s.bytes()
+                .filter(|c| !c.is_ascii_whitespace())
+                .collect::<Vec<_>>(),
+        );
+        purecrypto::hex::decode(digits.as_slice()).ok()
+    } else {
+        purecrypto::hex::decode(s).ok()
     }
-    Some(out)
 }
 
 /// Parses a CLI flag value as hex bytes, exiting with an error message

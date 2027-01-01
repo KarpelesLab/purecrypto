@@ -49,9 +49,14 @@ impl Codec {
                 .map(str::as_bytes)
                 .map_err(io::Error::other),
             Codec::Hex { upper } => {
-                let out = &mut out[..2 * data.len()];
-                crate::util::encode_hex(data, out, *upper);
-                Ok(out)
+                let encode = if *upper {
+                    purecrypto::hex::encode_upper_into
+                } else {
+                    purecrypto::hex::encode_into
+                };
+                encode(data, out)
+                    .map(str::as_bytes)
+                    .map_err(io::Error::other)
             }
         }
     }
@@ -61,17 +66,8 @@ impl Codec {
             Codec::Base64(mode) => mode
                 .decode_into(data, out)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
-            Codec::Hex { .. } => {
-                let (pairs, tail) = data.as_chunks::<2>();
-                if !tail.is_empty() {
-                    return Err(invalid("odd number of hexadecimal digits"));
-                }
-                for (&[a, b], dest) in pairs.iter().zip(out.iter_mut()) {
-                    *dest = crate::util::hex_pair(a, b)
-                        .ok_or_else(|| invalid("invalid hexadecimal digit"))?;
-                }
-                Ok(&out[..pairs.len()])
-            }
+            Codec::Hex { .. } => purecrypto::hex::decode_into(data, out)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
         }
     }
 }
@@ -117,7 +113,7 @@ impl OutputFormat {
     pub(crate) fn text(self, bytes: &[u8]) -> String {
         match self.0 {
             Some(Codec::Base64(mode)) => mode.encode(bytes),
-            Some(Codec::Hex { .. }) => crate::util::to_hex(bytes),
+            Some(Codec::Hex { .. }) => purecrypto::hex::encode(bytes),
             None => die("multiple digests require text output"),
         }
     }
