@@ -90,6 +90,24 @@ const sha256 = res.find((r) => r.name === 'SHA-256');
 check('streaming multi-hash == one-shot SHA-256("abc")',
   sha256.hex === 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
 
+const boundary = Uint8Array.from({ length: 2 * 65536 + 33 }, (_, i) => i & 0xff);
+const group = supp.filter((h) => [pc.HASH.SHA256, pc.HASH.BLAKE3].includes(h.id));
+const left = pc.multiHash(group);
+const right = pc.multiHash(group);
+left.updateChunk(boundary.subarray(0, 17));
+right.updateChunk(boundary.subarray(0, 65536));
+left.updateChunk(new Uint8Array(0));
+left.updateChunk(boundary.subarray(17));
+right.updateChunk(boundary.subarray(65536));
+const expected = group.map((h) => pc.toHex(pc.digest(h.id, boundary)));
+for (const stream of [left, right]) {
+  const values = stream.finish();
+  check('independent streams across scratch-buffer boundaries',
+    values.length === 2 && values.every((row, index) => row.hex === expected[index]));
+}
+check('empty file', pc.multiHash(group).finish()[0].hex ===
+  'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+
 const abandoned = pc.multiHash(supp);
 abandoned.updateChunk(pc.utf8('some data'));
 abandoned.dispose();

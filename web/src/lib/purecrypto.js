@@ -88,30 +88,28 @@ function put(bytes) {
 // grow-and-retry path, where a too-small buffer may already hold a partial
 // copy of the secret.
 function withOutput(cap, call, secret = false) {
-  let capacity = cap;
-  for (;;) {
+  for (let attempt = 0; ; attempt++) {
+    const capacity = cap;
     const outPtr = malloc(capacity);
-    const lenPtr = malloc(4);
-    dv().setUint32(lenPtr, capacity, true);
-    const status = call(outPtr, lenPtr);
-    const need = dv().getUint32(lenPtr, true);
-    const release = () => {
+    let lenPtr;
+    try {
+      lenPtr = malloc(4);
+      dv().setUint32(lenPtr, capacity, true);
+      const status = call(outPtr, lenPtr);
+      const need = dv().getUint32(lenPtr, true);
+      if (status === BUFFER_TOO_SMALL) {
+        if (attempt || need <= capacity) throw new PcError(status);
+        cap = need;
+      } else {
+        if (status !== OK) throw new PcError(status);
+        if (need > capacity) throw new Error('purecrypto: output length exceeds capacity');
+        return u8().slice(outPtr, outPtr + need);
+      }
+    } finally {
       if (secret) wipe(outPtr, capacity);
       free(outPtr, capacity);
-      free(lenPtr, 4);
-    };
-    if (status === BUFFER_TOO_SMALL) {
-      release();
-      capacity = need;
-      continue;
+      if (lenPtr) free(lenPtr, 4);
     }
-    if (status !== OK) {
-      release();
-      throw new PcError(status);
-    }
-    const out = u8().slice(addr(outPtr), addr(outPtr) + need);
-    release();
-    return out;
   }
 }
 
@@ -346,10 +344,15 @@ export function supportedHashes() {
 // contexts. Call dispose() when abandoning a stream before completion.
 export function multiHash(algs) {
   const hs = [];
+  // Allocate lazily, share one scratch area across algorithms and calls,
+  // and split oversized browser chunks to keep linear memory bounded.
+  const capacity = 64 * 1024;
+  let scratch;
   let closed = false;
   function dispose() {
     if (closed) return;
     closed = true;
+    if (scratch) freeSecret(scratch, capacity);
     for (const { h } of hs) wasm.pc_hash_free(h);
   }
   try {
@@ -366,18 +369,22 @@ export function multiHash(algs) {
     dispose,
     updateChunk(chunk) {
       if (closed) throw new Error('Hash stream closed');
-      if (!chunk.length) return;
-      const [p, l] = put(chunk);
       try {
-        for (const { h } of hs) {
-          const status = wasm.pc_hash_update(h, p, l);
-          if (status !== OK) throw new PcError(status);
+        if (!chunk.length) return;
+        scratch ??= malloc(capacity);
+        const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+        for (let offset = 0; offset < bytes.length; offset += capacity) {
+          const part = bytes.length <= capacity ? bytes : bytes.subarray(offset, offset + capacity);
+          // A hash update may grow memory and invalidate the previous view.
+          u8().set(part, scratch);
+          for (const { h } of hs) {
+            const status = wasm.pc_hash_update(h, scratch, part.length);
+            if (status !== OK) throw new PcError(status);
+          }
         }
       } catch (e) {
         dispose();
         throw e;
-      } finally {
-        free(p, l);
       }
     },
     finish() {
