@@ -749,6 +749,57 @@ fn sum_streams_checks_and_reports_each_file() {
 }
 
 #[test]
+fn sum_tagged_base64_and_partial_manifests() {
+    let dir = std::env::temp_dir().join(format!("pc_tagged_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("file) = (α)");
+    let b = dir.join("missing");
+    let (a, b) = (a.to_str().unwrap(), b.to_str().unwrap());
+    std::fs::write(a, b"abc").unwrap();
+    std::fs::write(b, b"def").unwrap();
+    let (text, err, ok) = run_capture(&["sum", "sha-256", "-tag", "-base64", a, b], b"");
+    assert!(ok, "{err}");
+    assert!(text.starts_with(if a.contains('\\') {
+        "\\SHA256 ("
+    } else {
+        "SHA256 ("
+    }));
+    assert!(text.contains(") = ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=\n"));
+    let check = ["sum", "sha256", "-c", "--ignore-missing", "--status"];
+    assert_eq!(
+        run_capture(&check, text.as_bytes()),
+        (String::new(), String::new(), true)
+    );
+    std::fs::remove_file(b).unwrap();
+    assert!(!run(&["sum", "sha256", "-c"], text.as_bytes()).1);
+    assert!(run(&check, text.as_bytes()).1);
+    let (out, err, ok) = run_capture(&["sum", "sha256", "-c", "-ignore-missing"], text.as_bytes());
+    assert!(ok && out.ends_with(": OK\n") && out.lines().count() == 1 && err.is_empty());
+    for bad in [
+        text.replace("SHA256", "SHA3-256"),
+        text.replace("ungW", "ππ"),
+        text.replace("Fa0=", "F==="),
+        text.replace("Fa0=", "Fa0"),
+        text.replace(") = ", ") "),
+    ] {
+        assert!(!run(&check, bad.as_bytes()).1, "{bad:?}");
+    }
+    std::fs::write(a, b"wrong").unwrap();
+    assert_eq!(
+        run_capture(&check, text.as_bytes()),
+        (String::new(), String::new(), false)
+    );
+    std::fs::remove_file(a).unwrap();
+    assert!(!run(&check, text.as_bytes()).1, "all files are missing");
+    std::fs::create_dir(a).unwrap();
+    assert!(
+        !run(&check, text.as_bytes()).1,
+        "directories must not be skipped"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn sum_rejects_malformed_records_and_invalid_modes() {
     let digest = "0".repeat(64);
     for bad in [
@@ -769,6 +820,12 @@ fn sum_rejects_malformed_records_and_invalid_modes() {
     for args in [
         &["sum", "shake128"][..],
         &["sum", "sha256", "-quiet"],
+        &["sum", "sha256", "-status"],
+        &["sum", "sha256", "-ignore-missing"],
+        &["sum", "sha256", "-tag", "-binary"],
+        &["sum", "sha256", "-c", "-tag"],
+        &["sum", "sha256", "-c", "-base64"],
+        &["sum", "sha256", "-c", "-quiet", "-status"],
         &["sum", "sha256", "-check", "-binary"],
         &["sum", "sha256", "-check", "-", "-"],
         &["sum", "sha256", "-check", "-out", "-"],

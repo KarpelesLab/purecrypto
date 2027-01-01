@@ -157,22 +157,35 @@ is a hex encoding of bytes, for example `617070` for the text `app`.
 purecrypto sum sha256 app.tar.gz notes.txt -out SHA256SUMS
 purecrypto sum sha256 -check SHA256SUMS
 sha256sum -c SHA256SUMS
+purecrypto sum sha256 -tag app.tar.gz notes.txt -out tagged.txt
+purecrypto sum sha256 -check -status -ignore-missing tagged.txt
+purecrypto sum blake2b-256 -tag -base64 app.tar.gz | purecrypto sum blake2b-256 -c
 sha256sum app.tar.gz notes.txt | purecrypto sum sha256 -c -quiet
 purecrypto sum blake3 -zero -- -report "file with spaces" > BLAKE3SUMS
 purecrypto sum blake3 -check -zero BLAKE3SUMS
 ```
 
 `sum ALGORITHM [FILE ...]` streams each file through one reusable buffer
-and writes GNU untagged checksums. Choose a fixed-size digest from
+and writes GNU untagged checksums by default. Choose a fixed-size digest from
 [`HashAlgorithm`](../src/hash/algorithm.rs). The default separator is two
 spaces. `-binary` (`-b`) uses a space and `*` instead. Both hash the original
-bytes. Newlines, carriage returns and backslashes in filenames are escaped.
+bytes. For BSD-style records like `SHA256 (notes.txt) = …`, use `-tag`
+instead of `-binary`. Use `-base64` with either format for standard padded
+Base64 digests. Newlines, carriage returns and backslashes in filenames are escaped.
 Use `-zero` (`-z`) on both commands for NUL-separated records with literal
 filenames. Filenames must be UTF-8.
 
-`-check` (`-c`) accepts one checksum file. It resolves paths from the
-current working directory, reports each result and exits nonzero on any
-mismatch, read error, malformed record or empty list. `-quiet` hides matches.
+`-check` (`-c`) accepts one checksum file. It recognizes tagged and untagged
+records and detects hexadecimal or Base64 digests. Tags must match the
+requested algorithm. Paths resolve from the current working directory.
+A mismatch, read error, malformed record or empty list causes a nonzero exit.
+
+- `-quiet` hides matches.
+- `-status` suppresses results and the failure summary. Input and format
+  errors still produce diagnostics. Use either `-quiet` or `-status`.
+- `-ignore-missing` skips missing files. At least one file must be checked.
+  Other read errors still fail the check.
+
 Blank lines and lines starting with `#` are skipped. Each record can be up
 to 1 MiB. Use a trusted list, since it names the files the command opens.
 Checksums alone do not authenticate a download.

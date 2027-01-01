@@ -48,10 +48,10 @@ for cert in ca.crt x509.crt; do
     "$pc" verify -CAfile ca/root.crt -verify_ip ::1 "$cert"
 done
 
-# GNU untagged format, including names that need escaping and the binary flag.
-files=('a plain file' $'new\nline' $'windows\\path')
+# GNU checksum formats, including names that need escaping and the binary flag.
+files=('another) = (file)' 'a plain file' $'new\nline' $'windows\\path')
 for file in "${files[@]}"; do printf 'message\0bytes' > "$file"; done
-for flag in '' -b -z; do
+for flag in '' -b -z --tag; do
     sha256sum ${flag:+"$flag"} -- "${files[@]}" > GNU
     "$pc" sum sha256 ${flag:+"$flag"} -- "${files[@]}" > pure
     cmp GNU pure
@@ -62,7 +62,15 @@ for flag in '' -b -z; do
         sha256sum -c --quiet pure
     fi
 done
-echo 'GNU SHA-256 checksums match'
+# Recent GNU coreutils supports Base64 and variable-width BLAKE2b.
+if cksum --help | grep -- --base64 >/dev/null; then
+    cksum -a blake2b -l 256 --base64 -- "${files[@]}" > GNU
+    "$pc" sum blake2b-256 -tag -base64 -- "${files[@]}" > pure
+    cmp GNU pure
+    "$pc" sum blake2b-256 -c -status GNU
+    cksum -c --status pure
+fi
+echo 'GNU checksums match'
 
 # Preserve the exact certificate and SPKI bytes, including the encoding
 # used for SHA-256 fingerprints and curl-compatible public-key pins.
