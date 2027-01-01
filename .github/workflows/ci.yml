@@ -199,10 +199,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Targets whose *only* coverage is a platform-specific `cfg` block that
-        # no other job ever compiles. Clippy does not lint `#[cfg(target_*)]`
-        # arms for other targets, so without this job those arms are never seen
-        # by a compiler at all.
+        # Compile platform-specific code that the host checks skip. Run the
+        # affected suites on i686 and compile all library tests to catch
+        # assumptions about the width of usize in test code too.
         #
         # * arm/thumbv7neon-unknown-linux-gnueabihf — the armv7 `getrandom(2)`
         #   raw-syscall arm in `src/rng/linux_getrandom.rs`. `linux-getrandom`
@@ -222,6 +221,8 @@ jobs:
             args: ""
           - target: riscv64gc-unknown-linux-gnu
             args: ""
+          - target: i686-unknown-linux-gnu
+            args: "--lib --all-features"
           # Neither target supports atomic read-modify-write. Check
           # fixed and heap-allocated RSA private-key state together.
           - target: thumbv6m-none-eabi
@@ -248,9 +249,17 @@ jobs:
         with:
           key: cross-${{ matrix.target }}
 
-      # Compile each platform-specific cfg without needing a native linker.
       - name: cargo check target features
+        if: matrix.target != 'i686-unknown-linux-gnu'
         run: cargo check --target ${{ matrix.target }} ${{ matrix.args }}
+
+      - name: Run QUIC, PSS, Poly1305, hash and codec tests with 32-bit pointers
+        if: matrix.target == 'i686-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-multilib
+          cargo test --target ${{ matrix.target }} ${{ matrix.args }} -- \
+            quic:: rsa::pss:: cipher::poly1305:: hash::multi:: hex:: der::base64::
 
       - uses: actions/setup-node@v7
         if: matrix.target == 'wasm32-wasip1'

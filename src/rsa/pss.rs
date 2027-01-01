@@ -448,7 +448,8 @@ mod tests {
         let pk = key.public_key();
         let mut r = HmacDrbg::<Sha256>::new(b"rsa-pss-huge-salt", b"nonce", &[]);
         let sig = key.sign_pss::<Sha256, _>(b"m", &mut r).unwrap();
-        for &slen in &[usize::MAX, usize::MAX - 1, usize::MAX / 2, 1 << 40, 300] {
+        let large = 1usize.checked_shl(40).unwrap_or(1 << 24);
+        for &slen in &[usize::MAX, usize::MAX - 1, usize::MAX / 2, large, 300] {
             assert_eq!(
                 key.sign_pss_with_salt_len::<Sha256, _>(b"m", slen, &mut r),
                 Err(Error::MessageTooLong),

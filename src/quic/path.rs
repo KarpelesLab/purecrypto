@@ -349,7 +349,7 @@ mod tests {
         p.note_sent(5);
         p.note_recv(5);
         assert_eq!((p.bytes_sent, p.bytes_recv), (200, 100));
-        assert!(Path::validated().can_send(1 << 40));
+        assert!(Path::validated().can_send(usize::MAX));
     }
 
     #[test]
