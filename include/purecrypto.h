@@ -1080,11 +1080,11 @@ pc_status pc_tls_alpn_selected(const PcTls *tls, uint8_t *out, size_t *out_len);
  * with *out_len = 0. The result is a claim: look it up in the list of names
  * you serve. */
 pc_status pc_tls_peer_server_name(const PcTls *tls, uint8_t *out, size_t *out_len);
-/* The peer's leaf certificate (DER), or PC_BAD_ENCODING when there is none.
- * Depending on the protocol version it is available as soon as the message
- * arrives, BEFORE it has been verified or the peer has proved it holds the
- * key, and stays available after a handshake that failed on it. Do not act on
- * it (pinning, authorization) until pc_tls_is_handshake_complete returns 1. */
+/* The peer's leaf certificate (DER), or PC_BAD_ENCODING when there is none:
+ * the peer sent none, or has not yet proved that it holds the key, or the
+ * handshake failed. The proof can come BEFORE the handshake is complete, and
+ * the handshake can still fail: do not grant anything on the certificate
+ * until pc_tls_is_handshake_complete returns 1. */
 pc_status pc_tls_peer_certificate(const PcTls *tls, uint8_t *out, size_t *out_len);
 
 /* DTLS-only: timeout machinery. All three functions use one monotonic clock of
@@ -1309,12 +1309,11 @@ pc_status pc_quic_set_peer_addr(PcQuic *q,
 /* Negotiated ALPN protocol id (e.g. "h3"), written to `out`. While the
  * handshake has not selected one yet, `*out_len` is set to 0 and PC_OK is
  * returned. The peer leaf certificate is the DER as presented in the TLS
- * 1.3 handshake, or PC_BAD_ENCODING when the peer has sent none. It is
- * available as soon as the message arrives, BEFORE it has been verified or
- * the peer has proved it holds the key, and stays available after a handshake
- * that failed on it. Do not act on it (pinning, authorization) until
- * pc_quic_is_handshake_complete reports 1. Both follow the usual
- * out-buffer convention: `*out_len` is capacity in, length out
+ * 1.3 handshake, or PC_BAD_ENCODING when the peer has sent none or has not
+ * yet proved that it holds the key. The proof can come BEFORE the handshake
+ * is complete, and the handshake can still fail: do not grant anything on
+ * the certificate until pc_quic_is_handshake_complete reports 1. Both follow
+ * the usual out-buffer convention: `*out_len` is capacity in, length out
  * (PC_BUFFER_TOO_SMALL when the capacity is insufficient). */
 pc_status pc_quic_negotiated_alpn(const PcQuic *q, uint8_t *out, size_t *out_len);
 pc_status pc_quic_peer_certificate(const PcQuic *q, uint8_t *out, size_t *out_len);

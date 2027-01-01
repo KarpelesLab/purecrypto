@@ -2730,8 +2730,10 @@ impl QuicConnection {
     }
 
     /// The peer's certificate chain (leaf first, DER), as presented
-    /// during the TLS 1.3 handshake. Empty until the Certificate message
-    /// has been processed (and on a server whose client sent none).
+    /// during the TLS 1.3 handshake. Empty until the peer has proven that
+    /// it holds the leaf's key: on a client once the server's
+    /// `CertificateVerify` has verified, on a server once the handshake has
+    /// completed (and always when the client sent none).
     ///
     /// Mirrors [`crate::tls::Connection::peer_certificates`], so callers
     /// can run the same post-handshake checks (public-key pinning,

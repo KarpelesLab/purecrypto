@@ -1486,10 +1486,11 @@ pub unsafe extern "C" fn pc_tls_alpn_selected(
 }
 
 /// Writes the peer's leaf certificate DER to `out`, or
-/// [`PcStatus::BadEncoding`] when the peer has sent none.
+/// [`PcStatus::BadEncoding`] when the peer has sent none or has not yet
+/// proved that it holds the key, and after a handshake that failed.
 ///
-/// Depending on the protocol version, the certificate is available as soon as
-/// the message arrives, before it has been verified: only act on it once
+/// The proof can come before the handshake is complete, and the handshake
+/// can still fail: only grant anything on the certificate once
 /// [`pc_tls_is_handshake_complete`] returns 1.
 ///
 /// # Safety

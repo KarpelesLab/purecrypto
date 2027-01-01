@@ -1449,10 +1449,11 @@ pub unsafe extern "C" fn pc_quic_negotiated_alpn(
 }
 
 /// Writes the peer's leaf certificate DER to `out`, or
-/// [`PcStatus::BadEncoding`] when the peer has sent none.
+/// [`PcStatus::BadEncoding`] when the peer has sent none or has not yet
+/// proved that it holds the key.
 ///
-/// The certificate is available as soon as the message arrives, before it
-/// has been verified: only act on it once
+/// The proof can come before the handshake is complete, and the handshake
+/// can still fail: only grant anything on the certificate once
 /// [`pc_quic_is_handshake_complete`] reports 1.
 ///
 /// # Safety

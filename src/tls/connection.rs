@@ -1678,7 +1678,13 @@ impl Connection {
         }
     }
 
-    /// The peer's certificate chain (leaf first, DER).
+    /// The peer's certificate chain (leaf first, DER) — on a server's
+    /// resumed session, the client leaf its ticket recorded.
+    ///
+    /// Empty until the peer has proven that it holds the leaf's key (or the
+    /// session), which can be before the handshake completes, and after a
+    /// handshake that failed. An established connection keeps reporting it
+    /// after it closes.
     pub fn peer_certificates(&self) -> &[Vec<u8>] {
         match &self.inner {
             Engine::ClientTls13(c) => c.peer_certificates(),
