@@ -82,7 +82,9 @@ impl JwsSignature {
         Ok(())
     }
 
-    /// The protected header.
+    /// The protected header. It is covered by this signature, so it is
+    /// authenticated only once this very signature has verified: see
+    /// [`Jws::verify_signed`].
     pub fn protected(&self) -> &Object {
         &self.protected
     }
@@ -103,7 +105,10 @@ impl JwsSignature {
         SigAlg::from_name(name).ok_or(Error::UnsupportedAlgorithm)
     }
 
-    /// The `kid` from either header, if any.
+    /// The `kid` from either header, if any. It is a hint for finding the
+    /// key and may come from the unprotected header, so it does not say who
+    /// signed, even on a signature that verified. The key that
+    /// [`Jws::verify_signed_with_set`] returns does.
     pub fn kid(&self) -> Option<&str> {
         self.protected.get_str("kid").ok().flatten().or_else(|| {
             self.header
@@ -202,7 +207,17 @@ impl Jws {
         &self.payload
     }
 
-    /// The signatures (one for the compact and flattened serializations).
+    /// The signatures (one for the compact and flattened serializations),
+    /// **unverified**.
+    ///
+    /// A general-JSON JWS carries up to [`MAX_SIGNATURES`] of them, and
+    /// [`parse`](Self::parse) accepts that form wherever a compact token is
+    /// expected. [`verify`](Self::verify) succeeds when any one signature
+    /// verifies; the others may have been added by anybody. Never take a
+    /// header parameter (`kid`, `typ`, ...) from an entry picked out of this
+    /// list after a successful `verify`: use the signature that
+    /// [`verify_signed`](Self::verify_signed) or
+    /// [`verify_signed_with_set`](Self::verify_signed_with_set) returns.
     pub fn signatures(&self) -> &[JwsSignature] {
         &self.signatures
     }
@@ -210,11 +225,23 @@ impl Jws {
     /// Verifies the JWS with `key` and returns the payload. Succeeds when
     /// any one signature verifies under the key; `key`'s `alg`, `use` and
     /// `key_ops` must permit the signature's algorithm.
+    ///
+    /// Only the payload is authenticated by this. To use a header parameter
+    /// as well, call [`verify_signed`](Self::verify_signed).
     pub fn verify(&self, key: &Jwk) -> Result<&[u8], Error> {
+        self.verify_signed(key).map(|(payload, _)| payload)
+    }
+
+    /// [`verify`](Self::verify), returning the signature that verified along
+    /// with the payload. Its [`protected`](JwsSignature::protected) header is
+    /// the only header of the message that is authenticated: its unprotected
+    /// [`header`](JwsSignature::header) is not, nor is anything in the other
+    /// [`signatures`](Self::signatures).
+    pub fn verify_signed(&self, key: &Jwk) -> Result<(&[u8], &JwsSignature), Error> {
         let mut last = Error::Verification;
         for sig in &self.signatures {
             match sig.verify(&self.payload_b64, key) {
-                Ok(()) => return Ok(&self.payload),
+                Ok(()) => return Ok((&self.payload, sig)),
                 Err(e) => last = e,
             }
         }
@@ -224,7 +251,23 @@ impl Jws {
     /// Verifies the JWS with the key from `keys` selected by the header's
     /// `kid` (or, without one, the single key fitting the algorithm) and
     /// returns the payload.
+    ///
+    /// This does not tell which key of the set signed. When that matters,
+    /// call [`verify_signed_with_set`](Self::verify_signed_with_set).
     pub fn verify_with_set(&self, keys: &JwkSet) -> Result<&[u8], Error> {
+        self.verify_signed_with_set(keys)
+            .map(|(payload, _, _)| payload)
+    }
+
+    /// [`verify_with_set`](Self::verify_with_set), returning the signature
+    /// that verified and the key it verified under along with the payload.
+    /// The key identifies the signer; of the headers, only the
+    /// [`protected`](JwsSignature::protected) header of the returned
+    /// signature is authenticated (see [`verify_signed`](Self::verify_signed)).
+    pub fn verify_signed_with_set<'a, 'k>(
+        &'a self,
+        keys: &'k JwkSet,
+    ) -> Result<(&'a [u8], &'a JwsSignature, &'k Jwk), Error> {
         let mut last = Error::Verification;
         for sig in &self.signatures {
             let alg = match sig.alg() {
@@ -245,7 +288,7 @@ impl Jws {
                 }
             };
             match sig.verify(&self.payload_b64, key) {
-                Ok(()) => return Ok(&self.payload),
+                Ok(()) => return Ok((&self.payload, sig, key)),
                 Err(e) => last = e,
             }
         }
@@ -681,6 +724,55 @@ mod tests {
         // Header names must be disjoint; `alg` only in the protected header.
         let dup = flattened.replace(r#""header":{"kid""#, r#""header":{"alg":"ES256","kid""#);
         assert_eq!(Jws::parse(&dup).unwrap_err(), Error::Malformed);
+    }
+
+    /// A token signed by `A`, re-serialized with a forged entry in front
+    /// that claims `B`: the payload verifies, and the caller must be able to
+    /// tell that it was `A`'s signature that did.
+    #[test]
+    fn verified_signature_is_identified() {
+        let a = Jwk::oct(&[0xaa; 32]).with_kid("A");
+        let b = Jwk::oct(&[0xbb; 32]).with_kid("B");
+        let mut set = JwkSet::new();
+        set.push(b.clone()).unwrap();
+        set.push(a.clone()).unwrap();
+        let mut typ = Object::new();
+        typ.insert_str("typ", "user+jwt").unwrap();
+        let token =
+            Jws::sign_compact_with_header(&a, SigAlg::HS256, &typ, b"payload", &mut rng()).unwrap();
+        let parts: Vec<&str> = token.split('.').collect();
+        let forged = base64url::encode(br#"{"alg":"HS256","kid":"B","typ":"admin+jwt"}"#);
+        let jws = Jws::parse(&alloc::format!(
+            r#"{{"payload":"{}","signatures":[{{"protected":"{forged}","signature":"AA"}},{{"protected":"{}","signature":"{}"}}]}}"#,
+            parts[1],
+            parts[0],
+            parts[2]
+        ))
+        .unwrap();
+        assert_eq!(jws.verify(&a).unwrap(), b"payload");
+        assert_eq!(jws.verify_with_set(&set).unwrap(), b"payload");
+        assert_eq!(jws.signatures()[0].kid(), Some("B"));
+
+        let (payload, sig) = jws.verify_signed(&a).unwrap();
+        assert_eq!(payload, b"payload");
+        assert!(core::ptr::eq(sig, &jws.signatures()[1]));
+        assert_eq!(sig.kid(), Some("A"));
+        assert_eq!(sig.protected().require_str("typ").unwrap(), "user+jwt");
+
+        let (payload, sig, key) = jws.verify_signed_with_set(&set).unwrap();
+        assert_eq!(payload, b"payload");
+        assert!(core::ptr::eq(sig, &jws.signatures()[1]));
+        assert!(core::ptr::eq(key, &set.keys()[1]));
+        assert_eq!(key.kid(), Some("A"));
+
+        // No signature of `B`'s is there.
+        assert_eq!(jws.verify_signed(&b).unwrap_err(), Error::Verification);
+        let mut only_b = JwkSet::new();
+        only_b.push(b).unwrap();
+        assert_eq!(
+            jws.verify_signed_with_set(&only_b).unwrap_err(),
+            Error::NoKey
+        );
     }
 
     /// RFC 8037 Appendix A.4 / A.5 — Ed25519 (deterministic).

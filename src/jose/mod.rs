@@ -40,6 +40,11 @@
 //!   directions.
 //! * `jwk`, `jku`, `x5c` and `x5u` header parameters are never used to
 //!   select a key. `crit` is rejected: no extension header is understood.
+//! * A general-JSON JWS verifies when any one of its signatures does, and
+//!   the others may have been added by anybody. Code that acts on a header
+//!   parameter (`typ`, `cty`) or needs to know which key signed must use
+//!   what [`Jws::verify_signed`] / [`Jws::verify_signed_with_set`] return,
+//!   not an entry of [`Jws::signatures`].
 //! * A JWK Set is rejected when it mixes public and private/secret keys
 //!   ([`Error::MixedKeySet`]) or repeats a `kid` ([`Error::DuplicateKid`]);
 //!   selecting a key without a `kid` is only allowed when exactly one key
