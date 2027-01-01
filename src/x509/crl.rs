@@ -766,20 +766,31 @@ impl CertificateRevocationList {
         Ok(out)
     }
 
-    /// Whether `serial_be` (the raw INTEGER body, with at most one leading
-    /// `0x00`) is revoked by this CRL.
+    /// Whether `serial_be`, an unsigned big-endian serial number of any
+    /// width, is revoked by this CRL.
     ///
-    /// Comparison is on the *magnitude*: a leading sign-protection `0x00`
-    /// is stripped from both sides, so `02 02 00 7F` matches `7F`.
+    /// Comparison is on the *magnitude*: every leading zero octet is
+    /// stripped from both sides, so the raw INTEGER body (`00 9A 2B`), the
+    /// bare value (`9A 2B`) and a fixed-width, zero-padded form
+    /// (`00 00 00 00 00 00 9A 2B`) all name the same certificate. An empty
+    /// slice is the number zero.
     pub fn is_revoked(&self, serial_be: &[u8]) -> Result<bool, Error> {
-        let needle = strip_leading_sign_zero(serial_be);
+        let needle = serial_magnitude(serial_be);
         for e in self.entries()? {
-            if strip_leading_sign_zero(&e.serial) == needle {
+            if serial_magnitude(&e.serial) == needle {
                 return Ok(true);
             }
         }
         Ok(false)
     }
+}
+
+/// Strips every leading zero octet of an unsigned big-endian serial number,
+/// so two encodings of the same value compare equal whatever their width.
+/// Zero is the empty slice.
+fn serial_magnitude(bytes: &[u8]) -> &[u8] {
+    let start = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
+    &bytes[start..]
 }
 
 /// Strips a single permitted leading `0x00` (the strict-DER positive-sign
@@ -896,6 +907,43 @@ mod tests {
         assert!(crl.is_revoked(&[0x00, 0x01]).unwrap());
         // A different serial: not revoked.
         assert!(!crl.is_revoked(&[0x07]).unwrap());
+    }
+
+    /// A caller may hold the serial in a fixed-width field (a `uint64_t`, a
+    /// 20-byte database column, `BN_bn2binpad` output): any number of leading
+    /// zero octets names the same certificate. Stripping only one reported a
+    /// revoked serial as not revoked.
+    #[test]
+    fn is_revoked_ignores_every_leading_zero() {
+        let key = rsa_a();
+        let mut b = CrlBuilder::new(&issuer_dn(), Time::utc(2026, 1, 1, 0, 0, 0), None);
+        let when = Time::utc(2026, 2, 1, 0, 0, 0);
+        b.revoke(&[0x1a, 0x2b], when.clone(), None);
+        // High bit set: the DER INTEGER carries a sign octet of its own.
+        b.revoke(&[0x9a, 0x2b], when.clone(), None);
+        b.revoke(&[0x00], when, None);
+        let crl = b.sign(&CertSigner::Rsa(&key)).unwrap();
+
+        let padded = |magnitude: &[u8], width: usize| {
+            let mut v = alloc::vec![0u8; width - magnitude.len()];
+            v.extend_from_slice(magnitude);
+            v
+        };
+        for width in [2, 3, 4, 8, 20, 32] {
+            for serial in [[0x1a, 0x2b], [0x9a, 0x2b]] {
+                let s = padded(&serial, width);
+                assert!(crl.is_revoked(&s).unwrap(), "{s:02x?}");
+            }
+            // Serial zero, in any width.
+            assert!(crl.is_revoked(&padded(&[], width)).unwrap());
+            // Only *leading* zeros are padding; other values stay distinct.
+            for other in [[0x1a, 0x2c], [0x2b, 0x00], [0x00, 0x2b]] {
+                let s = padded(&other, width);
+                assert!(!crl.is_revoked(&s).unwrap(), "{s:02x?}");
+            }
+        }
+        assert!(!crl.is_revoked(&[0x1a, 0x2b, 0x00]).unwrap());
+        assert!(!crl.is_revoked(&[0x1a, 0x00, 0x2b]).unwrap());
     }
 
     /// An `id-RSASSA-PSS` CRL signature carries its `RSASSA-PSS-params`
