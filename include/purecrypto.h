@@ -1090,7 +1090,8 @@ pc_status pc_tls_peer_certificate(const PcTls *tls, uint8_t *out, size_t *out_le
 /* DTLS-only: timeout machinery. All three functions use one monotonic clock of
  * the caller's that starts at 0 with the connection: pc_dtls_next_timeout
  * reports the time at which to call pc_dtls_on_timeout, not how long to wait,
- * and *has_timeout == 0 when no retransmission is scheduled. */
+ * and *has_timeout == 0 when neither a retransmission nor the deadline of an
+ * unfinished handshake is scheduled. */
 pc_status pc_dtls_next_timeout(const PcTls *tls,
                                uint64_t *seconds_out, uint32_t *nanos_out,
                                int32_t *has_timeout);
@@ -1098,7 +1099,13 @@ pc_status pc_dtls_on_timeout(PcTls *tls, uint64_t now_seconds, uint32_t now_nano
 /* Advances the engine's clock (the one pc_dtls_next_timeout / on_timeout
  * use). Call it before pc_tls_feed: a flight queued while a datagram is
  * processed arms its retransmission timer relative to the last time the
- * engine was told. Older times are ignored. */
+ * engine was told. Older times are ignored.
+ * A server's address-validation cookies do not age on this clock but on the
+ * system clock. Only where there is no system clock (wasm32-unknown-unknown)
+ * are they stamped and validated with it as well: there it must not start at
+ * 0 with the connection but be an absolute, advancing clock shared by all of
+ * a listener's connections, or a captured cookie stays valid until the cookie
+ * secret is replaced. */
 pc_status pc_dtls_set_now(PcTls *tls, uint64_t now_seconds, uint32_t now_nanos);
 /* *pending = 1 while the handshake is not known to be over on BOTH sides
  * (a DTLS 1.3 client's Finished is unacknowledged, a server's client has not

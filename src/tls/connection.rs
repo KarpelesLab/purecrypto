@@ -2376,7 +2376,24 @@ impl Connection {
         }
     }
 
-    /// DTLS: next retransmit timeout. None on TLS variants.
+    /// DTLS: the time, on the clock of [`set_now`](Self::set_now), at which
+    /// to call [`on_timeout`](Self::on_timeout) next. `None` when nothing is
+    /// scheduled, and on TLS variants.
+    ///
+    /// This is not only for retransmissions (and, on DTLS 1.3, delayed
+    /// ACKs): an unfinished handshake also has a deadline. Once the peer has
+    /// begun to answer there may be nothing left to retransmit, but the timer
+    /// runs on to the end of the retransmission budget, about two minutes.
+    /// A handshake the peer abandons closes then, drops what it had
+    /// buffered, and reports `None` from there on. Only progress the peer
+    /// has authenticated lifts the deadline (its Finished, on DTLS 1.2) or
+    /// restarts it (any handshake message, on DTLS 1.3). Keep calling
+    /// `on_timeout` for as long as this returns a time, or abandoned
+    /// handshakes are never given up.
+    ///
+    /// There is no such deadline on a server before a client has passed the
+    /// cookie exchange, nor while the handshake waits for this side's
+    /// external signature.
     pub fn next_timeout(&self) -> Option<Duration> {
         match &self.inner {
             #[cfg(feature = "dtls")]
@@ -2391,8 +2408,9 @@ impl Connection {
         }
     }
 
-    /// DTLS: notify the engine that the retransmit deadline has elapsed.
-    /// No-op on TLS variants.
+    /// DTLS: notify the engine that the time
+    /// [`next_timeout`](Self::next_timeout) returned has come. No-op on TLS
+    /// variants.
     #[cfg_attr(not(feature = "dtls"), allow(unused_variables))]
     pub fn on_timeout(&mut self, now: Duration) {
         match &mut self.inner {

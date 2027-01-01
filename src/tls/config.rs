@@ -321,8 +321,10 @@ pub struct Config {
     pub ticket_key: Option<Secret32>,
     /// Cap on bytes the server accepts as 0-RTT early data. `0` = no 0-RTT.
     pub max_early_data_size: u32,
-    /// 0-RTT replay protection (TLS 1.3 / DTLS 1.3 server). `None` = skip
-    /// the check.
+    /// Replay protection for 0-RTT (TLS 1.3 / DTLS 1.3 server) and for DTLS
+    /// 1.3 resumptions answered without a cookie exchange, with or without
+    /// early data (see [`ConfigBuilder::replay_window`]). `None` = skip the
+    /// check.
     #[cfg(feature = "std")]
     pub replay_window: Option<ReplayWindow>,
 
@@ -1398,6 +1400,16 @@ impl ConfigBuilder {
         self
     }
     /// TLS 1.3 / DTLS 1.3 server: shared anti-replay set for 0-RTT.
+    ///
+    /// A DTLS 1.3 server that requires cookies also records resumptions
+    /// without early data. A resumption from the address its ticket was
+    /// issued to, with a fresh ticket age, skips the cookie exchange
+    /// (RFC 9147 §5.1), and the window keeps a copy of its ClientHello from
+    /// doing so again: sent with a spoofed source address, the copy would
+    /// make the server send a flight there. A resumption the window has seen
+    /// before, or has no room for, is not refused; it takes the cookie
+    /// exchange. Size the window for the rate of all such resumptions, not
+    /// only of those with early data.
     #[cfg(feature = "std")]
     pub fn replay_window(mut self, window: ReplayWindow) -> Self {
         self.inner.replay_window = Some(window);

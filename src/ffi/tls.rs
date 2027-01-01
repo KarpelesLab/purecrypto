@@ -1630,8 +1630,9 @@ pub unsafe extern "C" fn pc_tls_renegotiation_limit_exceeded(tls: *const PcTls) 
     })
 }
 
-/// DTLS: returns the time `(seconds, nanos)` of the next retransmission on the
-/// clock [`pc_dtls_on_timeout`] takes — a deadline, not the time left — with
+/// DTLS: returns the time `(seconds, nanos)` of the next retransmission, or of
+/// the deadline of an unfinished handshake, on the clock
+/// [`pc_dtls_on_timeout`] takes — a deadline, not the time left — with
 /// `has_timeout` set to 1 if a timeout is currently scheduled and 0
 /// otherwise. Returns [`PcStatus::Unsupported`] for TLS connections (all
 /// three outputs are then 0).
@@ -1714,6 +1715,14 @@ pub unsafe extern "C" fn pc_dtls_on_timeout(
 /// while a datagram is processed arms its retransmission timer relative to
 /// the last time the engine was told. Older times are ignored. Returns
 /// [`PcStatus::Unsupported`] for TLS connections.
+///
+/// A server's address-validation cookies do not age on this clock but on the
+/// system clock, so its epoch is the caller's choice. Only where there is no
+/// system clock (`wasm32-unknown-unknown`) are cookies stamped and validated
+/// with it as well: there it must be an absolute, advancing clock shared by
+/// all of a listener's connections. One that starts over with each
+/// connection leaves a captured cookie valid until the cookie secret is
+/// replaced.
 ///
 /// # Safety
 /// `tls` valid.
