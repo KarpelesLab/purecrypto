@@ -21,16 +21,8 @@ use crate::tlsinfo::{self, Role};
 use crate::util::{Args, die, load_cert_chain, open_keylog, parse_alpn, zero_buf};
 use purecrypto::rng::OsRng;
 use purecrypto::tls::{
-    ClientAuth, Config, Connection, HandshakeStatus, ProtocolVersion as PcVersion, RootCertStore,
-    SigningKey,
+    ClientAuth, Config, Connection, HandshakeStatus, ProtocolVersion as PcVersion, SigningKey,
 };
-
-/// Loads a PEM CA bundle into a RootCertStore.
-fn load_roots_file(path: &str) -> RootCertStore {
-    let mut store = RootCertStore::new();
-    crate::util::load_pem_certs_into(path, |pem| store.add_pem(pem));
-    store
-}
 
 /// Reads a server key from PEM as a unified [`SigningKey`].
 fn load_signing_key(key_path: &str) -> SigningKey {
@@ -298,7 +290,7 @@ pub(crate) fn run(args: Args) {
         die("-ech-key / -ech-config require TLS 1.3 over TCP (drop -tls1_2 / -dtls1_2 / -dtls1_3)");
     }
     if let Some(p) = verify_ca {
-        let roots = load_roots_file(p);
+        let roots = crate::util::load_roots_file(p);
         builder = builder.client_auth(ClientAuth::new(roots, true));
     }
     builder = crate::util::apply_dtls_cid(builder, cid.clone());

@@ -52,11 +52,7 @@ struct TcpOpts<'a> {
 /// bundle (portable, no filesystem access — unlike an OS bundle path).
 fn load_roots(ca_file: Option<&str>) -> RootCertStore {
     match ca_file {
-        Some(path) => {
-            let mut store = RootCertStore::new();
-            crate::util::load_pem_certs_into(path, |pem| store.add_pem(pem));
-            store
-        }
+        Some(path) => crate::util::load_roots_file(path),
         None => RootCertStore::with_embedded_roots(),
     }
 }

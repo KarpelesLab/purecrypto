@@ -517,46 +517,53 @@ pub(crate) fn warn_if_world_readable_key(path: &str) {
     }
 }
 
-/// Loads `-----BEGIN CERTIFICATE-----` blocks from `path` and adds each one to
-/// `store` via `add_pem`. Dies on file-read failure, on a parse failure inside
-/// any one block (no silent truncation of the trust store), and if `path`
-/// yields zero blocks. Returns the number of certificates loaded.
-///
-/// `path` is included in error messages so the user sees which bundle was bad.
-pub(crate) fn load_pem_certs_into<F, E>(path: &str, mut add_pem: F) -> usize
-where
-    F: FnMut(&str) -> Result<(), E>,
-    E: core::fmt::Display,
-{
-    let data =
-        std::fs::read_to_string(path).unwrap_or_else(|e| die(format!("cannot read {path}: {e}")));
-    let mut block = String::new();
-    let mut in_cert = false;
-    let mut loaded = 0usize;
-    for line in data.lines() {
-        if line.starts_with("-----BEGIN CERTIFICATE-----") {
-            in_cert = true;
-            block.clear();
-        }
-        if in_cert {
-            block.push_str(line);
-            block.push('\n');
-        }
-        if line.starts_with("-----END CERTIFICATE-----") {
-            in_cert = false;
-            if let Err(e) = add_pem(&block) {
-                die(format!(
-                    "{path}: certificate #{} failed to parse: {e}",
-                    loaded + 1
-                ));
-            }
-            loaded += 1;
-        }
+/// Read a single DER certificate or a PEM bundle. Never silently drop a
+/// partial final certificate, even when earlier certificates parsed.
+fn visit_certs(path: &str, mut visit: impl FnMut(usize, purecrypto::x509::Certificate)) {
+    use purecrypto::x509::Certificate;
+
+    let data = read_input(Some(path));
+    let label = terminal_safe(path);
+    let parse_error = |n: usize, e| die(format!("{label}: certificate #{n} failed to parse: {e}"));
+    if data.first() == Some(&0x30) {
+        let cert = Certificate::from_der(data).unwrap_or_else(|e| parse_error(1, e));
+        visit(1, cert);
+        return;
     }
-    if loaded == 0 {
-        die(format!("{path}: no certificates found"));
+    let pem = core::str::from_utf8(&data).unwrap_or_else(|_| {
+        die(format!(
+            "{label}: expected PEM certificates or one DER certificate"
+        ))
+    });
+    let mut n = 0;
+    for cert in Certificate::pem_iter(pem) {
+        n += 1;
+        visit(n, cert.unwrap_or_else(|e| parse_error(n, e)));
     }
-    loaded
+    if n == 0 {
+        die(format!("{label}: no certificates found"));
+    }
+}
+
+/// Load every certificate as a trust anchor, exclusively from the given file.
+pub(crate) fn load_roots_file(path: &str) -> purecrypto::tls::RootCertStore {
+    let mut store = purecrypto::tls::RootCertStore::new();
+    visit_certs(path, |n, cert| {
+        store.add_certificate(cert).unwrap_or_else(|e| {
+            die(format!(
+                "{}: cannot load trust anchor #{n}: {e}",
+                terminal_safe(path)
+            ))
+        });
+    });
+    store
+}
+
+/// Load an ordered chain for TLS, QUIC, offline verification or PKCS#12.
+pub(crate) fn load_cert_chain(path: &str) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    visit_certs(path, |_, cert| out.push(cert.into_der()));
+    out
 }
 
 /// Whether this invocation has already read stdin as an input; see
@@ -1257,36 +1264,6 @@ pub(crate) fn parse_alpn(s: &str) -> Vec<Vec<u8>> {
         .filter(|p| !p.is_empty())
         .map(|p| p.as_bytes().to_vec())
         .collect()
-}
-
-/// Loads a single PEM certificate chain (one or more CERTIFICATE blocks) into
-/// a list of DER-encoded certificates. Shared by the TLS and QUIC drivers.
-pub(crate) fn load_cert_chain(path: &str) -> Vec<Vec<u8>> {
-    let data = std::fs::read_to_string(path)
-        .unwrap_or_else(|e| die(format!("cannot read cert file {path}: {e}")));
-    let mut out = Vec::new();
-    let mut block = String::new();
-    let mut in_cert = false;
-    for line in data.lines() {
-        if line.starts_with("-----BEGIN CERTIFICATE-----") {
-            in_cert = true;
-            block.clear();
-        }
-        if in_cert {
-            block.push_str(line);
-            block.push('\n');
-        }
-        if line.starts_with("-----END CERTIFICATE-----") {
-            in_cert = false;
-            let cert = purecrypto::x509::Certificate::from_pem(&block)
-                .unwrap_or_else(|_| die(format!("could not parse cert in {path}")));
-            out.push(cert.to_der().to_vec());
-        }
-    }
-    if out.is_empty() {
-        die(format!("{path} contained no CERTIFICATE blocks"));
-    }
-    out
 }
 
 /// The diagnostic for a `ConfigBuilder::try_identity` failure: names both

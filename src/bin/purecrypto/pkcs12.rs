@@ -86,33 +86,6 @@ fn pkcs8_from_pem(pem: &str, path: &str) -> Vec<u8> {
     ))
 }
 
-/// Every CERTIFICATE block of a PEM file, as DER, in file order.
-fn certs_from_pem(path: &str) -> Vec<Vec<u8>> {
-    let data = crate::util::read_input(Some(path));
-    let data = core::str::from_utf8(&data)
-        .unwrap_or_else(|_| die(format!("{path}: expected a UTF-8 certificate PEM")));
-    let mut out = Vec::new();
-    let mut block = String::new();
-    let mut in_cert = false;
-    for line in data.lines() {
-        if line.starts_with("-----BEGIN CERTIFICATE-----") {
-            in_cert = true;
-            block.clear();
-        }
-        if in_cert {
-            block.push_str(line);
-            block.push('\n');
-        }
-        if line.starts_with("-----END CERTIFICATE-----") {
-            in_cert = false;
-            let cert = Certificate::from_pem(&block)
-                .unwrap_or_else(|_| die(format!("could not parse a certificate in {path}")));
-            out.push(cert.to_der().to_vec());
-        }
-    }
-    out
-}
-
 fn export(args: &Args) {
     let key_path = args
         .value("-inkey")
@@ -128,12 +101,9 @@ fn export(args: &Args) {
     let mut pkcs8 = pkcs8_from_pem(&pem, key_path);
     zero_buf(&mut key_pem);
 
-    let mut chain = certs_from_pem(cert_path);
-    if chain.is_empty() {
-        die(format!("{cert_path} contained no CERTIFICATE blocks"));
-    }
+    let mut chain = crate::util::load_cert_chain(cert_path);
     if let Some(extra) = args.value("-certfile") {
-        chain.extend(certs_from_pem(extra));
+        chain.extend(crate::util::load_cert_chain(extra));
     }
     // The leaf must belong to the key: a mismatched bundle imports fine and
     // then fails every handshake, far from the cause.

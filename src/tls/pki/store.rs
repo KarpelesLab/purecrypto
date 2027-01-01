@@ -163,7 +163,13 @@ impl RootCertStore {
     /// parse is rejected rather than added with its constraints silently
     /// ignored.
     pub fn add_der(&mut self, der: Vec<u8>) -> Result<(), Error> {
-        let cert = Certificate::from_der(der).map_err(|_| Error::BadCertificate)?;
+        self.add_certificate(Certificate::from_der(der).map_err(|_| Error::BadCertificate)?)
+    }
+
+    /// Adds an owned certificate as a trust anchor. Enforces the same
+    /// constraints as [`Self::add_der`]. Use with [`Certificate::pem_iter`]
+    /// to import the certificates of a trusted PEM bundle.
+    pub fn add_certificate(&mut self, cert: Certificate) -> Result<(), Error> {
         let subject_der = cert
             .subject_der()
             .map_err(|_| Error::BadCertificate)?
@@ -221,7 +227,7 @@ impl RootCertStore {
                 has_san: cert
                     .has_subject_alt_name()
                     .map_err(|_| Error::BadCertificate)?,
-                cert_der: cert.to_der().to_vec(),
+                cert_der: cert.into_der(),
             })
         };
         Arc::make_mut(&mut self.anchors).push(TrustAnchor {
@@ -242,7 +248,7 @@ impl RootCertStore {
     /// Adds a trust anchor from a PEM-encoded root certificate.
     pub fn add_pem(&mut self, pem: &str) -> Result<(), Error> {
         let cert = Certificate::from_pem(pem).map_err(|_| Error::BadCertificate)?;
-        self.add_der(cert.to_der().to_vec())
+        self.add_certificate(cert)
     }
 
     /// The number of trust anchors held.

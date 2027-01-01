@@ -9245,6 +9245,34 @@ fn ech_flags_are_refused_without_the_feature() {
     }
 }
 
+#[test]
+fn certificate_bundles_reject_partial_chains() {
+    let dir = std::env::temp_dir().join(format!("pc_bundle_{}", std::process::id()));
+    let (cert, key) = write_dtls_identity(&dir);
+    let pem = std::fs::read_to_string(&cert).unwrap();
+    let partial = format!("{pem}\n-----BEGIN CERTIFICATE-----\n");
+    for args in [
+        &[
+            "pkcs12",
+            "-export",
+            "-inkey",
+            &key,
+            "-in",
+            "-",
+            "-passout",
+            "pass:test",
+        ][..],
+        &["s_client", "-connect", "127.0.0.1:9", "-CAfile", "-"],
+    ] {
+        let (out, err, ok) = run_capture(args, partial.as_bytes());
+        assert!(
+            !ok && out.is_empty() && err.contains("certificate #2"),
+            "{args:?}: {out} {err}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// `pkcs12 -export` bundles a key with its chain into an archive that
 /// `pkcs12 -in` unpacks again (MAC-checked: a wrong password is refused),
 /// and refuses a key that does not belong to the leaf.

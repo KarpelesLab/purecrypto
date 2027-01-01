@@ -57,13 +57,6 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Loads a PEM CA bundle into a `RootCertStore`.
-fn load_roots_file(path: &str) -> RootCertStore {
-    let mut store = RootCertStore::new();
-    crate::util::load_pem_certs_into(path, |pem| store.add_pem(pem));
-    store
-}
-
 /// Reads a PEM-encoded server key as a unified [`SigningKey`].
 fn load_signing_key(key_path: &str) -> SigningKey {
     crate::util::warn_if_world_readable_key(key_path);
@@ -546,7 +539,7 @@ impl ClientSetup<'_> {
         let roots = if self.insecure {
             RootCertStore::new()
         } else if let Some(path) = self.ca_file {
-            load_roots_file(path)
+            crate::util::load_roots_file(path)
         } else {
             RootCertStore::with_embedded_roots()
         };

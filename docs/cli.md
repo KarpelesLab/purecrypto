@@ -31,6 +31,10 @@ filename that starts with a dash, as in `purecrypto hash sha256 -- -report`.
   Files holding private keys are checked for group/other-readable permissions
   and warned about; public inputs (AAD, peer public keys, certificates) are
   not.
+- **Certificate bundles** for TLS, DTLS and QUIC (`-cert` and `-CAfile`)
+  and `pkcs12 -export` (`-in` and `-certfile`) accept one DER certificate or
+  one or more PEM `CERTIFICATE` blocks. Keep identity chains leaf first.
+  Empty inputs and unfinished or nested certificate blocks cause an error.
 - **Positional arguments beyond what a subcommand takes are refused** with
   `unexpected argument(s): ...` rather than silently ignored.
 - **Strings read out of a certificate, CSR, CRL, PKCS#12 file or the peer
@@ -51,6 +55,7 @@ filename that starts with a dash, as in `purecrypto hash sha256 -- -report`.
 ## Contents
 
 - [`hash` / `dgst`](#hash--dgst)
+- [`sum`](#sum)
 - [`mac`](#mac)
 - [`kdf`](#kdf)
 - [`enc`](#enc)

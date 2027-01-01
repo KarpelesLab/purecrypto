@@ -459,6 +459,56 @@ impl Certificate {
         Certificate::from_der(pem_decode(pem, PEM_LABEL)?)
     }
 
+    /// Iterates over the `CERTIFICATE` blocks of a PEM bundle in file order.
+    /// Each result owns the same DER bytes as [`Self::from_pem`]. Text and
+    /// other PEM labels outside certificate blocks are ignored. A bundle
+    /// without certificates yields no items.
+    ///
+    /// An unmatched, nested or unfinished certificate boundary or a decoding
+    /// error produces an error and ends iteration. Collect into
+    /// `Result<Vec<_>, _>` to reject the whole bundle on the first error.
+    pub fn pem_iter(pem: &str) -> impl Iterator<Item = Result<Self, Error>> + '_ {
+        let mut lines = pem.split_inclusive('\n');
+        let mut offset = 0;
+        let mut done = false;
+        core::iter::from_fn(move || {
+            if done {
+                return None;
+            }
+            done = true;
+            let mut start = None;
+            for line in lines.by_ref() {
+                let before = offset;
+                offset += line.len();
+                let marker = line.trim_ascii();
+                if marker.starts_with("-----BEGIN CERTIFICATE-----") {
+                    if start.is_some() || marker != "-----BEGIN CERTIFICATE-----" {
+                        return Some(Err(Error::Malformed));
+                    }
+                    start = Some(offset);
+                } else if marker.starts_with("-----END CERTIFICATE-----") {
+                    let Some(first) = start else {
+                        return Some(Err(Error::Malformed));
+                    };
+                    if marker != "-----END CERTIFICATE-----" {
+                        return Some(Err(Error::Malformed));
+                    }
+                    let cert = crate::der::base64_decode(&pem[first..before])
+                        .map_err(Error::from)
+                        .and_then(Self::from_der);
+                    done = cert.is_err();
+                    return Some(cert);
+                }
+            }
+            start.map(|_| Err(Error::Malformed))
+        })
+    }
+
+    /// Returns the owned DER encoding without copying it.
+    pub fn into_der(self) -> Vec<u8> {
+        self.der
+    }
+
     /// The DER encoding.
     pub fn to_der(&self) -> &[u8] {
         &self.der
@@ -2174,6 +2224,42 @@ tvee2FY=\n\
             &expected_pin,
             "SHA-256(spki_der) must match the OpenSSL/curl public-key pin",
         );
+    }
+
+    #[test]
+    fn pem_iter_preserves_order_and_reports_incomplete_bundles() {
+        let one = include_str!("../../testdata/rsa_pss_sha384_openssl.pem");
+        let two = include_str!("../../testdata/rsa512_selfsigned_cert.pem");
+        let pem = alloc::format!("bag attributes\n{one}\n# comment\n{two}").replace('\n', "\r\n");
+        let certs = Certificate::pem_iter(pem.trim_end())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            certs,
+            [
+                Certificate::from_pem(one).unwrap(),
+                Certificate::from_pem(two).unwrap()
+            ]
+        );
+        assert!(Certificate::pem_iter("no cert here").next().is_none());
+        assert!(Certificate::from_pem(&pem).is_err());
+
+        for bad in [
+            "-----BEGIN CERTIFICATE-----",
+            "-----END CERTIFICATE-----",
+            "-----BEGIN CERTIFICATE-----\nAA\n-----END CERTIFICATE-----",
+            "-----BEGIN CERTIFICATE-----\n-----BEGIN CERTIFICATE-----",
+            "-----BEGIN CERTIFICATE-----unexpected",
+        ] {
+            let pem = alloc::format!("{one}\n{bad}\n");
+            let mut iter = Certificate::pem_iter(&pem);
+            let first = iter.next().unwrap().unwrap();
+            let der = first.to_der().as_ptr();
+            let owned = first.into_der();
+            assert_eq!(owned.as_ptr(), der);
+            assert!(iter.next().unwrap().is_err(), "{bad}");
+            assert!(iter.next().is_none());
+        }
     }
 
     /// `from_pem` must apply the same structural check as `from_der`: the
