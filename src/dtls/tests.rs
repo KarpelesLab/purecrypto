@@ -7377,7 +7377,6 @@ mod resume12 {
         assert_eq!(flight[1][0], 20);
         let sh = ServerHello::decode_dtls(&flight[0][13 + 12..]).unwrap();
         assert!(sh.session_id.is_empty());
-        assert!(s.did_resume());
     }
 
     /// RFC 9146 §3: connection IDs are negotiated on every handshake, the

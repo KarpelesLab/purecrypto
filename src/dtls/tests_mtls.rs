@@ -874,6 +874,155 @@ fn untrusted_or_expired_client_chain_is_refused_12() {
     assert!(server.peer_certificates().is_empty());
 }
 
+/// Neither engine names its peer before the peer has proven who it is. A
+/// chain is public, so a `Certificate` that merely validates says nothing:
+/// it takes the signature behind it, the server's ServerKeyExchange or the
+/// client's CertificateVerify.
+#[test]
+fn peer_certificates_wait_for_the_proof_of_possession_12() {
+    let mut setup = Setup::mutual(true);
+    setup.cookie = false;
+    let (mut client, mut server) = setup.pair12();
+    for dg in &client.pop_outbound_datagrams() {
+        server.feed_datagram(dg).unwrap();
+    }
+    // ServerHello, Certificate, ServerKeyExchange, CertificateRequest,
+    // ServerHelloDone.
+    let flight = server.pop_outbound_datagrams();
+    assert_eq!(flight.len(), 5);
+    for (i, dg) in flight.iter().enumerate() {
+        client.feed_datagram(dg).unwrap();
+        assert_eq!(client.peer_certificates().len(), usize::from(i >= 2), "{i}");
+    }
+    // Certificate, ClientKeyExchange, CertificateVerify, CCS, Finished.
+    let flight = client.pop_outbound_datagrams();
+    assert_eq!(flight.len(), 5);
+    for (i, dg) in flight.iter().enumerate() {
+        server.feed_datagram(dg).unwrap();
+        assert_eq!(server.peer_certificates().len(), usize::from(i >= 2), "{i}");
+    }
+    assert_mutual_handshake_done_12(&mut client, &mut server);
+    // An established connection keeps the identity once it is over.
+    client.send_close_notify().unwrap();
+    for dg in &client.pop_outbound_datagrams() {
+        server.feed_datagram(dg).unwrap();
+    }
+    assert!(server.received_close_notify());
+    assert_eq!(server.peer_certificates(), &[client_identity().1]);
+}
+
+/// A handshake that failed never said who the peer is, even if it got as far
+/// as the proof of possession: not when the peer's Finished is wrong, not
+/// when the peer gave up with an alert, and not when it fell silent.
+#[test]
+fn failed_handshake_reports_no_peer_12() {
+    use crate::dtls::reassembly::write_message;
+    use crate::tls::ContentType;
+
+    fn give_up(mut next: impl FnMut() -> bool) {
+        for _ in 0..64 {
+            if !next() {
+                return;
+            }
+        }
+        panic!("the handshake never gave up");
+    }
+
+    // The server has verified the CertificateVerify and waits for the
+    // Finished.
+    let server_awaiting_finished = || {
+        let mut setup = Setup::mutual(true);
+        setup.cookie = false;
+        let (mut client, mut server) = setup.pair12();
+        for dg in &client.pop_outbound_datagrams() {
+            server.feed_datagram(dg).unwrap();
+        }
+        for dg in &server.pop_outbound_datagrams() {
+            client.feed_datagram(dg).unwrap();
+        }
+        let flight = client.pop_outbound_datagrams();
+        assert_eq!(flight.len(), 5);
+        for dg in &flight[..4] {
+            server.feed_datagram(dg).unwrap();
+        }
+        assert_eq!(server.peer_certificates().len(), 1);
+        (client, server)
+    };
+
+    // A Finished that does not verify, under the right keys.
+    let (mut client, mut server) = server_awaiting_finished();
+    let mut finished = Vec::new();
+    write_message(&mut finished, hs_type::FINISHED, 4, &[0u8; 12], 0);
+    client.send_record_for_test(ContentType::Handshake, &finished);
+    assert_eq!(
+        server.feed_datagram(&client.pop_outbound_datagrams()[0]),
+        Err(Error::HandshakeFailure)
+    );
+    assert!(server.peer_certificates().is_empty());
+
+    // An alert instead of the Finished.
+    let (mut client, mut server) = server_awaiting_finished();
+    client.send_alert_record_for_test(2, 40);
+    assert!(
+        server
+            .feed_datagram(&client.pop_outbound_datagrams()[0])
+            .is_err()
+    );
+    assert!(server.peer_certificates().is_empty());
+
+    // Nothing at all. Neither engine hears from the other again.
+    let (mut client, mut server) = server_awaiting_finished();
+    assert_eq!(client.peer_certificates().len(), 1);
+    give_up(|| match server.next_timeout() {
+        Some(t) => {
+            server.on_timeout(t);
+            true
+        }
+        None => false,
+    });
+    assert!(server.peer_certificates().is_empty());
+    give_up(|| match client.next_timeout() {
+        Some(t) => {
+            client.on_timeout(t);
+            true
+        }
+        None => false,
+    });
+    assert!(client.peer_certificates().is_empty());
+
+    // The server's Finished covers its (plaintext) NewSessionTicket; with
+    // that one altered on the way, it does not verify.
+    let (skey, scert) = server_identity();
+    let mut scfg = PcServerConfig12::with_ecdsa(alloc::vec![scert.clone()], skey)
+        .with_ticket_key([0x3c; 32])
+        .require_cookie_exchange(false);
+    scfg.verification_time = Some(now());
+    let srng = HmacDrbg::<Sha256>::new(b"failed-12-s", b"nonce", &[]);
+    let mut server = DtlsServerConnection12::new(Arc::new(scfg), b"peer".to_vec(), srng);
+    let (mut client, _) = Setup::anonymous(false).pair12();
+    for dg in &client.pop_outbound_datagrams() {
+        server.feed_datagram(dg).unwrap();
+    }
+    for dg in &server.pop_outbound_datagrams() {
+        client.feed_datagram(dg).unwrap();
+    }
+    for dg in &client.pop_outbound_datagrams() {
+        server.feed_datagram(dg).unwrap();
+    }
+    assert_eq!(client.peer_certificates(), &[scert]);
+    let mut flight = server.pop_outbound_datagrams();
+    assert_eq!(flight.len(), 3, "NewSessionTicket, CCS, Finished");
+    assert_eq!(flight[0][13], hs_type::NEW_SESSION_TICKET);
+    *flight[0].last_mut().unwrap() ^= 1;
+    client.feed_datagram(&flight[0]).unwrap();
+    client.feed_datagram(&flight[1]).unwrap();
+    assert_eq!(
+        client.feed_datagram(&flight[2]),
+        Err(Error::HandshakeFailure)
+    );
+    assert!(client.peer_certificates().is_empty());
+}
+
 /// Session resumption at an mTLS listener: the ticket carries the client
 /// identity the issuing handshake verified, the resumed handshake (which
 /// authenticates no client of its own) restores it into
@@ -1007,6 +1156,54 @@ mod resumption {
         assert!(c.is_handshake_complete() && s.is_handshake_complete());
         assert!(c.did_resume() && s.did_resume(), "abbreviated handshake");
         assert_eq!(s.peer_certificates(), &[ccert][..]);
+    }
+
+    /// A ticket is as public as a chain: anyone who saw the ClientHello that
+    /// resumes with it can send a copy. The server answers that copy with
+    /// its own Finished, and must not report the recorded identity, or a
+    /// resumption at all, before the client's Finished. Nor does the client
+    /// take the server's echo of its session ID for a resumption.
+    #[test]
+    fn replayed_dtls12_resumption_does_not_name_the_client() {
+        let (_, ccert) = client_identity();
+        let policy: Policy = Some((ccert.clone(), true));
+        let session = session12(&policy, true);
+        let mut c = client12(true, Some(session));
+        let mut s = server12(&policy, b"mtls12-resume-replay");
+        let hello = c.pop_outbound_datagrams();
+        for dg in &hello {
+            s.feed_datagram(dg).unwrap();
+        }
+        let flight = s.pop_outbound_datagrams();
+        assert_eq!(flight.len(), 3, "SH, CCS, Finished: the ticket opened");
+        assert!(!s.did_resume());
+        assert!(s.peer_certificates().is_empty());
+
+        // The genuine client is another matter.
+        c.feed_datagram(&flight[0]).unwrap();
+        assert!(!c.did_resume(), "only the ServerHello so far");
+        for dg in &flight[1..] {
+            c.feed_datagram(dg).unwrap();
+        }
+        assert!(c.is_handshake_complete() && c.did_resume());
+        for dg in &c.pop_outbound_datagrams() {
+            s.feed_datagram(dg).unwrap();
+        }
+        assert!(s.is_handshake_complete() && s.did_resume());
+        assert_eq!(s.peer_certificates(), &[ccert][..]);
+
+        // The sender of a copy has nothing to answer with, and the
+        // handshake is given up.
+        let mut s = server12(&policy, b"mtls12-resume-replay-2");
+        for dg in &hello {
+            s.feed_datagram(dg).unwrap();
+        }
+        while let Some(t) = s.next_timeout() {
+            s.on_timeout(t);
+            assert!(!s.did_resume());
+            assert!(s.peer_certificates().is_empty());
+        }
+        assert!(s.is_closed_for_test());
     }
 
     #[test]

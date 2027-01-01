@@ -322,6 +322,14 @@ pub struct DtlsClientConnection12 {
     cert_chain: Vec<Vec<u8>>,
     /// Peer leaf public key (verified or extracted).
     leaf_key: Option<AnyPublicKey>,
+    /// The server's `ServerKeyExchange` signature has verified under
+    /// `leaf_key`, i.e. it holds the key of the chain it presented.
+    server_cert_verified: bool,
+    /// The server's Finished has verified. Stays set when the connection
+    /// closes, unlike `State::Connected`.
+    handshake_completed: bool,
+    /// A datagram was a fatal error before `handshake_completed`.
+    handshake_failed: bool,
     /// The `SignatureScheme` the peer's handshake signature carried and
     /// verified under, for the negotiated-parameter report. `None` until
     /// then.
@@ -480,6 +488,9 @@ impl DtlsClientConnection12 {
             suite: None,
             cert_chain: Vec::new(),
             leaf_key: None,
+            server_cert_verified: false,
+            handshake_completed: false,
+            handshake_failed: false,
             peer_signature_scheme: None,
             peer_group: None,
             peer_point: None,
@@ -533,9 +544,19 @@ impl DtlsClientConnection12 {
         self.alpn_negotiated.as_deref()
     }
 
-    /// The server's certificate chain (leaf first), once received.
+    /// The server's certificate chain (leaf first), once the signature of
+    /// its `ServerKeyExchange` has verified: a chain that merely validates is
+    /// public data, and does not say that the server holds the leaf's key.
+    /// Empty on a resumed handshake, which carries no certificate, and after
+    /// a handshake that failed.
     pub fn peer_certificates(&self) -> &[Vec<u8>] {
-        &self.cert_chain
+        let proven =
+            self.server_cert_verified && !self.handshake_failed && self.state != State::Closed;
+        if proven || self.handshake_completed {
+            &self.cert_chain
+        } else {
+            &[]
+        }
     }
 
     /// The IANA `SignatureScheme` code point of the peer's verified
@@ -545,8 +566,10 @@ impl DtlsClientConnection12 {
     }
 
     /// `true` when the handshake resumed a stored session (RFC 5077 §3.4).
+    /// `false` until the server's Finished has verified: the ServerHello
+    /// that announces it is plaintext, and echoes what our hello said.
     pub fn did_resume(&self) -> bool {
-        self.resumed
+        self.handshake_completed && self.resumed
     }
 
     /// Moves out the session built from the server's NewSessionTicket, for
@@ -803,6 +826,14 @@ impl DtlsClientConnection12 {
 
     /// Feeds an incoming UDP datagram.
     pub fn feed_datagram(&mut self, datagram: &[u8]) -> Result<(), Error> {
+        let result = self.process_datagram(datagram);
+        if result.is_err() && !self.handshake_completed {
+            self.handshake_failed = true;
+        }
+        result
+    }
+
+    fn process_datagram(&mut self, datagram: &[u8]) -> Result<(), Error> {
         if let Some(cid) = self.cid.as_mut() {
             cid.start_datagram();
         }
@@ -1662,6 +1693,7 @@ impl DtlsClientConnection12 {
             &ske.signature,
             &self.config.signature_policy,
         )?;
+        self.server_cert_verified = true;
         self.peer_signature_scheme = Some(ske.scheme);
         self.peer_group = Some(ske.group);
         self.peer_point = Some(ske.point);
@@ -1899,8 +1931,15 @@ impl DtlsClientConnection12 {
     /// the current write key (see the server-side twin).
     #[cfg(test)]
     pub(crate) fn send_alert_record_for_test(&mut self, level: u8, description: u8) {
+        self.send_record_for_test(ContentType::Alert, &[level, description]);
+    }
+
+    /// Test-only: queues `payload` as one record under the current write
+    /// key, whatever the handshake state.
+    #[cfg(test)]
+    pub(crate) fn send_record_for_test(&mut self, ct: ContentType, payload: &[u8]) {
         let dg = self
-            .encrypt_record_dtls(ContentType::Alert, &[level, description])
+            .encrypt_record_dtls(ct, payload)
             .expect("write keys installed");
         self.out_dgrams.push(dg);
     }
@@ -1973,6 +2012,7 @@ impl DtlsClientConnection12 {
         // reassembler (`on_retransmitted_server_finished`).
         self.reassembler.clear();
         self.state = State::Connected;
+        self.handshake_completed = true;
         Ok(())
     }
 

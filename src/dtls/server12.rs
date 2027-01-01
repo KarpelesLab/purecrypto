@@ -523,6 +523,11 @@ pub struct DtlsServerConnection12<R: RngCore> {
     peer_offered_session_ticket: bool,
     /// The handshake resumed a session from a ticket (RFC 5077 §3.4).
     resumed: bool,
+    /// The client's Finished has verified. Stays set when the connection
+    /// closes, unlike `State::Connected`.
+    handshake_completed: bool,
+    /// A datagram was a fatal error before `handshake_completed`.
+    handshake_failed: bool,
 }
 
 // The DTLS 1.2 master secret lives for the whole connection (exporters,
@@ -610,12 +615,16 @@ impl<R: RngCore> DtlsServerConnection12<R> {
             client_cert_verified: false,
             peer_offered_session_ticket: false,
             resumed: false,
+            handshake_completed: false,
+            handshake_failed: false,
         }
     }
 
     /// `true` when the handshake resumed a session from an RFC 5077 ticket.
+    /// `false` until the client's Finished has verified: a ticket alone is
+    /// not proof that its sender holds the session.
     pub fn did_resume(&self) -> bool {
-        self.resumed
+        self.handshake_completed && self.resumed
     }
 
     /// The ticket clock (see `ticket::ticket_now`).
@@ -721,10 +730,14 @@ impl<R: RngCore> DtlsServerConnection12<R> {
 
     /// The client's certificate chain (leaf first, DER) once its
     /// `CertificateVerify` has been checked — or, on a resumed handshake,
-    /// the leaf its ticket carried; empty when no certificate was requested
-    /// or the client presented none.
+    /// the leaf its ticket carried, once the client's Finished has: a ticket
+    /// can be replayed from someone else's ClientHello. Empty when no
+    /// certificate was requested or the client presented none, and after a
+    /// handshake that failed.
     pub fn peer_certificates(&self) -> &[Vec<u8>] {
-        if self.client_cert_verified || self.resumed {
+        let proven =
+            self.client_cert_verified && !self.handshake_failed && self.state != State::Closed;
+        if proven || self.handshake_completed {
             &self.client_cert_chain
         } else {
             &[]
@@ -1006,6 +1019,14 @@ impl<R: RngCore> DtlsServerConnection12<R> {
 
     /// Feeds one incoming UDP datagram into the connection.
     pub fn feed_datagram(&mut self, datagram: &[u8]) -> Result<(), Error> {
+        let result = self.process_datagram(datagram);
+        if result.is_err() && !self.handshake_completed {
+            self.handshake_failed = true;
+        }
+        result
+    }
+
+    fn process_datagram(&mut self, datagram: &[u8]) -> Result<(), Error> {
         if let Some(cid) = self.cid.as_mut() {
             cid.start_datagram();
         }
@@ -2595,7 +2616,8 @@ impl<R: RngCore> DtlsServerConnection12<R> {
         self.resumed = true;
         self.pending_read_crypter = Some(read_crypter);
         // Resumption carries the issuing handshake's client identity
-        // forward: restore the leaf so `peer_certificates()` reflects it.
+        // forward: restore the leaf so `peer_certificates()` reflects it
+        // once the client's Finished has verified.
         self.client_cert_chain = r.client_leaf.iter().cloned().collect();
 
         let mut flight = Flight::new();
@@ -2688,6 +2710,7 @@ impl<R: RngCore> DtlsServerConnection12<R> {
             r.clear();
         }
         self.state = State::Connected;
+        self.handshake_completed = true;
     }
 
     /// Appends an RFC 5077 NewSessionTicket to the final flight: the

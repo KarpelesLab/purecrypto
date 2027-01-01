@@ -1080,11 +1080,11 @@ pc_status pc_tls_alpn_selected(const PcTls *tls, uint8_t *out, size_t *out_len);
  * with *out_len = 0. The result is a claim: look it up in the list of names
  * you serve. */
 pc_status pc_tls_peer_server_name(const PcTls *tls, uint8_t *out, size_t *out_len);
-/* The peer's leaf certificate (DER), or PC_BAD_ENCODING when it has sent
- * none. It is available as soon as the message arrives, BEFORE it has been
- * verified or the peer has proved it holds the key, and stays available after
- * a handshake that failed on it. Do not act on it (pinning, authorization)
- * until pc_tls_is_handshake_complete returns 1. */
+/* The peer's leaf certificate (DER), or PC_BAD_ENCODING when there is none.
+ * Depending on the protocol version it is available as soon as the message
+ * arrives, BEFORE it has been verified or the peer has proved it holds the
+ * key, and stays available after a handshake that failed on it. Do not act on
+ * it (pinning, authorization) until pc_tls_is_handshake_complete returns 1. */
 pc_status pc_tls_peer_certificate(const PcTls *tls, uint8_t *out, size_t *out_len);
 
 /* DTLS-only: timeout machinery. All three functions use one monotonic clock of
