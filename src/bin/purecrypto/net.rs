@@ -2,8 +2,9 @@
 
 use crate::util::{Args, die};
 use purecrypto::tls::ProtocolVersion as PcVersion;
-use std::io::{self, ErrorKind};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::io::{self, ErrorKind, Read};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ProtocolVersion {
@@ -128,6 +129,53 @@ pub(crate) fn connect_udp(peer: impl ToSocketAddrs) -> UdpSocket {
     }
 }
 
+/// How long one address of the server may take to accept a TCP connection:
+/// four SYN retransmissions (1 + 2 + 4 + 8 s) and some slack.
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Connects to the first address of `host` that answers, giving each one
+/// [`TCP_CONNECT_TIMEOUT`]: the system's own limit is minutes, or none.
+pub(crate) fn connect_tcp(host: &str, port: u16) -> TcpStream {
+    let attempt = || {
+        let mut last_error = None;
+        for addr in (host, port).to_socket_addrs()? {
+            match TcpStream::connect_timeout(&addr, TCP_CONNECT_TIMEOUT) {
+                Ok(sock) => return Ok(sock),
+                Err(e) => last_error = Some(e),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| io::Error::other("the name has no addresses")))
+    };
+    attempt().unwrap_or_else(|e| die(format!("TCP connect to {host}:{port} failed: {e}")))
+}
+
+/// One read that returns by `deadline`, with [`ErrorKind::TimedOut`] if
+/// nothing arrived. A read timeout alone bounds each read, not what the
+/// reads are for: a peer sending one byte at a time never trips it.
+pub(crate) fn read_before(
+    sock: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> io::Result<usize> {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        // (macOS refuses the option on a connection that is already over;
+        // the read then reports that at once.)
+        let _ = sock.set_read_timeout(Some(left));
+        match sock.read(buf) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) => {}
+            result => return result,
+        }
+    }
+}
+
 /// Windows fails the receive of a datagram longer than the buffer
 /// (`WSAEMSGSIZE`), where Unix cuts the datagram short.
 pub(crate) fn datagram_too_long(e: &io::Error) -> bool {
@@ -146,6 +194,40 @@ pub(crate) fn receive_again(e: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A peer that sends a byte now and then keeps every single read short;
+    /// the deadline must hold all the same.
+    #[test]
+    fn trickled_bytes_do_not_extend_the_deadline() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut sock, _) = listener.accept().unwrap();
+        let trickle = std::thread::spawn(move || {
+            while peer.write_all(b"x").is_ok() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(300);
+        let mut buf = [0u8; 16];
+        let mut reads = 0;
+        let end = loop {
+            match read_before(&mut sock, &mut buf, deadline) {
+                Ok(n) => assert_ne!(n, 0),
+                Err(e) => break e,
+            }
+            reads += 1;
+            assert!(start.elapsed() < Duration::from_secs(20), "no deadline");
+        };
+        assert_eq!(end.kind(), ErrorKind::TimedOut);
+        assert!(reads > 0, "nothing arrived before the deadline");
+        // The bytes still arriving are not read past the deadline either.
+        let again = read_before(&mut sock, &mut buf, deadline).unwrap_err();
+        assert_eq!(again.kind(), ErrorKind::TimedOut);
+        drop(sock);
+        trickle.join().unwrap();
+    }
 
     #[test]
     fn connect_addresses() {

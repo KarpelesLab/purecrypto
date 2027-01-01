@@ -1043,11 +1043,16 @@ Behaviour worth knowing:
 - `s_client -read_timeout SECS` (default 5) is how long the client waits for
   more data after the last byte before ending the session with
   `close_notify`; it then waits, bounded by the same timeout, for the
-  peer's `close_notify` and reports whether it came.
+  peer's `close_notify` and reports whether it came. `0` waits for the
+  server's `close_notify` (or for the end of the connection) without limit.
 - `s_server` is a one-shot test server: it accepts one connection, exchanges
   data, and exits (over TCP it also gives up after 60 s without a client).
   TLS, DTLS and QUIC servers all accept `-accept host:port`. A bare port
   binds `127.0.0.1`.
+- Neither end of a TCP connection waits for ever: the handshake may take
+  20 s in all on `s_server` and 45 s on `s_client`, connecting 20 s per
+  address of the server, and a peer that reads nothing of what it is sent
+  for 20 s (`s_server`) or 60 s (`s_client`) ends the session.
 - `-accept 0` (or `host:0`) lets the kernel pick a free port. All three
   servers print the address they actually bound in their `listening on …`
   stderr banner, so a harness can start the server first and read the port

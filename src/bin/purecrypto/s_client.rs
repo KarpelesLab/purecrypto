@@ -385,8 +385,7 @@ pub(crate) fn run(args: Args) {
             // carrying `-early_data` as 0-RTT when the ticket allows it.
             let mut conn = Connection::client(&cfg)
                 .unwrap_or_else(|e| die(format!("client configuration rejected: {e:?}")));
-            let mut sock = TcpStream::connect((host, port))
-                .unwrap_or_else(|e| die(format!("TCP connect to {host}:{port} failed: {e}")));
+            let mut sock = net::connect_tcp(host, port);
             if !quiet {
                 eprintln!("=== connection 1 (full handshake)");
             }
@@ -403,8 +402,7 @@ pub(crate) fn run(args: Args) {
                     ))
                 });
             }
-            let mut sock = TcpStream::connect((host, port))
-                .unwrap_or_else(|e| die(format!("TCP connect to {host}:{port} failed: {e}")));
+            let mut sock = net::connect_tcp(host, port);
             if !quiet {
                 eprintln!("=== connection 2 (resumption offered)");
             }
@@ -417,8 +415,7 @@ pub(crate) fn run(args: Args) {
         ProtocolVersion::Tls12 | ProtocolVersion::Tls13 => {
             let mut conn = Connection::client(&cfg)
                 .unwrap_or_else(|e| die(format!("client configuration rejected: {e:?}")));
-            let mut sock = TcpStream::connect((host, port))
-                .unwrap_or_else(|e| die(format!("TCP connect to {host}:{port} failed: {e}")));
+            let mut sock = net::connect_tcp(host, port);
             run_tcp(&mut conn, &mut sock, &opts);
         }
         ProtocolVersion::Dtls12 | ProtocolVersion::Dtls13 => {
@@ -515,6 +512,15 @@ struct UdpOpts {
     /// rebinds between connections.
     reconnected: bool,
 }
+
+/// How long the TCP handshake may take in all — the DTLS client's bound, so
+/// that a server which accepts the connection and then stays silent, or
+/// answers a byte at a time, cannot hold an unattended client for ever.
+const HANDSHAKE_DEADLINE: Duration = dtls_io::HANDSHAKE_DEADLINE;
+
+/// How long the server may go without reading anything while this side has
+/// something to send.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Handshake + report, shared by the plain and the `-reconnect` flows.
 fn tcp_handshake_and_report(conn: &mut Connection, sock: &mut TcpStream, opts: &TcpOpts<'_>) {
@@ -756,22 +762,39 @@ fn handshake_failed(
     die(format!("{what}: {e:?}"))
 }
 
+/// Ends the client on a failed write; a [`WRITE_TIMEOUT`] is said in words
+/// (the system calls it "resource temporarily unavailable").
+fn write_failed(e: std::io::Error) -> ! {
+    use std::io::ErrorKind;
+    if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
+        die(format!(
+            "socket write: the server read nothing for {WRITE_TIMEOUT:?}"
+        ));
+    }
+    die(format!("socket write: {e}"))
+}
+
 fn drive_tcp_handshake(conn: &mut Connection, sock: &mut TcpStream, ech: &crate::ech::ClientEch) {
+    let deadline = Instant::now() + HANDSHAKE_DEADLINE;
+    sock.set_write_timeout(Some(WRITE_TIMEOUT)).ok();
     let mut read_buf = [0u8; 8192];
     loop {
         // Push outbound bytes first.
         let out = conn.pop().unwrap_or_default();
         if !out.is_empty() {
-            sock.write_all(&out)
-                .unwrap_or_else(|e| die(format!("socket write: {e}")));
+            sock.write_all(&out).unwrap_or_else(|e| write_failed(e));
         }
         match conn.handshake() {
             Ok(HandshakeStatus::Complete) => return,
             Ok(HandshakeStatus::WantWrite) => continue,
             Ok(HandshakeStatus::WantRead) => {
-                let n = sock
-                    .read(&mut read_buf)
-                    .unwrap_or_else(|e| die(format!("socket read: {e}")));
+                let n = match net::read_before(sock, &mut read_buf, deadline) {
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut => die(format!(
+                        "TLS handshake deadline exceeded: not complete after {HANDSHAKE_DEADLINE:?}"
+                    )),
+                    Err(e) => die(format!("socket read: {e}")),
+                };
                 if n == 0 {
                     die("peer closed during handshake");
                 }
@@ -836,8 +859,7 @@ fn send_tcp(conn: &mut Connection, sock: &mut TcpStream, input: &[u8]) {
         let out = conn
             .pop()
             .unwrap_or_else(|e| die(format!("TLS output failed: {e:?}")));
-        sock.write_all(&out)
-            .unwrap_or_else(|e| die(format!("socket write: {e}")));
+        sock.write_all(&out).unwrap_or_else(|e| write_failed(e));
     }
 }
 
@@ -888,8 +910,11 @@ fn drive_tcp_data(conn: &mut Connection, sock: &mut TcpStream, opts: &TcpOpts<'_
         }
     }
 
+    // The server's close_notify is the end of its data (RFC 8446 §6.1),
+    // whether or not it goes on to close the connection: waiting for the
+    // FIN as well would, with `-read_timeout 0`, be up to the server.
     let mut buf = [0u8; 4096];
-    loop {
+    while !conn.received_close_notify() {
         let read = sock.read(&mut buf);
         match classify_stream_end(&read, conn.received_close_notify()) {
             None => {}
@@ -924,11 +949,13 @@ fn drive_tcp_data(conn: &mut Connection, sock: &mut TcpStream, opts: &TcpOpts<'_
     // Tell the peer we are done (RFC 8446 §6.1 / RFC 5246 §7.2.1) rather
     // than just dropping the socket: without a close_notify the server sees
     // a bare FIN, which is indistinguishable from a truncation attack — the
-    // very thing this client warns about on the receiving side. Failures are
+    // very thing this client warns about on the receiving side. To a server
+    // that closed first this is the answer, and the end. Failures are
     // ignored (the peer may already be gone).
-    if !conn.received_close_notify() {
-        let _ = conn.close();
-        flush_out(conn, sock);
+    let server_closed_first = conn.received_close_notify();
+    let _ = conn.close();
+    flush_out(conn, sock);
+    if !server_closed_first {
         let _ = sock.shutdown(std::net::Shutdown::Write);
         // RFC 8446 §6.1: the peer answers our close_notify with its own
         // before closing. Wait (bounded by the read timeout) so a peer that

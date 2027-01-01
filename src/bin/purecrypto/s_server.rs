@@ -374,13 +374,13 @@ pub(crate) fn run(args: Args) {
             // so the later ones can resume the earlier ones.
             for i in 0..naccept {
                 let (mut sock, peer) = accept_with_deadline(&listener, ACCEPT_DEADLINE);
-                // A client that connects and then says nothing must not
-                // park this process (and every later `-naccept` client)
-                // in a blocking read forever: every read of the handshake
-                // is bounded, like the DTLS path's. `run_tcp` sets the
-                // shorter data-phase timeout once the handshake is done.
-                sock.set_read_timeout(Some(HANDSHAKE_DEADLINE))
-                    .unwrap_or_else(|e| die(format!("cannot set a read timeout: {e}")));
+                // A client that stops reading must not park this process
+                // (and every later `-naccept` client) in a blocking write
+                // any more than one that stops writing may in a read: see
+                // `HANDSHAKE_DEADLINE` for the handshake's reads, `run_tcp`
+                // for the data phase's.
+                sock.set_write_timeout(Some(WRITE_TIMEOUT))
+                    .unwrap_or_else(|e| die(format!("cannot set a write timeout: {e}")));
                 if !quiet {
                     if naccept > 1 {
                         eprintln!("=== connection {}", i + 1);
@@ -413,14 +413,19 @@ pub(crate) fn run(args: Args) {
 /// path bounds its first `recv_from` the same way.
 const ACCEPT_DEADLINE: Duration = Duration::from_secs(60);
 
-/// How long one read of the TCP handshake may wait for the client, the
-/// counterpart of `dtls_io::HANDSHAKE_DEADLINE`. TCP retransmits below
-/// TLS, so a handshake that falls silent this long is not a lossy link
-/// but a peer that connected and never spoke (a port scan, a client that
-/// hung), and it must not hold the listener: with `-naccept` every later
-/// client would queue behind it. Shorter than the DTLS bound, which has
-/// to admit the handshake's own retransmission backoff.
+/// How long the TCP handshake may take in all, the counterpart of
+/// `dtls_io::HANDSHAKE_DEADLINE`. TCP retransmits below TLS, so a
+/// handshake that is not over by then is not a lossy link but a peer that
+/// connected and never spoke, or that sends a byte now and then (a port
+/// scan, a client that hung), and it must not hold the listener: with
+/// `-naccept` every later client would queue behind it. Shorter than the
+/// DTLS bound, which has to admit the handshake's own retransmission
+/// backoff.
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(20);
+
+/// How long a TCP client may go without reading anything while this server
+/// has something to send it (an echo it never collects).
+const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// `TcpListener::accept` with a deadline: std has no accept timeout, so the
 /// listener is polled non-blocking until a client arrives or `deadline`
@@ -547,16 +552,16 @@ fn run_tcp(
     } else {
         // Echo mode: same `recv` pre-drain reason as above.
         let plain = conn.recv().unwrap_or_default();
+        // `false` once a write has failed: the stream may have stopped in
+        // the middle of a record, so nothing can follow on it.
+        let mut writable = true;
         if !plain.is_empty()
             && let Ok(()) = conn.send(&plain)
         {
-            let out = conn.pop().unwrap_or_default();
-            if !out.is_empty() {
-                let _ = sock.write_all(&out);
-            }
+            writable = flush_out(conn, sock);
         }
         let mut buf = [0u8; 4096];
-        loop {
+        while writable {
             match sock.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -565,16 +570,13 @@ fn run_tcp(
                     }
                     // A KeyUpdate reply the engine owes the client goes out
                     // before any echo under the new key.
-                    flush_out(conn, sock);
+                    writable = flush_out(conn, sock);
                     let plain = conn.recv().unwrap_or_default();
-                    if !plain.is_empty() {
+                    if writable && !plain.is_empty() {
                         if conn.send(&plain).is_err() {
                             break;
                         }
-                        let out = conn.pop().unwrap_or_default();
-                        if !out.is_empty() && sock.write_all(&out).is_err() {
-                            break;
-                        }
+                        writable = flush_out(conn, sock);
                     }
                     // The peer said goodbye: answer in kind and stop, rather
                     // than idling until the read timeout.
@@ -588,11 +590,9 @@ fn run_tcp(
         // End the session with a close_notify (RFC 8446 §6.1) so the client
         // can tell a clean end of stream from a cut one — its own truncation
         // warning fires on a bare FIN. `-www` already does this above.
-        let _ = conn.close();
-        let out = conn.pop().unwrap_or_default();
-        if !out.is_empty() {
-            let _ = sock.write_all(&out);
-            let _ = sock.flush();
+        if writable {
+            let _ = conn.close();
+            flush_out(conn, sock);
         }
         let _ = sock.shutdown(std::net::Shutdown::Write);
     }
@@ -601,13 +601,12 @@ fn run_tcp(
     }
 }
 
-/// Writes whatever the engine has queued (a KeyUpdate, an echo, an alert).
-fn flush_out(conn: &mut Connection, sock: &mut TcpStream) {
-    if let Ok(out) = conn.pop()
-        && !out.is_empty()
-    {
-        let _ = sock.write_all(&out);
-        let _ = sock.flush();
+/// Writes whatever the engine has queued (a KeyUpdate, an echo, an alert);
+/// `false` when the client is gone or no longer reads ([`WRITE_TIMEOUT`]).
+fn flush_out(conn: &mut Connection, sock: &mut TcpStream) -> bool {
+    match conn.pop() {
+        Ok(out) if !out.is_empty() => sock.write_all(&out).and_then(|()| sock.flush()).is_ok(),
+        _ => true,
     }
 }
 
@@ -635,6 +634,7 @@ fn handshake_failed(
 }
 
 fn drive_tcp_handshake(conn: &mut Connection, sock: &mut TcpStream, ech: bool) {
+    let deadline = Instant::now() + HANDSHAKE_DEADLINE;
     let mut read_buf = [0u8; 8192];
     loop {
         let out = conn.pop().unwrap_or_default();
@@ -646,19 +646,11 @@ fn drive_tcp_handshake(conn: &mut Connection, sock: &mut TcpStream, ech: bool) {
             Ok(HandshakeStatus::Complete) => return,
             Ok(HandshakeStatus::WantWrite) => continue,
             Ok(HandshakeStatus::WantRead) => {
-                let n = match sock.read(&mut read_buf) {
+                let n = match net::read_before(sock, &mut read_buf, deadline) {
                     Ok(n) => n,
-                    // The read timeout set at accept time (`HANDSHAKE_DEADLINE`).
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        die(format!(
-                            "TLS handshake deadline exceeded: no data from the client for {HANDSHAKE_DEADLINE:?}"
-                        ))
-                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut => die(format!(
+                        "TLS handshake deadline exceeded: not complete after {HANDSHAKE_DEADLINE:?}"
+                    )),
                     Err(e) => die(format!("socket read: {e}")),
                 };
                 if n == 0 {

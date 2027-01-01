@@ -3632,6 +3632,80 @@ fn s_client_reports_truncation_without_close_notify() {
     );
 }
 
+/// A server's close_notify ends its data whether or not the server also
+/// closes the connection (RFC 8446 §6.1). With `-read_timeout 0`, "read
+/// until the server ends the stream", `s_client` used to go on waiting for
+/// the FIN — as long as the server cared to keep it there.
+#[test]
+fn s_client_ends_at_the_servers_close_notify() {
+    use purecrypto::tls::{Config, Connection, HandshakeStatus, SigningKey};
+    use std::time::{Duration, Instant};
+
+    let dir = std::env::temp_dir().join(format!("pc_cli_close_first_{}", std::process::id()));
+    let (cert, key) = write_dtls_identity(&dir);
+    let cert =
+        purecrypto::x509::Certificate::from_pem(&std::fs::read_to_string(cert).unwrap()).unwrap();
+    let key =
+        purecrypto::ec::BoxedEcdsaPrivateKey::from_sec1_pem(&std::fs::read_to_string(key).unwrap())
+            .unwrap();
+    let cfg = Config::builder()
+        .tls_only()
+        .rng(std::sync::Arc::new(purecrypto::rng::OsRng))
+        .identity(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key))
+        .build();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let hold = Duration::from_secs(30);
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().expect("accept");
+        let mut conn = Connection::server(&cfg).expect("server config");
+        let mut buf = [0u8; 8192];
+        loop {
+            let out = conn.pop().unwrap_or_default();
+            sock.write_all(&out).unwrap();
+            match conn.handshake().unwrap() {
+                HandshakeStatus::Complete => break,
+                HandshakeStatus::WantWrite => continue,
+                HandshakeStatus::WantRead => {
+                    let n = sock.read(&mut buf).expect("read");
+                    assert_ne!(n, 0, "peer closed during handshake");
+                    conn.feed(&buf[..n]).expect("feed");
+                }
+            }
+        }
+        conn.send(b"THE-END").unwrap();
+        conn.close().unwrap();
+        sock.write_all(&conn.pop().unwrap()).unwrap();
+        // ... and no FIN until the client is gone, or for `hold`.
+        sock.set_read_timeout(Some(hold)).unwrap();
+        while let Ok(n @ 1..) = sock.read(&mut buf) {
+            conn.feed(&buf[..n]).expect("feed");
+        }
+        conn.received_close_notify()
+    });
+
+    let start = Instant::now();
+    let (out, err, ok) = run_capture(
+        &[
+            "s_client",
+            "-connect",
+            &format!("127.0.0.1:{port}"),
+            "-insecure",
+            "-read_timeout",
+            "0",
+        ],
+        b"",
+    );
+    let elapsed = start.elapsed();
+    let answered = server.join().unwrap();
+    assert!(ok, "{err}");
+    assert!(out.contains("THE-END"), "{out:?}\n{err}");
+    assert!(err.contains("close_notify: received"), "{err}");
+    assert!(elapsed < hold, "s_client waited {elapsed:?} for the FIN");
+    assert!(answered, "the server's close_notify was not answered");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// FC-5: `-keylogfile` receives every traffic secret, so a pre-existing
 /// group/world-readable file is refused rather than appended to (the
 /// `0600` mode only governs creation). The keylog is opened before the
@@ -11193,6 +11267,67 @@ fn s_server_tcp_handshake_has_a_deadline() {
         elapsed < std::time::Duration::from_secs(50),
         "the server took {elapsed:?} to give up on a silent client"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The handshake deadline is one for the whole handshake: it used to be a
+/// read timeout, started afresh by every byte, so a client sending one now
+/// and then held the server for as long as it liked.
+#[test]
+fn s_server_tcp_handshake_deadline_covers_a_trickling_client() {
+    use std::time::{Duration, Instant};
+    let dir = std::env::temp_dir().join(format!("pc_tcp_hs_trickle_{}", std::process::id()));
+    let (cert, key) = write_dtls_identity(&dir);
+    let server = spawn_server_wait_listening(&[
+        "s_server", "-cert", &cert, "-key", &key, "-accept", "0", "-naccept", "2",
+    ]);
+    let start = Instant::now();
+    let mut slow = std::net::TcpStream::connect(("127.0.0.1", server.port)).expect("connect");
+    std::thread::spawn(move || {
+        // The header of a 512-byte handshake record, and what it announces.
+        let record = [22u8, 3, 1, 2, 0].into_iter().chain([0; 512]);
+        for byte in record {
+            if slow.write_all(&[byte]).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+    let err = server.finish_with_stderr();
+    let elapsed = start.elapsed();
+    assert!(
+        err.contains("TLS handshake deadline exceeded"),
+        "server stderr:\n{err}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(50),
+        "the server took {elapsed:?} to give up on a trickling client"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An echo nobody collects ends the session instead of blocking the server
+/// in a write for ever. `s_client` sends all of its input before it reads
+/// anything, so with more of it than the socket buffers hold, both sides
+/// were stuck writing.
+#[test]
+fn s_server_gives_up_on_a_client_that_does_not_read() {
+    let dir = std::env::temp_dir().join(format!("pc_tcp_no_read_{}", std::process::id()));
+    let (cert, key) = write_dtls_identity(&dir);
+    let server =
+        spawn_server_wait_listening(&["s_server", "-cert", &cert, "-key", &key, "-accept", "0"]);
+    let (_out, err, ok) = run_capture(
+        &[
+            "s_client",
+            "-connect",
+            &format!("127.0.0.1:{}", server.port),
+            "-insecure",
+        ],
+        &vec![b'x'; 32 << 20],
+    );
+    // (Fails the test if the server is still there.)
+    server.finish();
+    assert!(!ok && err.contains("socket write"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
