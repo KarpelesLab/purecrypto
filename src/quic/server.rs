@@ -228,6 +228,51 @@ struct Hosted {
     odcid: Option<ConnectionId>,
 }
 
+/// Cap on the IDs [`HandedOver`] remembers: several for each of far more
+/// connections than [`DEFAULT_MAX_CONNECTIONS`].
+const MAX_HANDED_OVER_CIDS: usize = 1 << 16;
+
+/// The connection IDs (and original DCIDs) of connections another process
+/// took over through [`QuicServer::export_connection`].
+///
+/// They match no routing table here, but they are very much in use: the
+/// importer shares our reset key, so a stateless reset for one of them would
+/// carry the token its client is waiting for. It would end the connection the
+/// handover was meant to keep, and give the token away to anyone who had seen
+/// the ID (RFC 9000 §21.11). Datagrams naming one are dropped instead.
+#[derive(Default)]
+struct HandedOver {
+    /// Each ID, with its key in `order`.
+    ids: HashMap<ConnectionId, u64>,
+    /// The same IDs, oldest first: the first to be forgotten at the cap.
+    order: BTreeMap<u64, ConnectionId>,
+    next: u64,
+}
+
+impl HandedOver {
+    fn contains(&self, cid: &ConnectionId) -> bool {
+        self.ids.contains_key(cid)
+    }
+
+    fn insert(&mut self, cid: ConnectionId) {
+        self.remove(&cid);
+        if self.ids.len() >= MAX_HANDED_OVER_CIDS
+            && let Some((_, oldest)) = self.order.pop_first()
+        {
+            self.ids.remove(&oldest);
+        }
+        self.ids.insert(cid, self.next);
+        self.order.insert(self.next, cid);
+        self.next += 1;
+    }
+
+    fn remove(&mut self, cid: &ConnectionId) {
+        if let Some(at) = self.ids.remove(cid) {
+            self.order.remove(&at);
+        }
+    }
+}
+
 /// A sans-I/O QUIC server that demultiplexes inbound UDP datagrams to per-peer
 /// [`QuicConnection`]s by Destination Connection ID, accepts new connections on
 /// unrecognised Initials, and emits the connection-less responses a single
@@ -251,11 +296,14 @@ struct Hosted {
 /// per-connection state by, and no two connections of one server share it:
 /// an Initial that would start a second connection under the original DCID of
 /// a connection still hosted — or of a closed one still waiting to be
-/// reported by [`Self::drain_closed`] — is dropped, whatever address it comes
-/// from, and [`Self::import_connection`] refuses such a connection. The
-/// connection that is already there is never disturbed. Collect
-/// [`Self::drain_closed`] before looking up state by handle, so that state
-/// left by a closed connection is not taken for a new one's. The client
+/// reported by [`Self::drain_closed`], or one handed over with
+/// [`Self::export_connection`] — is dropped, whatever address it comes from.
+/// [`Self::import_connection`] likewise refuses the original DCID of a hosted
+/// or still unreported connection. The connection that is already there is
+/// never disturbed.
+///
+/// Collect [`Self::drain_closed`] before looking up state by handle, so that
+/// state left by a closed connection is not taken for a new one's. The client
 /// chooses the value and sends it in clear: it identifies a connection, it
 /// does not authenticate one.
 pub struct QuicServer {
@@ -314,6 +362,8 @@ pub struct QuicServer {
     /// picks that value and sends it in clear, yet hosts key their state by
     /// it, so the router keeps it unique (see [`Self::claim_original_dcid`]).
     original_dcids: HashSet<ConnectionId>,
+    /// IDs of connections handed over to another process.
+    handed_over: HandedOver,
     /// Connection-less datagrams (resets, Version Negotiation) awaiting send.
     pending: VecDeque<(SocketAddr, EcnCodepoint, Vec<u8>)>,
     /// Connections dropped from the table after they closed, for
@@ -417,6 +467,7 @@ impl QuicServer {
             by_initial: HashMap::new(),
             initial_cid_refs: HashMap::new(),
             original_dcids: HashSet::new(),
+            handed_over: HandedOver::default(),
             pending: VecDeque::new(),
             recently_closed: VecDeque::new(),
             version_negotiations: 0,
@@ -643,6 +694,8 @@ impl QuicServer {
                 self.feed(id, from, ecn, datagram);
             } else if let Some(&id) = self.by_initial.get(&(from, dcid)) {
                 self.feed(id, from, ecn, datagram);
+            } else if self.handed_over.contains(&dcid) {
+                return Ok(());
             } else if hdr.typ == LongType::Initial {
                 // RFC 9000 §14.1: "A server MUST discard an Initial packet
                 // that is carried in a UDP datagram with a payload that is
@@ -698,6 +751,9 @@ impl QuicServer {
             };
             if let Some(&id) = self.by_cid.get(&dcid) {
                 self.feed(id, from, ecn, datagram);
+            } else if self.handed_over.contains(&dcid) {
+                // Not for another connection of the same peer either.
+                return Ok(());
             } else if let Some(&id) = self.by_addr.get(&from) {
                 self.feed(id, from, ecn, datagram);
             } else {
@@ -835,6 +891,19 @@ impl QuicServer {
     /// and the caller retries later. The removed connection is not reported
     /// by [`Self::drain_closed`]: it did not close.
     ///
+    /// Datagrams for the connection that still reach this server are dropped.
+    /// Forward them to the importing process, or the peer has to send them
+    /// again. The server remembers the connection IDs in use at the time of
+    /// the export (65536 in all, the oldest are forgotten first) and sends no
+    /// stateless reset for them. It cannot know the IDs the importer issues
+    /// later: with a shared reset key a datagram naming one of those draws a
+    /// reset here that ends the connection, so they must not be fed to this
+    /// server.
+    ///
+    /// If the other process cannot import the blob, take the connection back
+    /// with [`Self::import_connection`], be it only to close it: nothing else
+    /// tells the peer.
+    ///
     /// [`ExportedState`]: crate::quic::ExportedState
     pub fn export_connection(
         &mut self,
@@ -846,8 +915,14 @@ impl QuicServer {
             .find(|(_, h)| h.conn.original_dcid() == Some(original_dcid))
             .map(|(&id, _)| id)
             .ok_or(Error::InappropriateState)?;
-        let state = self.conns[&id].conn.export_established()?;
+        let conn = &self.conns[&id].conn;
+        let state = conn.export_established()?;
+        let mut ids = conn.local_cid_snapshot();
+        ids.extend(ConnectionId::from_slice(original_dcid));
         self.remove_conn(id);
+        for cid in ids {
+            self.handed_over.insert(cid);
+        }
         Ok(state)
     }
 
@@ -861,6 +936,10 @@ impl QuicServer {
     /// routed to it from now on. Returns the connection's
     /// [`QuicConnection::original_dcid`], the handle the host keys it by,
     /// which no other connection of this server has.
+    ///
+    /// Import the connection before feeding this server any of its datagrams:
+    /// until then its connection IDs are unknown here, and a datagram naming
+    /// one draws a stateless reset that ends it.
     ///
     /// To advertise IDs from the importing server's generator, find the
     /// connection in [`Self::connections_mut`] and call
@@ -923,6 +1002,10 @@ impl QuicServer {
             },
         );
         self.set_original_dcid(id, Some(odcid));
+        // Taken back from the process it was handed over to.
+        for cid in cids.iter().chain([&odcid]) {
+            self.handed_over.remove(cid);
+        }
         if validated {
             self.by_addr.insert(addr, id);
         }
@@ -1053,7 +1136,9 @@ impl QuicServer {
             return true;
         }
         let odcid = odcid.and_then(ConnectionId::from_slice);
-        if odcid.is_some_and(|cid| self.original_dcid_in_use(&cid)) {
+        if odcid
+            .is_some_and(|cid| self.original_dcid_in_use(&cid) || self.handed_over.contains(&cid))
+        {
             return false;
         }
         self.set_original_dcid(id, odcid);
@@ -2346,6 +2431,83 @@ mod server_tests {
         new.recv(other, EcnCodepoint::NotEct, &copy).unwrap();
         assert_eq!(new.connection_count(), 1);
         assert!(new.poll_transmit().is_none());
+    }
+
+    /// The server a connection was exported from used to answer datagrams that
+    /// still reached it with a stateless reset — carrying the very token the
+    /// client holds for the CID in use, since both processes share the reset
+    /// key. One straggler ended the migrated connection, and one probe with an
+    /// observed CID bought the token.
+    #[test]
+    fn handed_over_connection_ids_draw_no_reset_from_the_exporter() {
+        const DCID: [u8; 8] = [0xD4; 8];
+        let (_, cert) = server_identity();
+        let (mut old, mut new) = (server([0x3b; 32]), server([0x3b; 32]));
+        let (ca, observer) = (addr(41900), addr(41966));
+        let mut c = client_with_dcid(&cert, &DCID);
+        drive_router(&mut old, &mut c, ca);
+        // The same peer has a second connection from the same address, which
+        // owns the address fallback route.
+        let mut c2 = client(&cert);
+        drive_router(&mut old, &mut c2, ca);
+        let state = export_from(&mut old, &mut c, ca, &DCID);
+        let cids: Vec<ConnectionId> = old.handed_over.ids.keys().copied().collect();
+        assert!(cids.len() >= 3, "two CIDs and the original DCID");
+
+        // A datagram sent before the client's packets were redirected.
+        let sid = c.open_bidi().unwrap();
+        c.write(sid, b"straggler").unwrap();
+        let straggler = c.pop_datagram();
+        for from in [ca, observer] {
+            old.recv(from, EcnCodepoint::NotEct, &straggler).unwrap();
+            for cid in &cids {
+                old.recv(from, EcnCodepoint::NotEct, &short_header_for(cid))
+                    .unwrap();
+            }
+            let copy = client_with_dcid(&cert, &DCID).pop_datagram();
+            old.recv(from, EcnCodepoint::NotEct, &copy).unwrap();
+        }
+        assert!(old.pending.is_empty(), "no stateless reset");
+        assert_eq!(old.connection_count(), 1, "and no second connection");
+        assert!(old.poll_transmit().is_none());
+        let unknown = ConnectionId::from_slice(&[0xEE; 8]).unwrap();
+        old.recv(observer, EcnCodepoint::NotEct, &short_header_for(&unknown))
+            .unwrap();
+        assert_eq!(old.pending.len(), 1, "other unknown IDs still draw one");
+
+        // The straggler is good at the importer.
+        new.import_connection(state.as_bytes()).unwrap();
+        new.recv(ca, EcnCodepoint::NotEct, &straggler).unwrap();
+        let (_, conn) = new.connections_mut().next().unwrap();
+        let mut buf = [0u8; 16];
+        let (n, _) = conn.read(sid, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"straggler");
+
+        // Handed back, the connection is routed here again.
+        let state = export_from(&mut new, &mut c, ca, &DCID);
+        assert_eq!(old.import_connection(state.as_bytes()).unwrap(), DCID);
+        assert!(old.handed_over.ids.is_empty() && old.handed_over.order.is_empty());
+        old.pending.clear();
+        let id = *old.conns.keys().next().unwrap();
+        old.remove_conn(id);
+        assert_still_served(&mut old, &mut c, ca, b"back");
+    }
+
+    /// The exporter's memory of handed-over IDs is bounded.
+    #[test]
+    fn handed_over_connection_ids_are_bounded() {
+        let mut h = HandedOver::default();
+        let cid = |i: usize| ConnectionId::from_slice(&(i as u64).to_be_bytes()).unwrap();
+        for i in 0..MAX_HANDED_OVER_CIDS {
+            h.insert(cid(i));
+        }
+        // Seen again: no longer the oldest.
+        h.insert(cid(0));
+        assert!(h.contains(&cid(1)));
+        h.insert(cid(MAX_HANDED_OVER_CIDS));
+        assert!(!h.contains(&cid(1)) && h.contains(&cid(0)) && h.contains(&cid(2)));
+        assert_eq!(h.ids.len(), MAX_HANDED_OVER_CIDS);
+        assert_eq!(h.order.len(), MAX_HANDED_OVER_CIDS);
     }
 
     /// Two clients sharing one `QuicServer` both complete the handshake (routed
