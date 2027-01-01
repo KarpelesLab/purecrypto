@@ -1001,7 +1001,7 @@ mod tests {
 
     /// Big-endian coordinate bytes as little-endian 64-bit limbs (the comb
     /// table layout).
-    #[cfg(feature = "zkp-h-table")]
+    #[cfg(any(feature = "zkp-h-table", feature = "std"))]
     fn limbs(be: &[u8; 32]) -> [u64; 4] {
         let l = |i: usize| u64::from_be_bytes(be[32 - 8 * (i + 1)..32 - 8 * i].try_into().unwrap());
         [l(0), l(1), l(2), l(3)]
@@ -1057,7 +1057,7 @@ mod tests {
 
     /// Regenerates the `H` comb table source (`src/zkp/htable.rs`): paste
     /// the emitted `static` between the file's header comment and EOF. Run
-    /// with `cargo test --release gen_zkp_h_table -- --ignored --nocapture`.
+    /// with `cargo test --release --features zkp-pedersen gen_zkp_h_table -- --ignored --nocapture`.
     /// The non-ignored `h_table_matches_computed` test keeps the pasted
     /// constants honest on every test run.
     #[test]

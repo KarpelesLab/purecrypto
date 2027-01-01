@@ -175,7 +175,7 @@ jobs:
       - name: Check tests and examples with minimal feature combinations
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |
-          for features in xmss,alloc ec,kdf,der der,rng,kdf key,ec,rsa,mldsa,mlkem,xmss \
+          for features in std,zkp xmss,alloc ec,kdf,der der,rng,kdf key,ec,rsa,mldsa,mlkem,xmss \
               std,cipher,hash,ec,rsa,mlkem,mldsa,slhdsa,aez; do
             cargo check --all-targets --no-default-features --features "$features"
           done
