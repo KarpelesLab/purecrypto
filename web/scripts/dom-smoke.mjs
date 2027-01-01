@@ -167,9 +167,9 @@ check('late clipboard success does not mark a new digest as copied', $('#tools .
 // deliberately ignores cancellation to exercise the component's job guard.
 [...doc.querySelectorAll('#tools .tab')].find((t) => /Hash a file/.test(t.textContent)).click();
 await sleep(0);
-function dropFile(name, reader) {
+function dropFile(name, reader, size = 3) {
   const event = new window.Event('drop', { bubbles: true, cancelable: true });
-  event.dataTransfer = { files: [{ name, size: 3, stream: () => ({ getReader: () => reader }) }] };
+  event.dataTransfer = { files: [{ name, size, stream: () => ({ getReader: () => reader }) }] };
   $('#tools .drop').dispatchEvent(event);
 }
 function pendingReader() {
@@ -275,6 +275,29 @@ cancelled.resolve({ done: true });
 await sleep(0);
 check('manual cancellation clears progress', cancelled.cancelled && cancelled.released
   && !$('#tools .bar') && !$('#tools .fn') && !$('#tools .row'));
+// Hold worker completion until after cancellation or navigation. The real
+// second WebAssembly instance is exercised separately in smoke.mjs.
+let worker;
+globalThis.Worker = class {
+  postMessage(data) { worker = this; this.data = data; }
+  terminate() { this.stopped = true; }
+};
+dropFile('worker.dat', null, 4 * 1024 * 1024);
+worker.onmessage({ data: { progress: 0.36 } });
+await sleep(0);
+check('large files use a worker with the current algorithms and show progress', worker.data.file.name === 'worker.dat'
+  && worker.data.algorithms.length === 1 && worker.data.algorithms[0].name === 'BLAKE3'
+  && $('#tools .bar')?.getAttribute('aria-valuenow') === '36');
+const oldWorker = worker;
+dropFile('replacement.dat', null, 2 * 1024 * 1024);
+oldWorker.onmessage({ data: { progress: 1 } });
+oldWorker.onmessage({ data: { error: 'stale' } });
+await sleep(0);
+check('replacing a large file stops the old worker and ignores queued messages', oldWorker.stopped
+  && $('#tools .bar')?.getAttribute('aria-valuenow') === '0' && !$('#tools .err'));
+$('#tools .filebar button').click();
+await sleep(0);
+check('file cancellation terminates the worker', worker.stopped && !$('#tools .bar') && !$('#tools .fn'));
 const switched = pendingReader();
 dropFile('switch', switched);
 
@@ -305,13 +328,6 @@ check('copying public PEM clears the error', written === pub.querySelector('pre'
 $('#tools .clear').click();
 await sleep(0);
 check('clearing the generated keys removes both outputs', !$('#tools .results'));
-// Hold RSA completion until after cancellation or navigation. The real
-// second WebAssembly instance is exercised separately in smoke.mjs.
-let worker;
-globalThis.Worker = class {
-  postMessage(data) { worker = this; this.data = data; }
-  terminate() { this.stopped = true; }
-};
 const chooseRsa = async () => {
   [...doc.querySelectorAll('#tools .algo')].find((b) => b.textContent.trim() === 'RSA').click();
   await sleep(0);

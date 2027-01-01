@@ -1,5 +1,7 @@
 <script setup>
 import { ref, computed, shallowRef, onBeforeUnmount, watch } from 'vue';
+import { hashStream } from '../../lib/hashStream.js';
+import { runWorker } from '../../lib/runWorker.js';
 import { useClipboard } from '../../lib/useClipboard.js';
 import { state, pc } from '../../store.js';
 
@@ -48,8 +50,7 @@ function cancel() {
   active = null;
   busy.value = false;
   file.value = null;
-  job.hash?.dispose();
-  job.reader?.cancel().catch(() => {});
+  job.abort();
 }
 watch(mode, () => {
   if (file.value) hashFile(file.value);
@@ -59,7 +60,7 @@ onBeforeUnmount(cancel);
 async function hashFile(f) {
   if (state.status !== 'ready' || !f) return;
   cancel();
-  const job = {};
+  const job = new AbortController();
   active = job;
   error.value = '';
   results.value = [];
@@ -68,33 +69,27 @@ async function hashFile(f) {
   busy.value = true;
   progress.value = 0;
 
-  // One pass: stream chunks, update every hasher from each chunk exactly once.
+  const report = (ratio) => {
+    if (active === job) progress.value = ratio;
+  };
   try {
-    job.hash = pc.multiHash(selected.value);
-    job.reader = f.stream().getReader();
     const t0 = performance.now();
-    let bytes = 0;
-    for (;;) {
-      const { done, value } = await job.reader.read();
-      if (active !== job) return;
-      if (done) break;
-      job.hash.updateChunk(value);
-      bytes += value.length;
-      progress.value = f.size ? bytes / f.size : 1;
-    }
-    if (bytes !== f.size) throw new Error(`Incomplete file read. Expected ${f.size} bytes, received ${bytes}.`);
-    results.value = job.hash.finish();
+    // File objects are structured-cloned without reading them into a JS
+    // array. Keep small jobs inline to avoid worker startup latency.
+    const algorithms = selected.value;
+    const rows = f.size >= 256 * 1024 && typeof Worker !== 'undefined'
+      ? await runWorker({ file: f, algorithms }, job.signal, report)
+      : await hashStream(f, algorithms, report, job.signal);
+    if (active !== job) return;
+    results.value = rows;
     const ms = performance.now() - t0;
     stats.value = { ms, mbps: ms > 0 ? f.size / 1048576 / (ms / 1000) : 0 };
     progress.value = 1;
   } catch (e) {
     if (active === job) {
       error.value = String(e?.message || e);
-      job.reader?.cancel().catch(() => {});
     }
   } finally {
-    job.hash?.dispose();
-    job.reader?.releaseLock();
     if (active === job) {
       active = null;
       busy.value = false;

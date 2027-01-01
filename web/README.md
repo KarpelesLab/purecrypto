@@ -33,9 +33,10 @@ Changing the display or expected value reuses the computed digest.
 
 Choose a single digest, SHA-256 and BLAKE3 together, or the full available
 set. Each selection streams the file once and reuses a 64 KiB WebAssembly
-input buffer. Choosing another algorithm reads the current file again.
-Dropping a replacement file, pressing Cancel or leaving the tab stops the
-active job.
+input buffer. In browsers with Web Workers, files of 256 KiB or more are
+read and hashed in a separate worker so the page stays responsive.
+Choosing another algorithm reads the current file again. Dropping a
+replacement file, pressing Cancel or leaving the tab stops the active job.
 
 Paste an expected hexadecimal digest to compare it with the selected results
 without rereading the file. **Save JSON** exports the filename, size in bytes

@@ -160,6 +160,13 @@ for (const stream of [left, right]) {
 check('empty file', pc.multiHash(group).finish()[0].hex ===
   'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
 
+const { hashStream } = await import('../src/lib/hashStream.js');
+const progress = [];
+const fileRows = await hashStream(new Blob([boundary, boundary]), group, (ratio) => progress.push(ratio));
+check('blob stream reports bounded progress and hashes all bytes',
+  progress.length > 0 && progress.length <= 101 && progress.at(-1) === 1
+  && fileRows[0].hex === createHash('sha256').update(boundary).update(boundary).digest('hex'));
+
 const abandoned = pc.multiHash(supp);
 abandoned.updateChunk(pc.utf8('some data'));
 abandoned.dispose();
