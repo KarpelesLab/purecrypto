@@ -11,7 +11,7 @@
 //! the KDF as a sequence of parts. That removes the only variable-length
 //! buffers in the labeled layer, so it needs no allocator.
 
-use super::HpkeKdf;
+use super::{Error, HpkeKdf};
 use crate::zeroize::Zeroize;
 
 /// HPKE version tag (RFC 9180 §4.0). The string is the same for every
@@ -31,8 +31,8 @@ const MAX_INFO_PARTS: usize = 3;
 ///
 /// Carrying the length alongside the buffer is what keeps the
 /// [`LabeledExpand`](labeled_expand) contract safe: expanding under a PRK
-/// slice longer than the KDF's `Nh` is a silent no-op, so call sites must
-/// never hand the whole backing array to the expander. [`as_slice`] is the
+/// slice longer than the KDF's `Nh` is refused, so call sites must never
+/// hand the whole backing array to the expander. [`as_slice`] is the
 /// only way to read it, and it always yields exactly `Nh` bytes.
 ///
 /// [`as_slice`]: Prk::as_slice
@@ -66,6 +66,10 @@ impl crate::zeroize::ZeroizeOnDrop for Prk {}
 ///
 /// `suite_id` may be either the HPKE suite identifier
 /// (`"HPKE" || ...`) or the KEM suite identifier (`"KEM" || ...`).
+///
+/// # Panics
+/// Panics when a call site passes more than [`MAX_IKM_PARTS`] parts. Their
+/// number is fixed in the code, and dropping one would leave it unbound.
 pub(crate) fn labeled_extract(
     kdf: HpkeKdf,
     salt: &[u8],
@@ -73,13 +77,13 @@ pub(crate) fn labeled_extract(
     label: &[u8],
     ikm: &[&[u8]],
 ) -> Prk {
-    debug_assert!(ikm.len() <= MAX_IKM_PARTS, "too many LabeledExtract parts");
+    assert!(ikm.len() <= MAX_IKM_PARTS, "too many LabeledExtract parts");
     let mut parts: [&[u8]; 3 + MAX_IKM_PARTS] = [&[]; 3 + MAX_IKM_PARTS];
     parts[0] = HPKE_VERSION;
     parts[1] = suite_id;
     parts[2] = label;
-    let n = 3 + ikm.len().min(MAX_IKM_PARTS);
-    parts[3..n].copy_from_slice(&ikm[..n - 3]);
+    let n = 3 + ikm.len();
+    parts[3..n].copy_from_slice(ikm);
     Prk {
         buf: kdf.extract_parts(salt, &parts[..n]),
         len: kdf.output_len(),
@@ -98,9 +102,13 @@ pub(crate) fn labeled_extract(
 /// backing buffer with the tail ignored. Expanding into an over-long `out`
 /// silently derives *different* key bytes.
 ///
-/// Returns `false` (leaving `out` untouched) if `prk` is not `Nh` bytes or
-/// `out` is longer than HKDF can emit; see [`HpkeKdf::expand_parts`].
-#[must_use = "a `false` result means `out` was left unwritten"]
+/// Returns [`Error::KeyDerivation`] (leaving `out` untouched) if `prk` is not
+/// `Nh` bytes or `out` is longer than HKDF can emit; see
+/// [`HpkeKdf::expand_parts`]. Going on after that would use an all-zero key.
+///
+/// # Panics
+/// Panics when a call site passes more than [`MAX_INFO_PARTS`] parts, as
+/// [`labeled_extract`] does.
 pub(crate) fn labeled_expand(
     kdf: HpkeKdf,
     prk: &[u8],
@@ -108,8 +116,8 @@ pub(crate) fn labeled_expand(
     label: &[u8],
     info: &[&[u8]],
     out: &mut [u8],
-) -> bool {
-    debug_assert!(info.len() <= MAX_INFO_PARTS, "too many LabeledExpand parts");
+) -> Result<(), Error> {
+    assert!(info.len() <= MAX_INFO_PARTS, "too many LabeledExpand parts");
     // Bound to a local: an inline temporary would be dropped while still
     // borrowed by `parts` (E0716) under the crate's MSRV.
     let len_be = (out.len() as u16).to_be_bytes();
@@ -118,7 +126,66 @@ pub(crate) fn labeled_expand(
     parts[1] = HPKE_VERSION;
     parts[2] = suite_id;
     parts[3] = label;
-    let n = 4 + info.len().min(MAX_INFO_PARTS);
-    parts[4..n].copy_from_slice(&info[..n - 4]);
-    kdf.expand_parts(prk, &parts[..n], out)
+    let n = 4 + info.len();
+    parts[4..n].copy_from_slice(info);
+    if kdf.expand_parts(prk, &parts[..n], out) {
+        Ok(())
+    } else {
+        Err(Error::KeyDerivation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A refused expansion is an error in every build profile; it used to
+    /// be a `debug_assert` whose release build went on with `out` unwritten.
+    #[test]
+    fn refused_expansion_is_an_error() {
+        for kdf in [
+            HpkeKdf::HkdfSha256,
+            HpkeKdf::HkdfSha384,
+            HpkeKdf::HkdfSha512,
+        ] {
+            let nh = kdf.output_len();
+            let prk = [7u8; HpkeKdf::MAX_OUTPUT + 1];
+            let expand = |prk: &[u8], out: &mut [u8]| {
+                labeled_expand(kdf, prk, b"HPKE", b"key", &[b"a", b"b"], out)
+            };
+            let mut key = [0u8; 32];
+            for len in [0, nh - 1, nh + 1] {
+                assert_eq!(expand(&prk[..len], &mut key), Err(Error::KeyDerivation));
+                assert_eq!(key, [0u8; 32]);
+            }
+            assert_eq!(expand(&prk[..nh], &mut key), Ok(()));
+            assert_ne!(key, [0u8; 32]);
+            let mut long = [0u8; 255 * HpkeKdf::MAX_OUTPUT + 1];
+            assert_eq!(
+                expand(&prk[..nh], &mut long[..255 * nh + 1]),
+                Err(Error::KeyDerivation)
+            );
+            assert!(long.iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "too many LabeledExtract parts")]
+    fn extra_ikm_part_is_not_dropped() {
+        labeled_extract(HpkeKdf::HkdfSha256, b"", b"HPKE", b"l", &[b"", b"", b""]);
+    }
+
+    #[test]
+    #[should_panic(expected = "too many LabeledExpand parts")]
+    fn extra_info_part_is_not_dropped() {
+        let info: [&[u8]; 4] = [b""; 4];
+        let _ = labeled_expand(
+            HpkeKdf::HkdfSha256,
+            &[7; 32],
+            b"HPKE",
+            b"l",
+            &info,
+            &mut [0; 32],
+        );
+    }
 }

@@ -86,20 +86,11 @@ impl HpkeKdf {
     /// violation is a programming error rather than attacker-reachable.
     ///
     /// Returns `false` without touching `out` if either invariant is broken,
-    /// rather than panicking on untrusted input; a `debug_assert` flags the
-    /// contract violation in debug builds. Callers that need the output ignore
-    /// the boolean for valid inputs (where it is always `true`).
+    /// in every build profile. The caller must then fail: `out` still holds
+    /// whatever it was initialized with, usually zeros.
+    #[must_use = "a `false` result means `out` was left unwritten"]
     pub(crate) fn expand_parts(self, prk: &[u8], info: &[&[u8]], out: &mut [u8]) -> bool {
         let nh = self.output_len();
-        debug_assert_eq!(
-            prk.len(),
-            nh,
-            "HPKE HKDF prk length must equal output_len()"
-        );
-        debug_assert!(
-            out.len() <= 255 * nh,
-            "HPKE HKDF output too long (> 255 * HashLen)"
-        );
         // Guard both RFC 5869 invariants up front so the panicking
         // `hkdf_expand` below is never reached with out-of-contract lengths.
         if prk.len() != nh || out.len() > 255 * nh {

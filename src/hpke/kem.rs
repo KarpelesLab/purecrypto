@@ -318,8 +318,7 @@ impl HpkeKem {
         let mut pk_buf = [0u8; Self::MAX_N_ENC];
         if self == HpkeKem::DhkemX25519HkdfSha256 {
             let mut sk = [0u8; 32];
-            let expanded = labeled_expand(kdf, dkp_prk.as_slice(), &suite_id, b"sk", &[], &mut sk);
-            debug_assert!(expanded, "LabeledExpand: PRK is Nh bytes and L is in range");
+            labeled_expand(kdf, dkp_prk.as_slice(), &suite_id, b"sk", &[], &mut sk)?;
             let res = self.try_pk_from_sk(&sk, &mut pk_buf);
             match res {
                 Some(len) => {
@@ -340,15 +339,14 @@ impl HpkeKem {
                 // `counter` bound to a local: an inline temporary would be
                 // dropped while still borrowed (E0716) under the MSRV.
                 let counter_byte = [counter as u8];
-                let expanded = labeled_expand(
+                labeled_expand(
                     kdf,
                     dkp_prk.as_slice(),
                     &suite_id,
                     b"candidate",
                     &[&counter_byte],
                     &mut bytes[..n_sk],
-                );
-                debug_assert!(expanded, "LabeledExpand: PRK is Nh bytes and L is in range");
+                )?;
                 bytes[0] &= bitmask;
                 // `try_pk_from_sk` enforces `1 <= sk < n`; anything outside the
                 // valid scalar range is rejected here and the loop retries with
@@ -422,21 +420,27 @@ impl HpkeKem {
     /// `dh1 ‖ dh2` nor `pkE ‖ pkR ‖ pkS` has to be concatenated into a buffer.
     ///
     /// `shared` must be exactly [`n_secret`](Self::n_secret) bytes — the
-    /// length is bound into `LabeledExpand`'s own input.
-    fn extract_and_expand(self, dh: &[&[u8]], kem_context: &[&[u8]], shared: &mut [u8]) {
+    /// length is bound into `LabeledExpand`'s own input. On an error it is
+    /// left unwritten, so the caller must not use it (but must still wipe
+    /// its `dh`).
+    fn extract_and_expand(
+        self,
+        dh: &[&[u8]],
+        kem_context: &[&[u8]],
+        shared: &mut [u8],
+    ) -> Result<(), Error> {
         debug_assert_eq!(shared.len(), self.n_secret());
         let suite_id = kem_suite_id(self.id());
         let kdf = self.kdf();
         let eae_prk = labeled_extract(kdf, b"", &suite_id, b"eae_prk", dh);
-        let expanded = labeled_expand(
+        labeled_expand(
             kdf,
             eae_prk.as_slice(),
             &suite_id,
             b"shared_secret",
             kem_context,
             shared,
-        );
-        debug_assert!(expanded, "LabeledExpand: PRK is Nh bytes and L is in range");
+        )
     }
 
     /// `Encap(pkR)`: generates an ephemeral DH key, derives the shared
@@ -468,8 +472,9 @@ impl HpkeKem {
                 return Err(e);
             }
         };
-        self.extract_and_expand(&[&dh[..n_dh]], &[&pk_e[..n_pk], pk_r], shared);
+        let res = self.extract_and_expand(&[&dh[..n_dh]], &[&pk_e[..n_pk], pk_r], shared);
         super::wipe(&mut dh);
+        res?;
         enc_out[..n_pk].copy_from_slice(&pk_e[..n_pk]);
         Ok(n_pk)
     }
@@ -498,9 +503,9 @@ impl HpkeKem {
                 return Err(e);
             }
         };
-        self.extract_and_expand(&[&dh[..n_dh]], &[enc, &pk_r[..n_pk]], shared);
+        let res = self.extract_and_expand(&[&dh[..n_dh]], &[enc, &pk_r[..n_pk]], shared);
         super::wipe(&mut dh);
-        Ok(())
+        res
     }
 
     /// `AuthEncap(pkR, skS)`: like [`encap_into`](Self::encap_into) but also
@@ -544,13 +549,14 @@ impl HpkeKem {
             super::wipe(&mut dh2);
             return Err(e);
         }
-        self.extract_and_expand(
+        let res = self.extract_and_expand(
             &[&dh1[..n_dh], &dh2[..n_dh]],
             &[&pk_e[..n_pk_e], pk_r, &pk_s[..n_pk_s]],
             shared,
         );
         super::wipe(&mut dh1);
         super::wipe(&mut dh2);
+        res?;
         enc_out[..n_pk_e].copy_from_slice(&pk_e[..n_pk_e]);
         Ok(n_pk_e)
     }
@@ -586,13 +592,13 @@ impl HpkeKem {
             super::wipe(&mut dh2);
             return Err(e);
         }
-        self.extract_and_expand(
+        let res = self.extract_and_expand(
             &[&dh1[..n_dh], &dh2[..n_dh]],
             &[enc, &pk_r[..n_pk_r], pk_s],
             shared,
         );
         super::wipe(&mut dh1);
         super::wipe(&mut dh2);
-        Ok(())
+        res
     }
 }

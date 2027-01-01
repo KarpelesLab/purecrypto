@@ -146,6 +146,9 @@ pub enum Error {
     /// for an encapsulated share, `pt.len() + Nt` for a ciphertext,
     /// `ct.len() - Nt` for a plaintext.
     BufferTooSmall,
+    /// An internal HKDF step refused its inputs, so there is no key to use.
+    /// The suite fixes the lengths involved; no input reaches this.
+    KeyDerivation,
 }
 
 impl core::fmt::Display for Error {
@@ -162,6 +165,7 @@ impl core::fmt::Display for Error {
             Error::PskTooShort => f.write_str("HPKE psk must be at least 32 bytes"),
             Error::ExportLengthExceeded => f.write_str("HPKE export length exceeds KDF maximum"),
             Error::BufferTooSmall => f.write_str("HPKE output buffer too small"),
+            Error::KeyDerivation => f.write_str("HPKE key derivation failed"),
         }
     }
 }
