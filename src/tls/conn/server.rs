@@ -1546,11 +1546,22 @@ impl<R: RngCore> ServerConnection<R> {
         }
     }
 
-    /// The peer's certificate chain in wire order (DER), leaf first. Empty
-    /// before the client's `Certificate` message arrives (and on connections
-    /// where the server did not request client authentication).
+    /// The client's certificate chain in wire order (DER), leaf first — on a
+    /// resumed handshake, the leaf its ticket carried. Empty until the
+    /// handshake has completed, and when the client authenticated with no
+    /// certificate.
+    ///
+    /// Before completion the identity is only a claim: a chain is public
+    /// data, and it takes the client's `CertificateVerify` and `Finished` to
+    /// show it holds the key; a resumption ClientHello (and the 0-RTT data
+    /// behind it) can be a replay. So a handshake that is still running, or
+    /// that failed, reports none.
     pub fn peer_certificates(&self) -> &[Vec<u8>] {
-        &self.client_cert_chain
+        if self.handshake_completed {
+            &self.client_cert_chain
+        } else {
+            &[]
+        }
     }
 
     /// The IANA `SignatureScheme` code point of the peer's verified

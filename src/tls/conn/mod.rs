@@ -2992,6 +2992,88 @@ mod loopback_tests {
         assert_eq!(client.take_received_plaintext(), b"mtls-pong");
     }
 
+    /// The server reports the client's chain only once the client has proven
+    /// it holds the key: not while its CertificateVerify and Finished are
+    /// outstanding, and not after a handshake that failed on them.
+    #[test]
+    fn server_hides_client_chain_until_handshake_completes() {
+        use crate::tls::ClientCertConfig;
+        use crate::tls::codec::read_record;
+
+        for tamper in [false, true] {
+            let mut krng = HmacDrbg::<Sha256>::new(b"mtls-hide-key", b"nonce", &[]);
+            let client_key = Ed25519PrivateKey::generate(&mut krng);
+            let client_der = Certificate::self_signed_general(
+                &CertSigner::Ed25519(&client_key),
+                &DistinguishedName::common_name("mtls-client"),
+                &Validity::new(
+                    Time::utc(2024, 1, 1, 0, 0, 0),
+                    Time::utc(2034, 1, 1, 0, 0, 0),
+                ),
+                1,
+                false,
+                &["mtls-client"],
+            )
+            .unwrap()
+            .to_der()
+            .to_vec();
+            let (server_config, server_der) = rsa_server();
+            let mut client_roots = RootCertStore::new();
+            client_roots.add_der(client_der.clone()).unwrap();
+            let mut roots = RootCertStore::new();
+            roots.add_der(server_der).unwrap();
+            let cc = ClientCertConfig::with_ed25519(alloc::vec![client_der.clone()], client_key);
+            let mut crng = HmacDrbg::<Sha256>::new(b"mtls-hide-c", b"nonce", &[]);
+            let mut client = ClientConnection::new(
+                client_config(roots).with_client_cert(cc),
+                "loopback.example",
+                &mut crng,
+            )
+            .unwrap();
+            let mut server = ServerConnection::new(
+                server_config
+                    .with_client_auth(client_roots, true)
+                    .with_verification_time(fixture_time()),
+                HmacDrbg::<Sha256>::new(b"mtls-hide-s", b"nonce", &[]),
+            );
+
+            server.read_tls(&client.write_tls());
+            server.process_new_packets().unwrap();
+            client.read_tls(&server.write_tls());
+            client.process_new_packets().unwrap();
+
+            // ChangeCipherSpec, Certificate, CertificateVerify and Finished,
+            // a record each.
+            let mut flight = client.write_tls();
+            if tamper {
+                *flight.last_mut().unwrap() ^= 1;
+            }
+            let mut off = 0;
+            let mut ends = Vec::new();
+            while let Some(rec) = read_record(&flight[off..]).unwrap() {
+                off += rec.len;
+                ends.push(off);
+            }
+            assert_eq!(ends.len(), 4);
+            let mut start = 0;
+            for &end in &ends[..3] {
+                server.read_tls(&flight[start..end]);
+                server.process_new_packets().unwrap();
+                assert!(server.peer_certificates().is_empty(), "nothing proven yet");
+                start = end;
+            }
+            server.read_tls(&flight[start..]);
+            let res = server.process_new_packets();
+            if tamper {
+                assert!(res.is_err());
+                assert!(server.peer_certificates().is_empty(), "handshake failed");
+            } else {
+                res.unwrap();
+                assert_eq!(server.peer_certificates(), &[client_der][..]);
+            }
+        }
+    }
+
     /// mTLS with Ed448 on BOTH ends: an Ed448 server cert and an Ed448 client
     /// cert. Exercises the Ed448 CertificateVerify (0x0808) on both the server
     /// and client roles; a completed handshake proves both signatures were
@@ -13228,6 +13310,11 @@ mod audit_regression_tests {
             mtls_cfg(server_cfg2),
             HmacDrbg::<Sha256>::new(b"c4-13m-2", b"s", &[]),
         );
+        // The ClientHello alone (which could be a replay) does not yet
+        // establish the ticket's identity.
+        server2.read_tls(&client2.write_tls());
+        server2.process_new_packets().unwrap();
+        assert!(server2.psk_used() && server2.peer_certificates().is_empty());
         pump_result(&mut client2, &mut server2).unwrap();
         assert!(server2.psk_used() && client2.psk_accepted(), "must resume");
         assert_eq!(
