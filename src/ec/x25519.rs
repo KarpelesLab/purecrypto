@@ -81,14 +81,15 @@ pub fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] {
     // timing variation here would leak. It maps 0 to 0, so the small-order /
     // contributory-failure case yields the all-zero output without a
     // data-dependent branch.
-    let out = x2.mul(&z2.invert()).to_bytes();
+    let mut z_inv = z2.invert();
+    let out = x2.mul(&z_inv).to_bytes();
 
     // Wipe the clamped scalar copy and the ladder state: the projective
     // coordinates are a function of the secret scalar, and (x2, z2, x3, z3)
-    // at the end of the ladder disclose it directly. `Zeroize` issues
-    // volatile stores, so LLVM cannot elide them as dead.
+    // at the end of the ladder disclose it directly; 1/z2 is as good as z2.
+    // `Zeroize` issues volatile stores, so LLVM cannot elide them as dead.
     k.zeroize();
-    for v in [&mut x2, &mut z2] {
+    for v in [&mut x2, &mut z2, &mut z_inv] {
         v.zeroize();
     }
     out
@@ -168,12 +169,22 @@ fn x25519_base(scalar: &[u8; 32]) -> [u8; 32] {
     let mut p = f.mul_base(&k);
     let mut num = p.z.add(&p.y);
     let mut den = p.z.sub(&p.y);
-    let out = num.mul(&den.invert()).to_bytes();
+    let mut den_inv = den.invert();
+    let out = num.mul(&den_inv).to_bytes();
 
-    // The clamped scalar and the point [k]B (all four coordinates, and the
-    // sum/difference fed to the inversion) are secret; wipe them.
+    // The clamped scalar and the point [k]B (all four coordinates, the
+    // sum/difference fed to the inversion, and the inverse) are secret; wipe
+    // them.
     k.zeroize();
-    for v in [&mut p.x, &mut p.y, &mut p.z, &mut p.t, &mut num, &mut den] {
+    for v in [
+        &mut p.x,
+        &mut p.y,
+        &mut p.z,
+        &mut p.t,
+        &mut num,
+        &mut den,
+        &mut den_inv,
+    ] {
         v.zeroize();
     }
     out

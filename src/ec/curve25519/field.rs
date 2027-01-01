@@ -25,6 +25,7 @@
 use crate::bignum::Uint;
 use crate::bignum::safegcd::SafegcdModulus;
 use crate::ct::{Choice, ConditionallySelectable, ConstantTimeEq};
+use crate::zeroize::Zeroize;
 
 /// The saturated 4×u64 integer type used for order-`L` scalars and for
 /// byte-level canonicity checks (`< p`, `< L`) on wire encodings.
@@ -442,12 +443,23 @@ impl Fe {
     /// form. The "inverse" of `0` is `0` (X25519 relies on this for the
     /// small-order output). About 40% faster than the Fermat chain
     /// [`Self::invert_fermat`], which stays as the differential oracle.
+    ///
+    /// The operand is mostly the `Z` of a secret scalar multiple, so the
+    /// canonical copies of it and of the inverse are wiped. That is a few
+    /// stores next to 590 divsteps; the one verifier that inverts (once, in
+    /// `Ed25519PublicKey::verify_libsodium`) does not need a variant without.
     pub(crate) fn invert(&self) -> Fe {
-        let bytes = self.to_bytes();
-        let inv = SAFEGCD_P.invert(&ScalarInt::from_le_bytes(&bytes));
+        let mut bytes = self.to_bytes();
+        let mut z = ScalarInt::from_le_bytes(&bytes);
+        let mut inv = SAFEGCD_P.invert(&z);
         let mut out = [0u8; 32];
         inv.write_le_bytes(&mut out);
-        Fe::from_bytes(&out)
+        let fe = Fe::from_bytes(&out);
+        bytes.zeroize();
+        z.zeroize();
+        inv.zeroize();
+        out.zeroize();
+        fe
     }
 
     /// The multiplicative inverse `self^(p−2) = self^(2^255 − 21)` via the
@@ -566,7 +578,7 @@ impl ConstantTimeEq for Fe {
     }
 }
 
-impl crate::zeroize::Zeroize for Fe {
+impl Zeroize for Fe {
     /// Wipes the limbs: ladder and point intermediates are as secret as the
     /// scalar that produced them.
     #[inline]
@@ -704,7 +716,6 @@ impl Field {
 mod tests {
     use super::*;
     use crate::bignum::MontModulus;
-    use crate::zeroize::Zeroize as _;
 
     /// `Fe`'s `Zeroize` must clear every unsaturated limb: ladder and point
     /// intermediates are wiped through it.
