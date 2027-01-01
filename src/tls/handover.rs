@@ -45,13 +45,15 @@
 //! An importer refuses an unknown `format_version` with
 //! [`Error::UnsupportedExportFormat`], and anything malformed — an unknown
 //! tag, a duplicate, a missing required field, a length that does not match
-//! the suite — with [`Error::Decode`]. Either way the caller's fallback is to
-//! close the connection.
+//! the suite, a value no handshake can have negotiated — with
+//! [`Error::Decode`]. Either way the caller's fallback is to close the
+//! connection.
 //!
 //! [`Connection::export_established`]: super::Connection::export_established
 //! [`Connection::import_established`]: super::Connection::import_established
 //! [`Config`]: super::Config
 
+use crate::tls::codec::{cert_type, extension as ext};
 use crate::tls::{Error, ProtocolVersion};
 use crate::zeroize::Zeroizing;
 use alloc::string::String;
@@ -385,6 +387,48 @@ fn be_u64(v: &[u8]) -> Result<u64, Error> {
     Ok(u64::from_be_bytes(a))
 }
 
+/// The `server_name` field, through the parser the ClientHello's own SNI
+/// went through: only a name a handshake can have recorded is accepted.
+fn server_name(v: &[u8]) -> Result<String, Error> {
+    let name = core::str::from_utf8(v).map_err(|_| Error::Decode)?;
+    // Room for the list's `name_type` and the name's own length prefix
+    // within the `ServerNameList<1..2^16-1>` it is re-framed into.
+    if name.len() > usize::from(u16::MAX) - 3 {
+        return Err(Error::Decode);
+    }
+    let (_, body) = ext::server_name(name);
+    ext::parse_server_name(&body)
+        .ok()
+        .flatten()
+        .ok_or(Error::Decode)
+}
+
+/// A `record_size_limit` (RFC 8449 §4) as the handshake stores it: never
+/// below 64 (`illegal_parameter` on the wire) nor above the protocol maximum
+/// (clamped on receipt). The TLS 1.2 engine relies on the lower bound — it
+/// splits outgoing data into chunks of this size.
+///
+/// The maximum is the TLS 1.3 one (2¹⁴ + 1) for both versions: a client
+/// offering 1.2 and 1.3 states that value, and a TLS 1.2 server records it
+/// as received.
+fn record_limit(v: &[u8]) -> Result<u16, Error> {
+    match be_u16(v)? {
+        l @ 64..=ext::RECORD_SIZE_LIMIT_MAX => Ok(l),
+        _ => Err(Error::Decode),
+    }
+}
+
+/// A record sequence number. Past the key's record cap a connection is over
+/// (only an alert can still be sent), so no snapshot worth importing has one.
+/// `u64::MAX` is refused even where the cap is that high: the counter, and
+/// with it the AEAD nonce, would wrap on the next record.
+fn seq(v: Option<&[u8]>, cap: u64) -> Result<u64, Error> {
+    match be_u64(req(v)?)? {
+        s if s <= cap && s != u64::MAX => Ok(s),
+        _ => Err(Error::Decode),
+    }
+}
+
 /// The fields of a blob as borrowed slices, before validation.
 #[derive(Default)]
 struct RawFields<'a> {
@@ -481,26 +525,27 @@ impl<'a> RawFields<'a> {
             return Err(Error::Decode);
         }
         let suite = be_u16(req(self.suite)?)?;
-        let read_seq = be_u64(req(self.read_seq)?)?;
-        let write_seq = be_u64(req(self.write_seq)?)?;
         let flags = be_u32(req(self.flags)?)?;
         if flags & !F_KNOWN != 0 {
             return Err(Error::Decode);
         }
         let flag = |bit: u32| flags & bit != 0;
         let opt_u16 = |v: Option<&[u8]>| v.map(be_u16).transpose();
-        let server_name = match self.server_name {
-            Some(n) => Some(String::from(
-                core::str::from_utf8(n).map_err(|_| Error::Decode)?,
-            )),
-            None => None,
-        };
-        let cert_types = req(self.cert_types)?;
-        if cert_types.len() != 2 {
+        // RFC 7301 §3.1: `opaque ProtocolName<1..2^8-1>`.
+        if self.alpn.is_some_and(|a| !(1..=255).contains(&a.len())) {
             return Err(Error::Decode);
         }
+        let (server_cert_type, client_cert_type) = match req(self.cert_types)? {
+            &[
+                s @ (cert_type::X509 | cert_type::RAW_PUBLIC_KEY),
+                c @ (cert_type::X509 | cert_type::RAW_PUBLIC_KEY),
+            ] => (s, c),
+            _ => return Err(Error::Decode),
+        };
 
-        let detail = match version {
+        // Each version's record caps, per direction: TLS 1.3 limits what a
+        // key protects, not what it accepts; TLS 1.2 limits both.
+        let (detail, read_cap, write_cap) = match version {
             ProtocolVersion::TLSv1_3 => {
                 if self.has_tls12_fields() || flag(F_EMS) || flag(F_PEER_RENEG_INFO) {
                     return Err(Error::Decode);
@@ -529,7 +574,7 @@ impl<'a> RawFields<'a> {
                     Some(_) => return Err(Error::Decode),
                     None => None,
                 };
-                VersionDetail::Tls13(Tls13Detail {
+                let detail = VersionDetail::Tls13(Tls13Detail {
                     client_secret: secret(self.t13_client)?,
                     server_secret: secret(self.t13_server)?,
                     exporter_secret: secret(self.t13_exporter)?,
@@ -543,7 +588,8 @@ impl<'a> RawFields<'a> {
                     hello_retry: flag(F_HRR),
                     early_data_offered: flag(F_EARLY_DATA_OFFERED),
                     early_data_accepted: flag(F_EARLY_DATA_ACCEPTED),
-                })
+                });
+                (detail, u64::MAX, crate::tls::crypto::MAX_RECORDS_PER_KEY)
             }
             ProtocolVersion::TLSv1_2 => {
                 if self.has_tls13_fields()
@@ -554,8 +600,10 @@ impl<'a> RawFields<'a> {
                 {
                     return Err(Error::Decode);
                 }
-                crate::tls::conn::lookup_suite_12(crate::tls::codec::CipherSuite(suite))
-                    .ok_or(Error::Decode)?;
+                let params =
+                    crate::tls::conn::lookup_suite_12(crate::tls::codec::CipherSuite(suite))
+                        .ok_or(Error::Decode)?;
+                let cap = crate::tls::crypto::aead12::max_records_for(params.aead);
                 let master: [u8; 48] = req(self.t12_master)?
                     .try_into()
                     .map_err(|_| Error::Decode)?;
@@ -576,7 +624,7 @@ impl<'a> RawFields<'a> {
                 if rc.len() != 8 {
                     return Err(Error::Decode);
                 }
-                VersionDetail::Tls12(Tls12Detail {
+                let detail = VersionDetail::Tls12(Tls12Detail {
                     master: Zeroizing::new(master),
                     client_random: random(self.t12_client_random)?,
                     server_random: random(self.t12_server_random)?,
@@ -586,7 +634,8 @@ impl<'a> RawFields<'a> {
                     peer_offered_reneg_info: flag(F_PEER_RENEG_INFO),
                     renegotiations: be_u32(&rc[..4])?,
                     peer_renegotiation_requests: be_u32(&rc[4..])?,
-                })
+                });
+                (detail, cap, cap)
             }
             _ => return Err(Error::Decode),
         };
@@ -594,19 +643,19 @@ impl<'a> RawFields<'a> {
         Ok(Established {
             version,
             suite,
-            read_seq,
-            write_seq,
+            read_seq: seq(self.read_seq, read_cap)?,
+            write_seq: seq(self.write_seq, write_cap)?,
             alpn: self.alpn.map(<[u8]>::to_vec),
-            server_name,
+            server_name: self.server_name.map(server_name).transpose()?,
             group: opt_u16(self.group)?,
             peer_certificates: self.peer_certs.iter().map(|c| c.to_vec()).collect(),
             peer_signature_scheme: opt_u16(self.peer_sig_scheme)?,
-            peer_record_size_limit: opt_u16(self.peer_record_limit)?,
-            inbound_record_size_limit: opt_u16(self.inbound_record_limit)?,
+            peer_record_size_limit: self.peer_record_limit.map(record_limit).transpose()?,
+            inbound_record_size_limit: self.inbound_record_limit.map(record_limit).transpose()?,
             record_size_limit_negotiated: flag(F_RECORD_LIMIT_NEGOTIATED),
             resumed: flag(F_RESUMED),
-            server_cert_type: cert_types[0],
-            client_cert_type: cert_types[1],
+            server_cert_type,
+            client_cert_type,
             detail,
         })
     }

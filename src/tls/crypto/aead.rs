@@ -89,7 +89,7 @@ impl Aead {
 /// initiate a `KeyUpdate` before the AEAD's safe-record limit is reached:
 /// AES-GCM ≈ 2²⁴·⁵, AES-CCM_8 ≈ 2²³, ChaCha20-Poly1305 ≈ 2⁴⁸. We pick the
 /// most conservative bound that still leaves room for normal traffic.
-const MAX_RECORDS_PER_KEY: u64 = 1 << 23;
+pub(crate) const MAX_RECORDS_PER_KEY: u64 = 1 << 23;
 
 /// Read-side ceiling on the record sequence number. RFC 8446 §5.5 bounds
 /// what a *sender* may protect under one key (it is the sender's plaintext

@@ -20,7 +20,8 @@ mod suite;
 
 #[allow(unused_imports)]
 pub(crate) use aead::{
-    AEAD_TAG_LEN, Aead, KEY_UPDATE_SOFT_LIMIT, RecordCrypter, ct_find_last_nonzero,
+    AEAD_TAG_LEN, Aead, KEY_UPDATE_SOFT_LIMIT, MAX_RECORDS_PER_KEY, RecordCrypter,
+    ct_find_last_nonzero,
 };
 #[allow(unused_imports)]
 pub(crate) use hash::Transcript;

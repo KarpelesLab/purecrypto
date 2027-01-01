@@ -66,7 +66,7 @@ const MAX_RECORDS_GCM: u64 = 23_726_566;
 const MAX_RECORDS_CHACHA: u64 = u64::MAX;
 
 /// The per-key record cap for `alg`.
-fn max_records_for(alg: AeadAlg) -> u64 {
+pub(crate) fn max_records_for(alg: AeadAlg) -> u64 {
     match alg {
         AeadAlg::Aes128Gcm | AeadAlg::Aes256Gcm => MAX_RECORDS_GCM,
         AeadAlg::ChaCha20Poly1305 => MAX_RECORDS_CHACHA,

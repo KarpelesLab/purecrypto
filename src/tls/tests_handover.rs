@@ -127,6 +127,34 @@ fn hand_over(s: Connection, cfg: &Config) -> Connection {
     Connection::import_established(blob.as_bytes(), cfg).unwrap()
 }
 
+/// The blob's fields as `(tag, value)`, per the format in the `handover`
+/// module docs.
+fn fields(blob: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut rest = &blob[10..];
+    while !rest.is_empty() {
+        let len = u32::from_be_bytes(rest[1..5].try_into().unwrap()) as usize;
+        out.push((rest[0], rest[5..5 + len].to_vec()));
+        rest = &rest[5 + len..];
+    }
+    out
+}
+
+/// `blob` with field `tag` set to `value` (added, in order, if absent).
+fn with_field(blob: &[u8], tag: u8, value: &[u8]) -> Vec<u8> {
+    let mut all = fields(blob);
+    all.retain(|(t, _)| *t != tag);
+    let at = all.partition_point(|(t, _)| *t < tag);
+    all.insert(at, (tag, value.to_vec()));
+    let mut out = blob[..10].to_vec();
+    for (t, v) in all {
+        out.push(t);
+        out.extend_from_slice(&u32::try_from(v.len()).unwrap().to_be_bytes());
+        out.extend_from_slice(&v);
+    }
+    out
+}
+
 /// The accessors an application routes on survive the handover.
 fn assert_same_session(before: &Connection, after: &Connection) {
     assert_eq!(after.negotiated_version(), before.negotiated_version());
@@ -479,14 +507,128 @@ fn import_rejects_bad_blobs() {
         assert_eq!(import(&v), Some(Error::Decode));
 
         // Flipping any single byte past the header never panics; most flips
-        // are refused, and one that is accepted (e.g. inside a secret or a
-        // sequence number) yields a connection that fails the peer's MAC
-        // check rather than misbehaving.
+        // are refused, and one that is accepted (e.g. inside a secret)
+        // yields a connection that fails the peer's MAC check rather than
+        // misbehaving when it is used.
         for i in 10..good.len() {
             let mut v = good.clone();
             v[i] ^= 0x80;
-            let _ = Connection::import_established(&v, &server_cfg);
+            if let Ok(mut s) = Connection::import_established(&v, &server_cfg) {
+                let _ = s.send(b"still a connection");
+                let _ = s.feed(&[0x17, 3, 3, 0, 32]);
+                let _ = s.feed(&[0x5a; 32]);
+                let _ = s.close();
+                let _ = s.pop();
+            }
         }
+    }
+}
+
+/// TLSAPI-3: values of the right shape that no handshake can have negotiated
+/// are refused on import instead of reaching the record layer. A TLS 1.2 peer
+/// record limit of 0 used to be accepted, and the first `send` panicked.
+#[test]
+fn import_rejects_out_of_range_values() {
+    const SERVER_NAME: u8 = 8;
+    const ALPN: u8 = 7;
+    const READ_SEQ: u8 = 4;
+    const WRITE_SEQ: u8 = 5;
+    const PEER_LIMIT: u8 = 12;
+    const INBOUND_LIMIT: u8 = 13;
+    const CERT_TYPES: u8 = 14;
+    const MAX: u64 = u64::MAX;
+
+    let (sb, der) = server();
+    let server_cfg = sb.record_size_limit(1024).build();
+    // (version, suite, read cap, write cap): the last sequence number the
+    // record layer can reach in each direction.
+    for (version, suite, read_cap, write_cap) in [
+        (V13, 0x1301, MAX - 1, 1 << 23),
+        (V12, 0xC02B, 23_726_566, 23_726_566),
+        (V12, 0xCCA9, MAX - 1, MAX - 1),
+    ] {
+        let client_cfg = client(version, suite, &der).record_size_limit(512).build();
+        let (_c, s) = connect(&client_cfg, &server_cfg);
+        let blob = s.export_established().unwrap();
+        let import = |tag: u8, value: &[u8]| {
+            let v = with_field(blob.as_bytes(), tag, value);
+            Connection::import_established(&v, &server_cfg)
+        };
+        let accepted = |tag: u8, value: &[u8]| {
+            let mut s = import(tag, value).unwrap_or_else(|e| {
+                panic!("{suite:#06x}: field {tag} = {value:02x?} refused: {e}")
+            });
+            s.send(&[7; 2000]).unwrap();
+            s.close().unwrap();
+            assert!(!s.pop().unwrap().is_empty());
+        };
+        let refused = |tag: u8, value: &[u8]| {
+            assert_eq!(
+                import(tag, value).err(),
+                Some(Error::Decode),
+                "{suite:#06x}: field {tag}, {} bytes",
+                value.len()
+            );
+        };
+
+        for tag in [PEER_LIMIT, INBOUND_LIMIT] {
+            for limit in [64u16, 512, 16384, 16385] {
+                accepted(tag, &limit.to_be_bytes());
+            }
+            for limit in [0u16, 1, 63, 16386, u16::MAX] {
+                refused(tag, &limit.to_be_bytes());
+            }
+        }
+        for (tag, cap) in [(READ_SEQ, read_cap), (WRITE_SEQ, write_cap)] {
+            // At the cap nothing more can be protected, but a healthy
+            // exporter may have stopped there.
+            assert!(import(tag, &cap.to_be_bytes()).is_ok(), "field {tag}");
+            refused(tag, &(cap + 1).to_be_bytes());
+            refused(tag, &MAX.to_be_bytes());
+        }
+
+        accepted(SERVER_NAME, b"other.example");
+        refused(SERVER_NAME, b"\xff.example");
+        refused(SERVER_NAME, &vec![b'a'; 65533]);
+        refused(SERVER_NAME, &vec![b'a'; 70_000]);
+
+        accepted(ALPN, b"h");
+        accepted(ALPN, &[b'x'; 255]);
+        refused(ALPN, b"");
+        refused(ALPN, &[b'x'; 256]);
+
+        accepted(CERT_TYPES, &[0, 2]);
+        accepted(CERT_TYPES, &[2, 0]);
+        refused(CERT_TYPES, &[1, 0]);
+        refused(CERT_TYPES, &[0, 3]);
+        refused(CERT_TYPES, &[0]);
+        refused(CERT_TYPES, &[0, 0, 0]);
+    }
+}
+
+/// A client offering TLS 1.2 and 1.3 states the TLS 1.3 maximum (2¹⁴ + 1) as
+/// its `record_size_limit`, and a TLS 1.2 server records it as is: the import
+/// range check must not refuse such a session.
+#[test]
+fn maximum_record_size_limit_is_carried() {
+    let (sb, der) = server();
+    let server_cfg = sb.record_size_limit(16385).build();
+    for (version, suite) in [(V13, 0x1301), (V12, 0xC02B)] {
+        let client_cfg = client(version, suite, &der)
+            .record_size_limit(16385)
+            .build();
+        let (mut c, s) = connect(&client_cfg, &server_cfg);
+        let blob = s.export_established().unwrap();
+        for tag in [12, 13] {
+            assert!(
+                fields(blob.as_bytes()).contains(&(tag, 16385u16.to_be_bytes().to_vec())),
+                "field {tag} does not carry the limit"
+            );
+        }
+        let mut s = hand_over(s, &server_cfg);
+        let big = vec![0x42u8; 40_000];
+        assert_eq!(echo(&mut s, &mut c, &big), big);
+        assert_eq!(echo(&mut c, &mut s, &big), big);
     }
 }
 
