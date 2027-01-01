@@ -55,7 +55,8 @@ use crate::tls::codec::{
     with_len_u8, with_len_u16, with_len_u24,
 };
 use crate::tls::conn::{
-    ClientCertConfig, SUITES_12, StoredSession12, SuiteParams12, lookup_suite_12,
+    ClientCertConfig, SUITES_12, StoredSession12, SuiteParams12, check_client_names,
+    lookup_suite_12,
 };
 use crate::tls::crypto::aead12::RecordCrypter12;
 use crate::tls::crypto::prf::{
@@ -398,14 +399,29 @@ impl Drop for DtlsClientConnection12 {
 }
 
 impl DtlsClientConnection12 {
-    /// Creates a fresh client and emits the first ClientHello (with empty
-    /// cookie). The RNG supplies the ephemeral key material and client
-    /// random.
+    /// Test shorthand for [`Self::try_new`] that panics on error.
+    #[cfg(test)]
     pub(crate) fn new<R: RngCore>(
         config: ClientConfig12Internal,
         peer_addr: Vec<u8>,
         rng: &mut R,
     ) -> Self {
+        Self::try_new(config, peer_addr, rng).expect("ClientHello encodes")
+    }
+
+    /// Creates a fresh client and emits the first ClientHello (with empty
+    /// cookie). The RNG supplies the ephemeral key material and client
+    /// random.
+    ///
+    /// Errors with [`Error::IllegalParameter`] when the server name or an
+    /// ALPN protocol cannot be encoded (see `check_client_names`), and with
+    /// [`Error::HandshakeFailure`] when the ClientHello as a whole cannot.
+    pub(crate) fn try_new<R: RngCore>(
+        config: ClientConfig12Internal,
+        peer_addr: Vec<u8>,
+        rng: &mut R,
+    ) -> Result<Self, Error> {
+        check_client_names(&config.server_name, &config.alpn_protocols)?;
         let x25519 = X25519PrivateKey::generate(rng);
         let p256 = BoxedEcdhPrivateKey::generate(CurveId::P256, rng);
         let p384 = BoxedEcdhPrivateKey::generate(CurveId::P384, rng);
@@ -494,10 +510,9 @@ impl DtlsClientConnection12 {
         // cookie field). The transcript hash isn't pinned yet — the negotiated
         // suite (received in ServerHello) decides between SHA-256 and SHA-384,
         // so we buffer raw bytes and call `set_alg` later.
-        let flight = conn.build_client_hello_flight();
-        // A plaintext-only flight: framing cannot fail.
-        let _ = conn.send_flight(flight);
-        conn
+        let flight = conn.build_client_hello_flight()?;
+        conn.send_flight(flight)?;
+        Ok(conn)
     }
 
     /// Returns true once the handshake completes.
@@ -1393,7 +1408,9 @@ impl DtlsClientConnection12 {
         // unpinned until ServerHello selects the suite.
         self.transcript = Transcript::new();
 
-        let flight = self.build_client_hello_flight();
+        // The cookie has a field of its own (RFC 6347 §4.2.1), so the
+        // extensions are those of the first hello and still fit.
+        let flight = self.build_client_hello_flight()?;
         self.send_flight(flight)?;
         // A genuine HVR is now consumed; any subsequent HVR is a duplicate or
         // spoof and must be ignored (handled at the top of this function).
@@ -2001,8 +2018,9 @@ impl DtlsClientConnection12 {
     /// Builds the current ClientHello as a one-element flight. The body uses
     /// the current `cookie` (empty for the first attempt). Cipher suites come
     /// from [`ClientConfig12Internal::cipher_suites`] (default: all six
-    /// entries of [`SUITES_12`]).
-    fn build_client_hello_flight(&mut self) -> Flight {
+    /// entries of [`SUITES_12`]). Extensions that fit one by one but not
+    /// together are refused with `HandshakeFailure`.
+    fn build_client_hello_flight(&mut self) -> Result<Flight, Error> {
         let suites: Vec<CipherSuite> = self.config.cipher_suites.clone();
         let groups: Vec<NamedGroup> = self.config.groups.clone();
 
@@ -2042,6 +2060,7 @@ impl DtlsClientConnection12 {
         if !self.config.server_name.is_empty() {
             extensions.insert(0, ext::server_name(&self.config.server_name));
         }
+        super::check_hello_extensions(&extensions, 0)?;
 
         // Encode the DTLS ClientHello body. Wire layout (RFC 6347 §4.2.1):
         //   ProtocolVersion legacy_version  (0xfefd for DTLS 1.2)
@@ -2104,7 +2123,7 @@ impl DtlsClientConnection12 {
         ) {
             flight.push_record(ContentType::Handshake, 0, frag);
         }
-        flight
+        Ok(flight)
     }
 
     /// Wraps a plaintext fragment in an epoch-0 DTLS record header with the

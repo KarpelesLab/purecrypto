@@ -108,6 +108,22 @@ pub(crate) fn client_offers_dtls13(body: &[u8]) -> Result<bool, Error> {
     Ok(found)
 }
 
+/// Checks that `extensions` and another `reserve` bytes fit the
+/// `Extension extensions<0..2^16-1>` block of a ClientHello, whose encoder
+/// asserts on a length that overflows its prefix. What is in there is
+/// bounded one by one, but a long ALPN list next to a ticket and the key
+/// shares may still not fit: `HandshakeFailure`, as from the TLS engines.
+pub(crate) fn check_hello_extensions(
+    extensions: &[RawExtension],
+    reserve: usize,
+) -> Result<(), Error> {
+    let total: usize = extensions.iter().map(|(_, body)| 4 + body.len()).sum();
+    if total + reserve > usize::from(u16::MAX) {
+        return Err(Error::HandshakeFailure);
+    }
+    Ok(())
+}
+
 /// The system clock, when available; `None` for `no_std`, and under `std`
 /// while it reads before 1970.
 ///

@@ -1050,6 +1050,9 @@ impl ClientConnection12 {
     /// instead of silently widening the offer back to the defaults. A
     /// restriction matching only one side of the range simply leaves the
     /// other versions un-negotiable.
+    ///
+    /// Errors with [`Error::IllegalParameter`] when `server_name` or an ALPN
+    /// protocol cannot be encoded (see `check_client_names`).
     pub fn new<R: RngCore>(
         config: ClientConfig12,
         server_name: &str,
@@ -1092,7 +1095,8 @@ impl ClientConnection12 {
     /// Like [`new`](Self::new) but with an explicit cipher-suite and
     /// key-exchange-group offer. The given suites are filtered to those we
     /// recognise; unknown codepoints are silently dropped. Fails with
-    /// `HandshakeFailure` when the ClientHello cannot be encoded.
+    /// `IllegalParameter` for a name or ALPN list that cannot be encoded,
+    /// and with `HandshakeFailure` when the ClientHello as a whole cannot.
     pub(crate) fn try_new_with_offer<R: RngCore>(
         config: ClientConfig12,
         server_name: &str,
@@ -1100,6 +1104,7 @@ impl ClientConnection12 {
         suites: &[CipherSuite],
         groups: &[NamedGroup],
     ) -> Result<Self, Error> {
+        super::common::check_client_names(server_name, &config.alpn_protocols)?;
         let mut config = config;
         drop_unusable_session(&mut config, server_name);
         let ephemerals = Some(Ephemerals12::generate(rng));
@@ -4239,6 +4244,41 @@ mod tests {
             );
             assert_eq!(c.server_name, name);
         }
+    }
+
+    /// A `server_name` or ALPN list the ClientHello cannot carry is refused
+    /// at construction. Each used to trip an encoder assertion and panic.
+    #[test]
+    fn client12_unencodable_names_are_an_error_not_a_panic() {
+        fn build(name: &str, alpn: Vec<Vec<u8>>) -> Result<(), Error> {
+            let cfg = ClientConfig12::new(RootCertStore::new()).with_alpn(alpn);
+            let mut rng = HmacDrbg::<Sha256>::new(b"c12-long-names", b"nonce", &[]);
+            ClientConnection12::new(cfg, name, &mut rng).map(drop)
+        }
+        let refused = Err(Error::IllegalParameter);
+
+        assert_eq!(build(&"a".repeat(70_000), Vec::new()), refused);
+        assert_eq!(build(&"a".repeat(256), Vec::new()), refused);
+        build(&"a".repeat(255), Vec::new()).unwrap();
+        build("", Vec::new()).unwrap();
+
+        let h2 = b"h2".to_vec();
+        assert_eq!(
+            build("h", alloc::vec![h2.clone(), alloc::vec![b'x'; 256]]),
+            refused
+        );
+        assert_eq!(build("h", alloc::vec![h2.clone(), Vec::new()]), refused);
+        build("h", alloc::vec![h2, alloc::vec![b'x'; 255]]).unwrap();
+        // Entries that are fine one by one, but not as a list.
+        assert_eq!(
+            build("h", alloc::vec![alloc::vec![b'x'; 255]; 256]),
+            refused
+        );
+        // A list that fits its own extension, but not next to a long name.
+        assert_eq!(
+            build(&"a".repeat(255), alloc::vec![alloc::vec![b'x'; 255]; 255]),
+            Err(Error::HandshakeFailure)
+        );
     }
 
     /// The fragment size we send is the peer's `record_size_limit` capped at

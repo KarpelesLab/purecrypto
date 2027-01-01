@@ -56,7 +56,7 @@ pub(crate) use server12::ClientAuthPolicy12;
 // plaintext layout under its own associated data, so a ticket minted for one
 // protocol never opens at another.
 #[cfg(feature = "dtls")]
-pub(crate) use common::check_raw_public_key;
+pub(crate) use common::{check_client_names, check_raw_public_key};
 #[cfg(feature = "dtls")]
 #[allow(unused_imports)]
 pub(crate) use server::{ClientAuthPolicy, TicketPlaintext, open_ticket13, seal_ticket13};

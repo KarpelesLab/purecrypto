@@ -6222,6 +6222,104 @@ mod audit_2026_09 {
         assert!(ch2[0].windows(4).any(|w| w == [0x00, 0x1d, 0x00, 0x20]));
     }
 
+    /// A `server_name` or ALPN list the ClientHello cannot carry is refused
+    /// when a client of either version is constructed. Each used to trip an
+    /// encoder assertion and panic.
+    #[test]
+    fn unencodable_names_are_an_error_not_a_panic() {
+        fn build12(name: &str, alpn: Vec<Vec<u8>>) -> Result<(), Error> {
+            let cfg = PcClientConfig12::new(RootCertStore::new(), name).with_alpn(alpn);
+            let mut rng = HmacDrbg::<Sha256>::new(b"long-names-12", b"nonce", &[]);
+            DtlsClientConnection12::try_new(cfg, Vec::new(), &mut rng).map(drop)
+        }
+        fn build13(name: &str, alpn: Vec<Vec<u8>>) -> Result<(), Error> {
+            let mut cfg = PcClientConfig13::new(RootCertStore::new(), name);
+            cfg.alpn_protocols = alpn;
+            let mut rng = HmacDrbg::<Sha256>::new(b"long-names-13", b"nonce", &[]);
+            DtlsClientConnection13::try_new(cfg, Vec::new(), &mut rng).map(drop)
+        }
+        type Build = fn(&str, Vec<Vec<u8>>) -> Result<(), Error>;
+        let refused = Err(Error::IllegalParameter);
+
+        for build in [build12 as Build, build13] {
+            assert_eq!(build(&"a".repeat(70_000), Vec::new()), refused);
+            assert_eq!(build(&"a".repeat(256), Vec::new()), refused);
+            build(&"a".repeat(255), Vec::new()).unwrap();
+            build("", Vec::new()).unwrap();
+
+            let h2 = b"h2".to_vec();
+            let max = alloc::vec![b'x'; 255];
+            let long = alloc::vec![b'x'; 256];
+            assert_eq!(build("h", alloc::vec![h2.clone(), long]), refused);
+            assert_eq!(build("h", alloc::vec![h2.clone(), Vec::new()]), refused);
+            build("h", alloc::vec![h2, max.clone()]).unwrap();
+            // Entries that are fine one by one, but not as a list.
+            assert_eq!(build("h", alloc::vec![max.clone(); 256]), refused);
+            // A list that fits its own extension, but not next to a long name.
+            assert_eq!(
+                build(&"a".repeat(255), alloc::vec![max; 255]),
+                Err(Error::HandshakeFailure)
+            );
+        }
+    }
+
+    /// The retry hello of DTLS 1.3 is longer than the first by what the
+    /// server asks for: the longest ALPN list a client accepts at
+    /// construction still leaves room for the longest cookie a (plaintext,
+    /// hence possibly forged) HelloRetryRequest can carry and for the
+    /// longest key share it can ask for.
+    #[test]
+    fn hello_retry_request_cannot_overflow_the_retry_hello() {
+        use crate::dtls::reassembly::DTLS13_PLAINTEXT_MAX_MESSAGE_LEN;
+        use crate::tls::codec::{ExtensionType, HRR_RANDOM, ServerHello};
+        let (_, cert) = make_server13_local();
+        let mut client = (0..256)
+            .rev()
+            .find_map(|n| {
+                let mut cfg = client13_cfg(&cert);
+                cfg.alpn_protocols = alloc::vec![alloc::vec![b'x'; 255]; n];
+                let mut rng = HmacDrbg::<Sha256>::new(b"retry-hello", b"nonce", &[]);
+                DtlsClientConnection13::try_new(cfg, Vec::new(), &mut rng).ok()
+            })
+            .expect("some list fits");
+        let ch1: usize = client.pop_outbound_datagrams().iter().map(Vec::len).sum();
+        assert!(ch1 > 40_000, "{ch1}");
+
+        let hrr = |cookie_len: usize| {
+            let mut cookie = (cookie_len as u16).to_be_bytes().to_vec();
+            cookie.resize(2 + cookie_len, 0xc0);
+            ServerHello {
+                random: HRR_RANDOM,
+                session_id: Vec::new(),
+                cipher_suite: CipherSuite(0x1301),
+                extensions: alloc::vec![
+                    crate::dtls::server_supported_versions_dtls13(),
+                    (ExtensionType(0x002c), cookie),
+                    (
+                        ExtensionType::KEY_SHARE,
+                        NamedGroup::SECP384R1MLKEM1024.0.to_be_bytes().to_vec(),
+                    ),
+                ],
+            }
+            .encode_dtls()
+        };
+        let max = DTLS13_PLAINTEXT_MAX_MESSAGE_LEN as usize;
+        let overhead = hrr(1).len() - 4 - 1;
+        let msg = hrr(max - overhead);
+        let body = &msg[4..];
+        assert_eq!(body.len(), max);
+        for (i, part) in body.chunks(8192).enumerate() {
+            let offset = (i * 8192) as u32;
+            let frag = raw_fragment(hs_type::SERVER_HELLO, max as u32, 0, offset, part);
+            client
+                .feed_datagram(&plain_record(i as u64, &frag))
+                .unwrap();
+        }
+        assert!(client.hello_retry_request_seen());
+        let ch2: usize = client.pop_outbound_datagrams().iter().map(Vec::len).sum();
+        assert!(ch2 > ch1 + 15_000, "cookie echoed: {ch1} then {ch2}");
+    }
+
     // -----------------------------------------------------------------
     // DTLS-L5: cookie-required + group-change HRR must complete.
     // -----------------------------------------------------------------

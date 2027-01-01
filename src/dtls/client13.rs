@@ -66,7 +66,7 @@ use crate::tls::codec::{
     ReadCursor, ServerHello, SignatureScheme, hs_type, with_len_u16, with_len_u24,
 };
 use crate::tls::conn::StoredSession;
-use crate::tls::conn::{ClientCertConfig, ClientKey};
+use crate::tls::conn::{ClientCertConfig, ClientKey, check_client_names};
 use crate::tls::crypto::{
     AeadAlg, HashAlg, KeySchedule, LabelPrefix, RecordCrypter, Secret, SuiteParams, Transcript,
     certificate_verify_content, ct_find_last_nonzero, expand_label_dyn_with,
@@ -113,6 +113,14 @@ const HRR_RANDOM: [u8; 32] = [
 
 /// `cookie` extension type (RFC 8446 §4.2.2).
 const EXT_COOKIE: u16 = 0x002C;
+
+/// What the first ClientHello leaves free in its extension block for the
+/// retry a HelloRetryRequest asks for: that one adds the server's cookie
+/// (which arrives in a plaintext message of at most
+/// `DTLS13_PLAINTEXT_MAX_MESSAGE_LEN` bytes) and may carry a longer key share
+/// than the first did (none exceeds 2 KiB). A hello that fits at
+/// construction can then never be pushed past the wire limit by a peer.
+const RETRY_HELLO_RESERVE: usize = DTLS13_PLAINTEXT_MAX_MESSAGE_LEN as usize + 2048;
 
 /// Configuration for a DTLS 1.3 client connection.
 pub(crate) struct ClientConfig13Internal {
@@ -579,13 +587,32 @@ pub struct DtlsClientConnection13 {
 }
 
 impl DtlsClientConnection13 {
-    /// Creates a fresh client and emits the first ClientHello. The RNG
-    /// supplies the ephemeral X25519 key and client random.
+    /// Test shorthand for [`Self::try_new`] that panics on error.
+    #[cfg(test)]
     pub(crate) fn new<R: RngCore>(
         config: ClientConfig13Internal,
         peer_addr: Vec<u8>,
         rng: &mut R,
     ) -> Self {
+        Self::try_new(config, peer_addr, rng).expect("ClientHello encodes")
+    }
+
+    /// Creates a fresh client and emits the first ClientHello. The RNG
+    /// supplies the ephemeral X25519 key and client random.
+    ///
+    /// Errors with [`Error::IllegalParameter`] when the server name or an
+    /// ALPN protocol cannot be encoded (see `check_client_names`), and with
+    /// [`Error::HandshakeFailure`] when the ClientHello as a whole is too
+    /// long (see [`RETRY_HELLO_RESERVE`]).
+    pub(crate) fn try_new<R: RngCore>(
+        config: ClientConfig13Internal,
+        peer_addr: Vec<u8>,
+        rng: &mut R,
+    ) -> Result<Self, Error> {
+        check_client_names(
+            config.server_name.as_deref().unwrap_or(""),
+            &config.alpn_protocols,
+        )?;
         let x25519 = X25519PrivateKey::generate(rng);
         let p256 = BoxedEcdhPrivateKey::generate(CurveId::P256, rng);
         let p384 = BoxedEcdhPrivateKey::generate(CurveId::P384, rng);
@@ -742,11 +769,8 @@ impl DtlsClientConnection13 {
         // Transcript hash is pinned later once ServerHello arrives — TLS 1.3
         // (and DTLS 1.3) buffer the handshake bytes and only commit to a hash
         // after suite selection.
-        for frag in conn.build_client_hello() {
-            // Fragments are bounded by `max_fragment()`, so framing them
-            // cannot overflow a record.
-            conn.emit_plaintext(frag)
-                .expect("ClientHello fragments are bounded by max_fragment()");
+        for frag in conn.build_client_hello()? {
+            conn.emit_plaintext(frag)?;
         }
         // 0-RTT: `client_early_traffic_secret` over `Hash(ClientHello1)`
         // (RFC 8446 §7.1), under the stored session's suite and the
@@ -782,7 +806,7 @@ impl DtlsClientConnection13 {
                 remaining: budget,
             });
         }
-        conn
+        Ok(conn)
     }
 
     /// Largest handshake fragment body that keeps every record we emit
@@ -2382,8 +2406,9 @@ impl DtlsClientConnection13 {
         // in-flight state from the prior CH).
         self.retransmit = Retransmit13::for_handshake();
 
-        // Build and send CH2 (cookie + narrowed key_share, per HRR).
-        for frag in self.build_client_hello() {
+        // Build and send CH2 (cookie + narrowed key_share, per HRR). The
+        // first hello left room for both (`RETRY_HELLO_RESERVE`).
+        for frag in self.build_client_hello()? {
             self.emit_plaintext(frag)?;
         }
         Ok(())
@@ -2992,8 +3017,9 @@ impl DtlsClientConnection13 {
     /// If `self.cookie_extension` is set, the CH includes a `cookie`
     /// extension. If `self.hrr_selected_group` is set (post-HRR retry), the
     /// `key_share` list is narrowed to that single group per RFC 8446
-    /// §4.1.4.
-    fn build_client_hello(&mut self) -> Vec<Vec<u8>> {
+    /// §4.1.4. Extensions that fit one by one but not together are refused
+    /// with `HandshakeFailure`, before anything is committed.
+    fn build_client_hello(&mut self) -> Result<Vec<Vec<u8>>, Error> {
         let groups = self.config.groups.clone();
         // The default offer shares only the usual groups (see
         // `ClientConfig13Internal::key_share_groups`).
@@ -3083,6 +3109,12 @@ impl DtlsClientConnection13 {
                 binder = Some((offer.hash, offer.psk.clone(), binders_len));
             }
         }
+        let reserve = if self.hrr_processed {
+            0
+        } else {
+            RETRY_HELLO_RESERVE
+        };
+        super::check_hello_extensions(&extensions, reserve)?;
 
         // RFC 9147 §5.3: `legacy_version` is the DTLS 1.2 codepoint
         // `0xfefd`; the DTLS-shaped body carries an (always empty in DTLS
@@ -3121,7 +3153,12 @@ impl DtlsClientConnection13 {
         let ch_body = &ch[4..];
         let msg_seq = self.out_msg_seq;
         self.out_msg_seq += 1;
-        write_fragments(hs_type::CLIENT_HELLO, msg_seq, ch_body, self.max_fragment())
+        Ok(write_fragments(
+            hs_type::CLIENT_HELLO,
+            msg_seq,
+            ch_body,
+            self.max_fragment(),
+        ))
     }
 
     fn wrap_plain_record(&mut self, ct: ContentType, fragment: &[u8]) -> Result<Vec<u8>, Error> {

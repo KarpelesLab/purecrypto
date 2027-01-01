@@ -3562,11 +3562,7 @@ fn build_dtls12_client(cfg: &Config) -> Result<crate::dtls::DtlsClientConnection
     if let Some(ResumptionSession(ResumptionSessionKind::Dtls12(s))) = resumption {
         dc.session = Some(s.clone());
     }
-    Ok(crate::dtls::DtlsClientConnection12::new(
-        dc,
-        Vec::new(),
-        &mut config_rng(cfg)?,
-    ))
+    crate::dtls::DtlsClientConnection12::try_new(dc, Vec::new(), &mut config_rng(cfg)?)
 }
 
 #[cfg(feature = "dtls")]
@@ -3634,11 +3630,7 @@ fn build_dtls13_client(cfg: &Config) -> Result<crate::dtls::DtlsClientConnection
     {
         dc.session = Some(s.clone());
     }
-    Ok(crate::dtls::DtlsClientConnection13::new(
-        dc,
-        Vec::new(),
-        &mut config_rng(cfg)?,
-    ))
+    crate::dtls::DtlsClientConnection13::try_new(dc, Vec::new(), &mut config_rng(cfg)?)
 }
 
 /// The `Config` options a DTLS server engine consumes, checked once for both
