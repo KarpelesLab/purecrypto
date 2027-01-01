@@ -366,7 +366,7 @@ fn derive_blinder_boxed(
     salt: &[u8; 16],
     c: &BoxedUint,
 ) -> BoxedUint {
-    let c_bytes = c.to_be_bytes(k_bytes);
+    let mut c_bytes = c.to_be_bytes(k_bytes);
     // Reserve a whole number of HMAC tags: the loop appends 32 bytes at a
     // time and only stops once `k_bytes` are present, so for a modulus
     // length that is not a multiple of 32 (a 2056-bit key, say) the last
@@ -395,6 +395,9 @@ fn derive_blinder_boxed(
         blinder_bytes.extend_from_slice(tag.as_ref());
         counter += 1;
     }
+    // `c` is public for decryption and signing, but `raw_private` also takes
+    // a caller's secret message.
+    super::wipe(&mut c_bytes);
     debug_assert_eq!(
         blinder_bytes.capacity(),
         cap,
