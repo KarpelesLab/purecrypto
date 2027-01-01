@@ -7928,6 +7928,29 @@ fn q_server_escapes_peer_close_reason() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `q_server` reads its certificate and key once, before it listens. It
+/// used to read and parse both again for every Initial, which anyone can
+/// send, and to exit if that failed.
+#[test]
+fn q_server_reads_its_identity_once() {
+    let dir = std::env::temp_dir().join(format!("pc_quic_key_once_{}", std::process::id()));
+    let (cert, key) = write_dtls_identity(&dir);
+    let server = spawn_server_wait_listening(&[
+        "q_server", "-accept", "0", "-cert", &cert, "-key", &key, "-alpn", "t",
+    ]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let connect = format!("127.0.0.1:{}", server.port);
+    let (out, err, ok) = run_capture(
+        &["q_client", "-connect", &connect, "-insecure", "-alpn", "t"],
+        b"hello\n",
+    );
+    let server_err = server.finish_with_stderr();
+    assert!(
+        ok && out.contains("hello"),
+        "{out:?}\n{err}\nserver:\n{server_err}"
+    );
+}
+
 /// The QUIC demo protocol beyond the single bidi echo, over a real UDP
 /// loopback: unidirectional streams, DATAGRAM frames, a client-initiated key
 /// update and connection-ID switch, and a second connection resuming the

@@ -60,8 +60,11 @@ fn unix_now_secs() -> u64 {
 /// Reads a PEM-encoded server key as a unified [`SigningKey`].
 fn load_signing_key(key_path: &str) -> SigningKey {
     crate::util::warn_if_world_readable_key(key_path);
-    let key_pem = std::fs::read_to_string(key_path)
-        .unwrap_or_else(|e| die(format!("cannot read key file {key_path}: {e}")));
+    // Plaintext private key: wiped when it goes out of scope.
+    let key_pem = purecrypto::zeroize::Zeroizing::new(
+        std::fs::read_to_string(key_path)
+            .unwrap_or_else(|e| die(format!("cannot read key file {key_path}: {e}"))),
+    );
     crate::util::signing_key_from_pem(&key_pem).unwrap_or_else(|| {
         die(format!(
             "{key_path}: server key must be RSA (PKCS#1 or PKCS#8), ECDSA (SEC1 or PKCS#8), \
@@ -1034,7 +1037,6 @@ pub(crate) fn run_server(args: Args) {
     // advertises in Version Negotiation, in preference order. Default: the
     // library's SUPPORTED_VERSIONS.
     let versions = args.value("-quic_versions").map(parse_versions);
-    let server_versions = versions.clone();
     let opts = ServerOpts {
         www,
         quiet,
@@ -1082,23 +1084,25 @@ pub(crate) fn run_server(args: Args) {
     // outlive nothing here.
     let mut ticket_key = [0u8; 32];
     purecrypto::rng::RngCore::fill_bytes(&mut OsRng, &mut ticket_key);
-    let ticket_key = purecrypto::tls::Secret32::from(ticket_key);
 
-    // Own everything the per-connection config factory needs. The TLS
-    // `Config` and `SigningKey` are rebuilt per accepted connection from the
-    // files on disk (fine for a CLI server).
-    let cert_path = cert_path.to_string();
-    let key_path = key_path.to_string();
-    let make_config = move || -> Result<QuicConfig, purecrypto::tls::Error> {
-        let chain = load_cert_chain(&cert_path);
-        let key = load_signing_key(&key_path);
+    // The configuration every connection is served with, built once: the
+    // factory below runs for each Initial from an unknown source, which
+    // proves nothing about its sender, so it must neither read files nor be
+    // able to fail. This also reports a cert / key mismatch (by name, from
+    // `try_identity`) before "listening" is printed, as `s_server` does.
+    // (In a function of its own, and on the heap: an unoptimised build gives
+    // each step of the builder its own copy, and the server has little to
+    // spare of the 1 MiB stack Windows runs it on.)
+    let build_config = || {
+        let chain = load_cert_chain(cert_path);
+        let key = load_signing_key(key_path);
         let mut builder = TlsConfig::builder()
             .versions(PcVersion::TLSv1_3, PcVersion::TLSv1_3)
             .try_identity(chain, key)
-            .unwrap_or_else(|e| die(crate::util::identity_error(&cert_path, &key_path, e)))
-            .alpn(alpn.clone())
-            .ticket_key(ticket_key.clone());
-        if let Some(sink) = keylog.clone() {
+            .unwrap_or_else(|e| die(crate::util::identity_error(cert_path, key_path, e)))
+            .alpn(alpn)
+            .ticket_key(ticket_key);
+        if let Some(sink) = keylog {
             builder = builder.key_log(sink);
         }
         if let Some(suites) = &suites {
@@ -1107,30 +1111,31 @@ pub(crate) fn run_server(args: Args) {
         if let Some(groups) = &groups {
             builder = builder.key_exchange_groups(groups);
         }
-        let mut qcfg = QuicConfig::default();
-        qcfg.tls = builder.build();
-        qcfg.transport_params = default_transport_params(idle_ms);
+        let mut config = QuicConfig::default();
+        config.tls = builder.build();
+        config.transport_params = default_transport_params(idle_ms);
         // 0-RTT data is replayable; an echo server has nothing to lose.
-        qcfg.enable_early_data = early_data;
+        config.enable_early_data = early_data;
         if let Some(vs) = &versions {
-            qcfg.versions = vs.clone();
+            config.versions = vs.clone();
         }
+        config.require_retry = retry;
+        Box::new(config)
+    };
+    let config = build_config();
+    // (`ticket_key` above copies the array into a wiping `Secret32`.)
+    zero_buf(&mut ticket_key);
+    let make_config = move || -> Result<QuicConfig, purecrypto::tls::Error> {
+        let mut qcfg = QuicConfig::clone(&config);
         if retry {
             let mut secret = [0u8; 32];
             purecrypto::rng::RngCore::fill_bytes(&mut OsRng, &mut secret);
-            qcfg.require_retry = true;
             qcfg.retry_secret = Some(secret.into());
             // `Secret32::from` copies the array; scrub our stack copy.
             zero_buf(&mut secret);
         }
         Ok(qcfg)
     };
-
-    // Validate the identity once, up front: the factory is otherwise first
-    // run when the first Initial arrives, so a cert/key mismatch (which
-    // `try_identity` reports by name) would surface long after "listening"
-    // was printed. `s_server` refuses the same before listening.
-    let _ = make_config();
 
     let socket = UdpSocket::bind(&bind_addr)
         .unwrap_or_else(|e| die(format!("cannot bind UDP {bind_addr}: {e}")));
@@ -1156,7 +1161,7 @@ pub(crate) fn run_server(args: Args) {
     // Keep the router's Version Negotiation offer consistent with the config
     // factory's versions (RFC 9368 §5), so a client the router bounced with
     // a VN packet reconnects with a version this server actually accepts.
-    if let Some(vs) = &server_versions {
+    if let Some(vs) = &versions {
         server.set_offered_versions(vs);
     }
     server.set_now_secs(unix_now_secs());
