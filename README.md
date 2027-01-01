@@ -536,6 +536,15 @@ through `pc_tls_feed` / `pc_tls_pop` and application bytes through
 [`tests/`](tests/) (`ffi_smoke.c`, `ffi_tls_smoke.c`, `ffi_dtls_smoke.c`,
 `ffi_quic_smoke.c`) are complete, runnable examples.
 
+In a Git checkout on Linux, compare exported function names against the
+header with GNU `nm` and Node.js. The same check accepts the browser
+WebAssembly file. Compile and run the C examples to exercise calls through
+the header.
+
+```sh
+node tools/interop/check-ffi.mjs target/release/libpurecrypto.a target/release/libpurecrypto.so
+```
+
 ## Security status
 
 This crate has not had a third-party human audit and is not FIPS

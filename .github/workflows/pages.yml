@@ -8,12 +8,16 @@ on:
     branches: [master]
     paths:
       - 'web/**'
+      - 'include/purecrypto.h'
+      - 'tools/interop/check-ffi.mjs'
       - 'src/**'
       - 'Cargo.toml'
       - '.github/workflows/pages.yml'
   pull_request:
     paths:
       - 'web/**'
+      - 'include/purecrypto.h'
+      - 'tools/interop/check-ffi.mjs'
       - 'src/ffi/**'
       - 'Cargo.toml'
       - '.github/workflows/pages.yml'
@@ -71,6 +75,7 @@ jobs:
         working-directory: web
         run: |
           npm ci
+          node ../tools/interop/check-ffi.mjs public/purecrypto.wasm
           npm run smoke   # asserts the wasm bridge does real crypto
           npm run build
           npm run dom-smoke

@@ -301,20 +301,21 @@ jobs:
           cargo rustc --lib --release --features ffi --crate-type staticlib
           cargo rustc --lib --release --features ffi --crate-type cdylib
 
-      - name: Compile and run the C smoke tests
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Match C function declarations to exported symbols
+        run: node tools/interop/check-ffi.mjs target/release/libpurecrypto.{a,so}
+
+      - name: Compile and run the C smoke tests against both libraries
         run: |
-          cc tests/ffi_smoke.c -I include target/release/libpurecrypto.a \
-             -lpthread -ldl -lm -o ffi_smoke
-          ./ffi_smoke
-          cc tests/ffi_tls_smoke.c -I include target/release/libpurecrypto.a \
-             -lpthread -ldl -lm -o ffi_tls_smoke
-          ./ffi_tls_smoke
-          cc tests/ffi_dtls_smoke.c -I include target/release/libpurecrypto.a \
-             -lpthread -ldl -lm -o ffi_dtls_smoke
-          ./ffi_dtls_smoke
-          cc tests/ffi_quic_smoke.c -I include target/release/libpurecrypto.a \
-             -lpthread -ldl -lm -o ffi_quic_smoke
-          ./ffi_quic_smoke
+          for source in tests/ffi*smoke.c; do
+            cc "$source" -I include target/release/libpurecrypto.a -lpthread -ldl -lm -o ffi_static
+            ./ffi_static
+            cc "$source" -I include -L target/release -lpurecrypto -o ffi_shared
+            LD_LIBRARY_PATH="$PWD/target/release" ./ffi_shared
+          done
 
   avx512_sde:
     name: AVX-512 kernels under Intel SDE
