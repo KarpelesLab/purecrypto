@@ -500,12 +500,21 @@ pub struct DtlsServerConnection13<R: RngCore> {
     /// server-Finished derivation so [`Self::tls_exporter`] can be called
     /// any number of times once the handshake completes.
     exporter_secret: Option<crate::tls::crypto::Secret>,
-    /// The client's certificate chain (leaf first, DER), once verified;
-    /// empty for an anonymous client.
+    /// The client's certificate chain (leaf first, DER), once verified —
+    /// or the leaf its ticket carried; empty for an anonymous client. Not
+    /// yet proven to be the client's: see `peer_certificates`.
     client_cert_chain: Vec<Vec<u8>>,
     /// The verified client leaf key its `CertificateVerify` is checked
     /// under.
     client_leaf_key: Option<AnyPublicKey>,
+    /// The client's `CertificateVerify` has verified under
+    /// `client_leaf_key`, i.e. it holds the key of the chain it presented.
+    client_cert_verified: bool,
+    /// The client's Finished has verified. Stays set when the connection
+    /// closes, unlike `State::Connected`.
+    handshake_completed: bool,
+    /// A datagram was a fatal error before `handshake_completed`.
+    handshake_failed: bool,
     /// Group selected for HelloRetryRequest, if any. When set, CH2 must
     /// carry a `key_share` for this group (RFC 8446 §4.1.4 / §4.2.8).
     hrr_selected_group: Option<NamedGroup>,
@@ -662,6 +671,9 @@ impl<R: RngCore> DtlsServerConnection13<R> {
             exporter_secret: None,
             client_cert_chain: Vec::new(),
             client_leaf_key: None,
+            client_cert_verified: false,
+            handshake_completed: false,
+            handshake_failed: false,
             hrr_selected_group: None,
             hrr_sent: false,
             negotiated_group: None,
@@ -856,10 +868,20 @@ impl<R: RngCore> DtlsServerConnection13<R> {
     }
 
     /// The client's certificate chain (leaf first, DER) once its
-    /// `CertificateVerify` has been checked; empty when no certificate was
-    /// requested or the client presented none.
+    /// `CertificateVerify` has been checked — or, on a resumed handshake,
+    /// the leaf its ticket carried, once the client's Finished has: a
+    /// resuming ClientHello (and the 0-RTT data behind it) can be a replay
+    /// of someone else's, so a server reading early data sees none. Empty
+    /// when no certificate was requested or the client presented none, and
+    /// after a handshake that failed.
     pub fn peer_certificates(&self) -> &[Vec<u8>] {
-        &self.client_cert_chain
+        let proven =
+            self.client_cert_verified && !self.handshake_failed && self.state != State::Closed;
+        if proven || self.handshake_completed {
+            &self.client_cert_chain
+        } else {
+            &[]
+        }
     }
 
     /// `true` when the handshake went through a HelloRetryRequest this
@@ -1237,6 +1259,8 @@ impl<R: RngCore> DtlsServerConnection13<R> {
         let result = self.feed_datagram_records(datagram);
         if result.is_ok() {
             self.schedule_acks();
+        } else if !self.handshake_completed {
+            self.handshake_failed = true;
         }
         result
     }
@@ -2628,7 +2652,8 @@ impl<R: RngCore> DtlsServerConnection13<R> {
         // Resumption carries the issuing handshake's client identity
         // forward (RFC 8446 §2.2: the resumed handshake authenticates no
         // client of its own): restore the leaf so `peer_certificates()`
-        // reflects it, and keep it for the ticket this connection issues.
+        // reflects it once the client's Finished has verified, and keep it
+        // for the ticket this connection issues.
         // `try_accept_psk13` has re-checked it (validity period now, and
         // the listener's policy through the ticket's sealing key).
         if let Some(s) = psk_state.as_ref() {
@@ -3094,6 +3119,7 @@ impl<R: RngCore> DtlsServerConnection13<R> {
             &signature,
             &self.config.signature_policy,
         )?;
+        self.client_cert_verified = true;
         self.transcript.update(raw);
         self.state = State::WaitClientFinished;
         Ok(())
@@ -3171,6 +3197,7 @@ impl<R: RngCore> DtlsServerConnection13<R> {
         // step and then GiveUp-close the established connection.
         self.retransmit = Retransmit13::new();
         self.state = State::Connected;
+        self.handshake_completed = true;
 
         // RFC 8446 §4.6.1 / RFC 9147 §5.8.4: with a ticket key configured,
         // issue one NewSessionTicket now, as a post-handshake flight under

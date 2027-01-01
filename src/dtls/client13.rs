@@ -512,7 +512,7 @@ pub struct DtlsClientConnection13 {
     /// any number of times once the handshake completes.
     exporter_secret: Option<Secret>,
 
-    /// Peer cert chain (leaf first).
+    /// Peer cert chain (leaf first), as presented: see `peer_certificates`.
     cert_chain: Vec<Vec<u8>>,
     /// Peer leaf public key (recovered or verified).
     leaf_key: Option<AnyPublicKey>,
@@ -520,6 +520,11 @@ pub struct DtlsClientConnection13 {
     /// verified under, for the negotiated-parameter report. `None` until
     /// then.
     peer_signature_scheme: Option<SignatureScheme>,
+    /// The server's Finished has verified and ours is out. Stays set when
+    /// the connection closes, unlike `State::Connected`.
+    handshake_completed: bool,
+    /// A datagram was a fatal error before `handshake_completed`.
+    handshake_failed: bool,
     /// Negotiated ALPN protocol from EncryptedExtensions.
     alpn_negotiated: Option<Vec<u8>>,
     /// The server sent a `CertificateRequest` (RFC 8446 §4.3.2): our final
@@ -744,6 +749,8 @@ impl DtlsClientConnection13 {
             cert_chain: Vec::new(),
             leaf_key: None,
             peer_signature_scheme: None,
+            handshake_completed: false,
+            handshake_failed: false,
             alpn_negotiated: None,
             cert_request_received: false,
             cr_signature_algorithms: Vec::new(),
@@ -884,9 +891,21 @@ impl DtlsClientConnection13 {
         out.append(&mut self.app_in);
     }
 
-    /// The peer's certificate chain in wire order (DER), leaf first.
+    /// The server's certificate chain in wire order (DER), leaf first, once
+    /// its `CertificateVerify` has verified: a chain that merely validates
+    /// is public data, and does not say that the server holds the leaf's
+    /// key. Empty on a resumed handshake, which carries no certificate, and
+    /// after a handshake that failed.
     pub fn peer_certificates(&self) -> &[Vec<u8>] {
-        &self.cert_chain
+        // `peer_signature_scheme` is set by the signature that verified.
+        let proven = self.peer_signature_scheme.is_some()
+            && !self.handshake_failed
+            && self.state != State::Closed;
+        if proven || self.handshake_completed {
+            &self.cert_chain
+        } else {
+            &[]
+        }
     }
 
     /// The IANA `SignatureScheme` code point of the peer's verified
@@ -1273,6 +1292,8 @@ impl DtlsClientConnection13 {
         let result = self.feed_datagram_records(datagram);
         if result.is_ok() {
             self.schedule_acks(was_connected);
+        } else if !self.handshake_completed {
+            self.handshake_failed = true;
         }
         result
     }
@@ -2886,6 +2907,7 @@ impl DtlsClientConnection13 {
         self.arm_prev_read_expiry();
 
         self.state = State::Connected;
+        self.handshake_completed = true;
         // What remains on the timer is the acknowledgement of our flight.
         self.retransmit.end_handshake();
         Ok(())

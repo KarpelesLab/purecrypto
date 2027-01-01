@@ -406,6 +406,136 @@ fn untrusted_or_expired_client_chain_is_refused_13() {
     assert!(server.peer_certificates().is_empty());
 }
 
+/// The records of one drain, each in a datagram of its own.
+fn records_13(datagrams: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    datagrams
+        .iter()
+        .flat_map(|dg| crate::dtls::record13::split_records(dg, 0))
+        .collect()
+}
+
+/// A cookie-less mutual handshake stopped ahead of the server's flight,
+/// returned undelivered: `[ServerHello (two fragments: a hybrid key
+/// share), EncryptedExtensions, CertificateRequest, Certificate,
+/// CertificateVerify, Finished]`.
+fn server_flight_13() -> (DtlsClientConnection13, Server13, Vec<Vec<u8>>) {
+    let mut setup = Setup::mutual(true);
+    setup.cookie = false;
+    let (mut client, mut server) = setup.pair13();
+    for dg in &client.pop_outbound_datagrams() {
+        server.feed_datagram(dg).unwrap();
+    }
+    let flight = records_13(&server.pop_outbound_datagrams());
+    assert_eq!(flight.len(), 7);
+    (client, server, flight)
+}
+
+/// Neither engine names its peer before the peer has proven who it is: a
+/// chain is public, so a `Certificate` that merely validates says nothing
+/// until the `CertificateVerify` behind it has verified.
+#[test]
+fn peer_certificates_wait_for_the_proof_of_possession_13() {
+    let (mut client, mut server, flight) = server_flight_13();
+    for (i, dg) in flight.iter().enumerate() {
+        client.feed_datagram(dg).unwrap();
+        assert_eq!(client.peer_certificates().len(), usize::from(i >= 5), "{i}");
+    }
+    // Certificate, CertificateVerify, Finished.
+    let flight = records_13(&client.pop_outbound_datagrams());
+    assert_eq!(flight.len(), 3);
+    for (i, dg) in flight.iter().enumerate() {
+        server.feed_datagram(dg).unwrap();
+        assert_eq!(server.peer_certificates().len(), usize::from(i >= 1), "{i}");
+    }
+    pump13(&mut client, &mut server).unwrap();
+    assert!(client.is_handshake_complete() && server.is_handshake_complete());
+
+    // An established connection keeps the identity once it is over.
+    client.send_close_notify().unwrap();
+    server.send_close_notify().unwrap();
+    pump13(&mut client, &mut server).unwrap();
+    assert!(client.received_close_notify() && server.received_close_notify());
+    assert!(client.is_closed_for_test() && server.is_closed_for_test());
+    assert_eq!(client.peer_certificates(), &[server_identity().1]);
+    assert_eq!(server.peer_certificates(), &[client_identity().1]);
+}
+
+/// A handshake that failed never said who the peer is, even if it got as far
+/// as the proof of possession: not when the peer's Finished is wrong, not
+/// when the peer gave up with an alert, and not when it fell silent.
+#[test]
+fn failed_handshake_reports_no_peer_13() {
+    use crate::tls::ContentType;
+
+    // Each engine with the peer's CertificateVerify verified and its
+    // Finished outstanding.
+    let client_awaiting_finished = || {
+        let (mut client, server, flight) = server_flight_13();
+        for dg in &flight[..6] {
+            client.feed_datagram(dg).unwrap();
+        }
+        assert_eq!(client.peer_certificates().len(), 1);
+        (client, server)
+    };
+    let server_awaiting_finished = || {
+        let (mut client, mut server, flight) = server_flight_13();
+        for dg in &flight {
+            client.feed_datagram(dg).unwrap();
+        }
+        for dg in &records_13(&client.pop_outbound_datagrams())[..2] {
+            server.feed_datagram(dg).unwrap();
+        }
+        assert_eq!(server.peer_certificates().len(), 1);
+        (client, server)
+    };
+
+    // A Finished that does not verify, under the right keys.
+    let (mut client, mut server) = client_awaiting_finished();
+    server.set_out_msg_seq_for_test(5); // the Finished's own
+    server.send_handshake_untracked_for_test(hs_type::FINISHED, &[0u8; 32]);
+    let forged = server.pop_outbound_datagrams();
+    assert_eq!(
+        client.feed_datagram(&forged[0]),
+        Err(Error::HandshakeFailure)
+    );
+    assert!(client.peer_certificates().is_empty());
+    let (mut client, mut server) = server_awaiting_finished();
+    client.set_out_msg_seq_for_test(3); // the Finished's own
+    client.send_handshake_under_retired_keys_for_test(hs_type::FINISHED, &[0u8; 32]);
+    let forged = client.pop_outbound_datagrams();
+    assert_eq!(
+        server.feed_datagram(&forged[0]),
+        Err(Error::HandshakeFailure)
+    );
+    assert!(server.peer_certificates().is_empty());
+
+    // An alert instead of the Finished.
+    let (mut client, mut server) = client_awaiting_finished();
+    server.send_alert_record_for_test(2, 40);
+    let alert = server.pop_outbound_datagrams();
+    assert!(client.feed_datagram(&alert[0]).is_err());
+    assert!(client.peer_certificates().is_empty());
+    let (mut client, mut server) = server_awaiting_finished();
+    client.send_under_retired_keys_for_test(ContentType::Alert, &[2, 40]);
+    let alert = client.pop_outbound_datagrams();
+    assert!(server.feed_datagram(&alert[0]).is_err());
+    assert!(server.peer_certificates().is_empty());
+
+    // Nothing at all.
+    let (mut client, _) = client_awaiting_finished();
+    while let Some(t) = client.next_timeout() {
+        client.on_timeout(t);
+    }
+    assert!(client.is_closed_for_test());
+    assert!(client.peer_certificates().is_empty());
+    let (_, mut server) = server_awaiting_finished();
+    while let Some(t) = server.next_timeout() {
+        server.on_timeout(t);
+    }
+    assert!(server.is_closed_for_test());
+    assert!(server.peer_certificates().is_empty());
+}
+
 /// At a small MTU the client's Certificate spans several records, so its
 /// final flight is many records long. With one fragment lost, the server
 /// acknowledges what it received once its ACK timer fires (RFC 9147
@@ -1095,6 +1225,64 @@ mod resumption {
         pump13(&mut c, &mut s).unwrap();
         assert!(s.psk_used());
         assert_eq!(s.peer_certificates(), &[ccert][..]);
+    }
+
+    /// A resuming ClientHello, early data included, is replayable by anyone
+    /// who saw it. The server answers a copy, and reads its 0-RTT data, but
+    /// must not report the identity the ticket recorded before the client's
+    /// Finished.
+    #[test]
+    fn replayed_dtls13_resumption_does_not_name_the_client() {
+        let (_, ccert) = client_identity();
+        let policy: Policy = Some((ccert.clone(), true));
+        // 0-RTT needs a live ticket clock.
+        let server = |seed: &[u8]| {
+            let (skey, scert) = server_identity();
+            let mut scfg = PcServerConfig13::with_ecdsa(alloc::vec![scert], skey)
+                .with_ticket_key(TICKET_KEY)
+                .with_max_early_data(4096)
+                .with_client_auth(roots(&ccert), true)
+                .with_no_cookie();
+            scfg.verification_time = Some(now());
+            let srng = HmacDrbg::<Sha256>::new(seed, b"nonce", &[]);
+            let mut s = DtlsServerConnection13::new(Arc::new(scfg), b"peer".to_vec(), srng);
+            s.set_ticket_clock_for_test(now().to_unix_checked().unwrap());
+            s
+        };
+        let mut c = client13(true, None);
+        let mut s = server(b"mtls13-replay-s1");
+        pump13(&mut c, &mut s).unwrap();
+        let mut c = client13(true, Some(c.take_session().expect("a ticket")));
+        c.write_early_data(b"replayable").unwrap();
+        let hello = c.pop_outbound_datagrams();
+
+        let mut s = server(b"mtls13-replay-s2");
+        for dg in &hello {
+            s.feed_datagram(dg).unwrap();
+        }
+        assert!(s.psk_used() && s.early_data_accepted());
+        assert!(s.peer_certificates().is_empty());
+        assert_eq!(s.take_early_data(), b"replayable");
+        assert!(s.peer_certificates().is_empty());
+
+        // The genuine client is another matter.
+        pump13(&mut c, &mut s).unwrap();
+        assert!(s.is_handshake_complete() && s.psk_used());
+        assert_eq!(s.peer_certificates(), core::slice::from_ref(&ccert));
+
+        // The sender of a copy has nothing to answer with, and the
+        // handshake is given up.
+        let mut s = server13(&policy, b"mtls13-replay-s3");
+        for dg in &hello {
+            s.feed_datagram(dg).unwrap();
+        }
+        assert!(s.psk_used());
+        while let Some(t) = s.next_timeout() {
+            s.on_timeout(t);
+            assert!(s.peer_certificates().is_empty());
+        }
+        assert!(s.is_closed_for_test());
+        assert!(s.peer_certificates().is_empty());
     }
 
     #[test]
