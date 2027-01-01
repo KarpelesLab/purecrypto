@@ -737,6 +737,18 @@ fn system_now() -> Option<Time> {
     None
 }
 
+/// The reference time for the server certificate's validity period, the CRL
+/// windows and the stapled OCSP response: the configured time, else the
+/// system clock.
+///
+/// Fails closed with [`Error::BadCertificate`] when there is neither. The
+/// verifiers take "no time" as "skip every time check", so an expired chain
+/// would pass. That is a `no_std` build with nothing configured, but also a
+/// `std` one whose system clock reads before 1970.
+fn verification_now(configured: Option<&Time>, system: Option<Time>) -> Result<Time, Error> {
+    configured.cloned().or(system).ok_or(Error::BadCertificate)
+}
+
 /// The session-visible state of the handshake a renegotiation is replacing.
 ///
 /// While a renegotiation is in flight the connection is still the *old*
@@ -2911,20 +2923,12 @@ impl ClientConnection12 {
                 .map_err(|_| Error::BadCertificate)?;
 
             let key = if self.config.verify_certificates {
-                let now = self.config.verification_time.clone().or_else(system_now);
-                // no_std has no clock (`system_now` is `None`): without a
-                // configured `verification_time`, chain validation would run
-                // with no reference time and silently skip every notBefore /
-                // notAfter check. Fail closed instead.
-                #[cfg(not(feature = "std"))]
-                if now.is_none() {
-                    return Err(Error::BadCertificate);
-                }
+                let now = verification_now(self.config.verification_time.as_ref(), system_now())?;
                 let key = verify_chain_with_crls(
                     &self.config.roots,
                     &self.config.crls,
                     &chain,
-                    now.as_ref(),
+                    Some(&now),
                     &self.config.signature_policy,
                 )?;
                 verify_hostname(&leaf, &self.server_name)?;
@@ -3413,20 +3417,16 @@ impl ClientConnection12 {
             let leaf_der = self.cert_chain.first().ok_or(Error::BadCertificate)?;
             let leaf = crate::x509::Certificate::from_der(leaf_der.clone())
                 .map_err(|_| Error::BadCertificate)?;
-            let now = self.config.verification_time.clone().or_else(system_now);
-            // Same no_std guard as the chain check: a staple checked with no
-            // reference time has no thisUpdate / nextUpdate window at all.
-            #[cfg(not(feature = "std"))]
-            if now.is_none() {
-                return Err(Error::BadCertificate);
-            }
+            // As for the chain: a staple checked with no reference time has
+            // no thisUpdate / nextUpdate window at all.
+            let now = verification_now(self.config.verification_time.as_ref(), system_now())?;
             crate::tls::pki::check_stapled_ocsp(
                 &self.config.roots,
                 &self.cert_chain,
                 &leaf,
                 &ocsp,
                 &self.config.signature_policy,
-                now.as_ref(),
+                Some(&now),
             )?;
         }
         self.peer_ocsp_response = Some(ocsp);
@@ -4208,6 +4208,27 @@ mod tests {
             );
             assert_eq!(c.server_name, name);
         }
+    }
+
+    /// With no usable clock — `system_now` is `None` on `no_std`, and under
+    /// `std` when the system clock reads before 1970 — and no configured
+    /// time, certificate checks fail closed rather than run without a
+    /// reference time. A configured time always wins.
+    #[test]
+    fn client12_refuses_certificates_without_a_clock() {
+        assert!(matches!(
+            verification_now(None, None),
+            Err(Error::BadCertificate)
+        ));
+        let pinned = Time::utc(2026, 1, 1, 0, 0, 0);
+        let system = Time::utc(2030, 1, 1, 0, 0, 0);
+        for clock in [None, Some(system.clone())] {
+            assert_eq!(verification_now(Some(&pinned), clock).unwrap(), pinned);
+        }
+        assert_eq!(
+            verification_now(None, Some(system.clone())).unwrap(),
+            system
+        );
     }
 
     /// Build a synthetic ServerHello record (handshake type, plaintext) with
