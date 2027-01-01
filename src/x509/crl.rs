@@ -168,9 +168,43 @@ impl CrlBuilder {
     /// `cRLNumber` extension; set one with [`crl_number`](Self::crl_number)
     /// (a CRL built without it is still well-formed and parses, but is not
     /// conformant).
+    ///
+    /// `issuer` must encode to the same bytes as the CA certificate's
+    /// subject, or relying parties will not associate the CRL with that CA's
+    /// certificates. For a CA certificate this crate did not issue, use
+    /// [`with_issuer_der`](Self::with_issuer_der).
     pub fn new(issuer: &DistinguishedName, this_update: Time, next_update: Option<Time>) -> Self {
+        Self::from_issuer_der(issuer.to_der(), this_update, next_update)
+    }
+
+    /// [`new`](Self::new) with the issuer given as the DER of its `Name`,
+    /// copied into the CRL verbatim. Pass the CA certificate's
+    /// [`subject_der`](super::Certificate::subject_der).
+    ///
+    /// A CRL applies to a certificate only if the two issuer names match, and
+    /// [`DistinguishedName`] cannot represent every name (see
+    /// [`Certificate::issue_with_issuer_der`](super::Certificate::issue_with_issuer_der)).
+    /// A CRL under an altered name still verifies, but revokes nothing: the
+    /// relying party finds no list for the CA and keeps accepting its revoked
+    /// certificates.
+    ///
+    /// Returns an error unless `issuer_der` is exactly one well-formed `Name`.
+    pub fn with_issuer_der(
+        issuer_der: &[u8],
+        this_update: Time,
+        next_update: Option<Time>,
+    ) -> Result<Self, Error> {
+        super::cert::check_name_der(issuer_der)?;
+        Ok(Self::from_issuer_der(
+            issuer_der.to_vec(),
+            this_update,
+            next_update,
+        ))
+    }
+
+    fn from_issuer_der(issuer_der: Vec<u8>, this_update: Time, next_update: Option<Time>) -> Self {
         CrlBuilder {
-            issuer_der: issuer.to_der(),
+            issuer_der,
             this_update,
             next_update,
             entries: Vec::new(),
@@ -904,6 +938,28 @@ mod tests {
 
     fn issuer_dn() -> DistinguishedName {
         DistinguishedName::common_name("purecrypto CRL test")
+    }
+
+    /// The CRL of a CA whose subject `DistinguishedName` cannot represent
+    /// must carry that subject unchanged, or it applies to none of the CA's
+    /// certificates.
+    #[test]
+    fn issuer_der_is_copied_verbatim() {
+        let pem = include_str!("../../testdata/ca_openssl_printable_subject.pem");
+        let ca = crate::x509::Certificate::from_pem(pem).unwrap();
+        let key = crate::ec::Ed25519PrivateKey::from_pkcs8_pem(pem).unwrap();
+        let issuer = ca.subject_der().unwrap();
+        let now = Time::utc(2026, 1, 1, 0, 0, 0);
+        let b = CrlBuilder::with_issuer_der(issuer, now.clone(), None).unwrap();
+        let crl = b.sign(&CertSigner::Ed25519(&key)).unwrap();
+        assert_eq!(crl.issuer_der().unwrap(), issuer);
+        assert_ne!(ca.subject().unwrap().to_der(), issuer);
+        crl.verify_signature_with(&ca.subject_public_key().unwrap())
+            .unwrap();
+        let trailing = [issuer, &[0x05, 0x00]].concat();
+        for bad in [&[][..], &issuer[..4], &trailing] {
+            assert!(CrlBuilder::with_issuer_der(bad, now.clone(), None).is_err());
+        }
     }
 
     /// `from_pem` must apply the same trailing-bytes check as `from_der`:

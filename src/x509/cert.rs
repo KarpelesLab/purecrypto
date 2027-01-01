@@ -114,11 +114,33 @@ pub(crate) fn build_tbs_raw(
     sig_algid: &[u8],
     extensions: &[Extension],
 ) -> Vec<u8> {
+    build_tbs_issuer_der(
+        serial,
+        &issuer.to_der(),
+        subject,
+        validity,
+        spki_der,
+        sig_algid,
+        extensions,
+    )
+}
+
+/// [`build_tbs_raw`] with the issuer as the DER of a `Name`, which goes into
+/// the TBS verbatim.
+fn build_tbs_issuer_der(
+    serial: u64,
+    issuer_der: &[u8],
+    subject: &DistinguishedName,
+    validity: &Validity,
+    spki_der: &[u8],
+    sig_algid: &[u8],
+    extensions: &[Extension],
+) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&encode_context(0, &encode_integer(&[2]))); // version v3
     body.extend_from_slice(&encode_integer(&serial.to_be_bytes()));
     body.extend_from_slice(sig_algid);
-    body.extend_from_slice(&issuer.to_der());
+    body.extend_from_slice(issuer_der);
     body.extend_from_slice(&validity.to_der());
     body.extend_from_slice(&subject.to_der());
     body.extend_from_slice(spki_der);
@@ -130,6 +152,14 @@ pub(crate) fn build_tbs_raw(
         body.extend_from_slice(&extensions_explicit(extensions));
     }
     encode_sequence(&body)
+}
+
+/// Checks that `der` is exactly one well-formed `Name`, for the entry points
+/// that copy a caller's issuer name into what they sign.
+pub(super) fn check_name_der(der: &[u8]) -> Result<(), Error> {
+    let mut r = Reader::new(der);
+    DistinguishedName::skip(&mut r)?;
+    Ok(r.finish()?)
 }
 
 /// Builds the DER `TBSCertificate` for an RSA subject key (SHA-256 with RSA).
@@ -319,6 +349,12 @@ impl Certificate {
     /// either a wrapper around it ([`issue_general`](Self::issue_general)
     /// translates `is_ca`/`dns_names` into a default extension vector and
     /// calls into here) or a thin RSA-only convenience.
+    ///
+    /// `issuer` must encode to the same bytes as the CA certificate's
+    /// subject for the result to chain. That holds for a CA certificate this
+    /// crate issued. For any other one, [`DistinguishedName`] may not be able
+    /// to reproduce the name: use
+    /// [`issue_with_issuer_der`](Self::issue_with_issuer_der).
     #[allow(clippy::too_many_arguments)]
     pub fn issue_with_extensions(
         signer: &CertSigner,
@@ -329,10 +365,65 @@ impl Certificate {
         serial: u64,
         extensions: &[Extension],
     ) -> Result<Certificate, Error> {
-        let algid = signer.algorithm_identifier();
-        let tbs = build_tbs_raw(
+        Self::issue_from_issuer_der(
+            signer,
+            &issuer.to_der(),
+            subject,
+            subject_key,
+            validity,
             serial,
-            issuer,
+            extensions,
+        )
+    }
+
+    /// [`issue_with_extensions`](Self::issue_with_extensions) with the issuer
+    /// given as the DER of its `Name`, copied into the certificate verbatim.
+    /// Pass the CA certificate's [`subject_der`](Self::subject_der).
+    ///
+    /// Path validation links a certificate to its issuer by comparing those
+    /// bytes (RFC 5280 §7.1), and [`DistinguishedName`] is not a lossless
+    /// model of a name: it keeps one value each of C, O, OU, CN and
+    /// emailAddress, in a fixed order and with fixed string types. Going
+    /// through it for a CA whose subject has, say, a `ST` attribute or a
+    /// `PrintableString` commonName names a different issuer, and the
+    /// certificate does not chain.
+    ///
+    /// Returns an error unless `issuer_der` is exactly one well-formed `Name`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_with_issuer_der(
+        signer: &CertSigner,
+        issuer_der: &[u8],
+        subject: &DistinguishedName,
+        subject_key: &AnyPublicKey,
+        validity: &Validity,
+        serial: u64,
+        extensions: &[Extension],
+    ) -> Result<Certificate, Error> {
+        check_name_der(issuer_der)?;
+        Self::issue_from_issuer_der(
+            signer,
+            issuer_der,
+            subject,
+            subject_key,
+            validity,
+            serial,
+            extensions,
+        )
+    }
+
+    fn issue_from_issuer_der(
+        signer: &CertSigner,
+        issuer_der: &[u8],
+        subject: &DistinguishedName,
+        subject_key: &AnyPublicKey,
+        validity: &Validity,
+        serial: u64,
+        extensions: &[Extension],
+    ) -> Result<Certificate, Error> {
+        let algid = signer.algorithm_identifier();
+        let tbs = build_tbs_issuer_der(
+            serial,
+            issuer_der,
             subject,
             validity,
             &subject_key.to_spki_der(),
@@ -354,6 +445,9 @@ impl Certificate {
     /// key (the certified key), and `sig_alg` must match the algorithm the
     /// external CA signer will use — it is written into both the inner
     /// `signature` field and the outer `signatureAlgorithm`.
+    ///
+    /// For a CA certificate this crate did not issue, see
+    /// [`prepare_with_issuer_der`](Self::prepare_with_issuer_der).
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         sig_alg: SignatureAlgId,
@@ -375,6 +469,33 @@ impl Certificate {
             extensions,
         );
         PreparedCertificate { tbs, algid }
+    }
+
+    /// [`prepare`](Self::prepare) with the issuer given as the DER of its
+    /// `Name`, copied verbatim; see
+    /// [`issue_with_issuer_der`](Self::issue_with_issuer_der).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_with_issuer_der(
+        sig_alg: SignatureAlgId,
+        issuer_der: &[u8],
+        subject: &DistinguishedName,
+        subject_key: &AnyPublicKey,
+        validity: &Validity,
+        serial: u64,
+        extensions: &[Extension],
+    ) -> Result<PreparedCertificate, Error> {
+        check_name_der(issuer_der)?;
+        let algid = sig_alg.algorithm_identifier();
+        let tbs = build_tbs_issuer_der(
+            serial,
+            issuer_der,
+            subject,
+            validity,
+            &subject_key.to_spki_der(),
+            &algid,
+            extensions,
+        );
+        Ok(PreparedCertificate { tbs, algid })
     }
 
     /// Issues a self-signed certificate (issuer == subject, signed by `signer`)
@@ -650,8 +771,11 @@ impl Certificate {
     }
 
     /// The raw DER bytes of the certificate's `subject` field — the full
-    /// `Name` TLV. Used for byte-exact chain-building matches.
-    pub(crate) fn subject_der(&self) -> Result<&[u8], Error> {
+    /// `Name` TLV. Used for byte-exact chain-building matches, and as the
+    /// issuer of what this certificate's key signs: see
+    /// [`issue_with_issuer_der`](Self::issue_with_issuer_der) and
+    /// [`CrlBuilder::with_issuer_der`](super::CrlBuilder::with_issuer_der).
+    pub fn subject_der(&self) -> Result<&[u8], Error> {
         let mut seq = self.tbs_after_algid()?;
         seq.read_element()?; // issuer
         seq.read_element()?; // validity
@@ -2965,6 +3089,54 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             ),
             Err(Error::UnsupportedAlgorithm)
         ));
+    }
+
+    /// Issuing under a CA whose subject `DistinguishedName` cannot represent
+    /// (here from OpenSSL: `ST`, two OUs, PrintableString values) must copy
+    /// the CA's name as it is, or nothing it issues chains to it.
+    #[test]
+    fn issuer_der_is_copied_verbatim() {
+        use crate::ec::Ed25519PrivateKey;
+        let pem = include_str!("../../testdata/ca_openssl_printable_subject.pem");
+        let ca = Certificate::from_pem(pem).unwrap();
+        let key = Ed25519PrivateKey::from_pkcs8_pem(pem).unwrap();
+        let signer = crate::x509::CertSigner::Ed25519(&key);
+        let issuer = ca.subject_der().unwrap();
+        // What the lossy path writes instead.
+        assert_ne!(ca.subject().unwrap().to_der(), issuer);
+
+        let leaf = DistinguishedName::common_name("leaf");
+        let (pk, v) = (signer.public_key(), validity());
+        let cert =
+            Certificate::issue_with_issuer_der(&signer, issuer, &leaf, &pk, &v, 7, &[]).unwrap();
+        assert_eq!(cert.issuer_der().unwrap(), issuer);
+        assert_eq!(cert.subject().unwrap(), leaf);
+        cert.check_well_formed().unwrap();
+        cert.verify_signature_with(&ca.subject_public_key().unwrap())
+            .unwrap();
+        let prepare = |issuer: &[u8]| {
+            let alg = SignatureAlgId::Ed25519;
+            Certificate::prepare_with_issuer_der(alg, issuer, &leaf, &pk, &v, 7, &[])
+        };
+        let prepared = prepare(issuer).unwrap();
+        assert_eq!(prepared.tbs(), cert.parts().unwrap().tbs);
+
+        // Only a complete, well-formed Name is copied.
+        for bad in [
+            &[][..],
+            &issuer[..issuer.len() - 1],
+            &[issuer, &[0x05, 0x00]].concat(),
+            &[0x30, 0x02, 0x31, 0x00],
+            &[0x05, 0x00],
+        ] {
+            assert!(matches!(
+                prepare(bad),
+                Err(Error::Malformed | Error::Der(_))
+            ));
+            assert!(
+                Certificate::issue_with_issuer_der(&signer, bad, &leaf, &pk, &v, 7, &[]).is_err()
+            );
+        }
     }
 
     // An OpenSSL-issued P-384 self-signed certificate (ecdsa-with-SHA384) —

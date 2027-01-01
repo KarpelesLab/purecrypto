@@ -605,8 +605,8 @@ fn run_issue(args: Args) {
     let sans = parse_sans_arg(&args);
 
     let (root_cert, root_key) = load_root_identity(&ca, &args);
-    let issuer_dn = root_cert
-        .subject()
+    let issuer = root_cert
+        .subject_der()
         .unwrap_or_else(|e| die(format!("bad CA subject: {e}")));
 
     // Validate the request-derived inputs BEFORE touching CA state: a refused
@@ -619,9 +619,9 @@ fn run_issue(args: Args) {
 
     let (exts, issued_sans) =
         issuance_extensions(template, is_ca_flag, sans, &root_cert, &subject_key);
-    let cert = Certificate::issue_with_extensions(
+    let cert = Certificate::issue_with_issuer_der(
         &root_key.signer(),
-        &issuer_dn,
+        issuer,
         &subject,
         &subject_key,
         &validity,
@@ -666,8 +666,8 @@ fn run_sign_csr(args: Args) {
     let csr = crate::pki::load_csr(csr_path, None);
 
     let (root_cert, root_key) = load_root_identity(&ca, &args);
-    let issuer_dn = root_cert
-        .subject()
+    let issuer = root_cert
+        .subject_der()
         .unwrap_or_else(|e| die(format!("bad CA subject: {e}")));
 
     // The CSR's self-signature MUST verify before we trust its subject/key,
@@ -729,9 +729,9 @@ fn run_sign_csr(args: Args) {
     let validity = validity_days(days_n);
     let serial = random_serial();
 
-    let cert = Certificate::issue_with_extensions(
+    let cert = Certificate::issue_with_issuer_der(
         &root_key.signer(),
-        &issuer_dn,
+        issuer,
         &subject,
         &subject_key,
         &validity,
@@ -992,8 +992,8 @@ fn run_crl(args: Args) {
     // the same screen `issue` / `sign-csr` use, so a swapped `root.key` (or a
     // `root.crt` replaced by a leaf) is caught here too.
     let (root_cert, root_key) = load_root_identity(&ca, &args);
-    let issuer_dn = root_cert
-        .subject()
+    let issuer = root_cert
+        .subject_der()
         .unwrap_or_else(|e| die(format!("bad CA subject: {e}")));
 
     let this_update = Time::from_unix(now);
@@ -1013,7 +1013,8 @@ fn run_crl(args: Args) {
             ))
         });
     let next_update = Time::from_unix(next_update_unix);
-    let mut b = CrlBuilder::new(&issuer_dn, this_update, Some(next_update));
+    let mut b = CrlBuilder::with_issuer_der(issuer, this_update, Some(next_update))
+        .unwrap_or_else(|e| die(format!("bad CA subject: {e}")));
 
     // De-duplicate: a serial that appears twice in the ledger (an older
     // directory, or a hand-edited file) must still produce exactly one

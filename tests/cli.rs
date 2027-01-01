@@ -11541,6 +11541,71 @@ fn ca_sign_csr_ca_flag_with_leaf_template_keeps_the_cn_guard() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A CA made by another tool: its subject has attributes and string types
+/// the CLI's name model drops. Certificates and CRLs used to name that
+/// reduced issuer, so the certificates did not chain and the CRL applied to
+/// none of the CA's certificates.
+#[test]
+fn ca_and_x509_copy_a_foreign_issuer_name_verbatim() {
+    use purecrypto::x509::{Certificate, CertificateRevocationList};
+    let (dir, p) = ca_with_leaf_key("foreignca");
+    let d = dir.to_str().unwrap().to_string();
+    // The one fixture holds the key and the certificate; each reader takes
+    // its own block.
+    let pem = include_str!("../testdata/ca_openssl_printable_subject.pem");
+    let (root, root_key) = (p("root.crt"), p("root.key"));
+    std::fs::write(&root, pem).unwrap();
+    std::fs::write(&root_key, pem).unwrap();
+    let ca = Certificate::from_pem(pem).unwrap();
+    let subject = ca.subject_der().unwrap();
+
+    let (key, pubkey, csr, out) = (p("leaf.key"), p("leaf.pub"), p("leaf.csr"), p("out.crt"));
+    assert!(
+        run(
+            &["req", "-key", &key, "-subj", "/CN=Leaf One", "-out", &csr],
+            b""
+        )
+        .1
+    );
+    for argv in [
+        vec!["ca", "issue", "-dir", &d, "-pubkey", &pubkey, "-cn", "Leaf"],
+        vec!["ca", "sign-csr", "-dir", &d, "-in", &csr],
+        vec![
+            "x509", "-req", "-in", &csr, "-CA", &root, "-CAkey", &root_key,
+        ],
+    ] {
+        let argv = [&argv[..], &["-san", "leaf.example", "-out", &out]].concat();
+        let (_o, err, ok) = run_capture(&argv, b"");
+        assert!(ok, "{argv:?}: {err}");
+        let verify = [
+            "verify",
+            "-CAfile",
+            &root,
+            "-verify_hostname",
+            "leaf.example",
+            &out,
+        ];
+        let (_o, err, ok) = run_capture(&verify, b"");
+        assert!(ok, "{argv:?}: the certificate does not chain: {err}");
+        let leaf = Certificate::from_pem(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        // The raw Name, found once (the leaf's own subject differs).
+        let found = leaf
+            .to_der()
+            .windows(subject.len())
+            .filter(|w| *w == subject);
+        assert_eq!(found.count(), 1, "{argv:?}");
+    }
+
+    let crl_path = p("out.crl");
+    assert!(run(&["ca", "crl", "-dir", &d, "-out", &crl_path], b"").1);
+    let pem = std::fs::read_to_string(&crl_path).unwrap();
+    let crl = CertificateRevocationList::from_pem(&pem).unwrap();
+    assert_eq!(crl.issuer_der().unwrap(), subject);
+    let (out, err, code) = run_status(&["crl", "-in", &crl_path, "-CAfile", &root, "-verify"]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Every `ca` subcommand (and every `x509` mode) shares one set of declared
 /// options, and the ones it did not read were dropped: `ca sign-csr -cn X`
 /// certified the requester's subject, `x509 -new -CA …` self-signed.

@@ -544,8 +544,9 @@ pub(crate) fn run(args: Args) {
 
         let csr = load_csr(csr_path, in_form);
         let ca = load_certificate(read_input(Some(ca_path)), None);
+        // Byte for byte: the certificate must name exactly this CA.
         let issuer = ca
-            .subject()
+            .subject_der()
             .unwrap_or_else(|e| die(format!("bad CA subject: {e}")));
 
         // The issuer must actually be a CA (basicConstraints CA:TRUE +
@@ -601,9 +602,9 @@ pub(crate) fn run(args: Args) {
             );
         }
         let exts = default_extensions(profile, &sans);
-        let cert = Certificate::issue_with_extensions(
+        let cert = Certificate::issue_with_issuer_der(
             &cakey.signer(),
-            &issuer,
+            issuer,
             &subject,
             &subject_key,
             &validity_days(days(&args)),
