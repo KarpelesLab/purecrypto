@@ -38,6 +38,13 @@ exclude = [
     "fuzz",
     ".github",
     "SECURITY.md",
+    # Maintainer-facing documents that nothing in the crate includes at compile
+    # time; they stay in the repository. Leaving them out keeps the archive
+    # under the registry's 10 MiB limit.
+    "docs/validation.md",
+    "docs/sqisign-constant-time.md",
+    "docs/benchmarks.md",
+    "docs/design",
 ]
 
 [package.metadata.docs.rs]
