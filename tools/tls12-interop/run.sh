@@ -44,6 +44,13 @@
 # the OpenSSL client's small MTU splits its Certificate across datagrams
 # as well.
 #
+# The OpenSSL client verifies the purecrypto server's chain against the
+# test CA and aborts when it does not validate (`-verify_return_error`;
+# without it `s_client` reports the error and completes the handshake
+# anyway). The `_untrusted` cases prove that this is enforced: the server
+# presents a leaf from a CA the client does not trust, and the client must
+# refuse it.
+#
 #   OPENSSL=/path/to/openssl PURECRYPTO=/path/to/purecrypto tools/tls12-interop/run.sh
 #
 # Optional: TLS12_INTEROP_TIMEOUT (seconds per client step, default 20),
@@ -115,6 +122,13 @@ setup() {
         "$PURECRYPTO" genpkey -algorithm ED25519 -out ed25519.key
         "$PURECRYPTO" req -key ed25519.key -subj "/CN=localhost" -out ed25519.csr
         "$PURECRYPTO" x509 -req -in ed25519.csr -CA ca.crt -CAkey ca.key -san localhost -out ed25519.crt
+        # The ECDSA leaf's key and name again, certified by a second CA that
+        # no client trusts: only the issuer differs from ec.crt.
+        "$PURECRYPTO" genpkey -algorithm EC -curve P-256 -out untrusted-ca.key
+        "$PURECRYPTO" x509 -new -ca -key untrusted-ca.key -subj "/CN=TLS 1.2 interop untrusted CA" \
+            -out untrusted-ca.crt
+        "$PURECRYPTO" x509 -req -in ec.csr -CA untrusted-ca.crt -CAkey untrusted-ca.key -san localhost \
+            -out ec-untrusted.crt
     ) >/dev/null
     chmod 600 "$d"/*.key
     PKI=$d
@@ -137,6 +151,14 @@ expect_re() {
         log "  expected /$2/ in $(basename "$1")"
         return 1
     fi
+}
+
+# expect_chain_ok FILE: the `openssl s_client` output in FILE must report
+# that the server's chain validated. Both lines are checked: the session
+# summary's `Verify return code` alone reads 0 after an aborted handshake.
+expect_chain_ok() {
+    expect "$1" "Verification: OK" &&
+        expect "$1" "Verify return code: 0 (ok)"
 }
 
 # The OpenSSL cipher name for a certificate kind (ec|rsa|ed25519) and a
@@ -285,6 +307,8 @@ FRAG_MTU=256
 # datagrams, see above; `sess_out` saves the session to DIR/session.pem and
 # `sess_in` offers it back for resumption; otherwise OpenSSL sends as it
 # does by default. IDENT (`-cert`/`-key`) presents a client certificate.
+# A server chain that does not validate against the test CA ends the
+# handshake (`-verify_return_error`).
 ossl_client() {
     local dir=$1 proto=$2 cipher=$3 variant=$4
     shift 4
@@ -302,7 +326,7 @@ ossl_client() {
     # shellcheck disable=SC2086
     (printf 'ping from openssl\n'; sleep 1) |
         "$TO" "$STEP_TIMEOUT" "$OPENSSL" s_client -connect "127.0.0.1:$PORT" $vers $alpn $sess \
-            -cipher "$cipher" -CAfile "$PKI/ca.crt" -servername localhost "$@" \
+            -cipher "$cipher" -CAfile "$PKI/ca.crt" -servername localhost -verify_return_error "$@" \
             >"$dir/$out.out" 2>"$dir/$out.err" || RC=$?
 }
 
@@ -425,6 +449,7 @@ case_ossl_to_pc_resume() {
     OSSL_OUT=client1 ossl_client "$d" "$proto" "$cipher" sess_out
     rc_is 0
     expect "$d/client1.out" "New, TLSv1.2, Cipher is $cipher"
+    expect_chain_ok "$d/client1.out"
     expect "$d/client1.out" "TLS session ticket:"
     [ -s "$d/session.pem" ] || { log "  no session saved"; return 1; }
     OSSL_OUT=client2 ossl_client "$d" "$proto" "$cipher" sess_in
@@ -434,6 +459,23 @@ case_ossl_to_pc_resume() {
     expect "$d/client2.out" "ping from openssl"
     expect "$d/server.err" "resumed: no"
     expect "$d/server.err" "resumed: yes"
+}
+
+# openssl client -> purecrypto server whose leaf was issued by a CA the
+# client does not trust. The client must abort on the chain (exit status 1,
+# not a timeout) before any application data flows.
+case_ossl_to_pc_untrusted() {
+    local d=$1 proto=$2 cipher=$3 kind=$4
+    start_pc_server "$d" "$proto" -cert "$PKI/$kind-untrusted.crt" -key "$PKI/$kind.key"
+    ossl_client "$d" "$proto" "$cipher" untrusted
+    stop_server kill
+    rc_is 1
+    expect "$d/client.err" "verify error:num=20:unable to get local issuer certificate"
+    expect "$d/client.err" "certificate verify failed"
+    if grep -q -F "ping from openssl" "$d/client.out"; then
+        log "  application data came back over an unverified connection"
+        return 1
+    fi
 }
 
 # openssl client pinned to one suite -> purecrypto echo server. The
@@ -450,6 +492,10 @@ case_ossl_to_pc() {
         case_ossl_to_pc_resume "$d" "$proto" "$cipher" "$kind"
         return
     fi
+    if [ "$variant" = untrusted ]; then
+        case_ossl_to_pc_untrusted "$d" "$proto" "$cipher" "$kind"
+        return
+    fi
     if is_fragch "$variant"; then alpn="-alpn $FRAG_ALPN_PICK"; fi
     if is_mtls "$variant"; then
         verify="-Verify $PKI/ca.crt"
@@ -463,6 +509,7 @@ case_ossl_to_pc() {
     rc_is 0
     expect "$d/client.out" "ping from openssl"
     expect "$d/client.out" "Cipher    : $cipher"
+    expect_chain_ok "$d/client.out"
     # OpenSSL verified the purecrypto server's ServerKeyExchange under the
     # scheme the key kind calls for (`Peer signature type:` in s_client's
     # summary; 3.x names it, 1.1.1 would not).
@@ -498,6 +545,11 @@ for proto in tcp udp; do
                     variants="plain fragch mtls fragch_mtls resume"
                 elif [ "$proto" = udp ]; then
                     variants="plain mtls resume"
+                fi
+                # One negative case per transport: chain verification does
+                # not depend on the suite or the key kind.
+                if [ "$dir" = ossl_to_pc ] && [ "$kind" = ec ] && [ "$suite" = aes128gcm ]; then
+                    variants="$variants untrusted"
                 fi
                 for variant in $variants; do
                     name=tls12
