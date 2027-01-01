@@ -550,8 +550,8 @@ pub(crate) fn run(args: Args) {
             if decrypt {
                 // An AES-KW/KWP unwrap recovers KEY MATERIAL: write it like
                 // the kem/kex secrets (0600, create_new, refuse a TTY) rather
-                // than a world-readable 0644 file.
-                let unwrapped = kw_unwrap(alg, &key, &input);
+                // than a world-readable 0644 file, and wipe the buffer.
+                let unwrapped = Zeroizing::new(kw_unwrap(alg, &key, &input));
                 zero_buf(&mut key);
                 write_output_with_mode(dest, &unwrapped, /* private = */ true);
                 return;
