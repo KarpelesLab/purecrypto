@@ -551,6 +551,11 @@ fn read_cid_pool(r: &mut Reader<'_>, local: bool) -> Result<CidPool, Error> {
         || entries.len() as u64 - retiring > limit
         || issued_high > crate::quic::varint::MAX
         || entries.keys().any(|&s| s > issued_high)
+        // `CidPool::retire` refuses to drop the last usable ID by way of the
+        // active one, so that has to exist. A rotation retires up to and
+        // including the highest sequence issued, never beyond.
+        || !entries.contains_key(&active_seq)
+        || retire_prior_to > issued_high + 1
     {
         return Err(Error::Decode);
     }
@@ -971,11 +976,11 @@ impl QuicConnection {
     ///
     /// [`Error::UnsupportedVersion`] for a blob in a format version this
     /// build does not read (close the connection instead), [`Error::Decode`]
-    /// for a malformed or corrupted blob, [`Error::IllegalParameter`] when the
-    /// connection's IDs are not as long as the CIDs `cfg` mints
-    /// ([`QuicConfig::connection_id_generator`], 8 random bytes by default —
-    /// the exporting and importing processes must agree), and the
-    /// [`Self::server`] errors for an unusable `cfg`.
+    /// for a malformed, corrupted or inconsistent blob,
+    /// [`Error::IllegalParameter`] when the connection's IDs are not as long
+    /// as the CIDs `cfg` mints ([`QuicConfig::connection_id_generator`], 8
+    /// random bytes by default — the exporting and importing processes must
+    /// agree), and the [`Self::server`] errors for an unusable `cfg`.
     pub fn import_established(state: &[u8], cfg: &QuicConfig, now: Instant) -> Result<Self, Error> {
         super::validate_versions(cfg)?;
         if state.len() < MAGIC.len() + 2 + DIGEST_LEN || &state[..MAGIC.len()] != MAGIC {
@@ -1071,8 +1076,7 @@ impl QuicConnection {
         let peer_cid = r.cid()?;
         let cid_local = read_cid_pool(r, true)?;
         let cid_remote = read_cid_pool(r, false)?;
-        if !cid_remote.entries.contains_key(&cid_remote.active_seq)
-            || cid_remote.entries[&cid_remote.active_seq].cid != peer_cid
+        if cid_remote.entries[&cid_remote.active_seq].cid != peer_cid
             || !cid_local
                 .entries
                 .values()
@@ -1112,6 +1116,16 @@ impl QuicConnection {
         pn.eliciting_since_ack = r.u8()?;
         pn.ack_due = r.bool()?;
         pn.rx_ecn = read_ecn(r)?;
+        // Packet numbers are varints, only packets already sent can have been
+        // acknowledged, and only received ones are owed an acknowledgment.
+        let pn_max = crate::quic::varint::MAX;
+        if pn.next_tx > pn_max
+            || pn.largest_acked_tx.is_some_and(|acked| acked >= pn.next_tx)
+            || pn.largest_rx.is_some_and(|rx| rx > pn_max)
+            || pn.pending_ack.largest() > pn.largest_rx
+        {
+            return Err(Error::Decode);
+        }
         if pn.ack_eliciting_pending {
             // The arrival times did not survive the move (see the module
             // docs): acknowledge right away, as of the import.
@@ -1123,6 +1137,11 @@ impl QuicConnection {
         // -- transport parameters -------------------------------------------
         let our_params = TransportParameters::decode(r.bytes()?)?;
         let peer_params = TransportParameters::decode(r.bytes()?)?;
+        // The checks both sets passed when the connection was made; the code
+        // using them relies on it (`ack_delay_exponent` is a shift count).
+        super::validate_local_transport_params(&our_params)
+            .and_then(|()| Self::validate_peer_transport_param_ranges(&peer_params))
+            .map_err(|_| Error::Decode)?;
 
         // -- streams --------------------------------------------------------
         let mut streams = Streams::new(Role::Server, &our_params, &peer_params);
@@ -1264,7 +1283,11 @@ impl QuicConnection {
             return Err(Error::Decode);
         }
         loss.pto_count = r.u32()?;
-        loss.per_space[PnSpaceId::Application as usize].largest_acked_packet = r.opt_u64()?;
+        let largest_acked_packet = r.opt_u64()?;
+        if largest_acked_packet.is_some_and(|acked| acked >= pn.next_tx) {
+            return Err(Error::Decode);
+        }
+        loss.per_space[PnSpaceId::Application as usize].largest_acked_packet = largest_acked_packet;
         loss.ctx = LossContext {
             is_server: true,
             handshake_confirmed: true,
@@ -1902,6 +1925,84 @@ mod tests {
             QuicConnection::import_established(&blob, &other, now).err(),
             Some(Error::IllegalParameter)
         );
+    }
+
+    /// The digest shows that a blob arrived as it was written, not that what
+    /// was written makes sense. Values the rest of the engine takes for
+    /// granted — validated when the connection was made, or true by
+    /// construction — are checked again on import.
+    #[test]
+    fn inconsistent_blobs_are_rejected() {
+        let addr = ip4(192, 0, 2, 13, 4433);
+        let (mut c, mut s) = migration_pair(addr);
+        h3_like_session(&mut c, &mut s, addr);
+        let good = export_when_quiescent(&mut c, &mut s, addr);
+        type Tamper = fn(&mut QuicConnection);
+        let cases: [(&str, Tamper); 15] = [
+            ("local ack_delay_exponent", |s| {
+                s.our_params.ack_delay_exponent = Some(64)
+            }),
+            ("local max_ack_delay", |s| {
+                s.our_params.max_ack_delay_ms = Some(1 << 14)
+            }),
+            ("local active_connection_id_limit", |s| {
+                s.our_params.active_connection_id_limit = Some(1)
+            }),
+            ("local initial_max_streams_bidi", |s| {
+                s.our_params.initial_max_streams_bidi = Some(1 << 40)
+            }),
+            ("peer ack_delay_exponent", |s| {
+                s.peer_params.as_mut().unwrap().ack_delay_exponent = Some(21)
+            }),
+            ("peer max_udp_payload_size", |s| {
+                s.peer_params.as_mut().unwrap().max_udp_payload_size = Some(1199)
+            }),
+            ("peer initial_max_streams_uni", |s| {
+                s.peer_params.as_mut().unwrap().initial_max_streams_uni = Some((1 << 60) + 1)
+            }),
+            ("local pool without its active ID", |s| {
+                s.cid_local.as_mut().unwrap().active_seq = 99
+            }),
+            ("remote pool without its active ID", |s| {
+                s.cid_remote.as_mut().unwrap().active_seq = 99
+            }),
+            ("retirement beyond the IDs issued", |s| {
+                let pool = s.cid_local.as_mut().unwrap();
+                pool.retire_prior_to = pool.issued_high + 2;
+            }),
+            ("next packet number out of range", |s| {
+                s.endpoint.pn.application.next_tx = 1 << 62
+            }),
+            ("largest acknowledged never sent", |s| {
+                let pn = &mut s.endpoint.pn.application;
+                pn.largest_acked_tx = Some(pn.next_tx);
+            }),
+            ("loss recovery's largest acknowledged never sent", |s| {
+                let next = s.endpoint.pn.application.next_tx;
+                s.endpoint.loss.per_space[PnSpaceId::Application as usize].largest_acked_packet =
+                    Some(next);
+            }),
+            ("largest received out of range", |s| {
+                s.endpoint.pn.application.largest_rx = Some(1 << 62)
+            }),
+            ("owed an acknowledgment for a packet not received", |s| {
+                let pn = &mut s.endpoint.pn.application;
+                pn.pending_ack.insert(pn.largest_rx.unwrap() + 1);
+            }),
+        ];
+        for (what, tamper) in cases {
+            let mut s = import(&good);
+            let same = s.export_established().expect("still quiescent");
+            drop(import(&same));
+            tamper(&mut s);
+            let bad = s.export_established().expect("still quiescent");
+            assert_eq!(
+                QuicConnection::import_established(bad.as_bytes(), &import_cfg(), Instant::now())
+                    .err(),
+                Some(Error::Decode),
+                "{what}"
+            );
+        }
     }
 
     #[test]

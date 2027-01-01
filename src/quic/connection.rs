@@ -5342,6 +5342,14 @@ impl QuicConnection {
     /// Any mismatch is a fatal protocol violation; the caller maps the
     /// returned `Err(Error::IllegalParameter)` to a connection close.
     fn validate_peer_transport_params(&self, parsed: &TransportParameters) -> Result<(), Error> {
+        Self::validate_peer_transport_param_ranges(parsed)?;
+        self.validate_peer_transport_param_roles(parsed)
+    }
+
+    /// The part of [`Self::validate_peer_transport_params`] that depends on
+    /// the values alone. An imported connection's parameters are held to it
+    /// too ([`Self::import_established`]).
+    fn validate_peer_transport_param_ranges(parsed: &TransportParameters) -> Result<(), Error> {
         // RFC 9000 §18.2 / §7.4 — numeric range checks that apply
         // regardless of role. A value outside the permitted range is a
         // TRANSPORT_PARAMETER_ERROR; the IllegalParameter mapping
@@ -5379,7 +5387,15 @@ impl QuicConnection {
         {
             return Err(Error::IllegalParameter);
         }
+        Ok(())
+    }
 
+    /// The part of [`Self::validate_peer_transport_params`] that depends on
+    /// this connection: its role and the connection IDs it has seen.
+    fn validate_peer_transport_param_roles(
+        &self,
+        parsed: &TransportParameters,
+    ) -> Result<(), Error> {
         match self.role {
             Role::Client => {
                 // RFC 9000 §7.3 — the server MUST echo the client's
