@@ -127,13 +127,14 @@ pub(crate) fn run(args: Args) {
         (None, None) if psk_only => None,
         _ => die(
             "usage: purecrypto s_server -cert cert.pem -key key.pem -accept [host:]PORT \
-             [-tls1_2 | -tls1_3 | -dtls1_2 | -dtls1_3] [-min_protocol TLSv1.2] [-Verify ca.pem] \
+             [-tls1_2 | -tls1_3 | -dtls1_2 | -dtls1_3] [-min_protocol TLSv1.2] \
+             [-Verify ca.pem [-enable_client_rpk -rpk_peer_key pub.pem]] \
              [-alpn h2,http/1.1] [-www] [-naccept N] [-mtu N] [-no_cookie] \
              [-groups x25519:secp256r1] [-prefer-group NAME] \
              [-ciphersuites TLS_AES_128_GCM_SHA256:...] [-no_ticket] \
              [-early_data [-max_early_data N]] [-key_update] [-status_file resp.der] \
-             [-enable_server_rpk] [-enable_client_rpk -rpk_peer_key pub.pem] \
-             [-record_size_limit N] [-no_cert_comp | -cert_comp LIST [-cert_comp_own LIST]] \
+             [-enable_server_rpk] [-record_size_limit N] \
+             [-no_cert_comp | -cert_comp LIST [-cert_comp_own LIST]] \
              [-cid HEX | -cid_len N] [-keylogfile keys.log] \
              [-ech-key key.bin -ech-config config.bin] [-psk_modes psk_dhe_ke:psk_ke] \
              [-psk_identity NAME (-psk HEX | -psk_file FILE) [-psk_hash sha384] [-psk_import [-psk_context STR]]] \
@@ -165,6 +166,17 @@ pub(crate) fn run(args: Args) {
     // options remain TLS-over-TCP only.
     if (enable_server_rpk || enable_client_rpk) && !is_tcp {
         die("-enable_*_rpk are TLS-over-TCP options");
+    }
+    // A client shows its key only when asked for one, and `-Verify` is what
+    // makes the server ask: an allowlist on its own would serve everyone.
+    if enable_client_rpk && verify_ca.is_none() {
+        die(
+            "-enable_client_rpk needs -Verify CA.pem: without it the server requests no client \
+             identity and serves every client",
+        );
+    }
+    if args.value("-rpk_peer_key").is_some() && !enable_client_rpk {
+        die("-rpk_peer_key needs -enable_client_rpk: without it the key allowlist is not applied");
     }
     if early_data && version == ProtocolVersion::Dtls12 {
         die("-early_data needs TLS or DTLS 1.3 (DTLS 1.2 has no 0-RTT)");

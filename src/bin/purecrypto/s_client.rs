@@ -253,6 +253,11 @@ pub(crate) fn run(args: Args) {
     if (enable_server_rpk || enable_client_rpk) && !is_tcp {
         die("-enable_*_rpk are TLS-over-TCP options");
     }
+    // The pin applies to a raw public key, which a server sends only to a
+    // client that offered to take one.
+    if args.value("-rpk_peer_key").is_some() && !enable_server_rpk {
+        die("-rpk_peer_key needs -enable_server_rpk: without it the key pin is not applied");
+    }
     if early_data.is_some() && version == ProtocolVersion::Dtls12 {
         die("-early_data needs TLS or DTLS 1.3 (DTLS 1.2 has no 0-RTT)");
     }

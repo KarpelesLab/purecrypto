@@ -841,12 +841,11 @@ purecrypto s_client -connect host:port [-tls1_2 | -tls1_3 | -dtls1_2 | -dtls1_3]
                     [-psk_modes psk_dhe_ke:psk_ke] [-psk_identity NAME (-psk HEX | -psk_file FILE) [-psk_hash sha384] [-psk_import [-psk_context STR]]]
                     [-ech-config-list list [-ech-retry-configs-out FILE] | -ech-grease]
 purecrypto s_server -cert cert.pem -key key.pem -accept [host:]PORT [-tls1_2 | -tls1_3 | -dtls1_2 | -dtls1_3]
-                    [-min_protocol TLSv1.2] [-Verify ca.pem] [-alpn h2,http/1.1] [-www]
-                    [-naccept N] [-mtu N] [-no_cookie] [-groups x25519:secp256r1]
+                    [-min_protocol TLSv1.2] [-Verify ca.pem [-enable_client_rpk -rpk_peer_key pub.pem]]
+                    [-alpn h2,http/1.1] [-www] [-naccept N] [-mtu N] [-no_cookie] [-groups x25519:secp256r1]
                     [-prefer-group NAME] [-ciphersuites TLS_AES_128_GCM_SHA256:...]
                     [-no_ticket] [-early_data [-max_early_data N]]
-                    [-key_update] [-status_file resp.der] [-enable_server_rpk]
-                    [-enable_client_rpk -rpk_peer_key pub.pem] [-record_size_limit N]
+                    [-key_update] [-status_file resp.der] [-enable_server_rpk] [-record_size_limit N]
                     [-no_cert_comp | -cert_comp LIST [-cert_comp_own LIST]] [-keylogfile keys.log] [-quiet]
                     [-psk_modes psk_dhe_ke:psk_ke] [-psk_identity NAME (-psk HEX | -psk_file FILE) [-psk_hash sha384] [-psk_import [-psk_context STR]]]
                     [-ech-key key.bin -ech-config config.bin]
@@ -983,7 +982,10 @@ Behaviour worth knowing:
   direction is `s_client -cert … -key … -enable_client_rpk` (present the
   identity as a raw key when the server asks for a certificate) against
   `s_server -Verify ca.pem -enable_client_rpk -rpk_peer_key FILE` (accept
-  raw client keys from that allowlist; `-Verify` still makes the request).
+  raw client keys from that allowlist). `-Verify` is what makes the server
+  request a client identity at all, so `-enable_client_rpk` without it is
+  refused, as is an `-rpk_peer_key` on either side without the
+  `-enable_*_rpk` flag it belongs to.
 - `s_server -status_file resp.der` staples a DER OCSP response (RFC 6066 §8;
   on TLS 1.3 in the leaf's `status_request` entry); the client always asks,
   validates a staple against the chain, and reports `OCSP staple: yes`.

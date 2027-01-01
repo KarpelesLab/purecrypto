@@ -11107,6 +11107,61 @@ fn psk_file_and_argv_secret_warnings() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An RFC 7250 key list that would authenticate nobody is refused:
+/// `s_server -enable_client_rpk -rpk_peer_key` without `-Verify` sent no
+/// CertificateRequest and served every client, and `-rpk_peer_key` without
+/// its `-enable_*_rpk` flag was dropped on both sides. The files do not
+/// exist, so nothing here gets as far as a socket.
+#[test]
+fn s_server_s_client_refuse_rpk_lists_that_would_not_apply() {
+    let server = &["s_server", "-cert", "no.pem", "-key", "no.pem"][..];
+    let client = &["s_client", "-connect", "[::1]:1", "-CAfile", "no.pem"][..];
+    for (base, extra, msg) in [
+        (
+            server,
+            &["-enable_client_rpk", "-rpk_peer_key", "no.pub"][..],
+            "-enable_client_rpk needs -Verify",
+        ),
+        (
+            server,
+            &["-Verify", "no.pem", "-rpk_peer_key", "no.pub"],
+            "-rpk_peer_key needs -enable_client_rpk",
+        ),
+        (
+            server,
+            &["-enable_server_rpk", "-rpk_peer_key", "no.pub"],
+            "-rpk_peer_key needs -enable_client_rpk",
+        ),
+        (
+            client,
+            &["-rpk_peer_key", "no.pub"],
+            "-rpk_peer_key needs -enable_server_rpk",
+        ),
+    ] {
+        let args = [base, extra].concat();
+        let (_out, err, ok) = run_capture(&args, b"");
+        assert!(!ok && err.contains(msg), "{args:?}: {err}");
+    }
+    // The complete forms get as far as the missing files.
+    for (base, extra) in [
+        (
+            server,
+            &[
+                "-Verify",
+                "no.pem",
+                "-enable_client_rpk",
+                "-rpk_peer_key",
+                "no.pub",
+            ][..],
+        ),
+        (client, &["-enable_server_rpk", "-rpk_peer_key", "no.pub"]),
+    ] {
+        let args = [base, extra].concat();
+        let (_out, err, ok) = run_capture(&args, b"");
+        assert!(!ok && err.contains("cannot read no.pem"), "{args:?}: {err}");
+    }
+}
+
 /// Sets up a scratch CA and a leaf key pair (`leaf.key` / `leaf.pub`).
 fn ca_with_leaf_key(tag: &str) -> (std::path::PathBuf, impl Fn(&str) -> String) {
     let dir = std::env::temp_dir().join(format!("pc_cli_{tag}_{}", std::process::id()));
