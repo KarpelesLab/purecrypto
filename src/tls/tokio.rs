@@ -29,6 +29,22 @@ fn ioerr(e: Error) -> io::Error {
     io::Error::other(e)
 }
 
+/// The most output the engine may have queued in answer to input, without the
+/// transport accepting it, before the stream stops reading.
+///
+/// A TLS 1.3 peer can have us queue a `KeyUpdate` for every few dozen bytes it
+/// sends (RFC 8446 §4.6.3). If it never reads, those replies have nowhere to
+/// go, and a stream that kept reading would collect them without bound. Not
+/// reading hands the problem to the transport's own flow control. A peer that
+/// does read never gets here: the replies amount to some 600 `KeyUpdate`s.
+///
+/// Application data is not counted. Two peers that each wait for the other to
+/// take a large write must both go on reading, and [`poll_write`] already
+/// bounds what it queues.
+///
+/// [`poll_write`]: AsyncWrite::poll_write
+const MAX_UNSENT_REPLIES: usize = 16 * 1024;
+
 /// Yield to the executor exactly once, then resume. Dependency-free equivalent
 /// of `tokio::task::yield_now` (avoids pulling tokio's `rt` feature); used only
 /// on the degenerate no-fd-yet-pending signer path.
@@ -95,6 +111,9 @@ pub struct TlsStream<S> {
     // for the same transport readiness, and a transport keeps only the last
     // waker it was polled with.
     flushing: [Option<Waker>; 2],
+    // Bytes queued by `feed` behind output the transport had yet to take.
+    // See `MAX_UNSENT_REPLIES`.
+    unsent_replies: usize,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
@@ -119,6 +138,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
                 write_error: None,
                 wpos: 0,
                 flushing: [None, None],
+                unsent_replies: 0,
             }),
             Err(e) => {
                 // A protocol failure leaves the fatal alert describing it
@@ -293,6 +313,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
         }
         wire.clear();
         self.wpos = 0;
+        self.unsent_replies = 0;
         Poll::Ready(Ok(()))
     }
 
@@ -322,6 +343,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
             if self.conn.received_close_notify() {
                 return Poll::Ready(Ok(()));
             }
+            // Reading more would only queue more that cannot leave (or the
+            // flush above would have reset the count).
+            if self.unsent_replies > MAX_UNSENT_REPLIES {
+                return match &self.write_error {
+                    // Nothing retries the flush until the application takes
+                    // the error from a write or flush, so waiting for it
+                    // would never end. Leave it there to be taken.
+                    Some(e) => Poll::Ready(Err(io::Error::new(
+                        e.kind(),
+                        "TLS replies to the peer cannot be sent",
+                    ))),
+                    // The flush registered this task.
+                    None => Poll::Pending,
+                };
+            }
             // Need more ciphertext from the socket.
             let mut tmp = [0u8; 16 * 1024];
             let mut rb = ReadBuf::new(&mut tmp);
@@ -335,6 +371,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
                             "peer closed connection without close_notify (possible truncation attack)",
                         )));
                     }
+                    let (_, wire) = self.conn.stream_buffers().expect("established stream TLS");
+                    let queued = wire.len();
                     let mut fed = 0;
                     let mut feed_err = None;
                     while fed < filled.len() {
@@ -345,6 +383,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
                                 break;
                             }
                         }
+                    }
+                    // What lands in an empty queue is not a backlog yet. It
+                    // may also be application data a TLS 1.2 renegotiation
+                    // held back: that is released by a flight that answers
+                    // ours, so never behind unsent output.
+                    if queued != 0 {
+                        let (_, wire) = self.conn.stream_buffers().expect("established stream TLS");
+                        self.unsent_replies += wire.len() - queued;
                     }
                     // Try to deliver replies and fatal alerts even on error.
                     // Never delay or replace the primary protocol error.
@@ -459,7 +505,7 @@ mod tests {
         duplex,
     };
 
-    use super::TlsStream;
+    use super::{MAX_UNSENT_REPLIES, TlsStream};
     use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
     use crate::hash::Sha256;
     use crate::rng::{HmacDrbg, OsRng};
@@ -665,6 +711,144 @@ mod tests {
             assert!(!available(&mut pipe).is_empty());
             assert!(reader.take_woken());
             assert!(writer.take_woken(), "the blocked writer was forgotten");
+        })
+        .await;
+    }
+
+    /// The client's half of a key-update flood: each round is one record of
+    /// application data and one `KeyUpdate(update_requested)`. Returns `false`
+    /// once the transport takes no more, leaving the rest in `unsent`.
+    fn send_flood_round(
+        client: &mut ClientConnection,
+        pipe: &mut DuplexStream,
+        unsent: &mut Vec<u8>,
+    ) -> bool {
+        client.send_application_data(b"x").unwrap();
+        client.request_key_update().unwrap();
+        unsent.extend(client.write_tls());
+        push(pipe, unsent)
+    }
+
+    /// Writes as much of `unsent` as `pipe` takes now; `true` if all of it.
+    fn push(pipe: &mut DuplexStream, unsent: &mut Vec<u8>) -> bool {
+        let mut cx = Context::from_waker(Waker::noop());
+        while !unsent.is_empty()
+            && let Poll::Ready(n) = Pin::new(&mut *pipe).poll_write(&mut cx, unsent)
+        {
+            unsent.drain(..n.unwrap());
+        }
+        unsent.is_empty()
+    }
+
+    /// Reads until the stream has nothing more to give, counting the
+    /// plaintext bytes in `received`.
+    fn read_available(
+        tls: &mut TlsStream<StallWrites<DuplexStream>>,
+        cx: &mut Context<'_>,
+        received: &mut usize,
+    ) -> io::Result<()> {
+        loop {
+            let mut buf = [0u8; 1024];
+            let mut rb = ReadBuf::new(&mut buf);
+            match Pin::new(&mut *tls).poll_read(cx, &mut rb) {
+                Poll::Ready(r) => r?,
+                Poll::Pending => return Ok(()),
+            }
+            assert!(!rb.filled().is_empty(), "unexpected EOF");
+            *received += rb.filled().len();
+        }
+    }
+
+    /// TLSAPI-6: a peer that requests key updates and never reads makes the
+    /// engine queue a reply per request. The stream must stop reading instead
+    /// of collecting them, and carry on, with nothing lost, once the peer
+    /// reads again.
+    #[::tokio::test]
+    async fn unread_replies_stop_the_reader_until_the_peer_reads() {
+        ::tokio::task::unconstrained(async {
+            let (mut tls, _, mut client, mut pipe) = handshaken_pair().await;
+            let (writer, reader) = (Arc::new(Task::default()), Arc::new(Task::default()));
+            let (ww, rw) = (writer.clone().into(), reader.clone().into());
+            let (mut wcx, mut rcx) = (Context::from_waker(&ww), Context::from_waker(&rw));
+            fill_transport(&mut tls, &mut wcx);
+            let app_data = tls.conn.stream_buffers().unwrap().1.len();
+
+            let (mut unsent, mut rounds, mut received) = (Vec::new(), 1, 0);
+            while send_flood_round(&mut client, &mut pipe, &mut unsent) {
+                read_available(&mut tls, &mut rcx, &mut received).unwrap();
+                let queued = tls.conn.stream_buffers().unwrap().1.len();
+                assert!(
+                    queued <= app_data + MAX_UNSENT_REPLIES + 1024,
+                    "{queued} bytes queued after {rounds} rounds"
+                );
+                rounds += 1;
+            }
+            assert!(received < rounds, "the stream kept reading");
+
+            // The writer polls last. Draining the transport must still wake
+            // the reader, which waits for nothing else.
+            assert!(
+                Pin::new(&mut tls)
+                    .poll_write(&mut wcx, b"more")
+                    .is_pending()
+            );
+            writer.take_woken();
+            reader.take_woken();
+            let mut wire = available(&mut pipe);
+            assert!(writer.take_woken() && reader.take_woken());
+
+            while received < rounds {
+                let before = (received, unsent.len());
+                read_available(&mut tls, &mut rcx, &mut received).unwrap();
+                wire.extend(available(&mut pipe));
+                push(&mut pipe, &mut unsent);
+                assert_ne!(before, (received, unsent.len()), "no progress");
+            }
+            assert_eq!(received, rounds);
+            // Nothing was lost on the way out either: whole records, one or
+            // more per write and one per reply. (The client's own flood
+            // guard would refuse that many updates in a row.)
+            tls.flush().await.unwrap();
+            wire.extend(available(&mut pipe));
+            let (mut off, mut replies) = (0, 0);
+            while off < wire.len() {
+                let len = usize::from(u16::from_be_bytes([wire[off + 3], wire[off + 4]]));
+                replies += usize::from(len == 4 + 1 + 1 + 16);
+                off += 5 + len;
+            }
+            assert_eq!(off, wire.len());
+            assert_eq!(replies, tls.connection().sent_key_updates() as usize);
+        })
+        .await;
+    }
+
+    /// With a failed write waiting for the application to take it, no flush
+    /// is retried, so the reader cannot wait for one: it reports the failure.
+    /// The original error stays for the next flush.
+    #[::tokio::test]
+    async fn unsendable_replies_fail_the_reader() {
+        ::tokio::task::unconstrained(async {
+            let (mut tls, _, mut client, mut pipe) = handshaken_pair().await;
+            tls.sock.failure = Some((0, io::ErrorKind::TimedOut));
+            let mut cx = Context::from_waker(Waker::noop());
+            let (mut unsent, mut rounds, mut received) = (Vec::new(), 0, 0);
+            let err = loop {
+                assert!(send_flood_round(&mut client, &mut pipe, &mut unsent));
+                rounds += 1;
+                assert!(rounds < 10_000, "the stream kept reading");
+                if let Err(e) = read_available(&mut tls, &mut cx, &mut received) {
+                    break e;
+                }
+            };
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+            let err = tls.flush().await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            tls.flush().await.unwrap();
+            while received < rounds {
+                received += tls.read(&mut [0; 64]).await.unwrap();
+            }
+            assert_eq!(received, rounds);
         })
         .await;
     }
