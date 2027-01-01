@@ -438,8 +438,8 @@ fn from_bytes_tall_tree_loads_without_recompute() {
     // hash compressions) must NOT trigger the eager root recompute in
     // `validate_raw_sk`. Above `RECOMPUTE_MAX_TREE_HEIGHT` the stored root is
     // public data and is trusted on load; structurally-valid garbage seeds
-    // load instantly (a tampered root only makes signatures fail to verify —
-    // fail-closed, never a forgery).
+    // load instantly (`sign` is what refuses them, see
+    // `sign_refuses_mismatched_root_without_consuming_an_index`).
     #[cfg(feature = "std")]
     let start = std::time::Instant::now();
 
@@ -484,6 +484,66 @@ fn from_bytes_tall_tree_loads_without_recompute() {
         "tall-tree from_bytes took {:?} — eager recompute not capped?",
         start.elapsed()
     );
+}
+
+/// A key whose stored root, `SK_SEED` or `PUB_SEED` was damaged must not burn
+/// one-time keys on signatures nobody can verify: `sign` refuses it and leaves
+/// the index alone. `from_bytes` already refuses such a file for the short
+/// trees used here, so the loaded state of a tall one (which it trusts) is set
+/// up directly: damaged bytes, empty cache.
+#[test]
+fn sign_refuses_mismatched_root_without_consuming_an_index() {
+    let set = XmssParamSet::Sha2_10_256;
+    let p = set.params();
+    let seed: Vec<u8> = (0..3 * p.n).map(|i| (i * 5 + 2) as u8).collect();
+    let mut good = XmssPrivateKey::from_seed(set, &seed);
+    good.sign(b"first").unwrap();
+    // `idx ‖ SK_SEED ‖ SK_PRF ‖ root ‖ PUB_SEED`.
+    for (field, at) in [("SK_SEED", 0), ("root", 2 * p.n), ("PUB_SEED", 3 * p.n)] {
+        let mut bytes = good.bytes.clone();
+        bytes[p.index_bytes + at + 7] ^= 0x01;
+        let mut bad = XmssPrivateKey {
+            set,
+            bytes,
+            cache: SubtreeCache::default(),
+        };
+        let before = bad.to_bytes();
+        // The second attempt answers from the now-built cache.
+        for _ in 0..2 {
+            assert_eq!(bad.sign(b"m"), Err(Error::InvalidKey), "{field}");
+            assert_eq!(bad.index(), 1, "{field}: index must not move");
+        }
+        assert_eq!(bad.to_bytes(), before, "{field}");
+    }
+    // The same key undamaged signs from an empty cache.
+    good.cache = SubtreeCache::default();
+    let sig = good.sign(b"m").unwrap();
+    assert!(good.public_key().verify(b"m", &sig));
+    assert_eq!(good.index(), 2);
+
+    let set = XmssMtParamSet::Sha2_20_4_256;
+    let p = set.params();
+    let mut good = XmssMtPrivateKey::from_seed(set, &seed);
+    good.sign(b"first").unwrap();
+    for (field, at) in [("SK_SEED", 0), ("root", 2 * p.n), ("PUB_SEED", 3 * p.n)] {
+        let mut bytes = good.bytes.clone();
+        bytes[p.index_bytes + at + 7] ^= 0x01;
+        let mut bad = XmssMtPrivateKey {
+            set,
+            bytes,
+            cache: SubtreeCache::default(),
+        };
+        let before = bad.to_bytes();
+        for _ in 0..2 {
+            assert_eq!(bad.sign(b"m"), Err(Error::InvalidKey), "MT {field}");
+            assert_eq!(bad.index(), 1, "MT {field}: index must not move");
+        }
+        assert_eq!(bad.to_bytes(), before, "MT {field}");
+    }
+    good.cache = SubtreeCache::default();
+    let sig = good.sign(b"m").unwrap();
+    assert!(good.public_key().verify(b"m", &sig));
+    assert_eq!(good.index(), 2);
 }
 
 /// The stored index moves past `idx` BEFORE the signature is produced, and

@@ -914,7 +914,9 @@ The suite contains explicit rejection tests throughout; representative classes:
 - **Stateful-key safety**: LMS/XMSS reject reuse/rollback of the one-time index,
   enforce exhaustion (`Exhausted` / `KeyExhausted`), are not `Clone`, and LMS /
   HSS cap how many Merkle leaves a legacy key file (tagged or not) can make the
-  loader derive, to bound a load-time recompute DoS.
+  loader derive, to bound a load-time recompute DoS; both refuse to sign,
+  without consuming an index, when the stored root is not the one the seeds
+  derive.
 - **ASN.1 / DER**: non-minimal lengths, wrong tags, truncation, and trailing
   data are rejected (X.690 minimality).
 - **PKI / protocol**: tampered certificates fail verification; CSR trailing
@@ -1222,9 +1224,10 @@ on a secret is a bug:
   signature component as it is written (the tree, leaf, FORS and WOTS+
   indices are functions of the signature and public key); the XMSS
   randomizer `R`, the message digest it seeds and each subtree root (the
-  base-w digits of these set the public WOTS+ chain lengths); the HSS child
-  public key and deterministic LM-OTS randomizer `C` (both published in the
-  signature); an accepted Falcon `s₂` before compression; the DSA `r` and
+  base-w digits of these set the public WOTS+ chain lengths), and whether the
+  top subtree's root is the stored one (checked before an index is used);
+  the HSS child public key and deterministic LM-OTS randomizer `C` (both
+  published in the signature); an accepted Falcon `s₂` before compression; the DSA `r` and
   `s`; the BIP340 public key and signature before the signer's own
   fault-check verification; the sign-to-contract low-S flag (published in
   the opening); the RSA plaintext *length*; the AES-KWP plaintext length

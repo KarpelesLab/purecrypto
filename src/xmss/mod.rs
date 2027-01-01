@@ -79,8 +79,9 @@ use crate::rng::{CryptoRng, RngCore};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
-    /// A key or signature had the wrong length, or a serialized key was for a
-    /// different parameter set.
+    /// A key or signature had the wrong length, a serialized key was for a
+    /// different parameter set, or a private key's stored root is not the one
+    /// its seeds derive (the key file was damaged or modified).
     InvalidKey,
     /// The signing key has no one-time keys left (`idx` reached `2^h`). The key
     /// MUST NOT be used again; signing was refused rather than reuse an index.
@@ -949,9 +950,9 @@ fn hash_level(
 /// authentication path out of it in `O(h)` (see [`SubtreeCache`]) rather than
 /// re-hashing all `2^h` leaves per signature. Every node is a public Merkle
 /// hash, and which bottom block is resident follows the public leaf index, so
-/// the tiering leaks nothing. It cannot affect one-time-key use either: the
-/// index is reserved by the caller before any of this runs, and a wrong node
-/// would only make the signature fail to verify.
+/// the tiering leaks nothing. It cannot affect one-time-key use either: no
+/// signature byte exists before the caller has reserved the index, and a wrong
+/// node would only make the signature fail to verify.
 struct Subtree {
     /// Lowest height held in `top`: `h − TOP_LEVELS`, or 0 when the whole
     /// subtree fits.
@@ -1108,20 +1109,15 @@ impl SubtreeCache {
         }
     }
 
-    /// Writes the authentication path of leaf `idx_leaf` of subtree
-    /// `(layer, tree)` and returns that subtree's root, building the subtree on
-    /// first use.
-    #[allow(clippy::too_many_arguments)]
-    fn auth_path(
+    /// The subtree `(layer, tree)`, built on first use, and its address.
+    fn subtree(
         &mut self,
         p: &Params,
         sk_seed: &[u8],
         pub_seed: &[u8],
         layer: u32,
         tree: u64,
-        idx_leaf: u32,
-        auth_path: &mut [u8],
-    ) -> &[u8] {
+    ) -> (&mut Subtree, Adrs) {
         let mut subtree_addr = Adrs::new();
         subtree_addr.set_layer(layer);
         subtree_addr.set_tree(tree);
@@ -1139,7 +1135,24 @@ impl SubtreeCache {
                 self.entries.len() - 1
             }
         };
-        let subtree = &mut self.entries[pos].2;
+        (&mut self.entries[pos].2, subtree_addr)
+    }
+
+    /// Writes the authentication path of leaf `idx_leaf` of subtree
+    /// `(layer, tree)` and returns that subtree's root, building the subtree on
+    /// first use.
+    #[allow(clippy::too_many_arguments)]
+    fn auth_path(
+        &mut self,
+        p: &Params,
+        sk_seed: &[u8],
+        pub_seed: &[u8],
+        layer: u32,
+        tree: u64,
+        idx_leaf: u32,
+        auth_path: &mut [u8],
+    ) -> &[u8] {
+        let (subtree, subtree_addr) = self.subtree(p, sk_seed, pub_seed, layer, tree);
         subtree.auth_path(p, sk_seed, pub_seed, &subtree_addr, idx_leaf, auth_path);
         subtree.root()
     }
@@ -1249,6 +1262,28 @@ fn idx_to_bytes(idx: u64, out: &mut [u8]) {
     for i in (0..len).rev() {
         out[i] = (v & 0xff) as u8;
         v >>= 8;
+    }
+}
+
+/// Refuses with [`Error::InvalidKey`] if the stored root is not the one the
+/// stored seeds derive.
+///
+/// [`validate_raw_sk`] makes this check at load only for subtrees cheap enough
+/// to derive there. For the others a damaged root, `SK_SEED` or `PUB_SEED`
+/// goes unnoticed until the key signs, and every signature would then consume
+/// a one-time key and verify under no one's public key. So each `sign` calls
+/// this *before* it reserves an index. The top layer's only subtree is on every
+/// signature's path, so building it here costs nothing extra: [`core_sign`]
+/// reads it from `cache`.
+#[cfg(feature = "alloc")]
+fn check_stored_root(p: &Params, sk: &SkView, cache: &mut SubtreeCache) -> Result<(), Error> {
+    let (top, _) = cache.subtree(p, sk.sk_seed(), sk.pub_seed(), p.d - 1, 0);
+    // Declassified (Valgrind harness): both sides are public — the root is half
+    // of the public key — and so is whether they agree.
+    if top.root()[..p.n].ct_eq(sk.root()).declassify() {
+        Ok(())
+    } else {
+        Err(Error::InvalidKey)
     }
 }
 
@@ -1501,7 +1536,9 @@ const RECOMPUTE_MAX_TREE_HEIGHT: u32 = 15;
 /// `public_key()`; authentication paths and WOTS+ chains are always recomputed
 /// from `SK_SEED`, never read from `root`. A tampered root therefore yields a
 /// wrong public key under which the genuine signatures simply fail to verify —
-/// a fail-closed self-DoS, never a forgery (the attacker lacks the seeds). An
+/// a fail-closed self-DoS, never a forgery (the attacker lacks the seeds) — and
+/// not even one-time keys are lost to it: `sign`, which has to build the top
+/// subtree anyway, compares its root first ([`check_stored_root`]). An
 /// attacker able to rewrite the key file could instead rewind `idx` and force
 /// catastrophic one-time-key reuse, which is strictly worse — so burning a
 /// full keygen on every load to validate a public value buys nothing. Same
@@ -1661,13 +1698,20 @@ impl XmssPrivateKey {
     /// **Persist `self.to_bytes()` to durable storage before releasing the
     /// returned signature**, and never sign twice from the same index — see the
     /// [module docs](self). Returns [`Error::KeyExhausted`] when no one-time
-    /// keys remain (the key MUST NOT be reused after that).
+    /// keys remain (the key MUST NOT be reused after that), and
+    /// [`Error::InvalidKey`], without consuming an index, when the key's stored
+    /// root is not the one its seeds derive.
     pub fn sign(&mut self, msg: &[u8]) -> Result<Vec<u8>, Error> {
         let p = self.set.params();
         let idx = self.index();
         if idx >= (1u64 << p.full_height) {
             return Err(Error::KeyExhausted);
         }
+        let view = SkView {
+            p: &p,
+            bytes: &self.bytes,
+        };
+        check_stored_root(&p, &view, &mut self.cache)?;
         // Reserve `idx` BEFORE any signature byte exists (SP 800-208 §8.1):
         // the stored index moves on first, so an abort part-way through
         // `core_sign` can never be followed by a second signature on the same
@@ -1871,7 +1915,9 @@ impl XmssMtPrivateKey {
     /// Signs `msg`, consuming the current one-time key and advancing the index.
     ///
     /// **Persist `self.to_bytes()` before releasing the returned signature.**
-    /// Returns [`Error::KeyExhausted`] when no one-time keys remain.
+    /// Returns [`Error::KeyExhausted`] when no one-time keys remain, and
+    /// [`Error::InvalidKey`], without consuming an index, when the key's stored
+    /// root is not the one its seeds derive.
     pub fn sign(&mut self, msg: &[u8]) -> Result<Vec<u8>, Error> {
         let p = self.set.params();
         let idx = self.index();
@@ -1882,6 +1928,11 @@ impl XmssMtPrivateKey {
         if p.exhausted_index().is_some_and(|max| idx >= max) {
             return Err(Error::KeyExhausted);
         }
+        let view = SkView {
+            p: &p,
+            bytes: &self.bytes,
+        };
+        check_stored_root(&p, &view, &mut self.cache)?;
         // Reserve `idx` before signing — see `XmssPrivateKey::sign`.
         idx_to_bytes(idx + 1, &mut self.bytes[..p.index_bytes]);
         let view = SkView {
