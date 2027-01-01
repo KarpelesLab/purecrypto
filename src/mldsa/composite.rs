@@ -416,16 +416,16 @@ impl MlDsaSk {
     fn from_seed(level: Level, seed: &[u8; SEED_SIZE]) -> (Self, MlDsaPk) {
         match level {
             Level::L44 => {
-                let (sk, pk) = MlDsa44PrivateKey::from_seed(seed);
-                (MlDsaSk::L44(Box::new(sk)), MlDsaPk::L44(Box::new(pk)))
+                let (sk, pk) = MlDsa44PrivateKey::from_seed_boxed(seed);
+                (MlDsaSk::L44(sk), MlDsaPk::L44(pk))
             }
             Level::L65 => {
-                let (sk, pk) = MlDsa65PrivateKey::from_seed(seed);
-                (MlDsaSk::L65(Box::new(sk)), MlDsaPk::L65(Box::new(pk)))
+                let (sk, pk) = MlDsa65PrivateKey::from_seed_boxed(seed);
+                (MlDsaSk::L65(sk), MlDsaPk::L65(pk))
             }
             Level::L87 => {
-                let (sk, pk) = MlDsa87PrivateKey::from_seed(seed);
-                (MlDsaSk::L87(Box::new(sk)), MlDsaPk::L87(Box::new(pk)))
+                let (sk, pk) = MlDsa87PrivateKey::from_seed_boxed(seed);
+                (MlDsaSk::L87(sk), MlDsaPk::L87(pk))
             }
         }
     }
@@ -800,7 +800,8 @@ impl CompositePrivateKey {
         let trad = TradSk::generate(alg.trad(), rng);
         CompositePrivateKey {
             alg,
-            seed,
+            // Copied, not moved: the local is then dropped here, and wiped.
+            seed: seed.clone(),
             mldsa,
             mldsa_pk,
             trad,
@@ -825,7 +826,8 @@ impl CompositePrivateKey {
         let (mldsa, mldsa_pk) = MlDsaSk::from_seed(alg.level(), &seed);
         Ok(CompositePrivateKey {
             alg,
-            seed,
+            // Copied, not moved: the local is then dropped here, and wiped.
+            seed: seed.clone(),
             mldsa,
             mldsa_pk,
             trad,

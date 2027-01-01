@@ -422,7 +422,7 @@ impl LmsPrivateKey {
     /// fails closed instead of burning leaves on signatures that could never
     /// verify.
     #[cfg(feature = "alloc")]
-    fn ensure_top_tier(&mut self) -> Result<&mut tree::NodeCache, Error> {
+    fn ensure_top_tier(&mut self) -> Result<(), Error> {
         if self.cache.is_none() {
             let cache =
                 tree::NodeCache::build(self.lms_type, self.ots_type, &self.i_id, &self.seed);
@@ -432,7 +432,7 @@ impl LmsPrivateKey {
             }
             self.cache = Some(cache);
         }
-        Ok(self.cache.as_mut().expect("just built"))
+        Ok(())
     }
 
     /// Makes leaf `q`'s authentication path available to
@@ -448,8 +448,11 @@ impl LmsPrivateKey {
     fn prepare_leaf(&mut self, q: u32) -> Result<(), Error> {
         #[cfg(feature = "alloc")]
         {
-            let (lms, ots, i_id, seed) = (self.lms_type, self.ots_type, self.i_id, self.seed);
-            self.ensure_top_tier()?.prepare(lms, ots, &i_id, &seed, q);
+            self.ensure_top_tier()?;
+            // The seed is borrowed, not copied out: this runs for every
+            // signature, and each copy would stay behind in a dead frame.
+            let cache = self.cache.as_mut().expect("just built");
+            cache.prepare(self.lms_type, self.ots_type, &self.i_id, &self.seed, q);
         }
         #[cfg(not(feature = "alloc"))]
         let _ = q;
@@ -469,13 +472,11 @@ impl LmsPrivateKey {
     pub fn warm_cache(&mut self) -> Result<(), Error> {
         #[cfg(feature = "alloc")]
         {
-            let (lms, ots, i_id, seed, q) =
-                (self.lms_type, self.ots_type, self.i_id, self.seed, self.q);
-            let cache = self.ensure_top_tier()?;
+            self.ensure_top_tier()?;
             // Past the last leaf there is no subtree to prepare; the top tier
             // alone is what a later `to_bytes_with_cache` should carry.
-            if (q as u64) < lms.leaves() {
-                cache.prepare(lms, ots, &i_id, &seed, q);
+            if !self.is_exhausted() {
+                self.prepare_leaf(self.q)?;
             }
         }
         Ok(())
@@ -1018,8 +1019,8 @@ impl HssPrivateKey {
             return Err(Error::InvalidLevels);
         }
         let mut lv: Vec<LmsPrivateKey> = Vec::with_capacity(l);
-        for &(lms_type, ots_type, i_id, seed) in levels {
-            lv.push(LmsPrivateKey::from_seed(lms_type, ots_type, &i_id, &seed));
+        for (lms_type, ots_type, i_id, seed) in levels {
+            lv.push(LmsPrivateKey::from_seed(*lms_type, *ots_type, i_id, seed));
         }
         let mut signed_pubs = Vec::with_capacity(l - 1);
         for i in 0..l - 1 {

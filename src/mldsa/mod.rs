@@ -958,17 +958,40 @@ macro_rules! ml_dsa_level {
         impl $sk {
             /// Deterministically derives a key pair from a 32-byte seed.
             pub fn from_seed(seed: &[u8; SEED_SIZE]) -> ($sk, $pk) {
-                let mut pk = [0u8; $params.pubkey];
-                let mut sk = [0u8; $params.privkey];
-                keygen::<$k, $l>(seed, &$params, &mut pk, &mut sk);
+                let mut public = $pk([0u8; $params.pubkey], [0u8; 64]);
+                // The returned key gets its own copy; this one is wiped.
+                let mut sk = crate::zeroize::Zeroizing::new([0u8; $params.privkey]);
+                Self::keygen_into(seed, &mut sk, &mut public);
+                ($sk(*sk, Some(*seed)), public)
+            }
+
+            /// [`Self::from_seed`] for a key that lives in a box. The key is
+            /// generated there: moving a finished one into the box would leave
+            /// the original behind on the stack.
+            #[cfg(feature = "mldsa-composite")]
+            fn from_seed_boxed(
+                seed: &[u8; SEED_SIZE],
+            ) -> (alloc::boxed::Box<$sk>, alloc::boxed::Box<$pk>) {
+                let mut sk = alloc::boxed::Box::new($sk([0u8; $params.privkey], None));
+                let mut pk = alloc::boxed::Box::new($pk([0u8; $params.pubkey], [0u8; 64]));
+                Self::keygen_into(seed, &mut sk.0, &mut pk);
+                sk.1.insert([0u8; SEED_SIZE]).copy_from_slice(seed);
+                (sk, pk)
+            }
+
+            /// Generates the key pair of `seed` into the caller's buffers.
+            fn keygen_into(
+                seed: &[u8; SEED_SIZE],
+                sk: &mut [u8; $params.privkey],
+                $pk(pk, tr): &mut $pk,
+            ) {
+                keygen::<$k, $l>(seed, &$params, pk, sk);
                 // keygen just wrote tr = H(pk) into the secret key.
-                let mut tr = [0u8; 64];
                 tr.copy_from_slice(&sk[64..128]);
                 // Declassified (Valgrind harness): the public key, and so the
                 // cached tr = H(pk) that verification branches on, is public.
-                crate::ct::declassify(&pk);
-                crate::ct::declassify(&tr);
-                ($sk(sk, Some(*seed)), $pk(pk, tr))
+                crate::ct::declassify(pk);
+                crate::ct::declassify(tr);
             }
 
             /// Generates a fresh key pair from `rng`. The RNG must be a
@@ -1044,9 +1067,10 @@ macro_rules! ml_dsa_level {
             /// `sign` call cannot panic on a malformed buffer.
             pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
                 validate_sk_ranges::<$k, $l>(bytes, &$params)?;
-                let mut b = [0u8; $params.privkey];
+                // The returned key gets its own copy; this one is wiped.
+                let mut b = crate::zeroize::Zeroizing::new([0u8; $params.privkey]);
                 b.copy_from_slice(bytes);
-                Ok($sk(b, None))
+                Ok($sk(*b, None))
             }
         }
 

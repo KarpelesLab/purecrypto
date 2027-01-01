@@ -185,16 +185,18 @@ macro_rules! ml_kem_set {
             /// (ML-KEM.KeyGen_internal). Intended for testing.
             pub fn from_seeds(d: &[u8; 32], z: &[u8; 32]) -> ($dk_name, $ek_name) {
                 let mut ek = [0u8; $ek_size];
-                let mut dk = [0u8; $dk_size];
-                kem::keygen::<$k, $eta1>(d, z, &mut ek, &mut dk);
-                let mut seed = [0u8; 64];
+                // The returned key gets its own copy of `dk` and `d‖z`; these
+                // are wiped on the way out.
+                let mut dk = crate::zeroize::Zeroizing::new([0u8; $dk_size]);
+                kem::keygen::<$k, $eta1>(d, z, &mut ek, &mut *dk);
+                let mut seed = crate::zeroize::Zeroizing::new([0u8; 64]);
                 seed[..32].copy_from_slice(d);
                 seed[32..].copy_from_slice(z);
                 // keygen just wrote H(ek) into dk, right after ek.
                 let pke_dk = 384 * $k;
                 let mut hek = [0u8; 32];
                 hek.copy_from_slice(&dk[pke_dk + $ek_size..pke_dk + $ek_size + 32]);
-                ($dk_name(dk, Some(seed)), $ek_name(ek, hek))
+                ($dk_name(*dk, Some(*seed)), $ek_name(ek, hek))
             }
 
             /// The matching encapsulation key.
