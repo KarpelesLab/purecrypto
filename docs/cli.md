@@ -114,24 +114,29 @@ purecrypto hash sha256 file.txt
 printf abc | purecrypto hash sha3-256
 purecrypto hash sha256,sha3-512,blake3 file.txt
 purecrypto hash sha256 file.txt -verify "$expected"
+purecrypto hash sha256 file.txt -base64
+purecrypto hash sha256 file.txt -base64url -verify "$expected_url"
 purecrypto hash shake256 file.txt -len 64 -binary -out digest.bin
 purecrypto hash k12 file.txt -custom 617070 -len 32
 ```
 
 `hash` and its alias `dgst` stream a file or stdin in a single pass.
-The default output is one line of lowercase hexadecimal. Use `-binary`
-for raw bytes and `-out PATH` to write to a separate file. The CLI refuses
-to overwrite the input with its digest. Input, XOF output and
+Output defaults to a line of lowercase hexadecimal. Choose one of
+`-base64` (standard alphabet with padding), `-base64url` (URL-safe,
+unpadded) or `-binary` (raw bytes). Text formats use a single line with a
+trailing newline. Use `-out PATH` to write to a separate file. The CLI
+refuses to overwrite the input with its digest. Input, XOF output and
 `rand` output use bounded buffers regardless of message or output size.
 
 Pass a comma-separated list of fixed-size algorithms from `HashAlgorithm`
 to read the input once and print one line per digest, in the requested order.
-Each line has the canonical name, two spaces and the hex digest. Duplicate
+Each line has the canonical name, two spaces and the encoded digest. Duplicate
 algorithms, including alternate spellings of the same digest, are errors.
 Multi-digest output supports `-out` and uses the default 32 bytes for BLAKE3.
 
-For a single digest, `-verify HEX` checks the entire result, prints `OK`
-on success and exits nonzero on mismatch. For an XOF, use the same length
+For a single digest, `-verify DIGEST` checks the entire result, prints `OK`
+on success and exits nonzero on mismatch. Pass the same text format flag
+for generation and verification. For an XOF, use the same length
 and customization as the original. Verification requires a nonempty result
 and is exclusive with `-binary` and `-out`.
 
@@ -209,9 +214,10 @@ purecrypto mac -alg hmac-sha256 -keyfile k.bin -in msg.txt -verify "$tag"
 
 `mac` streams the message from `-in FILE`, a positional file, or stdin.
 The key file contains raw bytes. `-out` may not refer to the message or
-key file. `-key HEX` emits a warning because the
-command line can expose secrets. Output is hex by default or raw bytes
-with `-binary`. `-verify HEX` compares the entire configured tag, prints
+key file. `-key HEX` emits a warning because the command line can expose
+secrets. Output defaults to hex and accepts the same `-base64`, `-base64url`
+and `-binary` flags as [`hash`](#hash--dgst). Use the same text format when
+verifying. `-verify TAG` compares the entire configured tag, prints
 `OK` on success and exits nonzero on mismatch. Supply the same `-len`
 when verifying as when generating a variable-length tag.
 
@@ -237,7 +243,10 @@ purecrypto kdf kbkdf   -mode counter|feedback -prf hmac-sha256|hmac-sha384|hmac-
                        -ki HEX|-kifile FILE [-label HEX] [-context HEX] [-iv HEX] -len N
 ```
 
-Output is hex unless `-binary` is set.
+Output defaults to hex. Choose `-base64`, `-base64url` or `-binary` for
+other encodings. The output is key material in every format. `-out FILE`
+requires a new file (mode 0600 on Unix). Redirect raw bytes to a file or
+pipe. Only text output is allowed on a terminal.
 
 ## `enc`
 
@@ -280,10 +289,13 @@ is no AAD; the output is `V ‖ ciphertext`.
 ```sh
 purecrypto rand 32              # 32 random bytes as hex
 purecrypto rand 16 --binary     # raw bytes to stdout
-purecrypto rand 32 -out seed.bin
+purecrypto rand 32 -base64url   # 32 random bytes as an unpadded token
+purecrypto rand 32 -base64      # standard padded Base64
+purecrypto rand 32 -binary -out seed.bin
 ```
 
-`-out` files are created mode 0600.
+The count specifies bytes before encoding. Text output ends with a newline.
+`-out` requires a new file (mode 0600 on Unix).
 
 ## `genpkey`
 

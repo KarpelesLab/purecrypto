@@ -101,3 +101,12 @@ done
 "$pc" hex -upper bytes | "$pc" hex -d | cmp bytes -
 "$pc" base64 -url bytes | "$pc" base64 -url -d | cmp bytes -
 echo 'OpenSSL Base64, Base64url and hex round trips passed'
+
+digest=$(openssl dgst -sha512 -binary bytes | openssl base64 -A)
+test "$("$pc" hash sha512 bytes -base64)" = "$digest"
+"$pc" hash sha512 bytes -base64 -verify "$digest"
+tag=$(openssl dgst -sha256 -hmac abc -binary bytes | openssl base64 -A)
+printf abc > mac.key
+test "$("$pc" mac -alg hmac-sha256 -keyfile mac.key bytes -base64)" = "$tag"
+"$pc" mac -alg hmac-sha256 -keyfile mac.key bytes -base64 -verify "$tag"
+echo 'Base64 digest and tag match OpenSSL'

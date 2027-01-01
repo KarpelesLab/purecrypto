@@ -946,6 +946,93 @@ fn hash_and_mac_preserve_inputs_and_key_files() {
 }
 
 #[test]
+fn result_formats_cover_stream_boundaries_and_verification() {
+    use purecrypto::der::Base64;
+    use purecrypto::hash::{ExtendableOutput, HashAlgorithm, Shake256};
+    let msg = b"abc";
+    for (flag, mode) in [
+        ("-base64", Base64::Standard),
+        ("-base64url", Base64::UrlSafe),
+    ] {
+        let sha = mode.encode(&HashAlgorithm::Sha256.digest(msg));
+        let b3 = mode.encode(&HashAlgorithm::Blake3.digest(msg));
+        assert_eq!(
+            run(&["hash", "sha256", flag], msg),
+            (format!("{sha}\n"), true)
+        );
+        assert_eq!(
+            run(&["hash", "sha256,blake3", flag], msg),
+            (format!("sha256  {sha}\nblake3  {b3}\n"), true)
+        );
+        for n in [0, 1, 2, 48 * 1024 - 1, 48 * 1024, 48 * 1024 + 1, 98_306] {
+            let mut expected = vec![0; n];
+            Shake256::xof(msg, &mut expected);
+            let len = n.to_string();
+            let (output, ok) = run(&["hash", "shake256", flag, "-len", &len], msg);
+            assert!(
+                ok && output == format!("{}\n", mode.encode(&expected)),
+                "{flag} {n}"
+            );
+            let (random, ok) = run(&["rand", &len, flag], b"");
+            assert!(ok);
+            let data = mode
+                .decode(random.strip_suffix('\n').unwrap().as_bytes())
+                .unwrap();
+            assert_eq!(data.len(), n);
+        }
+        for mut args in [
+            vec!["hash", "sha256", flag],
+            vec!["hash", "shake256", flag, "-len", "71"],
+            vec!["mac", "-alg", "hmac-sha256", "-key", "001122", flag],
+        ] {
+            let (text, ok) = run(&args, msg);
+            assert!(ok);
+            args.extend(["-verify", text.trim()]);
+            assert_eq!(run(&args, msg), ("OK\n".into(), true));
+            assert!(!run(&args, b"abd").1);
+            *args.last_mut().unwrap() = "abcd=?";
+            assert!(!run(&args, msg).1);
+        }
+        let hkdf = ["kdf", "hkdf", "-ikmfile", "-", "-len", "32"];
+        let (hex, ok) = run(&hkdf, msg);
+        assert!(ok);
+        let (text, ok) = run(&[&hkdf[..], &[flag]].concat(), msg);
+        let data = mode.decode(text.trim().as_bytes()).unwrap();
+        assert!(ok && run(&["hex"], &data) == (hex, true));
+    }
+    for args in [
+        &["hash", "sha256", "-base64", "-base64url"][..],
+        &["hash", "sha256", "-base64url", "-verify", "YQ=="],
+        &[
+            "mac",
+            "-alg",
+            "hmac-sha256",
+            "-key",
+            "00",
+            "-verify",
+            "00",
+            "-verify",
+            "11",
+        ],
+        &[
+            "mac",
+            "-alg",
+            "hmac-sha256",
+            "-key",
+            "00",
+            "-binary",
+            "-base64",
+        ],
+        &["rand", "1", "-binary", "-base64url"],
+        &[
+            "kdf", "hkdf", "-ikmfile", "-", "-len", "32", "-binary", "-base64",
+        ],
+    ] {
+        assert!(!run(args, msg).1, "{args:?}");
+    }
+}
+
+#[test]
 fn hash_streams_across_input_and_output_boundaries() {
     use purecrypto::hash::{self, ExtendableOutput};
     let dir = std::env::temp_dir().join(format!("pc_stream_{}", std::process::id()));
@@ -2875,7 +2962,7 @@ fn deeply_nested_template_file_does_not_crash_the_cli() {
 
 #[cfg(unix)]
 #[test]
-fn rand_out_file_is_not_world_readable() {
+fn rand_and_kdf_files_are_private() {
     use std::os::unix::fs::PermissionsExt;
     let dir = std::env::temp_dir().join(format!("pc_cli_randmode_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -2885,12 +2972,19 @@ fn rand_out_file_is_not_world_readable() {
     for (name, args) in [
         ("hex.key", vec!["rand", "32"]),
         ("bin.key", vec!["rand", "32", "--binary"]),
+        ("base64.key", vec!["rand", "32", "-base64"]),
+        ("url.key", vec!["rand", "32", "-base64url"]),
+        (
+            "hkdf.key",
+            vec!["kdf", "hkdf", "-ikm", "12", "-len", "33", "-base64"],
+        ),
     ] {
         let out = p(name);
         let mut argv = args.clone();
         argv.push("-out");
         argv.push(&out);
-        assert!(run(&argv, b"").1, "rand -out failed");
+        assert!(run(&argv, b"").1, "{name} -out failed");
+        assert!(!run(&argv, b"").1, "{name} overwritten");
         let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "{name}: expected 0o600, got {mode:o}");
     }

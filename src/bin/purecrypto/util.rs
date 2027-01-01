@@ -751,41 +751,7 @@ pub(crate) fn write_output_with_mode(path: Option<&str>, data: &[u8], private: b
     with_output(path, private, |w| w.write_all(data));
 }
 
-/// Write an XOF or random byte stream as binary or one line of hex.
-/// The final chunk, including a zero-length result, always gets the
-/// same framing as a one-shot digest.
-pub(crate) fn write_generated(
-    path: Option<&str>,
-    private: bool,
-    binary: bool,
-    len: usize,
-    mut fill: impl FnMut(&mut [u8]),
-) {
-    use purecrypto::zeroize::Zeroizing;
-    with_output(path, private, |w| {
-        let mut left = len;
-        let mut buf = Zeroizing::new(vec![0u8; len.min(32 * 1024)]);
-        let mut hex = Zeroizing::new(vec![0u8; if binary { 0 } else { 2 * buf.len() }]);
-        while left > 0 {
-            let n = left.min(buf.len());
-            let part = &mut buf[..n];
-            fill(part);
-            if binary {
-                w.write_all(part)?;
-            } else {
-                encode_hex(part, &mut hex[..2 * n], false);
-                w.write_all(&hex[..2 * n])?;
-            }
-            left -= n;
-        }
-        if !binary {
-            w.write_all(b"\n")?;
-        }
-        Ok(())
-    });
-}
-
-fn with_output(
+pub(crate) fn with_output(
     path: Option<&str>,
     private: bool,
     emit: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
@@ -1083,14 +1049,6 @@ pub(crate) fn to_hex(bytes: &[u8]) -> String {
         s.push(char::from_digit((b >> 4) as u32, 16).unwrap());
         s.push(char::from_digit((b & 0xf) as u32, 16).unwrap());
     }
-    s
-}
-
-/// Lowercase hex encoding (`to_hex`) terminated by a newline. Convenience
-/// wrapper used by the hashing/MAC/KDF subcommands.
-pub(crate) fn to_hex_line(bytes: &[u8]) -> String {
-    let mut s = to_hex(bytes);
-    s.push('\n');
     s
 }
 

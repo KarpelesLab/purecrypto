@@ -1,8 +1,9 @@
 //! Streaming message authentication and tag verification.
 
+use crate::codec::OutputFormat;
 use crate::util::{
     Args, die, parse_hex_flag, parse_usize_flag, read_secret_file, reject_extra_positionals,
-    stream_input, to_hex_line, write_output,
+    stream_input, write_output,
 };
 use purecrypto::cipher::{Aes128, Aes256, AesCmac128, AesCmac256, AesGmac128, AesGmac256};
 use purecrypto::ct::ConstantTimeEq;
@@ -11,7 +12,7 @@ use purecrypto::hash::{Blake2bMac, Blake2sMac, HashAlgorithm, Hmac, Kmac128, Kma
 use purecrypto::zeroize::Zeroizing;
 
 const USAGE: &str =
-    "usage: purecrypto mac -alg ALG -keyfile FILE [-in FILE] [-verify HEX | -out FILE] [-binary]
+    "usage: purecrypto mac -alg ALG -keyfile FILE [-in FILE] [-verify DIGEST | -out FILE] [-binary | -base64 | -base64url]
        purecrypto mac -list";
 
 fn list() {
@@ -136,9 +137,11 @@ pub(crate) fn run(args: Args) {
         &[
             "-alg", "-key", "-keyfile", "-nonce", "-in", "-out", "-verify", "-len", "-custom",
         ],
-        &["-binary", "-list"],
+        &["-binary", "-base64", "-base64url", "-list"],
         USAGE,
     );
+    let format = OutputFormat::from_args(&args);
+    let expected = format.expected(&args);
     let pos = args.positionals();
     if args.flag("-list") {
         reject_extra_positionals(&pos, 0);
@@ -150,10 +153,6 @@ pub(crate) fn run(args: Args) {
     let in_flag = args.value("-in");
     reject_extra_positionals(&pos, usize::from(in_flag.is_none()));
     let input = in_flag.or_else(|| pos.first().copied());
-    let expected = args.value("-verify").map(|s| parse_hex_flag(s, "-verify"));
-    if expected.is_some() && (args.flag("-binary") || args.value("-out").is_some()) {
-        die("-verify cannot be combined with -binary or -out");
-    }
     for path in [input, args.value("-keyfile")].into_iter().flatten() {
         crate::util::protect_key_file(path.as_ref(), args.value("-out"));
     }
@@ -177,9 +176,7 @@ pub(crate) fn run(args: Args) {
             die("MAC verification failed");
         }
         write_output(None, b"OK\n");
-    } else if args.flag("-binary") {
-        write_output(args.value("-out"), &tag);
     } else {
-        write_output(args.value("-out"), to_hex_line(&tag).as_bytes());
+        format.write(args.value("-out"), false, &tag);
     }
 }

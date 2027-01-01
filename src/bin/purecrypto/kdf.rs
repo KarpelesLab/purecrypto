@@ -1,8 +1,8 @@
 //! `purecrypto kdf <subcommand>` — HKDF, PBKDF2, scrypt, and Argon2.
 
+use crate::codec::OutputFormat;
 use crate::util::{
-    Args, die, parse_hex_flag, parse_u32_flag, parse_usize_flag, read_secret_file, to_hex_line,
-    write_output_with_mode, zero_buf,
+    Args, die, parse_hex_flag, parse_u32_flag, parse_usize_flag, read_secret_file, zero_buf,
 };
 use purecrypto::dispatch_digest;
 use purecrypto::hash::HashAlgorithm;
@@ -109,25 +109,7 @@ mod work_factor {
     pub(super) const ARGON2_MIN_M_COST_KIB: u32 = 8 * 1024;
 }
 
-fn emit(args: &Args, out: &[u8]) {
-    let dest = args.value("-out").or_else(|| args.value("--out"));
-    if args.flag("-binary") || args.flag("--binary") {
-        // The derived output is key material: write it like the kem/kex
-        // secrets (0600, create_new, refuse a TTY) rather than a
-        // world-readable 0644 file.
-        write_output_with_mode(dest, out, /* private = */ true);
-    } else {
-        // Hex is the same key material, just re-encoded: a `-out FILE` must
-        // get the identical 0600/create_new treatment. Hex to stdout (or
-        // `-out -`) stays allowed — printing hex to a terminal is the
-        // intended interactive use.
-        let private = matches!(dest, Some(p) if p != "-");
-        let hex = Zeroizing::new(to_hex_line(out));
-        write_output_with_mode(dest, hex.as_bytes(), private);
-    }
-}
-
-fn run_hkdf(args: Args) {
+fn run_hkdf(args: Args, format: OutputFormat) {
     let hash = args
         .value("-hash")
         .or_else(|| args.value("--hash"))
@@ -169,10 +151,10 @@ fn run_hkdf(args: Args) {
     if let Err(e) = res {
         die(format!("-len {len}: {e}"));
     }
-    emit(&args, &out);
+    format.write(args.value("-out"), true, &out);
 }
 
-fn run_pbkdf2(args: Args) {
+fn run_pbkdf2(args: Args, format: OutputFormat) {
     let hash = args
         .value("-hash")
         .or_else(|| args.value("--hash"))
@@ -209,10 +191,10 @@ fn run_pbkdf2(args: Args) {
     if let Err(e) = res {
         die(format!("-iter {iter}: {e}"));
     }
-    emit(&args, &out);
+    format.write(args.value("-out"), true, &out);
 }
 
-fn run_scrypt(args: Args) {
+fn run_scrypt(args: Args, format: OutputFormat) {
     let mut pw = read_password(&args);
     let salt = args
         .value("-salt")
@@ -250,10 +232,10 @@ fn run_scrypt(args: Args) {
     scrypt(&pw, &salt, log_n, r, p, &mut out)
         .unwrap_or_else(|e| die(format!("scrypt failed: {e}")));
     zero_buf(&mut pw);
-    emit(&args, &out);
+    format.write(args.value("-out"), true, &out);
 }
 
-fn run_argon2(args: Args) {
+fn run_argon2(args: Args, format: OutputFormat) {
     let variant = args
         .value("-variant")
         .or_else(|| args.value("--variant"))
@@ -312,7 +294,7 @@ fn run_argon2(args: Args) {
     argon2(&params, &pw, &salt, &[], &[], &mut out)
         .unwrap_or_else(|e| die(format!("argon2 failed: {e}")));
     zero_buf(&mut pw);
-    emit(&args, &out);
+    format.write(args.value("-out"), true, &out);
 }
 
 /// Required key length (`KI`) for a CMAC PRF, or `None` for HMAC PRFs which
@@ -328,7 +310,7 @@ fn cmac_key_len(prf: &str) -> Option<usize> {
 /// SP 800-108 KBKDF (counter / feedback mode). The key-derivation key (`KI`) is
 /// supplied as hex via `-ki`; `-label` / `-context` are hex (default empty);
 /// `-iv` (hex) seeds feedback mode (default empty).
-fn run_kbkdf(args: Args) {
+fn run_kbkdf(args: Args, format: OutputFormat) {
     let mode = args
         .value("-mode")
         .or_else(|| args.value("--mode"))
@@ -411,7 +393,7 @@ fn run_kbkdf(args: Args) {
         )),
     }
     zero_buf(&mut ki);
-    emit(&args, &out);
+    format.write(args.value("-out"), true, &out);
 }
 
 const USAGE: &str = "\
@@ -429,9 +411,9 @@ SUBCOMMANDS:
 Secret-bearing argv flags (-ikm, -ki, -password) leak via /proc/<pid>/cmdline
 and warn on use; prefer the FILE forms (raw bytes; -password-file - is stdin).
 
-Output is hex unless `-binary` is set, written to `-out` (default stdout).
-`-binary` output is key material: files are created mode 0600 and never
-overwritten, and writing raw bytes to a terminal is refused (use `-out -`).";
+Output defaults to hex. Choose -binary, -base64 or -base64url for other formats.
+-out FILE requires a new file (mode 0600 on Unix) for all formats. Redirect
+stdout or use -out FILE for raw bytes. A terminal only accepts text.";
 
 pub(crate) fn run(args: Args) {
     let args = args.declare(
@@ -460,19 +442,20 @@ pub(crate) fn run(args: Args) {
             "-iv",
             "-out",
         ],
-        &["-binary"],
+        &["-binary", "-base64", "-base64url"],
         USAGE,
     );
+    let format = OutputFormat::from_args(&args);
     // First positional after `kdf` selects the algorithm subcommand.
     let pos = args.positionals();
     let sub = pos.first().copied().unwrap_or("");
     crate::util::reject_extra_positionals(&pos, 1);
     match sub {
-        "hkdf" => run_hkdf(args),
-        "pbkdf2" => run_pbkdf2(args),
-        "scrypt" => run_scrypt(args),
-        "argon2" => run_argon2(args),
-        "kbkdf" => run_kbkdf(args),
+        "hkdf" => run_hkdf(args, format),
+        "pbkdf2" => run_pbkdf2(args, format),
+        "scrypt" => run_scrypt(args, format),
+        "argon2" => run_argon2(args, format),
+        "kbkdf" => run_kbkdf(args, format),
         "" => die(USAGE),
         other => die(format!("unknown kdf subcommand '{other}'\n\n{USAGE}")),
     }

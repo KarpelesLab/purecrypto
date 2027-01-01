@@ -34,6 +34,14 @@ fn invalid(message: &str) -> io::Error {
 }
 
 impl Codec {
+    fn buffer_len(self, input_len: usize) -> usize {
+        let n = input_len.min(CHUNK);
+        match self {
+            Codec::Hex { .. } => 2 * n,
+            Codec::Base64(mode) => mode.encoded_len(n).expect("bounded by CHUNK"),
+        }
+    }
+
     fn encode<'a>(&self, data: &[u8], out: &'a mut [u8]) -> io::Result<&'a [u8]> {
         match self {
             Codec::Base64(mode) => mode
@@ -68,6 +76,101 @@ impl Codec {
     }
 }
 
+/// Output framing for digests, MACs, derived keys and random bytes. A
+/// text result is always one line, even for an empty or very long XOF.
+#[derive(Clone, Copy)]
+pub(crate) struct OutputFormat(Option<Codec>);
+
+impl OutputFormat {
+    pub(crate) fn from_args(args: &Args) -> Self {
+        Self(
+            match (
+                args.flag("-binary"),
+                args.flag("-base64"),
+                args.flag("-base64url"),
+            ) {
+                (false, false, false) => Some(Codec::Hex { upper: false }),
+                (true, false, false) => None,
+                (false, true, false) => Some(Codec::Base64(Base64::Standard)),
+                (false, false, true) => Some(Codec::Base64(Base64::UrlSafe)),
+                _ => die("choose only one of -binary, -base64 and -base64url"),
+            },
+        )
+    }
+
+    pub(crate) fn expected(self, args: &Args) -> Option<Vec<u8>> {
+        let text = args.value("-verify")?;
+        if args.values("-verify").len() > 1 {
+            die("specify -verify only once");
+        }
+        if args.flag("-list") || args.value("-out").is_some() || self.0.is_none() {
+            die("-verify cannot be combined with -binary, -list or -out");
+        }
+        Some(match self.0 {
+            Some(Codec::Base64(mode)) => mode
+                .decode(text.as_bytes())
+                .unwrap_or_else(|e| die(format!("invalid -verify value: {e}"))),
+            _ => crate::util::parse_hex_flag(text, "-verify"),
+        })
+    }
+
+    pub(crate) fn text(self, bytes: &[u8]) -> String {
+        match self.0 {
+            Some(Codec::Base64(mode)) => mode.encode(bytes),
+            Some(Codec::Hex { .. }) => crate::util::to_hex(bytes),
+            None => die("multiple digests require text output"),
+        }
+    }
+
+    // All file encodings of key material require a fresh private file.
+    // Preserve interactive text output but refuse raw secrets on a TTY.
+    fn private(self, dest: Option<&str>, secret: bool) -> bool {
+        secret && (self.0.is_none() || dest.is_some_and(|p| p != "-"))
+    }
+
+    pub(crate) fn write(self, dest: Option<&str>, secret: bool, bytes: &[u8]) {
+        crate::util::with_output(dest, self.private(dest, secret), |w| {
+            let Some(codec) = self.0 else {
+                return w.write_all(bytes);
+            };
+            let mut out = Zeroizing::new(vec![0; codec.buffer_len(bytes.len())]);
+            for part in bytes.chunks(CHUNK) {
+                w.write_all(codec.encode(part, &mut out)?)?;
+            }
+            w.write_all(b"\n")
+        });
+    }
+
+    pub(crate) fn generate(
+        self,
+        dest: Option<&str>,
+        secret: bool,
+        len: usize,
+        mut fill: impl FnMut(&mut [u8]),
+    ) {
+        crate::util::with_output(dest, self.private(dest, secret), |w| {
+            // CHUNK is divisible by three so only the last part can be padded.
+            let mut buf = Zeroizing::new(vec![0; len.min(CHUNK)]);
+            let mut out = Zeroizing::new(vec![0; self.0.map_or(0, |c| c.buffer_len(len))]);
+            let mut left = len;
+            while left != 0 {
+                let n = left.min(buf.len());
+                let part = &mut buf[..n];
+                fill(part);
+                match self.0 {
+                    Some(codec) => w.write_all(codec.encode(part, &mut out)?)?,
+                    None => w.write_all(part)?,
+                }
+                left -= n;
+            }
+            if self.0.is_some() {
+                w.write_all(b"\n")?;
+            }
+            Ok(())
+        });
+    }
+}
+
 // The caller can supply any reader, including a pipe returning a byte
 // at a time. Only the final input quantum may be padded or incomplete.
 fn convert(
@@ -84,7 +187,14 @@ fn convert(
         (Codec::Hex { .. }, false) => 1,
     };
     let mut buf = Zeroizing::new(vec![0; CHUNK]);
-    let mut out = Zeroizing::new(vec![0; if decode { CHUNK } else { 2 * CHUNK }]);
+    let mut out = Zeroizing::new(vec![
+        0;
+        if decode {
+            CHUNK
+        } else {
+            codec.buffer_len(CHUNK)
+        }
+    ]);
     let mut writer = BufWriter::with_capacity(CHUNK, output);
     let mut used = 0;
     let mut padded = false;

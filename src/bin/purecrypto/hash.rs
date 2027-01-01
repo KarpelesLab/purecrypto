@@ -1,17 +1,18 @@
 //! `purecrypto hash <algorithm> [file]` — hash a file or stdin.
 
+use crate::codec::OutputFormat;
 use crate::util::{
     Args, die, parse_hex_flag, parse_usize_flag, reject_extra_positionals, stream_input,
-    to_hex_line, write_generated, write_output,
+    write_output,
 };
 use purecrypto::ascon::{AsconCxof128, AsconHash256, AsconXof128};
 use purecrypto::hash::{self, Digest, ExtendableOutput, HashAlgorithm, MultiHasher, XofReader};
 
 const MAX_XOF_BYTES: usize = 1 << 30;
 const USAGE: &str =
-    "usage: purecrypto hash ALGORITHM [FILE] [-binary] [-out FILE] [-len BYTES] [-custom HEX]
-       purecrypto hash ALGORITHM [FILE] -verify HEX [-len BYTES] [-custom HEX]
-       purecrypto hash ALGORITHM,ALGORITHM,... [FILE] [-out FILE]
+    "usage: purecrypto hash ALGORITHM [FILE] [-binary | -base64 | -base64url] [-out FILE] [-len BYTES] [-custom HEX]
+       purecrypto hash ALGORITHM [FILE] -verify DIGEST [-base64 | -base64url] [-len BYTES] [-custom HEX]
+       purecrypto hash ALGORITHM,ALGORITHM,... [FILE] [-base64 | -base64url] [-out FILE]
        purecrypto hash -list";
 
 fn list() {
@@ -24,7 +25,7 @@ fn list() {
     write_output(None, text.as_bytes());
 }
 
-fn multi(args: &Args, names: &str, input: Option<&str>) {
+fn multi(args: &Args, format: OutputFormat, names: &str, input: Option<&str>) {
     if args.flag("-binary")
         || ["-verify", "-custom", "-len"]
             .iter()
@@ -49,7 +50,11 @@ fn multi(args: &Args, names: &str, input: Option<&str>) {
     stream_input(input, &mut |chunk| hashes.update(chunk));
     let mut text = String::new();
     for (alg, digest) in algs.iter().zip(hashes.finalize()) {
-        text.push_str(&format!("{}  {digest}\n", alg.name()));
+        text.push_str(&format!(
+            "{}  {}\n",
+            alg.name(),
+            format.text(digest.as_slice())
+        ));
     }
     write_output(args.value("-out"), text.as_bytes());
 }
@@ -62,7 +67,7 @@ fn verify(expected: &[u8], actual: &[u8]) {
 }
 
 /// Absorb the entire input before opening the destination.
-fn xof(args: &Args, alg: &str, input: Option<&str>, expected: Option<&[u8]>) {
+fn xof(args: &Args, format: OutputFormat, alg: &str, input: Option<&str>, expected: Option<&[u8]>) {
     let default = match alg {
         "blake3" | "k12" => Some(32),
         "m14" => Some(64),
@@ -98,7 +103,7 @@ fn xof(args: &Args, alg: &str, input: Option<&str>, expected: Option<&[u8]>) {
             let mut state = $state;
             stream_input(input, &mut |chunk| state.update(chunk));
             let mut reader = state.finalize_xof();
-            emit_xof(args, &mut reader, len, expected);
+            emit_xof(args, format, &mut reader, len, expected);
         }};
     }
     match alg {
@@ -125,36 +130,30 @@ fn xof(args: &Args, alg: &str, input: Option<&str>, expected: Option<&[u8]>) {
     }
 }
 
-fn emit_xof(args: &Args, reader: &mut dyn XofReader, len: usize, expected: Option<&[u8]>) {
+fn emit_xof(
+    args: &Args,
+    format: OutputFormat,
+    reader: &mut dyn XofReader,
+    len: usize,
+    expected: Option<&[u8]>,
+) {
     if let Some(expected) = expected {
         let mut out = vec![0; len];
         reader.read(&mut out);
         return verify(expected, &out);
     }
-    write_generated(
-        args.value("-out"),
-        false,
-        args.flag("-binary"),
-        len,
-        |buf| reader.read(buf),
-    );
+    format.generate(args.value("-out"), false, len, |buf| reader.read(buf));
 }
 
 pub(crate) fn run(args: Args) {
     let args = args.declare(
         &["-out", "-len", "-custom", "-verify"],
-        &["-binary", "-list"],
+        &["-binary", "-base64", "-base64url", "-list"],
         USAGE,
     );
     let pos = args.positionals();
-    if args.values("-verify").len() > 1 {
-        die("specify -verify only once");
-    }
-    if args.value("-verify").is_some()
-        && (args.flag("-binary") || args.flag("-list") || args.value("-out").is_some())
-    {
-        die("-verify cannot be combined with -binary, -list or -out");
-    }
+    let format = OutputFormat::from_args(&args);
+    let expected = format.expected(&args);
     if args.flag("-list") {
         reject_extra_positionals(&pos, 0);
         return list();
@@ -166,11 +165,8 @@ pub(crate) fn run(args: Args) {
         crate::util::protect_key_file(path.as_ref(), args.value("-out"));
     }
     if alg.contains(',') {
-        return multi(&args, alg, input);
+        return multi(&args, format, alg, input);
     }
-    let expected = args
-        .value("-verify")
-        .map(|hex| parse_hex_flag(hex, "-verify"));
     let name = alg.to_ascii_lowercase();
     if matches!(
         name.as_str(),
@@ -186,7 +182,7 @@ pub(crate) fn run(args: Args) {
             | "m14"
             | "blake3"
     ) {
-        return xof(&args, &name, input, expected.as_deref());
+        return xof(&args, format, &name, input, expected.as_deref());
     }
     if args.value("-len").is_some() || args.value("-custom").is_some() {
         die("-len and -custom require an extendable-output algorithm (see hash -list)");
@@ -205,10 +201,5 @@ pub(crate) fn run(args: Args) {
     if let Some(expected) = expected {
         return verify(&expected, &out);
     }
-    let dest = args.value("-out");
-    if args.flag("-binary") {
-        write_output(dest, &out);
-    } else {
-        write_output(dest, to_hex_line(&out).as_bytes());
-    }
+    format.write(args.value("-out"), false, &out);
 }
