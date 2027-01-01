@@ -207,6 +207,8 @@ start_pc_server() {
     shift 2
     local vers=-tls1_2
     if [ "$proto" = udp ]; then vers=-dtls1_2; fi
+    # The parent can poll the banner before the child opens stderr.
+    : > "$dir/server.err"
     "$TO" 60 "$PURECRYPTO" s_server -accept 0 "$vers" "$@" \
         </dev/null >"$dir/server.out" 2>"$dir/server.err" &
     SERVER_PID=$!

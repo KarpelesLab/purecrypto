@@ -942,6 +942,8 @@ start_lossy_relay() {
 # start_pc_server: `s_server -accept 0`; PORT from the banner.
 start_pc_server() {
     local i
+    # The parent can poll the banner before the child opens stderr.
+    : > "$WORK/server.err"
     # shellcheck disable=SC2046
     "$TO" "$SERVER_TIMEOUT" "$PURECRYPTO" s_server $(pc_server_args) \
         </dev/null >"$WORK/server.out" 2>"$WORK/server.err" &

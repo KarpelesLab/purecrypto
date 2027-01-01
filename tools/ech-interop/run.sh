@@ -143,6 +143,8 @@ start_bssl_server() {
 start_pc_server() {
     local dir=$1 i
     shift
+    # The parent can poll the banner before the child opens stderr.
+    : > "$dir/server.err"
     "$TO" 60 "$PURECRYPTO" s_server -accept 0 "$@" \
         </dev/null >"$dir/server.out" 2>"$dir/server.err" &
     SERVER_PID=$!

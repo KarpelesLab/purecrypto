@@ -191,6 +191,8 @@ wait_for() {
 start_go_server() {
     local dir=$1 i
     shift
+    # The parent can poll the banner before the child opens stderr.
+    : > "$dir/server.err"
     QLOGDIR="$dir/qlog-server" "$TO" "$SERVER_TIMEOUT" "$QUICGO" server -addr 127.0.0.1:0 \
         -cert "$PKI/leaf.crt" -key "$PKI/leaf.key" -alpn pc-echo "$@" \
         </dev/null >"$dir/server.out" 2>"$dir/server.err" &
@@ -211,6 +213,8 @@ start_go_server() {
 start_pc_server() {
     local dir=$1 i accept=127.0.0.1:0
     shift
+    # The parent can poll the banner before the child opens stderr.
+    : > "$dir/server.err"
     "$TO" "$SERVER_TIMEOUT" "$PURECRYPTO" q_server -accept "$accept" -alpn pc-echo \
         -cert "$PKI/leaf.crt" -key "$PKI/leaf.key" "$@" \
         </dev/null >"$dir/server.out" 2>>"$dir/server.err" &
