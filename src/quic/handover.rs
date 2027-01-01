@@ -2463,9 +2463,9 @@ mod tests {
 
     /// Whatever state a connection goes quiet in, the importer accepts it.
     /// Two ends with small windows open, write, read, finish, reset and give
-    /// up streams at random, over a link that marks datagrams and, half of
-    /// the time, loses and reorders them; in between they update their keys.
-    /// The server is handed over whenever it can be.
+    /// up streams, update their keys and switch connection IDs at random, over
+    /// a link that marks datagrams and, half of the time, loses and reorders
+    /// them. The server is handed over whenever it can be.
     #[test]
     fn every_quiescent_state_can_be_handed_over() {
         let addr = ip4(192, 0, 2, 15, 4433);
@@ -2498,14 +2498,15 @@ mod tests {
                         .map(|st| st.map.keys().map(|&id| StreamId(id)).collect())
                         .unwrap_or_default();
                     let id = ids.get(rand(ids.len().max(1))).copied();
-                    match (rand(16), id) {
+                    match (rand(18), id) {
                         (0, _) => drop(end.open_bidi()),
                         (1, _) => drop(end.open_uni()),
                         (2..=5, Some(id)) => drop(end.finish(id)),
                         (6, Some(id)) => drop(end.reset(id, 7)),
                         (7, Some(id)) => drop(end.stop_sending(id, 7)),
                         (8, Some(id)) => drop(end.read(id, &mut [0; 99])),
-                        (9, _) if calm => drop(end.initiate_key_update()),
+                        (9, _) => drop(end.initiate_key_update()),
+                        (10, _) => drop(end.switch_connection_id()),
                         (_, Some(id)) => drop(end.write(id, &alloc::vec![0x55; rand(2000)])),
                         _ => {}
                     }
