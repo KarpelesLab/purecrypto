@@ -884,19 +884,46 @@ pub(crate) fn reject_symlink(path: &std::path::Path) {
 /// The platform's `O_NOFOLLOW` open flag, or `None` where its value is not
 /// known here (the caller then relies on [`reject_symlink`] alone). Kept as
 /// literals so the CLI stays free of a `libc` dependency; the values are the
-/// kernels' ABI constants, which do not change.
+/// kernels' ABI constants, which do not change. Same table as the library's
+/// `tls::keylog`, which does not export its own.
+///
+/// On Linux the value depends on the architecture, and a wrong one is not
+/// harmless: where `O_NOFOLLOW` is 0o100000, the 0o400000 of the others is
+/// `O_LARGEFILE` or `O_DIRECT`, so the open would quietly follow links.
 #[cfg(unix)]
 fn o_nofollow() -> Option<i32> {
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "solaris",
-        target_os = "illumos"
-    ))]
+    let linux = cfg!(any(target_os = "linux", target_os = "android"));
+    if linux
+        && cfg!(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        ))
+    {
+        Some(0o100000)
+    } else if linux
+        && cfg!(any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            target_arch = "s390x",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "mips32r6",
+            target_arch = "mips64r6",
+            target_arch = "sparc",
+            target_arch = "sparc64",
+            target_arch = "csky",
+            target_arch = "hexagon"
+        ))
+        || cfg!(any(target_os = "solaris", target_os = "illumos"))
     {
         Some(0o400000)
-    }
-    #[cfg(any(
+    } else if cfg!(any(
         target_os = "macos",
         target_os = "ios",
         target_os = "tvos",
@@ -906,26 +933,9 @@ fn o_nofollow() -> Option<i32> {
         target_os = "dragonfly",
         target_os = "netbsd",
         target_os = "openbsd"
-    ))]
-    {
+    )) {
         Some(0x0100)
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "solaris",
-        target_os = "illumos",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "visionos",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "netbsd",
-        target_os = "openbsd"
-    )))]
-    {
+    } else {
         None
     }
 }
@@ -1332,6 +1342,37 @@ mod tests {
             &["-binary", "-insecure", "-ca", "-dtls1_2", "-quic", "-text"],
         )
         .unwrap_or_else(|e| panic!("classify failed: {e}"))
+    }
+
+    /// The `O_NOFOLLOW` value is the kernel's for this target: on its own,
+    /// without the `reject_symlink` pre-check, it makes opening a link fail.
+    /// The arm / aarch64 / powerpc Linux builds once used the x86 value,
+    /// which opens straight through the link there.
+    #[cfg(unix)]
+    #[test]
+    fn o_nofollow_flag_refuses_links_by_itself() {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        assert!(o_nofollow().is_some());
+        let Some(flag) = o_nofollow() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("pc_cli_o_nofollow_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target");
+        std::fs::write(&target, b"").unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let open = |p: &std::path::Path| {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .custom_flags(flag)
+                .open(p)
+        };
+        assert!(open(&target).is_ok(), "a regular file opens");
+        assert!(open(&link).is_err(), "O_NOFOLLOW must refuse the link");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A token in a value position is that flag's value and nothing else:
