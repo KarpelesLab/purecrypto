@@ -112,18 +112,18 @@ pub(crate) fn positions_to_poly(p: &Params, pos: &[u32]) -> Poly {
     out
 }
 
-/// The error pattern `H(m, μ) = (e0, e1)`: FY-CWW over `n = 2r` positions
-/// with weight `t` and the fixed-time `randint`, seeded by `m ‖ μ` (`μ`
-/// empty under v5.1, whose `H` takes `m` alone); a
-/// position `j < r` is bit `j` of `e0`, a position `j ≥ r` bit `j − r` of
-/// `e1`.
-pub(crate) fn function_h(p: &Params, m: &[u8; 32], mu: &[u8]) -> (Poly, Poly) {
+/// Writes the error pattern `H(m, μ) = (e0, e1)` to `e`: FY-CWW over
+/// `n = 2r` positions with weight `t` and the fixed-time `randint`, seeded by
+/// `m ‖ μ` (`μ` empty under v5.1, whose `H` takes `m` alone); a position
+/// `j < r` is bit `j` of `e0`, a position `j ≥ r` bit `j − r` of `e1`.
+pub(crate) fn function_h(p: &Params, m: &[u8; 32], mu: &[u8], e: &mut [Poly; 2]) {
     let mut prng = Prng::new(&[m, mu]);
     let mut list = [0u32; MAX_T];
     fy_cww(&mut prng, 2 * p.r as u32, p.t, false, &mut list);
     let r = p.r as u32;
-    let mut e0 = [0u64; MAX_QW];
-    let mut e1 = [0u64; MAX_QW];
+    let [e0, e1] = e;
+    e0.fill(0);
+    e1.fill(0);
     for &q in &list[..p.t] {
         // in1 = all-ones when q ≥ r.
         let in1 = ((q.wrapping_sub(r) >> 31) ^ 1).wrapping_neg();
@@ -139,7 +139,6 @@ pub(crate) fn function_h(p: &Params, m: &[u8; 32], mu: &[u8]) -> (Poly, Poly) {
         }
     }
     crate::zeroize::Zeroize::zeroize(&mut list);
-    (e0, e1)
 }
 
 #[cfg(test)]

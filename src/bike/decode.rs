@@ -199,9 +199,11 @@ impl Drop for Scratch {
 }
 
 /// Decodes the ciphertext component `c0` with the secret key `(h0, h1)`
-/// (dense) and its support lists `pos0`, `pos1`. Returns `(e0, e1)`, or
-/// `(0, 0)` if decoding failed.
-pub(crate) fn decode(p: &Params, c0: &Poly, h: [&Poly; 2], pos: [&[u32]; 2]) -> (Poly, Poly) {
+/// (dense) and its support lists `pos0`, `pos1`. Writes `(e0, e1)` to `e`,
+/// or `(0, 0)` if decoding failed. (The error vector gives the shared
+/// secret, so it goes straight to the caller's buffer, which the caller
+/// wipes: returning it by value left copies on the stack.)
+pub(crate) fn decode(p: &Params, c0: &Poly, h: [&Poly; 2], pos: [&[u32]; 2], e: &mut [Poly; 2]) {
     use crate::zeroize::Zeroize;
     let mut sc = Scratch {
         ext: [0; EXT_QW],
@@ -212,7 +214,9 @@ pub(crate) fn decode(p: &Params, c0: &Poly, h: [&Poly; 2], pos: [&[u32]; 2]) -> 
     let mut s0 = gf2x::mul(p, c0, h[0]);
     let w0 = weight(p, &s0);
     let mut s = s0;
-    let mut e = [[0u64; MAX_QW]; 2];
+    for eb in e.iter_mut() {
+        eb.fill(0);
+    }
     let last = p.last_mask();
 
     for it in 0..NB_ITER {
@@ -240,15 +244,13 @@ pub(crate) fn decode(p: &Params, c0: &Poly, h: [&Poly; 2], pos: [&[u32]; 2]) -> 
     // Success iff the residual syndrome is zero; otherwise e ← (0, 0).
     let acc = s[..p.qw].iter().fold(0u64, |a, &w| a | w);
     let ok = core::hint::black_box(((acc | acc.wrapping_neg()) >> 63) ^ 1).wrapping_neg();
-    let [mut e0, mut e1] = e;
-    for i in 0..p.qw {
-        e0[i] &= ok;
-        e1[i] &= ok;
+    for eb in e.iter_mut() {
+        for w in eb[..p.qw].iter_mut() {
+            *w &= ok;
+        }
     }
     s.zeroize();
     s0.zeroize();
-    e.zeroize();
-    (e0, e1)
 }
 
 #[cfg(test)]

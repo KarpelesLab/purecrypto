@@ -115,19 +115,19 @@ pub(crate) fn public_from_secret(p: &Params, sk: &[u8], pk: &mut [u8]) {
 /// Encaps with the message `m`: writes `ct`, returns the shared secret.
 pub(crate) fn encaps(p: &Params, pk: &[u8], m: &[u8; 32], ct: &mut [u8]) -> [u8; 32] {
     let rb = p.rb;
-    let (mut e0, mut e1) = function_h(p, m, &pk[..p.mu_len()]);
+    let mut e = [[0u64; MAX_QW]; 2];
+    function_h(p, m, &pk[..p.mu_len()], &mut e);
     let h = gf2x::from_bytes(p, pk);
-    let mut c0 = gf2x::mul(p, &e1, &h);
+    let mut c0 = gf2x::mul(p, &e[1], &h);
     for i in 0..p.qw {
-        c0[i] ^= e0[i];
+        c0[i] ^= e[0][i];
     }
     gf2x::to_bytes(p, &c0, &mut ct[..rb]);
-    let mut l = function_l(p, &e0, &e1);
+    let mut l = function_l(p, &e[0], &e[1]);
     for (c, (x, y)) in ct[rb..rb + 32].iter_mut().zip(m.iter().zip(&l)) {
         *c = x ^ y;
     }
-    e0.zeroize();
-    e1.zeroize();
+    e.zeroize();
     c0.zeroize();
     l.zeroize();
     function_k(m, ct)
@@ -145,19 +145,21 @@ pub(crate) fn decaps(p: &Params, sk: &[u8], pos: [&[u32]; 2], ct: &[u8]) -> [u8;
     let c0 = gf2x::from_bytes(p, &ct[..rb]);
     let c1 = &ct[rb..rb + 32];
 
-    let (mut e0, mut e1) = decode(p, &c0, [&h0, &h1], pos);
+    let mut e = [[0u64; MAX_QW]; 2];
+    decode(p, &c0, [&h0, &h1], pos, &mut e);
     h0.zeroize();
     h1.zeroize();
 
-    let mut l = function_l(p, &e0, &e1);
+    let mut l = function_l(p, &e[0], &e[1]);
     let mut m = [0u8; 32];
     for (o, (x, y)) in m.iter_mut().zip(c1.iter().zip(&l)) {
         *o = x ^ y;
     }
-    let (mut f0, mut f1) = function_h(p, &m, mu);
+    let mut f = [[0u64; MAX_QW]; 2];
+    function_h(p, &m, mu, &mut f);
     let mut diff = 0u64;
     for i in 0..MAX_QW {
-        diff |= (e0[i] ^ f0[i]) | (e1[i] ^ f1[i]);
+        diff |= (e[0][i] ^ f[0][i]) | (e[1][i] ^ f[1][i]);
     }
     // ok = all-ones iff e' = H(m', μ) (H(m') under v5.1).
     let ok = core::hint::black_box((((diff | diff.wrapping_neg()) >> 63) ^ 1) as u8).wrapping_neg();
@@ -165,10 +167,8 @@ pub(crate) fn decaps(p: &Params, sk: &[u8], pos: [&[u32]; 2], ct: &[u8]) -> [u8;
         *o = (*o & ok) | (s & !ok);
     }
     let ss = function_k(&m, ct);
-    e0.zeroize();
-    e1.zeroize();
-    f0.zeroize();
-    f1.zeroize();
+    e.zeroize();
+    f.zeroize();
     l.zeroize();
     m.zeroize();
     ss
