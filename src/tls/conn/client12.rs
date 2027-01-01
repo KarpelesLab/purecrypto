@@ -991,6 +991,7 @@ pub struct ClientConnection12 {
 // volatile `zeroize` stores).
 impl Drop for ClientConnection12 {
     fn drop(&mut self) {
+        super::wipe(&mut self.app_in);
         if let Some(m) = self.master.as_mut() {
             super::wipe(m);
         }
@@ -1839,6 +1840,11 @@ impl ClientConnection12 {
     /// Removes and returns any received application plaintext.
     pub fn take_received_plaintext(&mut self) -> Vec<u8> {
         core::mem::take(&mut self.app_in)
+    }
+
+    /// Borrow the application input and wire output without taking their allocations.
+    pub(crate) fn stream_buffers(&mut self) -> (&mut Vec<u8>, &mut Vec<u8>) {
+        (&mut self.app_in, &mut self.outbuf)
     }
 
     /// Queues a `close_notify` warning alert. Idempotent: a second call is a

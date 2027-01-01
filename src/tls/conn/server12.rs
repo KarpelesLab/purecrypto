@@ -823,6 +823,7 @@ pub struct ServerConnection12<R: RngCore> {
 // volatile `zeroize` stores).
 impl<R: RngCore> Drop for ServerConnection12<R> {
     fn drop(&mut self) {
+        super::wipe(&mut self.app_in);
         if let Some(m) = self.master.as_mut() {
             super::wipe(m);
         }
@@ -1181,6 +1182,11 @@ impl<R: RngCore> ServerConnection12<R> {
     /// Removes and returns any received application plaintext.
     pub fn take_received_plaintext(&mut self) -> Vec<u8> {
         core::mem::take(&mut self.app_in)
+    }
+
+    /// Borrow the application input and wire output without taking their allocations.
+    pub(crate) fn stream_buffers(&mut self) -> (&mut Vec<u8>, &mut Vec<u8>) {
+        (&mut self.app_in, &mut self.outbuf)
     }
 
     /// Queues a `close_notify` warning alert. Idempotent: a second call is a

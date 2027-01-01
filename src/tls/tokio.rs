@@ -15,7 +15,6 @@
 //! TLS only: an async byte stream maps onto TLS, not DTLS datagrams. Drive DTLS
 //! connections manually with [`Connection::drive`](super::Connection::drive).
 
-use alloc::vec::Vec;
 use core::pin::Pin;
 use core::task::{Context, Poll, ready};
 use std::io;
@@ -48,43 +47,17 @@ async fn yield_once() {
     YieldOnce(false).await;
 }
 
-/// A buffer of decrypted application plaintext that scrubs itself on drop
-/// (defense-in-depth: decrypted bytes should not linger in freed heap).
-/// Wraps a `Vec<u8>` and wipes its live contents in `Drop`.
-#[derive(Default)]
-struct Plaintext(Vec<u8>);
-
-impl core::ops::Deref for Plaintext {
-    type Target = Vec<u8>;
-    fn deref(&self) -> &Vec<u8> {
-        &self.0
-    }
-}
-
-impl core::ops::DerefMut for Plaintext {
-    fn deref_mut(&mut self) -> &mut Vec<u8> {
-        &mut self.0
-    }
-}
-
-impl Drop for Plaintext {
-    fn drop(&mut self) {
-        super::conn::wipe(&mut self.0);
-    }
-}
-
 /// An async TLS stream: a [`Connection`] bridged onto a tokio
 /// [`AsyncRead`] + [`AsyncWrite`] transport. Construct via
 /// [`handshake`](Self::handshake).
 pub struct TlsStream<S> {
     conn: Connection,
     sock: S,
-    /// Decrypted plaintext awaiting the reader (`rbuf[rpos..]`).
-    rbuf: Plaintext,
+    // Cursors into the connection's own queues. Neither partial reads nor
+    // partial writes require a memmove. Only extraction compacts them.
     rpos: usize,
-    /// Ciphertext awaiting the socket (`wbuf[wpos..]`).
-    wbuf: Vec<u8>,
     wpos: usize,
+    write_error: Option<io::Error>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
@@ -95,13 +68,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
     /// ([`ConfigBuilder::rng`](super::ConfigBuilder::rng)), and any device
     /// [`HandshakeSigner`](super::HandshakeSigner) come from its `Config`.
     pub async fn handshake(mut conn: Connection, mut sock: S) -> io::Result<Self> {
+        if conn.is_datagram() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TlsStream requires a stream TLS connection",
+            ));
+        }
         match Self::handshake_loop(&mut conn, &mut sock).await {
             Ok(()) => Ok(TlsStream {
                 conn,
                 sock,
-                rbuf: Plaintext::default(),
                 rpos: 0,
-                wbuf: Vec::new(),
+                write_error: None,
                 wpos: 0,
             }),
             Err(e) => {
@@ -191,40 +169,64 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
         self.conn.negotiated_version()
     }
 
+    /// Borrow the transport, for example to inspect its peer address.
+    pub fn get_ref(&self) -> &S {
+        &self.sock
+    }
+
+    /// Inspect the negotiated TLS parameters and peer certificates.
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
     /// Consume the stream, returning the inner [`Connection`] and transport.
-    pub fn into_inner(self) -> (Connection, S) {
-        // `self.rbuf` (a `Plaintext`) is dropped here, scrubbing any residual
-        // decrypted application data; `conn`/`sock` move out to the caller.
+    /// [`Connection::recv`] returns any unread plaintext and [`Connection::pop`]
+    /// returns the exact unsent wire suffix, even midway through a record.
+    /// Keep using the same transport. Call `flush` first to observe any
+    /// deferred I/O error or to finish sending before handover.
+    pub fn into_inner(mut self) -> (Connection, S) {
+        if let Some((plain, wire)) = self.conn.stream_buffers() {
+            if self.rpos != 0 {
+                let left = plain.len() - self.rpos;
+                plain.copy_within(self.rpos.., 0);
+                super::conn::wipe(&mut plain[left..]);
+                plain.truncate(left);
+            }
+            wire.drain(..self.wpos);
+        }
         (self.conn, self.sock)
     }
 
-    /// Queues `out` for the socket: as `wbuf` itself when nothing is
-    /// pending (no copy of the records the engine just built), appended
-    /// otherwise.
-    fn queue_out(&mut self, out: Vec<u8>) {
-        if self.wpos >= self.wbuf.len() {
-            self.wbuf = out;
-            self.wpos = 0;
-        } else {
-            self.wbuf.extend_from_slice(&out);
-        }
-    }
-
-    /// Flush `wbuf` to the socket without blocking; `Ready(Ok(()))` once empty.
+    /// Drain any output. An error after accepting plaintext belongs to the
+    /// next explicit write, flush or shutdown, even if a read intervenes.
     fn flush_wbuf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.wpos < self.wbuf.len() {
-            match Pin::new(&mut self.sock).poll_write(cx, &self.wbuf[self.wpos..]) {
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-                }
+        if let Some(e) = self.write_error.take() {
+            return Poll::Ready(Err(e));
+        }
+        let (_, wire) = self.conn.stream_buffers().expect("established stream TLS");
+        while self.wpos < wire.len() {
+            match Pin::new(&mut self.sock).poll_write(cx, &wire[self.wpos..]) {
+                Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
                 Poll::Ready(Ok(n)) => self.wpos += n,
+                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => return Poll::Pending,
             }
         }
-        self.wbuf.clear();
+        wire.clear();
         self.wpos = 0;
         Poll::Ready(Ok(()))
+    }
+
+    fn try_flush(&mut self, cx: &mut Context<'_>) {
+        if self.write_error.is_none()
+            && let Poll::Ready(Err(e)) = self.flush_wbuf(cx)
+        {
+            self.write_error = Some(e);
+        }
     }
 }
 
@@ -235,47 +237,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         loop {
-            // 1. Serve already-decrypted plaintext.
-            if this.rpos < this.rbuf.len() {
-                let n = (this.rbuf.len() - this.rpos).min(buf.remaining());
-                buf.put_slice(&this.rbuf[this.rpos..this.rpos + n]);
+            let (plain, _) = this.conn.stream_buffers().expect("established stream TLS");
+            if this.rpos < plain.len() {
+                let n = (plain.len() - this.rpos).min(buf.remaining());
+                buf.put_slice(&plain[this.rpos..this.rpos + n]);
                 this.rpos += n;
-                if this.rpos == this.rbuf.len() {
-                    // Plaintext fully delivered to the reader: scrub it before
-                    // releasing the buffer (defense-in-depth — decrypted
-                    // application data should not linger in freed capacity).
-                    super::conn::wipe(&mut this.rbuf);
-                    this.rbuf.clear();
+                if this.rpos == plain.len() {
+                    super::conn::wipe(plain);
+                    plain.clear();
                     this.rpos = 0;
                 }
                 return Poll::Ready(Ok(()));
             }
-            // 2. Pull plaintext the engine already has buffered.
-            let pt = this.conn.recv().map_err(ioerr)?;
-            if !pt.is_empty() {
-                // Replacing `rbuf` drops the previous `Plaintext`, which scrubs
-                // its residual decrypted bytes.
-                this.rbuf = Plaintext(pt);
-                this.rpos = 0;
-                continue;
-            }
-            // 3. Retry any backlog the engine owes the peer (a `KeyUpdate`
-            // reply or alert queued by an earlier feed whose flush came
-            // back `Pending`). That flush registered write interest, so
-            // the wake-up that brought us here may be *writability*, not
-            // readable data: a read-only application never calls
-            // `poll_write`, so this is the only place the backlog can
-            // drain. Best effort — a socket error here is the writer's to
-            // surface, and `Pending` keeps the interest armed.
-            let _ = this.flush_wbuf(cx);
+            // A read-only application must still retry pending replies
+            // (e.g. a KeyUpdate) when the socket becomes writable.
+            this.try_flush(cx);
             // The peer may keep the transport open after closing its TLS
             // write side. Once all preceding plaintext is drained, the
             // close_notify itself is EOF (RFC 8446 §6.1).
             if this.conn.received_close_notify() {
                 return Poll::Ready(Ok(()));
             }
-            // 4. Need more ciphertext from the socket.
+            // Need more ciphertext from the socket.
             let mut tmp = [0u8; 16 * 1024];
             let mut rb = ReadBuf::new(&mut tmp);
             match Pin::new(&mut this.sock).poll_read(cx, &mut rb) {
@@ -299,26 +286,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
                             }
                         }
                     }
-                    // Feeding can queue records the engine owes the peer:
-                    // a `KeyUpdate` reply (RFC 8446 §4.6.3), an alert, a
-                    // post-handshake flight — and a *failed* feed queues
-                    // the fatal alert describing the failure. Drain the
-                    // engine on both outcomes. A read-only application
-                    // never calls `poll_write`, so without draining here
-                    // that queue grows for every inbound byte with no
-                    // ceiling and no backpressure — a peer streaming
-                    // `KeyUpdate(update_requested)` could grow it until
-                    // the process runs out of memory.
-                    let out = this.conn.pop().map_err(ioerr)?;
-                    this.queue_out(out);
-                    // Best-effort flush: if the socket is not writable right
-                    // now the bytes stay in `wbuf` and go out on the next
-                    // poll (step 3) or write. `poll_read` must not return
-                    // `Pending` on the write side's behalf, so the result is
-                    // discarded. On a fatal feed error this is the last-ditch
-                    // attempt to deliver the alert before the error surfaces
-                    // — the error itself is never delayed or masked by it.
-                    let _ = this.flush_wbuf(cx);
+                    // Try to deliver replies and fatal alerts even on error.
+                    // Never delay or replace the primary protocol error.
+                    this.try_flush(cx);
                     if let Some(e) = feed_err {
                         return Poll::Ready(Err(ioerr(e)));
                     }
@@ -337,16 +307,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        // Push any backlog first so we don't grow `wbuf` unboundedly.
         ready!(this.flush_wbuf(cx))?;
-        this.conn.send(buf).map_err(ioerr)?;
-        let out = this.conn.pop().map_err(ioerr)?;
-        this.queue_out(out);
-        // Best-effort flush; any remainder is drained by poll_flush.
-        if let Poll::Ready(Err(e)) = this.flush_wbuf(cx) {
-            return Poll::Ready(Err(e));
+        // Bound queued application data even for very large write_all calls.
+        let n = buf.len().min(64 * 1024);
+        if n != 0 {
+            this.conn.send(&buf[..n]).map_err(ioerr)?;
+            // Once accepted, reporting a transport error here would cause
+            // the caller to submit the same plaintext a second time.
+            this.try_flush(cx);
         }
-        Poll::Ready(Ok(buf.len()))
+        Poll::Ready(Ok(n))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -360,8 +330,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
         ready!(this.flush_wbuf(cx))?;
         // Emit close_notify, then flush it before shutting the transport.
         this.conn.close().map_err(ioerr)?;
-        let out = this.conn.pop().map_err(ioerr)?;
-        this.queue_out(out);
         ready!(this.flush_wbuf(cx))?;
         Pin::new(&mut this.sock).poll_shutdown(cx)
     }
@@ -402,6 +370,8 @@ mod tests {
     struct StallWrites<S> {
         inner: S,
         stalls: Arc<AtomicUsize>,
+        // If set, make one short write (if requested) then fail once.
+        failure: Option<(usize, io::ErrorKind)>,
     }
 
     impl<S: AsyncRead + Unpin> AsyncRead for StallWrites<S> {
@@ -424,6 +394,14 @@ mod tests {
                 self.stalls.fetch_sub(1, Ordering::SeqCst);
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
+            }
+            if let Some((prefix, kind)) = self.failure.take() {
+                if prefix == 0 {
+                    return Poll::Ready(Err(kind.into()));
+                }
+                self.failure = Some((0, kind));
+                let n = prefix.min(buf.len());
+                return Pin::new(&mut self.inner).poll_write(cx, &buf[..n]);
             }
             Pin::new(&mut self.inner).poll_write(cx, buf)
         }
@@ -521,6 +499,7 @@ mod tests {
         let sock = StallWrites {
             inner: a,
             stalls: stalls.clone(),
+            failure: None,
         };
         let conn = Connection::server(&cfg).unwrap();
         let mut client = raw_client(leaf);
@@ -529,6 +508,70 @@ mod tests {
             pump_raw_client(&mut client, &mut b)
         );
         (tls.unwrap(), stalls, client, b)
+    }
+
+    #[::tokio::test]
+    async fn retry_interrupted_write_exactly_once() {
+        for prefix in [0, 7] {
+            let (mut tls, _, mut client, mut pipe) = handshaken_pair().await;
+            tls.sock.failure = Some((prefix, io::ErrorKind::Interrupted));
+            tls.write_all(b"hello").await.unwrap();
+            tls.shutdown().await.unwrap();
+            let mut wire = Vec::new();
+            pipe.read_to_end(&mut wire).await.unwrap();
+            client.read_tls(&wire);
+            client.process_new_packets().unwrap();
+            assert_eq!(client.take_received_plaintext(), b"hello");
+        }
+    }
+
+    #[::tokio::test]
+    async fn flush_reports_error_after_a_partial_write() {
+        let (mut tls, _, mut client, mut pipe) = handshaken_pair().await;
+        tls.sock.failure = Some((7, io::ErrorKind::TimedOut));
+        assert_eq!(tls.write(b"hello").await.unwrap(), 5);
+        // An intervening read must not swallow the deferred error.
+        client.send_application_data(b"ping").unwrap();
+        pipe.write_all(&client.write_tls()).await.unwrap();
+        tls.read_exact(&mut [0; 4]).await.unwrap();
+        assert_eq!(
+            tls.flush().await.unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        tls.write_all(b" world").await.unwrap();
+        tls.shutdown().await.unwrap();
+        let mut wire = Vec::new();
+        pipe.read_to_end(&mut wire).await.unwrap();
+        client.read_tls(&wire);
+        client.process_new_packets().unwrap();
+        assert_eq!(client.take_received_plaintext(), b"hello world");
+    }
+
+    #[::tokio::test]
+    async fn into_inner_preserves_unread_plaintext_and_pending_output() {
+        let (mut tls, stalls, mut client, mut pipe) = handshaken_pair().await;
+        client.send_application_data(b"hello").unwrap();
+        pipe.write_all(&client.write_tls()).await.unwrap();
+        let mut one = [0; 1];
+        tls.read_exact(&mut one).await.unwrap();
+        assert_eq!(&one, b"h");
+        stalls.store(1, Ordering::SeqCst);
+        tls.write_all(b"world").await.unwrap();
+
+        let (mut conn, mut sock) = tls.into_inner();
+        assert!(conn.export_established().is_err());
+        assert_eq!(conn.recv().unwrap(), b"ello");
+        assert!(conn.export_established().is_err());
+        let pending = conn.pop().unwrap();
+        assert!(!pending.is_empty());
+        sock.write_all(&pending).await.unwrap();
+        sock.shutdown().await.unwrap();
+        let mut wire = Vec::new();
+        pipe.read_to_end(&mut wire).await.unwrap();
+        client.read_tls(&wire);
+        client.process_new_packets().unwrap();
+        assert_eq!(client.take_received_plaintext(), b"world");
+        conn.export_established().unwrap();
     }
 
     #[::tokio::test]

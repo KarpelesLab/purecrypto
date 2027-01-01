@@ -1860,6 +1860,11 @@ impl<R: RngCore> ServerConnection<R> {
         self.core.take_received()
     }
 
+    /// Borrow the application input and wire output without taking their allocations.
+    pub(crate) fn stream_buffers(&mut self) -> (&mut Vec<u8>, &mut Vec<u8>) {
+        self.core.stream_buffers()
+    }
+
     /// Removes and returns any accepted 0-RTT early-data plaintext.
     ///
     /// Early data is **replayable by an active attacker** (RFC 8446 §8 /

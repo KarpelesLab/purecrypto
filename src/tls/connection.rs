@@ -1024,6 +1024,25 @@ impl Connection {
         }
     }
 
+    /// Whether the transport must preserve datagram boundaries (DTLS).
+    /// Available even before the handshake selects a protocol version.
+    pub fn is_datagram(&self) -> bool {
+        #[cfg(feature = "dtls")]
+        {
+            matches!(
+                self.inner,
+                Engine::ClientDtls12(_)
+                    | Engine::ClientDtls13(_)
+                    | Engine::ServerDtls12(_)
+                    | Engine::ServerDtls13(_)
+            )
+        }
+        #[cfg(not(feature = "dtls"))]
+        {
+            false
+        }
+    }
+
     /// Wire bytes from the peer into the engine. Returns the number of
     /// bytes consumed.
     pub fn feed(&mut self, wire_in: &[u8]) -> Result<usize, Error> {
@@ -1129,32 +1148,62 @@ impl Connection {
         })
     }
 
-    /// [`recv`](Self::recv) appending to `out` instead of returning a new
-    /// buffer; returns the number of bytes appended. On a DTLS connection
-    /// the engine's receive buffer keeps its capacity, so a caller that
-    /// reuses `out` reads records without allocating.
+    /// Live plaintext and wire queues of the selected stream engine. A
+    /// deferred server has neither before it resolves the ClientHello.
+    /// DTLS has datagram boundaries and must use its own drain operations.
+    pub(super) fn stream_buffers(&mut self) -> Option<(&mut Vec<u8>, &mut Vec<u8>)> {
+        Some(match &mut self.inner {
+            Engine::ClientTls13(c) => c.stream_buffers(),
+            Engine::ClientTls12(c) => c.stream_buffers(),
+            Engine::ServerTls13(c) => c.stream_buffers(),
+            Engine::ServerTls12(c) => c.stream_buffers(),
+            Engine::ClientTlsAuto(c) => match &mut c.inner {
+                ClientInner::Tls13(c) => c.stream_buffers(),
+                ClientInner::Tls12(c) => c.stream_buffers(),
+            },
+            Engine::ServerTlsAuto(c) => match c.resolved.as_mut()? {
+                ResolvedServer::Tls13(c) => c.stream_buffers(),
+                ResolvedServer::Tls12(c) => c.stream_buffers(),
+            },
+            #[cfg(feature = "dtls")]
+            _ => return None,
+        })
+    }
+
+    /// [`recv`](Self::recv) appending to `out` and returning the number of
+    /// bytes appended. The engine keeps its receive buffer capacity.
     pub fn recv_into(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> {
         let before = out.len();
-        #[cfg(feature = "dtls")]
-        match &mut self.inner {
-            Engine::ClientDtls12(c) => c.take_received_into(out),
-            Engine::ClientDtls13(c) => c.take_received_into(out),
-            Engine::ServerDtls12(c) => c.take_received_into(out),
-            Engine::ServerDtls13(c) => c.take_received_into(out),
-            _ => out.extend_from_slice(&self.recv()?),
+        if let Some((input, _)) = self.stream_buffers() {
+            out.extend_from_slice(input);
+            super::conn::wipe(input);
+            input.clear();
+        } else {
+            #[cfg(feature = "dtls")]
+            match &mut self.inner {
+                Engine::ClientDtls12(c) => c.take_received_into(out),
+                Engine::ClientDtls13(c) => c.take_received_into(out),
+                Engine::ServerDtls12(c) => c.take_received_into(out),
+                Engine::ServerDtls13(c) => c.take_received_into(out),
+                _ => {}
+            }
         }
-        #[cfg(not(feature = "dtls"))]
-        out.extend_from_slice(&self.recv()?);
         Ok(out.len() - before)
     }
 
     /// [`pop`](Self::pop) appending to `out` instead of returning a new
     /// buffer — one datagram per call on DTLS — and returning the number of
-    /// bytes appended (0 when nothing is pending).
+    /// bytes appended (0 when nothing is pending). TLS retains the engine's
+    /// output allocation for the next record.
     pub fn pop_into(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> {
-        let bytes = self.pop()?;
-        out.extend_from_slice(&bytes);
-        Ok(bytes.len())
+        let before = out.len();
+        if let Some((_, wire)) = self.stream_buffers() {
+            out.append(wire);
+        } else {
+            // Also handles alerts queued before version selection.
+            out.extend_from_slice(&self.pop()?);
+        }
+        Ok(out.len() - before)
     }
 
     /// Accepted 0-RTT early-data plaintext out (server side).
@@ -4683,6 +4732,44 @@ mod tests {
             }
         }
         panic!("the handshake stalled");
+    }
+
+    #[test]
+    fn stream_drains_append_and_reuse_both_allocations() {
+        for (client, server) in [
+            (tls12_client_cfg(), auto_server_cfg()),
+            (auto_client_cfg(), tls12_server_cfg()),
+            (tls13_client_cfg(None), tls13_server_cfg(false)),
+            (auto_client_cfg(), auto_server_cfg()),
+        ] {
+            let mut client = Connection::client(&client).unwrap();
+            let mut server = Connection::server(&server).unwrap();
+            let mut wire = alloc::vec![1];
+            let mut app = alloc::vec![2];
+            assert_eq!(server.pop_into(&mut wire).unwrap(), 0);
+            assert_eq!(server.recv_into(&mut app).unwrap(), 0);
+            drive_pair(&mut client, &mut server);
+            for _ in 0..2 {
+                client.send(b"data").unwrap();
+                let cap = client.stream_buffers().unwrap().1.capacity();
+                let n = client.pop_into(&mut wire).unwrap();
+                assert!(n > 4);
+                assert_eq!(wire.len(), n + 1);
+                assert_eq!(wire[0], 1);
+                assert_eq!(client.pop_into(&mut wire).unwrap(), 0);
+                assert_eq!(client.stream_buffers().unwrap().1.capacity(), cap);
+                server.feed(&wire[1..]).unwrap();
+                let cap = server.stream_buffers().unwrap().0.capacity();
+                assert!(cap >= 4);
+                assert_eq!(server.recv_into(&mut app).unwrap(), 4);
+                assert_eq!(server.recv_into(&mut app).unwrap(), 0);
+                assert_eq!(server.stream_buffers().unwrap().0.capacity(), cap);
+                assert_eq!(&app, b"\x02data");
+                app.truncate(1);
+                wire.truncate(1);
+                core::mem::swap(&mut client, &mut server);
+            }
+        }
     }
 
     /// A completed handshake, then one application record each way.

@@ -2694,6 +2694,11 @@ impl ClientConnection {
         self.core.take_received()
     }
 
+    /// Borrow the application input and wire output without taking their allocations.
+    pub(crate) fn stream_buffers(&mut self) -> (&mut Vec<u8>, &mut Vec<u8>) {
+        self.core.stream_buffers()
+    }
+
     /// Queues a `close_notify`.
     pub fn send_close_notify(&mut self) {
         self.core.send_close_notify();

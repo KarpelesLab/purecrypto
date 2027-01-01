@@ -131,6 +131,13 @@ pub(crate) struct ConnectionCore {
     key_update_reply_pending: bool,
 }
 
+impl Drop for ConnectionCore {
+    fn drop(&mut self) {
+        super::wipe(&mut self.app_in);
+        super::wipe(&mut self.early_in);
+    }
+}
+
 impl ConnectionCore {
     pub(crate) fn new() -> Self {
         ConnectionCore {
@@ -358,6 +365,11 @@ impl ConnectionCore {
     /// [`Self::take_early_data`]).
     pub(crate) fn take_received(&mut self) -> Vec<u8> {
         core::mem::take(&mut self.app_in)
+    }
+
+    /// Borrow the application input and wire output without taking their allocations.
+    pub(crate) fn stream_buffers(&mut self) -> (&mut Vec<u8>, &mut Vec<u8>) {
+        (&mut self.app_in, &mut self.outbuf)
     }
 
     /// Drains any received (accepted) 0-RTT early-data plaintext. The bytes
