@@ -148,7 +148,8 @@ pub(crate) enum RecvState {
     DataRead,
     /// Peer sent RESET_STREAM; reset not yet surfaced to the application.
     ResetRecvd,
-    /// Reset surfaced to the application. Terminal.
+    /// Reset surfaced to the application, or the stream ended (reset or
+    /// FIN) after the application gave it up with STOP_SENDING. Terminal.
     ResetRead,
 }
 
@@ -1150,7 +1151,12 @@ impl RecvStream {
         }
         // If a STOP_SENDING has been sent locally, peer is allowed to
         // keep sending until it processes that; we just discard.
-        if self.stop_sending_sent {
+        // ([`Self::end_if_stopped`] acts on a final size recorded above.)
+        //
+        // `Data Read` is terminal (RFC 9000 §3.2): what is left to arrive
+        // are duplicates, and a duplicate FIN must not make the stream
+        // readable again.
+        if self.stop_sending_sent || matches!(self.state, RecvState::DataRead) {
             return Ok(0);
         }
         // Trim already-delivered prefix.
@@ -1334,8 +1340,10 @@ impl RecvStream {
             && self.delivered.is_empty()
     }
 
-    /// Inbound RESET_STREAM (RFC 9000 §3.4). Transitions to ResetRecvd
-    /// (or stays in a terminal state).
+    /// Inbound RESET_STREAM (RFC 9000 §3.4). Transitions to ResetRecvd,
+    /// unless everything up to the final size was already received (the
+    /// application gets, or has got, all of the data: RFC 9000 §3.2 leaves
+    /// the choice to the receiver) or the stream was already reset.
     pub(crate) fn on_reset(&mut self, code: u64, final_size: u64) -> Result<(), StreamError> {
         // §3.4.1 / §4.5: final_size must be ≥ any previously-observed
         // offset and consistent with a prior FIN. The "previously-
@@ -1373,8 +1381,8 @@ impl RecvStream {
         {
             return Err(StreamError::FinalSize);
         }
-        if matches!(self.state, RecvState::ResetRecvd | RecvState::ResetRead) {
-            return Ok(()); // idempotent
+        if !matches!(self.state, RecvState::Recv | RecvState::SizeKnown) {
+            return Ok(()); // nothing left to abort
         }
         self.pending.clear();
         self.pending_bytes = 0;
@@ -1388,6 +1396,31 @@ impl RecvStream {
         self.fin_offset = Some(final_size);
         self.state = RecvState::ResetRecvd;
         Ok(())
+    }
+
+    /// Ends the receive half if the application has given the stream up
+    /// (STOP_SENDING sent) and its final size is known — from a FIN or a
+    /// RESET_STREAM, received before or after the STOP_SENDING (RFC 9000
+    /// §3.5 allows the peer either). Nothing more will be read, so what is
+    /// buffered is dropped. Returns how many bytes of the stream were not
+    /// yet credited to the connection-level `conn_consumed`; the caller
+    /// credits them.
+    pub(crate) fn end_if_stopped(&mut self) -> u64 {
+        let Some(final_size) = self.fin_offset else {
+            return 0;
+        };
+        if !self.stop_sending_sent || matches!(self.state, RecvState::DataRead) {
+            return 0;
+        }
+        self.pending.clear();
+        self.pending_bytes = 0;
+        self.delivered.clear();
+        self.read_off = self.next_offset;
+        self.max_data_pending = false;
+        self.state = RecvState::ResetRead;
+        let uncredited = final_size.saturating_sub(self.conn_fc_credited);
+        self.conn_fc_credited += uncredited;
+        uncredited
     }
 
     /// Notes the application has consumed the reset signal.

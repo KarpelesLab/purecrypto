@@ -1009,7 +1009,27 @@ impl Streams {
         recv.stop_sending_sent = true;
         recv.stop_sending_pending = Some(app_error);
         self.enqueue_ready(id.0);
+        self.end_recv_if_stopped(id.0);
+        self.refresh_readable(id.0);
         Ok(())
+    }
+
+    /// Ends the receive half of `id` if the application has sent
+    /// STOP_SENDING and the final size is known
+    /// ([`RecvStream::end_if_stopped`]). The bytes it will never read count
+    /// as consumed, so the connection-level window does not leak.
+    ///
+    /// [`RecvStream::end_if_stopped`]: crate::quic::stream::RecvStream::end_if_stopped
+    fn end_recv_if_stopped(&mut self, id: u64) {
+        let unread = self
+            .map
+            .get_mut(&id)
+            .and_then(|s| s.recv.as_mut())
+            .map_or(0, |r| r.end_if_stopped());
+        if unread > 0 {
+            self.conn_consumed = self.conn_consumed.saturating_add(unread);
+            self.maybe_replenish_conn();
+        }
     }
 
     // ====================================================================
@@ -1125,6 +1145,7 @@ impl Streams {
             self.conn_consumed = self.conn_consumed.saturating_add(new_high);
             self.maybe_replenish_conn();
         }
+        self.end_recv_if_stopped(id);
         self.refresh_readable(id);
         self.reap_if_terminal(id);
         Ok(())
@@ -1184,7 +1205,9 @@ impl Streams {
         // RFC 9000 §19.4 — RESET_STREAM on a send-only stream is a
         // STREAM_STATE_ERROR.
         let recv = stream.recv.as_mut().ok_or(StreamError::StreamState)?;
-        let already_reset = matches!(recv.state, RecvState::ResetRecvd | RecvState::ResetRead);
+        // A half that is already reset, or that holds (or has delivered)
+        // the whole stream, ignores the frame and discards nothing.
+        let aborts = matches!(recv.state, RecvState::Recv | RecvState::SizeKnown);
         recv.on_reset(app_error, final_size)?;
         // The application will never read the discarded remainder of
         // the stream; count it as consumed exactly once, so the
@@ -1193,10 +1216,10 @@ impl Streams {
         // covers bytes the app read AND bytes discarded post-STOP_SENDING
         // — L-3), so a reset that follows a STOP_SENDING does not
         // double-count the already-credited discards.
-        let discarded = if already_reset {
-            0
-        } else {
+        let discarded = if aborts {
             final_size.saturating_sub(recv.conn_fc_credited)
+        } else {
+            0
         };
         // Record the credit on the stream before releasing the borrow so
         // any later reset re-credits nothing.
@@ -1206,10 +1229,11 @@ impl Streams {
         if new_high > 0 {
             self.stream_high_offset.insert(id, final_size);
         }
-        if !already_reset {
+        if aborts {
             self.conn_consumed = self.conn_consumed.saturating_add(discarded);
             self.maybe_replenish_conn();
         }
+        self.end_recv_if_stopped(id);
         self.refresh_readable(id);
         self.reap_if_terminal(id);
         Ok(())
@@ -1312,6 +1336,7 @@ impl Streams {
         if let Some(stream) = self.map.get_mut(&id)
             && let Some(recv) = stream.recv.as_mut()
             && recv.max_data > limit
+            && matches!(recv.state, RecvState::Recv)
         {
             recv.max_data_pending = true;
             self.enqueue_ready(id);
@@ -1370,10 +1395,11 @@ impl Streams {
         // the reset path credits only the not-yet-credited remainder.
         recv.conn_fc_credited = recv.conn_fc_credited.saturating_add(copied as u64);
         // Stream-level replenishment, anchored on the consumed offset.
-        // A reset stream needs no further credit (its final size is
-        // known and its data was discarded).
+        // Once the final size is known (FIN or reset) the peer has all the
+        // credit it can use, and a MAX_STREAM_DATA still queued would only
+        // delay the stream's retirement.
         let r_window = recv.window;
-        if r_window > 0 && !matches!(recv.state, RecvState::ResetRecvd | RecvState::ResetRead) {
+        if r_window > 0 && matches!(recv.state, RecvState::Recv) {
             let r_threshold = r_window * REPLENISH_RATIO_NUM / REPLENISH_RATIO_DEN.max(1);
             if recv.read_off + r_threshold > recv.max_data_announced {
                 let new_max = recv.read_off.saturating_add(r_window);
@@ -1513,6 +1539,11 @@ impl Streams {
                 StreamPop::Frame { frame, more } => {
                     if more {
                         self.enqueue_ready(id);
+                    } else if !matches!(frame, PoppedFrame::Stream { .. }) {
+                        // A queued control frame holds off retirement. If
+                        // both halves finished while this one waited, no
+                        // other event may come along to retire the stream.
+                        self.reap_if_terminal(id);
                     }
                     return Some(frame);
                 }
@@ -2329,6 +2360,172 @@ mod tests {
         let _ = s.read(StreamId(2), &mut buf).expect("read");
         assert!(s.map.is_empty(), "reset stream not retired");
         assert_eq!(s.peer_uni_closed, 1);
+    }
+
+    /// The read that returns the FIN of a stream longer than half its window
+    /// also crossed the replenishment threshold, and queued a
+    /// MAX_STREAM_DATA for a stream that can receive nothing more. That
+    /// blocked its retirement, and nothing retried it after the frame was
+    /// sent: the peer's stream credit was never returned. Credit is only
+    /// granted while the final size is unknown, and a stream whose last
+    /// obstacle is a queued control frame retires when that frame goes out.
+    #[test]
+    fn reading_a_long_stream_to_its_fin_retires_it() {
+        let our = params_with(1 << 16, 1 << 20, 4);
+        let peer = params_with(1 << 16, 1 << 20, 4);
+        let mut buf = [0u8; 40_000];
+
+        let mut s = Streams::new(Role::Server, &our, &peer);
+        s.on_stream(2, 0, true, &[0u8; 40_000]).expect("uni");
+        assert_eq!(s.read(StreamId(2), &mut buf).expect("read"), (40_000, true));
+        assert!(s.map.is_empty(), "finished stream not retired");
+        assert_eq!(s.peer_uni_closed, 1);
+        assert!(
+            !pop_all(&mut s)
+                .iter()
+                .any(|f| matches!(f, PoppedFrame::MaxStreamData { .. })),
+            "no credit for a stream whose final size is known"
+        );
+        // Nor when the peer claims to be blocked on it.
+        s.on_stream(6, 0, true, &[0u8; 40_000]).expect("uni");
+        s.on_stream_data_blocked(6, 10).expect("blocked");
+        assert!(pop_all(&mut s).is_empty());
+
+        // Credit queued while the stream was still open, FIN after that.
+        let mut s = Streams::new(Role::Server, &our, &peer);
+        s.on_stream(2, 0, false, &[0u8; 40_000]).expect("uni");
+        assert_eq!(
+            s.read(StreamId(2), &mut buf).expect("read"),
+            (40_000, false)
+        );
+        s.on_stream(2, 40_000, true, b"").expect("fin");
+        assert_eq!(s.read(StreamId(2), &mut buf).expect("read"), (0, true));
+        pop_all(&mut s);
+        assert!(
+            s.map.is_empty(),
+            "not retired after its last frame went out"
+        );
+        assert_eq!(s.peer_uni_closed, 1);
+    }
+
+    /// `Data Recvd` and `Data Read` are not left again (RFC 9000 §3.2). A
+    /// duplicate FIN used to move a stream the application had read to its
+    /// end back to `Data Recvd`, and a RESET_STREAM moved either state to
+    /// `Reset Recvd`: the stream was listed as readable again and retired
+    /// only if the application read a stream it was done with.
+    #[test]
+    fn late_frames_do_not_reopen_a_fully_received_stream() {
+        let our = params_with(1 << 16, 1 << 20, 4);
+        let peer = params_with(1 << 16, 1 << 20, 4);
+        let mut s = Streams::new(Role::Server, &our, &peer);
+        let mut buf = [0u8; 8];
+        let recv_state = |s: &Streams| s.map[&0].recv.as_ref().unwrap().state;
+
+        // Client bidi stream 0: our send half stays open throughout.
+        s.on_stream(0, 0, true, b"hi").expect("stream");
+        // All data received, not read yet: a reset changes nothing, the data
+        // stays readable and its credit is returned once, by the read.
+        s.on_reset(0, 9, 2).expect("late reset");
+        assert_eq!(recv_state(&s), RecvState::DataRecvd);
+        assert_eq!(s.conn_consumed, 0);
+        assert_eq!(s.read(StreamId(0), &mut buf).expect("read"), (2, true));
+        assert_eq!(&buf[..2], b"hi");
+        assert_eq!(s.conn_consumed, 2);
+
+        // Read to the end: duplicates of the FIN in every shape.
+        s.on_stream(0, 0, true, b"hi").expect("duplicate");
+        s.on_stream(0, 1, true, b"i").expect("partial duplicate");
+        s.on_stream(0, 2, true, b"").expect("bare FIN");
+        s.on_stream(0, 2, false, b"").expect("empty frame");
+        s.on_reset(0, 9, 2).expect("late reset");
+        assert_eq!(recv_state(&s), RecvState::DataRead);
+        assert_eq!(s.readable_iter().count(), 0, "listed as readable again");
+        assert_eq!((s.conn_recv_used, s.conn_consumed), (2, 2));
+        // The final size still holds.
+        assert_eq!(s.on_reset(0, 9, 3), Err(StreamError::FinalSize));
+        assert_eq!(s.on_stream(0, 2, false, b"!"), Err(StreamError::FinalSize));
+
+        // Our half completes: retired without another read.
+        s.finish(StreamId(0)).expect("finish");
+        pop_all(&mut s);
+        s.on_chunk_acked(0, 0, 0, true);
+        assert!(s.map.is_empty(), "finished stream not retired");
+        assert_eq!(s.peer_bidi_closed, 1);
+    }
+
+    /// RFC 9000 §3.5 — after our STOP_SENDING the peer may end the stream
+    /// with a FIN instead of a RESET_STREAM, if it had sent everything
+    /// already. That used to leave the receive half in `Recv` for good.
+    /// Once a stopped stream's final size is known, whichever frame or call
+    /// comes last, its receive half is done: what the application did not
+    /// read counts as consumed, once, and the stream retires.
+    #[test]
+    fn stopped_stream_ends_with_its_final_size() {
+        let our = params_with(1 << 16, 1 << 20, 4);
+        let peer = params_with(1 << 16, 1 << 20, 4);
+        type Step = fn(&mut Streams);
+        let data: Step = |s| s.on_stream(2, 0, false, &[0u8; 30]).expect("data");
+        let read: Step = |s| {
+            let (n, _) = s.read(StreamId(2), &mut [0u8; 10]).expect("read");
+            assert_eq!(n, 10);
+        };
+        let stop: Step = |s| s.stop_sending(StreamId(2), 5).expect("stop");
+        let bare_fin: Step = |s| s.on_stream(2, 30, true, b"").expect("FIN");
+        let data_fin: Step = |s| s.on_stream(2, 30, true, &[0u8; 50]).expect("FIN");
+        let gap_fin: Step = |s| s.on_stream(2, 60, true, &[0u8; 20]).expect("FIN");
+        let reset: Step = |s| s.on_reset(2, 5, 80).expect("reset");
+        let cases: [(&str, u64, &[Step]); 8] = [
+            ("stop, bare FIN", 30, &[data, stop, bare_fin]),
+            ("stop, data and FIN", 80, &[data, read, stop, data_fin]),
+            ("stop, FIN past a gap", 80, &[data, read, stop, gap_fin]),
+            ("stop, reset", 80, &[data, read, stop, reset]),
+            ("unread complete stream, stop", 30, &[data, bare_fin, stop]),
+            ("half-read stream, stop", 80, &[data, data_fin, read, stop]),
+            ("size known past a gap, stop", 80, &[data, gap_fin, stop]),
+            ("unobserved reset, stop", 80, &[data, read, reset, stop]),
+        ];
+        for (name, size, steps) in cases {
+            let mut s = Streams::new(Role::Server, &our, &peer);
+            for step in steps {
+                step(&mut s);
+            }
+            assert_eq!(s.readable_iter().count(), 0, "{name}: still readable");
+            let stops = pop_all(&mut s)
+                .iter()
+                .filter(|f| matches!(f, PoppedFrame::StopSending { id: 2, code: 5 }))
+                .count();
+            assert_eq!(stops, 1, "{name}: STOP_SENDING");
+            assert!(s.map.is_empty(), "{name}: not retired");
+            assert_eq!(s.peer_uni_closed, 1, "{name}");
+            assert_eq!(
+                (s.conn_recv_used, s.conn_consumed),
+                (size, size),
+                "{name}: credit"
+            );
+            // Retransmissions the peer had in flight are ignored.
+            s.on_stream(2, 0, false, &[0u8; 30]).expect("late data");
+            assert_eq!(s.conn_consumed, size, "{name}: credit counted twice");
+        }
+
+        // With our send half still open the stream stays, its receive half
+        // done: nothing to read, no end of stream reported, late frames
+        // ignored.
+        let mut s = Streams::new(Role::Server, &our, &peer);
+        s.on_stream(0, 0, false, b"hello").expect("data");
+        s.stop_sending(StreamId(0), 5).expect("stop");
+        s.on_stream(0, 5, true, b" world").expect("FIN");
+        s.on_stream(0, 5, true, b" world").expect("duplicate");
+        s.on_reset(0, 5, 11).expect("late reset");
+        assert_eq!(s.readable_iter().count(), 0);
+        assert_eq!((s.conn_recv_used, s.conn_consumed), (11, 11));
+        let mut buf = [0u8; 16];
+        assert_eq!(s.read(StreamId(0), &mut buf).expect("read"), (0, false));
+        assert_eq!(s.write(StreamId(0), b"reply").expect("write"), 5);
+        s.finish(StreamId(0)).expect("finish");
+        pop_all(&mut s);
+        s.on_chunk_acked(0, 0, 5, true);
+        assert!(s.map.is_empty());
+        assert_eq!(s.peer_bidi_closed, 1);
     }
 
     #[test]
