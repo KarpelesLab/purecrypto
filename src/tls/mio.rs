@@ -8,11 +8,14 @@
 //!   alongside your socket.
 //! - [`drive_handshake`] runs a [`Connection`] handshake to
 //!   completion against a non-blocking, mio-registered socket, registering the
-//!   signer fd on demand when the engine asks for it.
+//!   signer fd on demand when the engine asks for it;
+//!   [`drive_handshake_deadline`] does so within a time limit, which a server
+//!   facing untrusted clients needs.
 //!
 //! TLS only (stream transport); drive DTLS manually.
 
 use std::io::{self, Read, Write};
+use std::time::Instant;
 
 use super::{Connection, Error, Step};
 
@@ -74,6 +77,17 @@ impl ::mio::event::Source for SignerSource {
 /// The socket must already be non-blocking (e.g. `mio::net::TcpStream`). On
 /// return, the socket has been deregistered from `poll`; the caller may
 /// re-register it for application I/O.
+///
+/// This blocks the calling thread until the handshake ends, and **has no time
+/// limit**: a peer that stays connected and silent holds it forever. Use
+/// [`drive_handshake_deadline`] unless the peer is trusted or something else
+/// closes the socket.
+///
+/// `poll` must be dedicated to this socket while the function runs. It waits
+/// on `poll` with a private event buffer and discards every event it
+/// receives, so the (edge-triggered) readiness of any other source registered
+/// there would be lost. To run a handshake inside an event loop that serves
+/// other sources, call [`Connection::drive`] from that loop instead.
 pub fn drive_handshake<S>(
     conn: &mut Connection,
     sock: &mut S,
@@ -84,13 +98,73 @@ pub fn drive_handshake<S>(
 where
     S: ::mio::event::Source + Read + Write,
 {
+    drive_handshake_inner(conn, sock, poll, sock_token, signer_token, None)
+}
+
+/// [`drive_handshake`] with a time limit: fails with
+/// [`io::ErrorKind::TimedOut`] if the handshake has not completed by
+/// `deadline`, whether the time went into waiting for the peer, for the
+/// signing device, or into a peer trickling bytes. `conn` cannot be resumed
+/// after that; drop it with the socket.
+///
+/// The requirements on `sock`, `poll` and the tokens are those of
+/// [`drive_handshake`].
+pub fn drive_handshake_deadline<S>(
+    conn: &mut Connection,
+    sock: &mut S,
+    poll: &mut ::mio::Poll,
+    sock_token: ::mio::Token,
+    signer_token: ::mio::Token,
+    deadline: Instant,
+) -> io::Result<()>
+where
+    S: ::mio::event::Source + Read + Write,
+{
+    drive_handshake_inner(conn, sock, poll, sock_token, signer_token, Some(deadline))
+}
+
+/// Waits on `poll`, failing with `TimedOut` once `deadline` has passed.
+fn wait(
+    poll: &mut ::mio::Poll,
+    events: &mut ::mio::Events,
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    let timeout = match deadline {
+        Some(d) => Some(check_deadline(d)?),
+        None => None,
+    };
+    poll.poll(events, timeout)
+}
+
+/// The time left until `deadline`, or `TimedOut` when there is none.
+fn check_deadline(deadline: Instant) -> io::Result<core::time::Duration> {
+    match deadline.checked_duration_since(Instant::now()) {
+        Some(left) if !left.is_zero() => Ok(left),
+        _ => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "TLS handshake deadline passed",
+        )),
+    }
+}
+
+fn drive_handshake_inner<S>(
+    conn: &mut Connection,
+    sock: &mut S,
+    poll: &mut ::mio::Poll,
+    sock_token: ::mio::Token,
+    signer_token: ::mio::Token,
+    deadline: Option<Instant>,
+) -> io::Result<()>
+where
+    S: ::mio::event::Source + Read + Write,
+{
     use ::mio::{Events, Interest};
 
     poll.registry()
         .register(sock, sock_token, Interest::READABLE | Interest::WRITABLE)?;
     let mut events = Events::with_capacity(8);
 
-    let result = drive_loop(conn, sock, poll, &mut events, sock_token, signer_token);
+    let result = drive_loop(conn, sock, poll, &mut events, signer_token, deadline);
 
     // A protocol failure leaves the fatal alert describing it queued in the
     // engine (`feed`/`drive` return before the loop's next `WantWrite`).
@@ -123,16 +197,24 @@ fn drive_loop<S>(
     sock: &mut S,
     poll: &mut ::mio::Poll,
     events: &mut ::mio::Events,
-    sock_token: ::mio::Token,
     signer_token: ::mio::Token,
+    deadline: Option<Instant>,
 ) -> io::Result<()>
 where
     S: ::mio::event::Source + Read + Write,
 {
-    let _ = (sock_token, signer_token);
+    let _ = signer_token;
     let mut buf = [0u8; 16 * 1024];
     loop {
-        match conn.drive().map_err(ioerr)? {
+        let step = conn.drive().map_err(ioerr)?;
+        // Checked on every step, not only when about to wait: a peer whose
+        // next byte is always there already must not extend the handshake.
+        if let Some(d) = deadline
+            && !matches!(step, Step::Complete)
+        {
+            check_deadline(d)?;
+        }
+        match step {
             Step::Complete => return Ok(()),
             Step::WantWrite => {
                 let out = conn.pop().map_err(ioerr)?;
@@ -142,7 +224,7 @@ where
                         Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                         Ok(n) => off += n,
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            poll.poll(events, None)?;
+                            wait(poll, events, deadline)?;
                         }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                         Err(e) => return Err(e),
@@ -167,7 +249,9 @@ where
                             fed += conn.feed(&buf[fed..n]).map_err(ioerr)?;
                         }
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => poll.poll(events, None)?,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        wait(poll, events, deadline)?;
+                    }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(e) => return Err(e),
                 }
@@ -185,7 +269,7 @@ where
                         .register(&mut src, signer_token, ::mio::Interest::READABLE)?;
                     let mut sev = ::mio::Events::with_capacity(4);
                     loop {
-                        spoll.poll(&mut sev, None)?;
+                        wait(&mut spoll, &mut sev, deadline)?;
                         if sev.iter().any(|ev| ev.token() == signer_token) {
                             break;
                         }

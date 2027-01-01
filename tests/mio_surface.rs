@@ -14,6 +14,8 @@ use purecrypto::ec::{BoxedEcdsaPrivateKey, CurveId};
 use purecrypto::hash::Sha256;
 use purecrypto::rng::{HmacDrbg, OsRng};
 use purecrypto::tls::mio::drive_handshake;
+#[cfg(unix)]
+use purecrypto::tls::mio::drive_handshake_deadline;
 use purecrypto::tls::{Config, Connection, RootCertStore, SigningKey};
 use purecrypto::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
 
@@ -82,6 +84,89 @@ fn final_flight_followed_by_eof() {
     let mut fresh = Connection::server(&cfg).unwrap();
     let err = drive_handshake(&mut fresh, &mut sock, &mut poll, SOCK, SIGNER).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+}
+
+/// TLSAPI-7: a peer that connects and then says nothing (or stops half-way
+/// through its ClientHello) must not hold the thread past the deadline. Over
+/// a socket pair, so nothing here depends on the timing of a connect.
+#[cfg(unix)]
+#[test]
+fn silent_peer_times_out() {
+    use std::time::{Duration, Instant};
+
+    let (key, leaf) = server_identity(b"mio-silent", "mio.example");
+    let cfg = Config::builder()
+        .tls_only()
+        .rng(Arc::new(OsRng))
+        .identity(vec![leaf.clone()], SigningKey::Ecdsa(key))
+        .build();
+    let hello = Connection::client(&client_config(leaf, "mio.example"))
+        .unwrap()
+        .pop()
+        .unwrap();
+    for prefix in [0, 3, hello.len() / 2] {
+        let mut server = Connection::server(&cfg).unwrap();
+        let (mut peer, mut sock) = mio::net::UnixStream::pair().unwrap();
+        peer.write_all(&hello[..prefix]).unwrap();
+        let mut poll = Poll::new().unwrap();
+        let limit = Duration::from_millis(100);
+        let start = Instant::now();
+        let err = drive_handshake_deadline(
+            &mut server,
+            &mut sock,
+            &mut poll,
+            SOCK,
+            SIGNER,
+            start + limit,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() >= limit);
+        // The socket was deregistered, as on every other outcome.
+        poll.registry()
+            .register(&mut sock, SOCK, Interest::READABLE)
+            .unwrap();
+        drop(peer);
+    }
+}
+
+/// A deadline that leaves enough time changes nothing, and one that already
+/// passed fails even though the peer's bytes are waiting.
+#[cfg(unix)]
+#[test]
+fn handshake_within_the_deadline() {
+    use std::time::{Duration, Instant};
+
+    let (key, leaf) = server_identity(b"mio-deadline", "mio.example");
+    let cfg = Config::builder()
+        .tls_only()
+        .rng(Arc::new(OsRng))
+        .identity(vec![leaf.clone()], SigningKey::Ecdsa(key))
+        .build();
+    let client_cfg = client_config(leaf, "mio.example");
+    for late in [false, true] {
+        let mut client = Connection::client(&client_cfg).unwrap();
+        let mut server = Connection::server(&cfg).unwrap();
+        server.feed(&client.pop().unwrap()).unwrap();
+        client.feed(&server.pop().unwrap()).unwrap();
+        let (mut peer, mut sock) = mio::net::UnixStream::pair().unwrap();
+        peer.write_all(&client.pop().unwrap()).unwrap();
+        let mut poll = Poll::new().unwrap();
+        let now = Instant::now();
+        let deadline = if late {
+            now
+        } else {
+            now + Duration::from_secs(60)
+        };
+        let res =
+            drive_handshake_deadline(&mut server, &mut sock, &mut poll, SOCK, SIGNER, deadline);
+        if late {
+            assert_eq!(res.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        } else {
+            res.unwrap();
+        }
+        assert_eq!(server.is_handshake_complete(), !late);
+    }
 }
 
 /// Encrypt+send one application message over a non-blocking mio socket.
