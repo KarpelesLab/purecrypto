@@ -572,14 +572,18 @@ mod volatile {
     /// Test helper: marks the entire capacity of `v` as live, so a test can
     /// inspect the bytes that `zero_uninit` wrote into the spare capacity.
     #[cfg(all(test, feature = "alloc"))]
-    pub(super) fn expose_capacity(v: &mut alloc::vec::Vec<u8>) {
+    pub(crate) fn expose_capacity(v: &mut alloc::vec::Vec<u8>) {
         let cap = v.capacity();
-        // SAFETY: the caller has just zeroized `v`, which initialised every
-        // byte of its capacity with a volatile store; every `u8` bit pattern
-        // is valid, so all `cap` elements are initialised.
+        // SAFETY: the caller has written every byte of the capacity of `v`,
+        // by zeroizing it (volatile stores over the whole capacity) or by
+        // filling it before truncating it; every `u8` bit pattern is valid,
+        // so all `cap` elements are initialised.
         unsafe { v.set_len(cap) };
     }
 }
+
+#[cfg(all(test, feature = "sdith"))]
+pub(crate) use volatile::expose_capacity;
 
 #[cfg(test)]
 mod tests {

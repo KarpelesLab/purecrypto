@@ -237,6 +237,14 @@ fn hash_piop<const N: usize>(
     x.finish_into(&mut out[..2 * lb]);
 }
 
+/// Cuts the VOLE rows `u` down to the first `ly` bytes (row `u_0`), wiping
+/// the others first: `truncate` alone leaves them in the spare capacity, and
+/// any `u_e` gives `u_0`, hence the witness, from the public signature.
+pub(super) fn keep_first_row(u: &mut Vec<u8>, ly: usize) {
+    crate::zeroize::Zeroize::zeroize(&mut u[ly..]);
+    u.truncate(ly);
+}
+
 /// `Sign(sk, msg)` with `entropy = salt ‖ root_seed` (`2λ/8` bytes).
 pub(crate) fn sign<const N: usize>(
     p: &Params,
@@ -270,8 +278,8 @@ pub(crate) fn sign<const N: usize>(
             }
         }
     }
-    u.truncate(ly);
-    let u_flat = u;
+    keep_first_row(&mut u, ly);
+    let mut u_flat = u;
     let mut v_trans = transpose::<N>(p, &v);
     crate::zeroize::Zeroize::zeroize(&mut v[..]);
     drop(v);
@@ -308,7 +316,7 @@ pub(crate) fn sign<const N: usize>(
         c[i] = Gf::sum_pow2(&v_trans[cz_off + i * p.lambda..cz_off + (i + 1) * p.lambda]);
         l[i] = Gf::load(&u_flat[cz_byte + i * lb..]);
     }
-    let random = [l[2], c[2].add(&l[1]), c[1].add(&l[0]), c[0]];
+    let mut random = [l[2], c[2].add(&l[1]), c[1].add(&l[0]), c[0]];
 
     let wb = p.wit_bytes();
     {
@@ -397,17 +405,18 @@ pub(crate) fn sign<const N: usize>(
         commit_with(p, &bc, &ggm_salt, node, &mut sig[lay.coms + i * 2 * lb..]);
     }
 
-    // Wipe the secret intermediates.
-    let mut u_flat = u_flat;
-    crate::zeroize::Zeroize::zeroize(&mut u_flat[..]);
+    // Wipe the secret intermediates. `u_flat`, `cur` and `next` held more
+    // elements than they do now: wipe their whole capacity.
+    crate::zeroize::Zeroize::zeroize(&mut u_flat);
     crate::zeroize::Zeroize::zeroize(&mut v_trans[..]);
     crate::zeroize::Zeroize::zeroize(&mut inputs[..]);
     crate::zeroize::Zeroize::zeroize(&mut cv[..]);
-    crate::zeroize::Zeroize::zeroize(&mut cur[..]);
-    crate::zeroize::Zeroize::zeroize(&mut next[..]);
+    crate::zeroize::Zeroize::zeroize(&mut cur);
+    crate::zeroize::Zeroize::zeroize(&mut next);
     crate::zeroize::Zeroize::zeroize(&mut result);
     crate::zeroize::Zeroize::zeroize(&mut c);
     crate::zeroize::Zeroize::zeroize(&mut l);
+    crate::zeroize::Zeroize::zeroize(&mut random);
 }
 
 /// `Verify(pk, msg, sig)`.

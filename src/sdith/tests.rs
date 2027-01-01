@@ -257,6 +257,18 @@ impl crate::rng::RngCore for StuckRng {
 impl crate::rng::CryptoRng for StuckRng {}
 
 #[test]
+fn dropped_vole_rows_are_wiped() {
+    // Any surviving row, with the signature, gives the whole witness.
+    let mut u = alloc::vec![0xa5u8; 5 * 16];
+    assert_eq!(u.capacity(), 5 * 16);
+    super::scheme::keep_first_row(&mut u, 16);
+    assert_eq!(u, [0xa5; 16]);
+    crate::zeroize::expose_capacity(&mut u);
+    assert_eq!(u.len(), 5 * 16);
+    assert!(u[16..].iter().all(|&b| b == 0));
+}
+
+#[test]
 fn signing_is_hedged_against_rng_repeats() {
     use crate::hash::Sha256;
     use crate::rng::HmacDrbg;
