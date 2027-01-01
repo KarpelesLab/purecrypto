@@ -348,6 +348,11 @@ check('keygen tool produced a public key PEM', /BEGIN PUBLIC KEY/.test(toolsText
 
 const pub = $('#tools .results .out:last-child');
 const copyPublic = pub.querySelector('.mini');
+check('public and private key actions have distinct names',
+  copyPublic.getAttribute('aria-label') === 'Copy public key'
+  && !!$('#tools button[aria-label="Download public key"]')
+  && !!$('#tools button[aria-label="Copy private key"]')
+  && !!$('#tools button[aria-label="Download private key"]'));
 clipboard({ async writeText() { throw new Error('denied'); } });
 copyPublic.click();
 await sleep(0);
@@ -365,6 +370,8 @@ check('clearing the generated keys removes both outputs', !$('#tools .results'))
 const chooseRsa = async () => {
   [...doc.querySelectorAll('#tools .algo')].find((b) => b.textContent.trim() === 'RSA').click();
   await sleep(0);
+  const selected = doc.querySelectorAll('#tools [role=group][aria-label="Key algorithm"] [aria-pressed=true]');
+  check('RSA is the only selected algorithm', selected.length === 1 && selected[0].textContent.trim() === 'RSA');
 };
 await chooseRsa();
 $('#tools .gen').click();
@@ -406,6 +413,8 @@ check('CSR reports verified signature and public key pin', $('#tools .summary').
   && requestPin.startsWith('sha256//'));
 [...doc.querySelectorAll('#tools button')].find((b) => b.textContent.trim() === 'Verify a request').click();
 await sleep(0);
+check('CSR action reports verification mode', $('#tools .seg [aria-pressed=true]')?.textContent === 'Verify a request'
+  && $('#tools .seg [aria-pressed=false]')?.textContent === 'Create');
 await setValue('csr-text', signedRequest);
 $('#tools .build').click();
 await sleep(0);

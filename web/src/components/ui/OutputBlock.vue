@@ -22,8 +22,10 @@ function download() {
     <div class="out-head">
       <span class="tag" :class="tone">{{ label }}</span>
       <div class="acts" v-if="value">
-        <button class="mini" @click="copy(value)">{{ copied ? '✓ copied' : 'copy' }}</button>
-        <button v-if="filename" class="mini" @click="download">download</button>
+        <button class="mini" :aria-label="(copied ? 'Copied ' : 'Copy ') + label" @click="copy(value)">
+          {{ copied ? '✓ copied' : 'copy' }}
+        </button>
+        <button v-if="filename" class="mini" :aria-label="'Download ' + label" @click="download">download</button>
       </div>
     </div>
     <p v-if="copyError" role="alert" class="err mono">{{ copyError }}</p>

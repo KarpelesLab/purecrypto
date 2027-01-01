@@ -99,9 +99,9 @@ const spkiUrl = computed(() => result.value ? 'data:application/octet-stream;bas
 
 <template>
   <div class="tool">
-    <div class="seg">
-      <button :class="{ on: !inspecting }" @click="inspecting = false">Create</button>
-      <button :class="{ on: inspecting }" @click="inspecting = true">Verify a request</button>
+    <div class="seg" role="group" aria-label="Request action">
+      <button :class="{ on: !inspecting }" :aria-pressed="!inspecting" @click="inspecting = false">Create</button>
+      <button :class="{ on: inspecting }" :aria-pressed="inspecting" @click="inspecting = true">Verify a request</button>
     </div>
     <template v-if="inspecting">
       <div>
@@ -130,18 +130,19 @@ const spkiUrl = computed(() => result.value ? 'data:application/octet-stream;bas
 
       <p class="hint">Separate names with commas. Use DNS names, IPv4 or IPv6 addresses,
         <code>email:ops@example.com</code> or <code>URI:https://example.com/</code>.</p>
-      <div class="seg">
-        <button :class="{ on: source === 'generate' }" @click="source = 'generate'">Generate a new key</button>
-        <button :class="{ on: source === 'provide' }" @click="source = 'provide'">Use my own key</button>
+      <div class="seg" role="group" aria-label="Key source">
+        <button :class="{ on: source === 'generate' }" :aria-pressed="source === 'generate'" @click="source = 'generate'">Generate a new key</button>
+        <button :class="{ on: source === 'provide' }" :aria-pressed="source === 'provide'" @click="source = 'provide'">Use my own key</button>
       </div>
 
       <div v-if="source === 'generate'" class="keybox">
-        <div class="algos">
+        <div class="algos" role="group" aria-label="Key algorithm">
           <button
             v-for="g in GEN"
             :key="g.kind"
             class="algo"
             :class="{ active: genKind === g.kind }"
+            :aria-pressed="genKind === g.kind"
             @click="pickGen(g)"
           >
             {{ g.name }}

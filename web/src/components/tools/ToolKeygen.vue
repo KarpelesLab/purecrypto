@@ -48,12 +48,13 @@ async function createKey() {
 
 <template>
   <div class="tool">
-    <div class="algos">
+    <div class="algos" role="group" aria-label="Key algorithm">
       <button
         v-for="a in ALGOS"
         :key="a.kind"
         class="algo"
         :class="{ active: kind === a.kind }"
+        :aria-pressed="kind === a.kind"
         @click="pickAlgo(a)"
       >
         {{ a.name }}
