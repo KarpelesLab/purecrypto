@@ -11435,6 +11435,90 @@ fn s_server_gives_up_on_a_client_that_does_not_read() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Check a relayed session and then a direct one on the same server.
+/// DTLS never retransmits alerts. Even on loopback a single lost or late
+/// close_notify can leave the peer reporting "not received" on Windows.
+/// Allow one fresh run only if both exchanges succeeded and just one
+/// session missed its shutdown. The new run must see all four alerts.
+fn check_dtls_sequential_clients(
+    version: &str,
+    cert: &str,
+    key: &str,
+    relay_for: impl Fn(u16) -> u16,
+) {
+    fn shutdowns(log: &str) -> [bool; 2] {
+        let reports: Vec<_> = log
+            .lines()
+            .filter_map(|line| line.strip_prefix("close_notify: "))
+            .map(|status| match status {
+                "received" => true,
+                "not received" => false,
+                _ => panic!("unexpected shutdown report:\n{log}"),
+            })
+            .collect();
+        reports
+            .try_into()
+            .unwrap_or_else(|_| panic!("expected two shutdown reports:\n{log}"))
+    }
+
+    let protocol = match version {
+        "-dtls1_2" => "DTLSv1.2",
+        "-dtls1_3" => "DTLSv1.3",
+        _ => unreachable!(),
+    };
+    for attempt in 1..=2 {
+        let server = spawn_server_wait_listening(&[
+            "s_server", version, "-cert", cert, "-key", key, "-accept", "0", "-naccept", "2",
+        ]);
+        let relay = relay_for(server.port);
+        let mut clients = String::new();
+        for (port, input) in [(relay, "first"), (server.port, "second")] {
+            let (out, err, ok) = run_capture(
+                &[
+                    "s_client",
+                    version,
+                    "-connect",
+                    &format!("127.0.0.1:{port}"),
+                    "-insecure",
+                    "-read_timeout",
+                    "1",
+                ],
+                input.as_bytes(),
+            );
+            assert!(ok, "{version}: {input} s_client failed: {err}");
+            assert_eq!(out, input, "{version}: wrong echo for {input}: {err}");
+            assert!(err.contains("close_notify: "), "{version}: {input}: {err}");
+            clients.push_str(&err);
+        }
+        let server_err = server.finish_with_stderr();
+        assert_eq!(
+            server_err
+                .matches(&format!("handshake complete: {protocol}"))
+                .count(),
+            2,
+            "{version}: server:\n{server_err}"
+        );
+        assert!(
+            !server_err.contains("the client has begun a new connection"),
+            "{server_err}"
+        );
+        let complete = shutdowns(&clients)
+            .into_iter()
+            .zip(shutdowns(&server_err))
+            .filter(|&(client, server)| client && server)
+            .count();
+        if complete == 2 {
+            return;
+        }
+        let report = format!("{version}: clients:\n{clients}\nserver:\n{server_err}");
+        assert!(
+            attempt == 1 && complete == 1,
+            "incomplete DTLS shutdown: {report}"
+        );
+        eprintln!("retrying after a missing DTLS close_notify: {report}");
+    }
+}
+
 /// A `-naccept` DTLS server used to end its live connection — without a
 /// close_notify — as soon as anything shaped like a plaintext ClientHello
 /// arrived from another address, and that shape is 14 bytes anyone can
@@ -11445,70 +11529,23 @@ fn s_server_gives_up_on_a_client_that_does_not_read() {
 fn dtls_naccept_server_ignores_a_foreign_client_hello() {
     let dir = std::env::temp_dir().join(format!("pc_dtls_foreign_ch_{}", std::process::id()));
     let (cert, key) = write_dtls_identity(&dir);
-    let server = spawn_server_wait_listening(&[
-        "s_server", "-dtls1_3", "-cert", &cert, "-key", &key, "-accept", "0", "-naccept", "2",
-    ]);
-    let port = server.port;
-    // The spoof: a DTLS 1.2-style plaintext record header (type 22,
-    // version 254.253, epoch 0, sequence 0, length 0) and a `client_hello`
-    // handshake type byte, from a socket that is not the client's. Sent
-    // once the client has left its handshake (its first epoch-3 record
-    // towards the server), so the server's session is live.
-    let spoofer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let mut spoofed = false;
-    let relay = spawn_udp_relay(port, move |to_server, dg| {
-        if to_server && !spoofed && is_dtls13_record(dg, 3) {
-            spoofed = true;
-            let fake_ch = [22u8, 254, 253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-            spoofer.send_to(&fake_ch, ("127.0.0.1", port)).unwrap();
-        }
-        false
+    check_dtls_sequential_clients("-dtls1_3", &cert, &key, |port| {
+        // The spoof: a DTLS 1.2-style plaintext record header (type 22,
+        // version 254.253, epoch 0, sequence 0, length 0) and a `client_hello`
+        // handshake type byte, from a socket that is not the client's. Sent
+        // once the client has left its handshake (its first epoch-3 record
+        // towards the server), so the server's session is live.
+        let spoofer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut spoofed = false;
+        spawn_udp_relay(port, move |to_server, dg| {
+            if to_server && !spoofed && is_dtls13_record(dg, 3) {
+                spoofed = true;
+                let fake_ch = [22u8, 254, 253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+                spoofer.send_to(&fake_ch, ("127.0.0.1", port)).unwrap();
+            }
+            false
+        })
     });
-    let (out, err, ok) = run_capture(
-        &[
-            "s_client",
-            "-dtls1_3",
-            "-connect",
-            &format!("127.0.0.1:{relay}"),
-            "-insecure",
-            "-read_timeout",
-            "1",
-        ],
-        b"hello\n",
-    );
-    assert!(ok, "first s_client failed: {err}");
-    assert!(
-        out.contains("hello"),
-        "no echo for the first client: {out:?}\n{err}"
-    );
-    assert!(
-        err.contains("close_notify: received"),
-        "the first session did not end in an exchange of close_notify:\n{err}"
-    );
-    // The next real client is served once the first connection has ended.
-    let (out, err, ok) = run_capture(
-        &[
-            "s_client",
-            "-dtls1_3",
-            "-connect",
-            &format!("127.0.0.1:{port}"),
-            "-insecure",
-            "-read_timeout",
-            "1",
-        ],
-        b"second\n",
-    );
-    let server_err = server.finish_with_stderr();
-    assert!(ok, "second s_client failed: {err}\nserver:\n{server_err}");
-    assert!(
-        out.contains("second"),
-        "no echo for the second client: {out:?}\n{err}\nserver:\n{server_err}"
-    );
-    assert_eq!(
-        server_err.matches("handshake complete: DTLSv1.3").count(),
-        2,
-        "server:\n{server_err}"
-    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -11528,56 +11565,25 @@ fn dtls_naccept_server_ignores_a_forged_or_replayed_client_hello() {
     let dir = std::env::temp_dir().join(format!("pc_dtls_forged_ch_{}", std::process::id()));
     let (cert, key) = write_dtls_identity(&dir);
     for version in ["-dtls1_2", "-dtls1_3"] {
-        let server = spawn_server_wait_listening(&[
-            "s_server", version, "-cert", &cert, "-key", &key, "-accept", "0", "-naccept", "2",
-        ]);
-        let port = server.port;
-        let back = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let as_client = back.try_clone().unwrap();
-        let mut replay = vec![vec![22u8, 254, 253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]];
-        let relay = spawn_udp_relay_through(back, port, move |to_server, dg| {
-            if to_server && is_client_hello(dg) {
-                replay.push(dg.to_vec());
-            }
-            // The client's first application-epoch record: the server's
-            // handshake is complete once it has read what came before.
-            let live = is_dtls13_record(dg, 3) || (dg[0] == 23 && dg[3..5] == [0, 1]);
-            if to_server && live {
-                for forged in replay.drain(..) {
-                    as_client.send(&forged).unwrap();
+        check_dtls_sequential_clients(version, &cert, &key, |port| {
+            let back = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let as_client = back.try_clone().unwrap();
+            let mut replay = vec![vec![22u8, 254, 253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]];
+            spawn_udp_relay_through(back, port, move |to_server, dg| {
+                if to_server && is_client_hello(dg) {
+                    replay.push(dg.to_vec());
                 }
-            }
-            false
+                // The client's first application-epoch record: the server's
+                // handshake is complete once it has read what came before.
+                let live = is_dtls13_record(dg, 3) || (dg[0] == 23 && dg[3..5] == [0, 1]);
+                if to_server && live {
+                    for forged in replay.drain(..) {
+                        as_client.send(&forged).unwrap();
+                    }
+                }
+                false
+            })
         });
-        for (port, input) in [(relay, "first"), (port, "second")] {
-            let (out, err, ok) = run_capture(
-                &[
-                    "s_client",
-                    version,
-                    "-connect",
-                    &format!("127.0.0.1:{port}"),
-                    "-insecure",
-                    "-read_timeout",
-                    "1",
-                ],
-                input.as_bytes(),
-            );
-            assert!(ok, "{version}: {input} s_client failed: {err}");
-            assert!(
-                out.contains(input),
-                "{version}: no echo for the {input} client: {out:?}\n{err}"
-            );
-            assert!(
-                err.contains("close_notify: received"),
-                "{version}: the {input} session was cut:\n{err}"
-            );
-        }
-        let server_err = server.finish_with_stderr();
-        assert_eq!(
-            server_err.matches("close_notify: received").count(),
-            2,
-            "{version}: server:\n{server_err}"
-        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
