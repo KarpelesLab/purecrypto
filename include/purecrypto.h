@@ -798,6 +798,25 @@ pc_status pc_csr_create_ed25519_pem(const PcEd25519Key *ed_key,
 /* ---- CRL ---- */
 PcCrl *pc_crl_from_pem(const uint8_t *pem, size_t len);
 PcCrl *pc_crl_from_der(const uint8_t *der, size_t len);
+/* The list's thisUpdate / nextUpdate as Unix seconds. nextUpdate is optional:
+ * without it pc_crl_next_update returns PC_OK with *has_next == 0.
+ * PC_BAD_ENCODING when a field does not decode to a time from 1970 on. */
+pc_status pc_crl_this_update(const PcCrl *crl, uint64_t *unix_out);
+pc_status pc_crl_next_update(const PcCrl *crl, uint64_t *unix_out, int32_t *has_next);
+/* Authenticate the CRL as the current list of the CA in `issuer`, at
+ * `now_unix` (Unix seconds, e.g. time(NULL)). PC_OK only if
+ *   - the signature verifies under the issuer's key (algorithm and key size
+ *     as for pc_cert_verify),
+ *   - the CRL's issuer name is the certificate's subject name,
+ *   - the certificate's keyUsage, when present, includes cRLSign, and
+ *   - thisUpdate <= now_unix <= nextUpdate;
+ * PC_VERIFICATION otherwise. `issuer` itself must already be trusted: its
+ * chain and validity period are not checked. A CRL without nextUpdate never
+ * goes stale here; refuse it with pc_crl_next_update if you need a bound. */
+pc_status pc_crl_verify_at(const PcCrl *crl, const PcCert *issuer, uint64_t now_unix);
+/* Checks the signature ONLY. An old list replayed from before a revocation,
+ * or one issued under another name with the same key, returns PC_OK. Use
+ * pc_crl_verify_at before acting on pc_crl_is_revoked. */
 pc_status pc_crl_verify_with(const PcCrl *crl, const PcCert *issuer);
 /* Returns 1 (revoked), 0 (not revoked), or -1 on a CRL parse error. */
 int pc_crl_is_revoked(const PcCrl *crl, const uint8_t *serial_be, size_t len);

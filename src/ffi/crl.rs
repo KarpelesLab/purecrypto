@@ -2,8 +2,9 @@
 
 use alloc::boxed::Box;
 
-use super::common::{PcStatus, guard, slice};
+use super::common::{PcStatus, guard, slice, zero_out};
 use super::x509::PcCert;
+use crate::signature_registry::SignaturePolicy;
 use crate::x509::CertificateRevocationList;
 
 /// An opaque CRL.
@@ -46,9 +47,108 @@ pub unsafe extern "C" fn pc_crl_from_der(der: *const u8, len: usize) -> *mut PcC
     })
 }
 
-/// Verifies that the CRL's outer signature was produced by the subject
-/// public key in `issuer`. Returns [`PcStatus::Ok`] on a valid signature,
-/// [`PcStatus::Verification`] otherwise.
+/// Writes `thisUpdate` to `*unix_out` as seconds since the Unix epoch.
+/// Returns [`PcStatus::BadEncoding`] when the field does not decode to a time
+/// from 1970 on.
+///
+/// # Safety
+/// All pointers valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pc_crl_this_update(crl: *const PcCrl, unix_out: *mut u64) -> PcStatus {
+    guard(|| {
+        unsafe { zero_out(unix_out) };
+        if crl.is_null() || unix_out.is_null() {
+            return PcStatus::NullPointer;
+        }
+        let time = unsafe { &*crl }.0.this_update().ok();
+        let Some(unix) = time.and_then(|t| t.to_unix_checked()) else {
+            return PcStatus::BadEncoding;
+        };
+        unsafe { *unix_out = unix };
+        PcStatus::Ok
+    })
+}
+
+/// Writes `nextUpdate` to `*unix_out` as seconds since the Unix epoch and 1
+/// to `*has_next`. The field is optional: without it both are 0 and the
+/// status is still [`PcStatus::Ok`]. Returns [`PcStatus::BadEncoding`] when it
+/// does not decode to a time from 1970 on.
+///
+/// # Safety
+/// All pointers valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pc_crl_next_update(
+    crl: *const PcCrl,
+    unix_out: *mut u64,
+    has_next: *mut i32,
+) -> PcStatus {
+    guard(|| {
+        unsafe {
+            zero_out(unix_out);
+            zero_out(has_next);
+        }
+        if crl.is_null() || unix_out.is_null() || has_next.is_null() {
+            return PcStatus::NullPointer;
+        }
+        let Ok(next) = unsafe { &*crl }.0.next_update() else {
+            return PcStatus::BadEncoding;
+        };
+        let Some(next) = next else {
+            return PcStatus::Ok;
+        };
+        let Some(unix) = next.to_unix_checked() else {
+            return PcStatus::BadEncoding;
+        };
+        unsafe {
+            *unix_out = unix;
+            *has_next = 1;
+        }
+        PcStatus::Ok
+    })
+}
+
+/// Authenticates the CRL as the current list of the CA in `issuer`: its
+/// signature verifies under the certificate's key, its issuer name is the
+/// certificate's subject, the certificate's keyUsage (when present) includes
+/// cRLSign, and `thisUpdate <= now_unix <= nextUpdate`, with `now_unix` in
+/// seconds since the Unix epoch. Returns [`PcStatus::Verification`] when any
+/// of these does not hold.
+///
+/// Signature algorithms and key sizes are held to
+/// [`SignaturePolicy::modern`]. The caller must already trust `issuer`; its
+/// own chain and validity period are not checked. A CRL without `nextUpdate`
+/// never becomes stale (see [`pc_crl_next_update`]).
+///
+/// # Safety
+/// Both pointers valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pc_crl_verify_at(
+    crl: *const PcCrl,
+    issuer: *const PcCert,
+    now_unix: u64,
+) -> PcStatus {
+    guard(|| {
+        if crl.is_null() || issuer.is_null() {
+            return PcStatus::NullPointer;
+        }
+        let crl = &unsafe { &*crl }.0;
+        let issuer = super::x509::pc_cert_inner(unsafe { &*issuer });
+        let checked = crl
+            .verify_issued_by(issuer, &SignaturePolicy::modern())
+            .and_then(|()| crl.check_current_at(now_unix));
+        match checked {
+            Ok(()) => PcStatus::Ok,
+            Err(_) => PcStatus::Verification,
+        }
+    })
+}
+
+/// Verifies **only** that the CRL's outer signature was produced by the
+/// subject public key in `issuer`. Returns [`PcStatus::Ok`] on a valid
+/// signature, [`PcStatus::Verification`] otherwise.
+///
+/// An outdated list, or one issued under another name, passes. Use
+/// [`pc_crl_verify_at`] before acting on [`pc_crl_is_revoked`].
 ///
 /// # Safety
 /// Both pointers valid.

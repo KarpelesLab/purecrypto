@@ -36,7 +36,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::time::read_time;
-use super::{AnyPublicKey, CertSigner, DistinguishedName, Error, SignatureAlgId, Time, oid};
+use super::{
+    AnyPublicKey, CertSigner, Certificate, DistinguishedName, Error, KeyUsageBits, SignatureAlgId,
+    Time, oid,
+};
 use crate::der::{
     Reader, encode_bit_string, encode_context, encode_integer, encode_octet_string,
     encode_sequence, encode_tlv, oid_tlv, parse_oid, pem_decode, pem_encode, tag,
@@ -529,6 +532,79 @@ impl CertificateRevocationList {
         issuer_key.verify(&alg, parts.tbs, parts.signature)
     }
 
+    /// [`verify_signature_with`](Self::verify_signature_with) behind a
+    /// [`SignaturePolicy`](crate::signature_registry::SignaturePolicy) gate:
+    /// the signature's algorithm must be on the policy's whitelist and
+    /// `issuer_key` must meet its key-size floors, as for certificates in
+    /// [`Certificate::verify_signature_with_policy`]. A refused algorithm or
+    /// key is [`Error::Verification`].
+    pub fn verify_signature_with_policy(
+        &self,
+        issuer_key: &AnyPublicKey,
+        policy: &crate::signature_registry::SignaturePolicy,
+    ) -> Result<(), Error> {
+        let alg = self.signature_algorithm()?;
+        let algo = issuer_key
+            .signature_algorithm(&alg)
+            .ok_or(Error::Verification)?;
+        if !policy.permits(algo, &issuer_key.to_spki_der()) {
+            return Err(Error::Verification);
+        }
+        self.verify_signature_with(issuer_key)
+    }
+
+    /// Checks that this CRL speaks for `issuer` (RFC 5280 §6.3.3): its
+    /// signature verifies under the certificate's key within `policy`, its
+    /// `issuer` is byte for byte the certificate's `subject`, and the
+    /// certificate's `keyUsage`, when present, includes `cRLSign`
+    /// (§4.2.1.3). A refused algorithm or key, another issuer name and a
+    /// missing `cRLSign` are [`Error::Verification`]; a bad signature is the
+    /// error [`verify_signature_with`](Self::verify_signature_with) gives.
+    ///
+    /// A signature alone is not enough: the same key may certify several
+    /// names, or belong to a certificate that must not sign CRLs. This says
+    /// nothing about the CRL's age (see
+    /// [`check_current_at`](Self::check_current_at)) or about `issuer`
+    /// itself, which the caller must already trust.
+    pub fn verify_issued_by(
+        &self,
+        issuer: &Certificate,
+        policy: &crate::signature_registry::SignaturePolicy,
+    ) -> Result<(), Error> {
+        self.verify_signature_with_policy(&issuer.subject_public_key()?, policy)?;
+        if self.issuer_der()? != issuer.subject_der()? {
+            return Err(Error::Verification);
+        }
+        match issuer.key_usage()? {
+            Some(bits) if !KeyUsageBits(bits).contains(KeyUsageBits::CRL_SIGN) => {
+                Err(Error::Verification)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Checks that this CRL is current at `now_unix` (seconds since the Unix
+    /// epoch): `thisUpdate <= now <= nextUpdate`. Returns [`Error::Expired`]
+    /// outside that window and [`Error::Malformed`] when either time cannot
+    /// be converted.
+    ///
+    /// An authentic but outdated CRL says nothing about certificates revoked
+    /// since, and is easy to replay. A CRL without `nextUpdate` has no
+    /// stated expiry and never becomes stale here; a caller that needs a
+    /// bound checks [`next_update`](Self::next_update) for it.
+    pub fn check_current_at(&self, now_unix: u64) -> Result<(), Error> {
+        let unix = |t: Time| t.to_unix_checked().ok_or(Error::Malformed);
+        if unix(self.this_update()?)? > now_unix {
+            return Err(Error::Expired);
+        }
+        if let Some(next) = self.next_update()?
+            && unix(next)? < now_unix
+        {
+            return Err(Error::Expired);
+        }
+        Ok(())
+    }
+
     /// Returns a sub-reader positioned at the optional `crlExtensions [0]`
     /// field of the `TBSCertList`, having consumed every field that precedes
     /// it (issuer, thisUpdate, optional nextUpdate, optional
@@ -1014,6 +1090,65 @@ mod tests {
                 assert!(bad.verify_signature_with(&rsa_form).is_err());
             }
         }
+    }
+
+    /// The relying-party checks beyond the bare signature: who the CRL
+    /// speaks for, and whether it is current.
+    #[test]
+    fn issuer_and_freshness_are_checked_separately_from_the_signature() {
+        use crate::signature_registry::SignaturePolicy;
+        use crate::x509::extension::{basic_constraints, key_usage};
+        let key = rsa_a();
+        let signer = CertSigner::Rsa(&key);
+        let policy = SignaturePolicy::modern();
+        let ca = |name: &DistinguishedName, usage: Option<KeyUsageBits>| {
+            let mut exts = alloc::vec![basic_constraints(true, None)];
+            exts.extend(usage.map(key_usage));
+            Certificate::self_signed_with_extensions(&signer, name, &validity(), 1, &exts).unwrap()
+        };
+        let (this, next) = (
+            Time::utc(2026, 1, 1, 0, 0, 0),
+            Time::utc(2026, 2, 1, 0, 0, 0),
+        );
+        let crl = CrlBuilder::new(&issuer_dn(), this.clone(), Some(next.clone()))
+            .sign(&signer)
+            .unwrap();
+        crl.verify_signature_with(&signer.public_key()).unwrap();
+
+        let both = KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN;
+        for usage in [None, Some(both)] {
+            crl.verify_issued_by(&ca(&issuer_dn(), usage), &policy)
+                .unwrap();
+        }
+        let other = DistinguishedName::common_name("another CA, same key");
+        for issuer in [
+            ca(&other, Some(both)),
+            ca(&issuer_dn(), Some(KeyUsageBits::KEY_CERT_SIGN)),
+        ] {
+            assert_eq!(
+                crl.verify_issued_by(&issuer, &policy),
+                Err(Error::Verification)
+            );
+        }
+        // Right issuer, refused algorithm.
+        assert_eq!(
+            crl.verify_issued_by(&ca(&issuer_dn(), None), &SignaturePolicy::empty()),
+            Err(Error::Verification)
+        );
+
+        let (this, next) = (this.to_unix(), next.to_unix());
+        for now in [this, this + 1, next] {
+            crl.check_current_at(now).unwrap();
+        }
+        for now in [0, this - 1, next + 1, u64::MAX] {
+            assert_eq!(crl.check_current_at(now), Err(Error::Expired), "{now}");
+        }
+        // Without nextUpdate only thisUpdate bounds the list.
+        let open = CrlBuilder::new(&issuer_dn(), Time::from_unix(this), None)
+            .sign(&signer)
+            .unwrap();
+        open.check_current_at(u64::MAX).unwrap();
+        assert_eq!(open.check_current_at(this - 1), Err(Error::Expired));
     }
 
     #[test]

@@ -818,6 +818,119 @@ fn cert_parse_and_verify() {
     unsafe { x509::pc_cert_free(cert) };
 }
 
+/// `pc_crl_verify_with` checks the signature alone, so a replayed stale CRL or
+/// one from a same-key CA of another name passes it. `pc_crl_verify_at` also
+/// requires a current list, the right issuer name and `cRLSign`, and the
+/// accessors expose the dates.
+#[test]
+fn crl_verify_at_checks_time_issuer_and_key_usage() {
+    use super::crl::*;
+    use crate::x509::extension::{basic_constraints, key_usage};
+    use crate::x509::{
+        CertSigner, Certificate, CrlBuilder, DistinguishedName, KeyUsageBits, Time, Validity,
+    };
+    let key = crate::rsa::BoxedRsaPrivateKey::from_pkcs1_pem(include_str!(
+        "../../testdata/rsa2048_test_a.pem"
+    ))
+    .unwrap();
+    let signer = CertSigner::Rsa(&key);
+    let validity = Validity::new(
+        Time::utc(2024, 1, 1, 0, 0, 0),
+        Time::utc(2034, 1, 1, 0, 0, 0),
+    );
+    let ca = |name: &str, usage: KeyUsageBits| {
+        let cert = Certificate::self_signed_with_extensions(
+            &signer,
+            &DistinguishedName::common_name(name),
+            &validity,
+            1,
+            &[basic_constraints(true, None), key_usage(usage)],
+        )
+        .unwrap();
+        let handle = unsafe { x509::pc_cert_from_der(cert.to_der().as_ptr(), cert.to_der().len()) };
+        assert!(!handle.is_null());
+        handle
+    };
+    let both = KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN;
+    let issuer = ca("CRL issuer", both);
+    let renamed = ca("same key, another name", both);
+    let no_crl_sign = ca("CRL issuer", KeyUsageBits::KEY_CERT_SIGN);
+
+    let (this, next) = (
+        Time::utc(2026, 1, 1, 0, 0, 0),
+        Time::utc(2026, 2, 1, 0, 0, 0),
+    );
+    let list = |next: Option<Time>| {
+        let mut b = CrlBuilder::new(
+            &DistinguishedName::common_name("CRL issuer"),
+            this.clone(),
+            next,
+        );
+        b.revoke(&[0x1a, 0x2b], this.clone(), None);
+        let crl = b.sign(&signer).unwrap();
+        let handle = unsafe { pc_crl_from_der(crl.to_der().as_ptr(), crl.to_der().len()) };
+        assert!(!handle.is_null());
+        handle
+    };
+    let crl = list(Some(next.clone()));
+    let open_ended = list(None);
+    let (this, next) = (this.to_unix(), next.to_unix());
+
+    let at = |crl, issuer, now| unsafe { pc_crl_verify_at(crl, issuer, now) };
+    for now in [this, next] {
+        assert_eq!(at(crl, issuer, now), PcStatus::Ok);
+    }
+    for (what, issuer, now) in [
+        ("a CRL from the future", issuer, this - 1),
+        ("a stale CRL", issuer, next + 1),
+        ("another issuer name", renamed, this),
+        ("an issuer without cRLSign", no_crl_sign, this),
+    ] {
+        assert_eq!(at(crl, issuer, now), PcStatus::Verification, "{what}");
+        // What the signature-only entry point cannot see.
+        assert_eq!(
+            unsafe { pc_crl_verify_with(crl, issuer) },
+            PcStatus::Ok,
+            "{what}"
+        );
+    }
+    assert_eq!(at(open_ended, issuer, u64::MAX), PcStatus::Ok);
+    assert_eq!(at(core::ptr::null(), issuer, this), PcStatus::NullPointer);
+    assert_eq!(at(crl, core::ptr::null(), this), PcStatus::NullPointer);
+
+    let dates = |crl| {
+        let (mut t, mut n, mut has) = (1u64, 1u64, -1i32);
+        assert_eq!(unsafe { pc_crl_this_update(crl, &mut t) }, PcStatus::Ok);
+        assert_eq!(
+            unsafe { pc_crl_next_update(crl, &mut n, &mut has) },
+            PcStatus::Ok
+        );
+        (t, n, has)
+    };
+    assert_eq!(dates(crl), (this, next, 1));
+    assert_eq!(dates(open_ended), (this, 0, 0));
+    let (mut t, mut has) = (1u64, 1i32);
+    assert_eq!(
+        unsafe { pc_crl_this_update(core::ptr::null(), &mut t) },
+        PcStatus::NullPointer
+    );
+    assert_eq!(t, 0);
+    t = 1;
+    assert_eq!(
+        unsafe { pc_crl_next_update(core::ptr::null(), &mut t, &mut has) },
+        PcStatus::NullPointer
+    );
+    assert_eq!((t, has), (0, 0));
+
+    unsafe {
+        pc_crl_free(crl);
+        pc_crl_free(open_ended);
+        for cert in [issuer, renamed, no_crl_sign] {
+            x509::pc_cert_free(cert);
+        }
+    }
+}
+
 /// I-6: `pc_mlkem_encaps`'s C ABI is "raw SPKI DER bytes" — the body must
 /// accept DER (not require UTF-8 PEM framing as the original implementation
 /// did).
