@@ -205,6 +205,14 @@ impl CertificationRequest {
     /// appear only once across all requests — a CA that honours the first
     /// `subjectAltName` and a reviewer who reads the last would otherwise
     /// certify different names from the same CSR.
+    ///
+    /// The `CertificationRequestInfo` itself is read to its end too: after
+    /// the public key only `attributes [0]` may follow, and nothing after
+    /// that. Returning "no extensions" on an unexpected element would hide a
+    /// well-formed `extensionRequest` behind one stray TLV. RFC 2986 §4.1
+    /// makes the attributes field mandatory, but encoders that omit it when
+    /// it is empty exist and OpenSSL accepts their output, so its absence is
+    /// read as an empty field.
     fn walk_extension_requests(
         &self,
         mut f: impl FnMut(&[u64], bool, &[u8]) -> Result<(), Error>,
@@ -212,10 +220,16 @@ impl CertificationRequest {
         let mut seq = self.cri_after_version()?;
         DistinguishedName::decode(&mut seq)?; // subject
         seq.read_element()?; // subjectPublicKeyInfo
-        if seq.peek_tag() != Some(tag::context(0)) {
-            return Ok(());
+        match seq.peek_tag() {
+            None => {
+                seq.finish()?;
+                return Ok(());
+            }
+            Some(t) if t == tag::context(0) => {}
+            Some(_) => return Err(Error::Malformed),
         }
         let attrs_der = seq.read_tlv(tag::context(0))?;
+        seq.finish()?;
         let mut attrs = Reader::new(attrs_der);
         // OIDs compared as their canonical DER bodies, as in the cert walker.
         let mut seen: Vec<&[u8]> = Vec::new();
@@ -307,6 +321,11 @@ impl CertificationRequest {
 
     /// Verifies the request's self-signature against its own public key.
     ///
+    /// The whole `CertificationRequestInfo`, requested extensions included,
+    /// is walked first, so a request that verifies is one the other
+    /// accessors have seen in full: a stray or trailing element under a
+    /// valid signature is an error, not a silently shorter request.
+    ///
     /// A PKCS#10 `CertificationRequestInfo` carries no inner signature
     /// AlgorithmIdentifier, so there is no RFC 5280 §4.1.1.2-style inner/outer
     /// consistency check to perform here (unlike certificates and CRLs).
@@ -319,6 +338,7 @@ impl CertificationRequest {
     pub fn verify_self_signed(&self) -> Result<(), Error> {
         let parts = self.parts()?;
         let key = self.public_key()?;
+        self.walk_extension_requests(|_, _, _| Ok(()))?;
         let alg = super::SignatureAlgorithmIdentifier::from_der(parts.sig_algid)?;
         key.verify(&alg, parts.cri, parts.signature)
     }
@@ -331,6 +351,7 @@ mod tests {
     use crate::hash::Sha256;
     use crate::rng::HmacDrbg;
     use crate::x509::{Certificate, Time, Validity};
+    use alloc::vec;
 
     fn ec_signer_key() -> BoxedEcdsaPrivateKey {
         let mut rng = HmacDrbg::<Sha256>::new(b"csr-test", b"nonce", &[]);
@@ -603,6 +624,67 @@ mod tests {
                 .extension_requests()
                 .is_err()
         );
+    }
+
+    /// The `CertificationRequestInfo` is parsed to its end. An element other
+    /// than `attributes [0]` after the public key used to make the request
+    /// report "no extensions" even with a valid `extensionRequest` behind
+    /// it, and elements after the attributes were ignored; both verified,
+    /// since the signature covers the raw bytes.
+    #[test]
+    fn csr_request_info_is_parsed_to_the_end() {
+        use crate::der::encode_null;
+
+        let key = ec_signer_key();
+        let signer = CertSigner::Ecdsa(&key);
+        let san = extension::subject_alt_name(&[GeneralName::Dns("hidden.example".into())]);
+        // A correctly signed CSR whose CRI ends in `tail` after the SPKI.
+        let build = |tail: &[Vec<u8>]| {
+            let mut cri = vec![
+                encode_integer(&[0]),
+                DistinguishedName::common_name("end").to_der(),
+                signer.public_key().to_spki_der(),
+            ];
+            cri.extend_from_slice(tail);
+            let cri = encode_sequence(&cri.concat());
+            let sig = encode_bit_string(&signer.sign(&cri).unwrap());
+            CertificationRequest::from_der(encode_sequence(
+                &[cri, signer.algorithm_identifier(), sig].concat(),
+            ))
+            .unwrap()
+        };
+        let attrs = || attributes(core::slice::from_ref(&san));
+
+        let good = build(&[attrs()]);
+        good.verify_self_signed().unwrap();
+        assert_eq!(good.subject_alt_names().unwrap(), ["hidden.example"]);
+        // Encoders that omit an empty attributes field are tolerated.
+        for none in [build(&[]), build(&[attributes(&[])])] {
+            none.verify_self_signed().unwrap();
+            assert!(none.extension_requests().unwrap().is_empty());
+        }
+
+        for (what, tail) in [
+            ("NULL before [0]", vec![encode_null(), attrs()]),
+            ("[1] before [0]", vec![encode_context(1, &[]), attrs()]),
+            ("SEQUENCE for [0]", vec![encode_sequence(&[])]),
+            ("NULL after [0]", vec![attrs(), encode_null()]),
+            ("second [0]", vec![attributes(&[]), attrs()]),
+            ("lone tag after [0]", vec![attrs(), vec![0x05]]),
+        ] {
+            let bad = build(&tail);
+            for err in [
+                bad.verify_self_signed().err(),
+                bad.subject_alt_names().err(),
+                bad.subject_alt_general_names().err(),
+                bad.extension_requests().err(),
+            ] {
+                assert!(
+                    matches!(err, Some(Error::Malformed | Error::Der(_))),
+                    "{what}: {err:?}"
+                );
+            }
+        }
     }
 
     #[test]
