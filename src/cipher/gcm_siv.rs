@@ -468,10 +468,13 @@ impl AesGcmSiv {
         let (mut auth_key, enc_cipher) = self.derive_keys(nonce);
         // CTR-decrypt first (POLYVAL is over the plaintext).
         Self::ctr(&enc_cipher, tag, buffer);
-        let expected = Self::make_tag(&auth_key, &enc_cipher, nonce, aad, buffer);
+        let mut expected = Self::make_tag(&auth_key, &enc_cipher, nonce, aad, buffer);
         auth_key.zeroize();
         // The accept/reject verdict is the public outcome of decryption.
-        if expected.ct_eq(tag).declassify() {
+        let ok = expected.ct_eq(tag).declassify();
+        // For a forgery this is the tag the forger was missing.
+        expected.zeroize();
+        if ok {
             Ok(())
         } else {
             // Unauthenticated plaintext must not reach the caller.

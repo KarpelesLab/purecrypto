@@ -26,6 +26,7 @@
 
 use super::{BlockCipher, Cmac, Ctr, TagMismatch};
 use crate::ct::ConstantTimeEq;
+use crate::zeroize::Zeroize;
 
 /// EAX authenticated encryption over a 128-bit block cipher.
 ///
@@ -94,9 +95,12 @@ impl<C: BlockCipher + Clone> Eax<C> {
     ) -> Result<(), TagMismatch> {
         let n = self.omac(0, nonce);
         let h = self.omac(1, aad);
-        let expected = self.tag(&n, &h, buffer);
+        let mut expected = self.tag(&n, &h, buffer);
         // The accept/reject verdict is the public outcome of decryption.
-        if !expected.ct_eq(tag).declassify() {
+        let ok = expected.ct_eq(tag).declassify();
+        // For a forgery this is the tag the forger was missing.
+        expected.zeroize();
+        if !ok {
             return Err(TagMismatch);
         }
         Ctr::new(self.cipher.clone(), &n).apply_keystream(buffer);

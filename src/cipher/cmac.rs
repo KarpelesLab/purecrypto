@@ -163,8 +163,11 @@ impl<C: BlockCipher> Cmac<C> {
         if expected.len() != 16 {
             return false;
         }
-        let tag = self.finalize();
-        bool::from(tag[..].ct_eq(expected))
+        let mut tag = self.finalize();
+        let ok = bool::from(tag[..].ct_eq(expected));
+        // For a forgery this is the tag the forger was missing.
+        tag.zeroize();
+        ok
     }
 }
 

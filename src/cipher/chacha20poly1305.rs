@@ -211,10 +211,13 @@ impl ChaCha20Poly1305 {
         #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
         let done = 0;
         mac.update(&buffer[done..]);
-        let expected = Self::finish_tag(mac, aad.len(), buffer.len());
+        let mut expected = Self::finish_tag(mac, aad.len(), buffer.len());
         crate::zeroize::Zeroize::zeroize(&mut otk);
         // The accept/reject verdict is the public outcome of decryption.
-        if !expected.ct_eq(tag).declassify() {
+        let ok = expected.ct_eq(tag).declassify();
+        // For a forgery this is the tag the forger was missing.
+        crate::zeroize::Zeroize::zeroize(&mut expected);
+        if !ok {
             self.cipher.apply_keystream(nonce, 1, &mut buffer[..done]);
             return Err(TagMismatch);
         }

@@ -263,6 +263,7 @@ impl<C: BlockCipher> Xts<C> {
         let mut block = [0u8; 16];
 
         if rem == 0 {
+            t.zeroize();
             return Ok(());
         }
 
@@ -291,6 +292,9 @@ impl<C: BlockCipher> Xts<C> {
 
         // Encrypt PP with T'.
         xex(&self.cipher_data, &mut pp, &t, true);
+        // The tweak is `E_K2(sector)·α^j`, a key-derived mask like the window
+        // `xex_blocks` wipes.
+        t.zeroize();
 
         // Emit C_{n-1} = PP and C_partial = CC[..rem].
         buf[full_off..full_off + 16].copy_from_slice(&pp);
@@ -321,6 +325,7 @@ impl<C: BlockCipher> Xts<C> {
         );
 
         if rem == 0 {
+            t.zeroize();
             return Ok(());
         }
 
@@ -352,9 +357,11 @@ impl<C: BlockCipher> Xts<C> {
         buf[full_off..full_off + 16].copy_from_slice(&cc);
         buf[full_off + 16..].copy_from_slice(&pp[..rem]);
         // `cc` is P_{n-1} and `pp` holds the trailing partial plaintext: wipe
-        // the local copies, as the rest of the module does for tweaks.
+        // the local copies, and the two tweaks along with them.
         cc.zeroize();
         pp.zeroize();
+        t.zeroize();
+        t_next.zeroize();
 
         Ok(())
     }

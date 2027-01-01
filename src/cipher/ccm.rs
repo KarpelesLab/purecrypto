@@ -18,6 +18,7 @@
 
 use super::{AeadError, BlockCipher, TagMismatch};
 use crate::ct::ConstantTimeEq;
+use crate::zeroize::Zeroize;
 
 /// Streaming CBC-MAC over a [`BlockCipher`], producing a 16-byte tag.
 ///
@@ -75,7 +76,6 @@ impl<C: BlockCipher> Drop for CbcMac<'_, C> {
     fn drop(&mut self) {
         // The chaining value is the in-progress CBC-MAC (the CCM tag before
         // masking) and `pending` holds plaintext bytes: wipe both.
-        use crate::zeroize::Zeroize;
         self.state.zeroize();
         self.pending.zeroize();
     }
@@ -151,17 +151,11 @@ impl<C: BlockCipher, const M: usize> Ccm<C, M> {
     ) -> Result<[u8; M], AeadError> {
         Self::validate(nonce, buffer.len())?;
 
-        let t = self.mac(nonce, aad, buffer);
-        let s0 = self.gen_s(nonce, 0);
-
-        // CTR-encrypt payload starting at counter 1.
+        // The tag is over the plaintext, so it comes first; then CTR-encrypt
+        // the payload starting at counter 1.
+        let tag = self.tag(nonce, aad, buffer);
         self.ctr_xor(nonce, 1, buffer);
-
-        let mut out = [0u8; M];
-        for i in 0..M {
-            out[i] = t[i] ^ s0[i];
-        }
-        Ok(out)
+        Ok(tag)
     }
 
     /// Decrypts `buffer` in place and verifies `tag`. On verification failure,
@@ -204,20 +198,18 @@ impl<C: BlockCipher, const M: usize> Ccm<C, M> {
         // CCM's tag is over plaintext, so CTR-decrypt first.
         self.ctr_xor(nonce, 1, buffer);
 
-        let t = self.mac(nonce, aad, buffer);
-        let s0 = self.gen_s(nonce, 0);
-        let mut expected = [0u8; M];
-        for i in 0..M {
-            expected[i] = t[i] ^ s0[i];
-        }
+        let mut expected = self.tag(nonce, aad, buffer);
 
         // The accept/reject verdict is the public outcome of decryption.
-        if expected.ct_eq(tag).declassify() {
+        let ok = expected.ct_eq(tag).declassify();
+        // For a forgery this is the tag the forger was missing.
+        expected.zeroize();
+        if ok {
             Ok(())
         } else {
             // Wipe the (now-decrypted) buffer so a caller can't accidentally
             // use unauthenticated plaintext after ignoring the error.
-            crate::zeroize::Zeroize::zeroize(buffer);
+            buffer.zeroize();
             Err(AeadError::TagMismatch)
         }
     }
@@ -294,6 +286,22 @@ impl<C: BlockCipher, const M: usize> Ccm<C, M> {
         }
 
         mac.finalize()
+    }
+
+    /// The tag over the plaintext `payload`: the raw CBC-MAC `T` masked with
+    /// `S_0` and truncated to `M` bytes.
+    fn tag(&self, nonce: &[u8], aad: &[u8], payload: &[u8]) -> [u8; M] {
+        let mut t = self.mac(nonce, aad, payload);
+        let mut s0 = self.gen_s(nonce, 0);
+        let mut out = [0u8; M];
+        for i in 0..M {
+            out[i] = t[i] ^ s0[i];
+        }
+        // `S_0` masks the tag of any message under this nonce, and the tag
+        // is public, so either value gives the other.
+        t.zeroize();
+        s0.zeroize();
+        out
     }
 
     /// Generates the CTR keystream block at counter `i`:

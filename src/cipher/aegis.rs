@@ -167,21 +167,23 @@ impl State128 {
 
     /// `Init(key, nonce)`: `S = (K ⊕ IV, C1, C0, K ⊕ C0, K ⊕ C1)`, then ten
     /// updates with the alternating message blocks `K, K ⊕ IV, K, …`.
-    fn init(key: [u8; 16], nonce: [u8; 16], rounds: AesRounds) -> Self {
-        let kn = xor(key, nonce);
+    fn init(key: &[u8; 16], nonce: &[u8; 16], rounds: AesRounds) -> Self {
+        let mut kn = xor(*key, *nonce);
         let mut st = State128 {
-            s: [kn, C1, C0, xor(key, C0), xor(key, C1)],
+            s: [kn, C1, C0, xor(*key, C0), xor(*key, C1)],
             rounds,
         };
         // Ten updates with `K, K ⊕ IV, K, …`: the bulk absorb over the
         // repeated blocks keeps the state in registers throughout.
         let mut rep = [0u8; 16 * 10];
         for pair in rep.chunks_exact_mut(32) {
-            pair[..16].copy_from_slice(&key);
+            pair[..16].copy_from_slice(key);
             pair[16..].copy_from_slice(&kn);
         }
         st.absorb_blocks(&rep);
         rep.zeroize();
+        // `K ⊕ nonce` is the key to anyone who saw the nonce.
+        kn.zeroize();
         st
     }
 
@@ -275,7 +277,7 @@ impl Aegis128 {
 
     /// Encrypts `buffer` in place, binding `aad`, and returns the 128-bit tag.
     pub fn encrypt(&self, nonce: &[u8; 16], aad: &[u8], buffer: &mut [u8]) -> [u8; 16] {
-        let mut st = State128::init(self.key, *nonce, self.rounds);
+        let mut st = State128::init(&self.key, nonce, self.rounds);
         Self::absorb_ad(&mut st, aad);
         let msg_len = buffer.len();
         let full = msg_len & !15;
@@ -292,7 +294,7 @@ impl Aegis128 {
     /// Decrypts `buffer` (ciphertext on entry, plaintext on return) and
     /// returns the final state, from which the caller takes the tag.
     fn decrypt_inner(&self, nonce: &[u8; 16], aad: &[u8], buffer: &mut [u8]) -> State128 {
-        let mut st = State128::init(self.key, *nonce, self.rounds);
+        let mut st = State128::init(&self.key, nonce, self.rounds);
         Self::absorb_ad(&mut st, aad);
         let msg_len = buffer.len();
         let full = msg_len & !15;
@@ -327,9 +329,12 @@ impl Aegis128 {
     ) -> Result<(), TagMismatch> {
         let mut scratch = ScratchVec::from_slice(buffer).ok_or(TagMismatch)?;
         let st = self.decrypt_inner(nonce, aad, scratch.as_mut());
-        let expected = st.tag128();
+        let mut expected = st.tag128();
         // The accept/reject verdict is the public outcome of decryption.
-        if !expected.ct_eq(tag).declassify() {
+        let ok = expected.ct_eq(tag).declassify();
+        // For a forgery this is the tag the forger was missing.
+        expected.zeroize();
+        if !ok {
             return Err(TagMismatch);
         }
         buffer.copy_from_slice(scratch.as_mut());
@@ -415,21 +420,32 @@ impl State128L {
     }
 
     /// `Init(key, nonce)`.
-    fn init(key: [u8; 16], nonce: [u8; 16], rounds: AesRounds) -> Self {
-        let kn = xor(key, nonce);
+    fn init(key: &[u8; 16], nonce: &[u8; 16], rounds: AesRounds) -> Self {
+        let mut kn = xor(*key, *nonce);
         let mut st = State128L {
-            s: [kn, C1, C0, C1, kn, xor(key, C0), xor(key, C1), xor(key, C0)],
+            s: [
+                kn,
+                C1,
+                C0,
+                C1,
+                kn,
+                xor(*key, C0),
+                xor(*key, C1),
+                xor(*key, C0),
+            ],
             rounds,
         };
         // Ten updates with `(nonce, key)`: the bulk absorb over the repeated
         // blocks keeps the state in registers throughout.
         let mut rep = [0u8; 32 * 10];
         for pair in rep.chunks_exact_mut(32) {
-            pair[..16].copy_from_slice(&nonce);
-            pair[16..].copy_from_slice(&key);
+            pair[..16].copy_from_slice(nonce);
+            pair[16..].copy_from_slice(key);
         }
         st.absorb_blocks(&rep);
         rep.zeroize();
+        // `K ⊕ nonce` is the key to anyone who saw the nonce.
+        kn.zeroize();
         st
     }
 
@@ -544,7 +560,7 @@ impl Aegis128L {
     }
 
     fn encrypt_inner(&self, nonce: &[u8; 16], aad: &[u8], buffer: &mut [u8]) -> State128L {
-        let mut st = State128L::init(self.key, *nonce, self.rounds);
+        let mut st = State128L::init(&self.key, nonce, self.rounds);
         absorb_ad_128l(&mut st, aad);
         let msg_len = buffer.len();
         let full = msg_len & !31;
@@ -585,7 +601,7 @@ impl Aegis128L {
     /// Decrypts the partial tail in place, returning the updated state. `buffer`
     /// holds the ciphertext on entry; the matching plaintext on return.
     fn decrypt_inner_tag(&self, nonce: &[u8; 16], aad: &[u8], buffer: &mut [u8]) -> State128L {
-        let mut st = State128L::init(self.key, *nonce, self.rounds);
+        let mut st = State128L::init(&self.key, nonce, self.rounds);
         absorb_ad_128l(&mut st, aad);
         let msg_len = buffer.len();
         let full = msg_len & !31;
@@ -640,9 +656,12 @@ impl Aegis128L {
         // attacker's control (see the module docs).
         let mut scratch = ScratchVec::from_slice(buffer).ok_or(TagMismatch)?;
         let st = self.decrypt_inner_tag(nonce, aad, scratch.as_mut());
-        let expected = st.tag128();
+        let mut expected = st.tag128();
         // The accept/reject verdict is the public outcome of decryption.
-        if !expected.ct_eq(tag).declassify() {
+        let ok = expected.ct_eq(tag).declassify();
+        // For a forgery this is the tag the forger was missing.
+        expected.zeroize();
+        if !ok {
             return Err(TagMismatch);
         }
         buffer.copy_from_slice(scratch.as_mut());
@@ -665,9 +684,12 @@ impl Aegis128L {
     ) -> Result<(), TagMismatch> {
         let mut scratch = ScratchVec::from_slice(buffer).ok_or(TagMismatch)?;
         let st = self.decrypt_inner_tag(nonce, aad, scratch.as_mut());
-        let expected = st.tag256();
+        let mut expected = st.tag256();
         // The accept/reject verdict is the public outcome of decryption.
-        if !expected.ct_eq(tag).declassify() {
+        let ok = expected.ct_eq(tag).declassify();
+        // For a forgery this is the tag the forger was missing.
+        expected.zeroize();
+        if !ok {
             return Err(TagMismatch);
         }
         buffer.copy_from_slice(scratch.as_mut());
@@ -741,7 +763,7 @@ impl State256 {
     }
 
     /// `Init(key, nonce)`.
-    fn init(key: [u8; 32], nonce: [u8; 32], rounds: AesRounds) -> Self {
+    fn init(key: &[u8; 32], nonce: &[u8; 32], rounds: AesRounds) -> Self {
         let mut k0 = [0u8; 16];
         let mut k1 = [0u8; 16];
         k0.copy_from_slice(&key[..16]);
@@ -750,12 +772,12 @@ impl State256 {
         let mut n1 = [0u8; 16];
         n0.copy_from_slice(&nonce[..16]);
         n1.copy_from_slice(&nonce[16..]);
+        let mut kn0 = xor(k0, n0);
+        let mut kn1 = xor(k1, n1);
         let mut st = State256 {
-            s: [xor(k0, n0), xor(k1, n1), C1, C0, xor(k0, C0), xor(k1, C1)],
+            s: [kn0, kn1, C1, C0, xor(k0, C0), xor(k1, C1)],
             rounds,
         };
-        let kn0 = xor(k0, n0);
-        let kn1 = xor(k1, n1);
         // Sixteen updates with `K0, K1, K0 ⊕ N0, K1 ⊕ N1, …`: the bulk
         // absorb over the repeated blocks keeps the state in registers.
         let mut rep = [0u8; 16 * 16];
@@ -767,6 +789,11 @@ impl State256 {
         }
         st.absorb_blocks(&rep);
         rep.zeroize();
+        // The key halves, plain and masked with the public nonce.
+        k0.zeroize();
+        k1.zeroize();
+        kn0.zeroize();
+        kn1.zeroize();
         st
     }
 
@@ -870,7 +897,7 @@ impl Aegis256 {
     }
 
     fn encrypt_inner(&self, nonce: &[u8; 32], aad: &[u8], buffer: &mut [u8]) -> State256 {
-        let mut st = State256::init(self.key, *nonce, self.rounds);
+        let mut st = State256::init(&self.key, nonce, self.rounds);
         absorb_ad_256(&mut st, aad);
         let msg_len = buffer.len();
         let full = msg_len & !15;
@@ -900,7 +927,7 @@ impl Aegis256 {
     }
 
     fn decrypt_inner_tag(&self, nonce: &[u8; 32], aad: &[u8], buffer: &mut [u8]) -> State256 {
-        let mut st = State256::init(self.key, *nonce, self.rounds);
+        let mut st = State256::init(&self.key, nonce, self.rounds);
         absorb_ad_256(&mut st, aad);
         let msg_len = buffer.len();
         let full = msg_len & !15;
@@ -935,9 +962,12 @@ impl Aegis256 {
     ) -> Result<(), TagMismatch> {
         let mut scratch = ScratchVec::from_slice(buffer).ok_or(TagMismatch)?;
         let st = self.decrypt_inner_tag(nonce, aad, scratch.as_mut());
-        let expected = st.tag128();
+        let mut expected = st.tag128();
         // The accept/reject verdict is the public outcome of decryption.
-        if !expected.ct_eq(tag).declassify() {
+        let ok = expected.ct_eq(tag).declassify();
+        // For a forgery this is the tag the forger was missing.
+        expected.zeroize();
+        if !ok {
             return Err(TagMismatch);
         }
         buffer.copy_from_slice(scratch.as_mut());
@@ -960,9 +990,12 @@ impl Aegis256 {
     ) -> Result<(), TagMismatch> {
         let mut scratch = ScratchVec::from_slice(buffer).ok_or(TagMismatch)?;
         let st = self.decrypt_inner_tag(nonce, aad, scratch.as_mut());
-        let expected = st.tag256();
+        let mut expected = st.tag256();
         // The accept/reject verdict is the public outcome of decryption.
-        if !expected.ct_eq(tag).declassify() {
+        let ok = expected.ct_eq(tag).declassify();
+        // For a forgery this is the tag the forger was missing.
+        expected.zeroize();
+        if !ok {
             return Err(TagMismatch);
         }
         buffer.copy_from_slice(scratch.as_mut());

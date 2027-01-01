@@ -279,9 +279,12 @@ fn open<W: Word>(
     let mut scratch = ScratchVec::from_slice(buffer).ok_or(TagMismatch)?;
     st.absorb_ad(aad);
     st.decrypt(scratch.as_mut());
-    let expected = st.finalize(aad.len(), buffer.len());
+    let mut expected = st.finalize(aad.len(), buffer.len());
     // The accept/reject verdict is the public outcome of decryption.
-    if !expected.ct_eq(tag).declassify() {
+    let ok = expected.ct_eq(tag).declassify();
+    // For a forgery this is the tag the forger was missing.
+    expected.zeroize();
+    if !ok {
         return Err(TagMismatch);
     }
     buffer.copy_from_slice(scratch.as_mut());

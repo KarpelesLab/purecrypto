@@ -122,9 +122,11 @@ impl<C: BlockCipher> Gcm<C> {
     /// Creates a GCM context, deriving the hash subkey from `cipher`.
     #[allow(unsafe_code)]
     pub fn new(cipher: C) -> Self {
-        let mut h = [0u8; 16];
-        cipher.encrypt_block(&mut h);
-        let h = u128::from_be_bytes(h);
+        let mut h_bytes = [0u8; 16];
+        cipher.encrypt_block(&mut h_bytes);
+        let h = u128::from_be_bytes(h_bytes);
+        // `H` forges tags for every nonce; `Drop` wipes the copy in `self`.
+        h_bytes.zeroize();
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         let (ghash_hw, hpow, tier) = {
             let tier = super::aes::wide_x86::tier();
@@ -301,10 +303,19 @@ impl<C: BlockCipher> Gcm<C> {
     /// `aad_len` bytes of AAD and `ct_len` bytes of ciphertext.
     pub(super) fn tag_from_ghash(&self, j0: u128, x: u128, aad_len: u64, ct_len: u64) -> [u8; 16] {
         let len_block = ((aad_len as u128 * 8) << 64) | (ct_len as u128 * 8);
-        let s = self.mul_h(x ^ len_block);
+        self.mask_tag(j0, self.mul_h(x ^ len_block))
+    }
+
+    /// `E_K(J0) ⊕ s`, for the finished GHASH value `s`.
+    #[inline]
+    fn mask_tag(&self, j0: u128, s: u128) -> [u8; 16] {
         let mut ej0 = j0.to_be_bytes();
         self.cipher.encrypt_block(&mut ej0);
-        (u128::from_be_bytes(ej0) ^ s).to_be_bytes()
+        let tag = (u128::from_be_bytes(ej0) ^ s).to_be_bytes();
+        // With the (public) tag the mask gives the GHASH value, and from that
+        // `H` can be solved for; do not leave it in the frame.
+        ej0.zeroize();
+        tag
     }
 
     /// XORs the GCTR keystream (counter increments only its low 32 bits) into
@@ -326,10 +337,7 @@ impl<C: BlockCipher> Gcm<C> {
 
     /// Computes the authentication tag `E_K(J0) ⊕ GHASH(aad, ct)`.
     fn tag(&self, j0: u128, aad: &[u8], ct: &[u8]) -> [u8; 16] {
-        let s = self.ghash(aad, ct);
-        let mut ej0 = j0.to_be_bytes();
-        self.cipher.encrypt_block(&mut ej0);
-        (u128::from_be_bytes(ej0) ^ s).to_be_bytes()
+        self.mask_tag(j0, self.ghash(aad, ct))
     }
 
     /// Folds `data` (any length; the final partial block is zero-padded) into
@@ -456,10 +464,7 @@ impl<C: BlockCipher> Gcm<C> {
 
         // Length block, then the tag mask E_K(J0).
         let len_block = ((aad.len() as u128 * 8) << 64) | (total_len as u128 * 8);
-        x = self.mul_h(x ^ len_block);
-        let mut ej0 = j0.to_be_bytes();
-        self.cipher.encrypt_block(&mut ej0);
-        Some((u128::from_be_bytes(ej0) ^ x).to_be_bytes())
+        Some(self.mask_tag(j0, self.mul_h(x ^ len_block)))
     }
 
     /// NIST SP 800-38D §5.2.1.1: |IV| ∈ [1, 2^64−1] bits. We surface the
@@ -675,9 +680,12 @@ impl<C: BlockCipher> Gcm<C> {
             all(target_arch = "x86_64", target_feature = "sse2"),
             all(feature = "std", target_arch = "aarch64")
         ))]
-        if let Some(expected) = self.crypt_fused(j0, aad, buffer, false) {
+        if let Some(mut expected) = self.crypt_fused(j0, aad, buffer, false) {
             // The accept/reject verdict is the public outcome of decryption.
-            if expected[..t].ct_eq(tag).declassify() {
+            let ok = expected[..t].ct_eq(tag).declassify();
+            // For a forgery this is the tag the forger was missing.
+            expected.zeroize();
+            if ok {
                 return Ok(());
             }
             // The stitched pass decrypts while it hashes, so `buffer` already
@@ -688,9 +696,11 @@ impl<C: BlockCipher> Gcm<C> {
             return Err(AeadError::TagMismatch);
         }
         // GHASH is computed over the ciphertext, which is still in `buffer`.
-        let expected = self.tag(j0, aad, buffer);
+        let mut expected = self.tag(j0, aad, buffer);
         // The accept/reject verdict is the public outcome of decryption.
-        if !expected[..t].ct_eq(tag).declassify() {
+        let ok = expected[..t].ct_eq(tag).declassify();
+        expected.zeroize();
+        if !ok {
             return Err(AeadError::TagMismatch);
         }
         self.gctr(inc32(j0), buffer);

@@ -284,9 +284,12 @@ impl AesSiv {
         let mut plaintext = input[16..].to_vec();
         self.ctr_xor(&q, &mut plaintext);
 
-        let expected = self.s2v(associated_data, &plaintext);
+        let mut expected = self.s2v(associated_data, &plaintext);
         // The accept/reject verdict is the public outcome of decryption.
-        if expected.ct_eq(&v).declassify() {
+        let ok = expected.ct_eq(&v).declassify();
+        // For a forgery this is the tag the forger was missing.
+        expected.zeroize();
+        if ok {
             Ok(plaintext)
         } else {
             // Discard the unauthenticated plaintext (volatile wipe, so the

@@ -350,9 +350,12 @@ impl XSalsa20Poly1305 {
         let mut mac = Poly1305::new(&otk);
         otk.zeroize();
         mac.update(buffer);
-        let expected = mac.finish();
+        let mut expected = mac.finish();
         // The accept/reject verdict is the public outcome of decryption.
-        if !expected.ct_eq(tag).declassify() {
+        let ok = expected.ct_eq(tag).declassify();
+        // For a forgery this is the tag the forger was missing.
+        expected.zeroize();
+        if !ok {
             rest.zeroize();
             return Err(TagMismatch);
         }
