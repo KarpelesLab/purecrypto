@@ -863,9 +863,21 @@ fn classify_stream_end(read: &std::io::Result<usize>, got_close_notify: bool) ->
     }
 }
 
-fn drive_tcp_data(conn: &mut Connection, sock: &mut TcpStream, opts: &TcpOpts<'_>) {
-    let mut stdout = std::io::stdout();
+/// Application writes must report errors, even if a later best-effort
+/// close_notify or alert could no longer be sent.
+fn send_tcp(conn: &mut Connection, sock: &mut TcpStream, input: &[u8]) {
+    for part in input.chunks(64 * 1024) {
+        conn.send(part)
+            .unwrap_or_else(|e| die(format!("TLS send failed: {e:?}")));
+        let out = conn
+            .pop()
+            .unwrap_or_else(|e| die(format!("TLS output failed: {e:?}")));
+        sock.write_all(&out)
+            .unwrap_or_else(|e| die(format!("socket write: {e}")));
+    }
+}
 
+fn drive_tcp_data(conn: &mut Connection, sock: &mut TcpStream, opts: &TcpOpts<'_>) {
     // Drain any plaintext the engine already decoded during the
     // handshake — the server may have piggy-backed the
     // CCS/Finished/AppData/close_notify into one TCP segment, in which
@@ -874,7 +886,7 @@ fn drive_tcp_data(conn: &mut Connection, sock: &mut TcpStream, opts: &TcpOpts<'_
     // function. Print it before we touch the socket.
     let pre = conn.recv().unwrap_or_default();
     if !pre.is_empty() {
-        let _ = stdout.write_all(&pre);
+        crate::util::write_output(None, &pre);
     }
 
     // `-key_update`: rekey before the first byte of application data
@@ -889,18 +901,13 @@ fn drive_tcp_data(conn: &mut Connection, sock: &mut TcpStream, opts: &TcpOpts<'_
     if let Some(early) = opts.early_data
         && !conn.early_data_accepted()
     {
-        let _ = conn.send(early);
-        flush_out(conn, sock);
+        send_tcp(conn, sock, early);
     }
 
     if !std::io::stdin().is_terminal() {
-        let mut input = Vec::new();
-        if std::io::stdin().read_to_end(&mut input).is_ok() && !input.is_empty() {
-            let _ = conn.send(&input);
-            if let Ok(out) = conn.pop() {
-                let _ = sock.write_all(&out);
-                let _ = sock.flush();
-            }
+        let input = crate::util::read_stdin_once();
+        if !input.is_empty() {
+            send_tcp(conn, sock, &input);
         }
     }
 
@@ -916,7 +923,6 @@ fn drive_tcp_data(conn: &mut Connection, sock: &mut TcpStream, opts: &TcpOpts<'_
                 // printed may be a truncated response. Say so and fail,
                 // like `openssl s_client` reporting "unexpected eof while
                 // reading".
-                let _ = stdout.flush();
                 eprintln!("WARNING: {what} (possible truncation)");
                 std::process::exit(1);
             }
@@ -927,7 +933,6 @@ fn drive_tcp_data(conn: &mut Connection, sock: &mut TcpStream, opts: &TcpOpts<'_
         if let Err(e) = conn.feed(&buf[..n]) {
             // A record that fails to decrypt / a fatal alert mid-stream is
             // a broken session, not a clean end.
-            let _ = stdout.flush();
             die(format!("TLS error after handshake: {e:?}"));
         }
         // The engine answers a `KeyUpdate(update_requested)` with its own
@@ -935,8 +940,8 @@ fn drive_tcp_data(conn: &mut Connection, sock: &mut TcpStream, opts: &TcpOpts<'_
         // the new key.
         flush_out(conn, sock);
         let plain = conn.recv().unwrap_or_default();
-        if !plain.is_empty() && stdout.write_all(&plain).is_err() {
-            break;
+        if !plain.is_empty() {
+            crate::util::write_output(None, &plain);
         }
     }
     // Tell the peer we are done (RFC 8446 §6.1 / RFC 5246 §7.2.1) rather
@@ -961,14 +966,13 @@ fn drive_tcp_data(conn: &mut Connection, sock: &mut TcpStream, opts: &TcpOpts<'_
                     }
                     let plain = conn.recv().unwrap_or_default();
                     if !plain.is_empty() {
-                        let _ = stdout.write_all(&plain);
+                        crate::util::write_output(None, &plain);
                     }
                 }
                 Err(_) => break,
             }
         }
     }
-    let _ = stdout.flush();
     if !opts.quiet {
         tlsinfo::report_session_end(conn);
     }
@@ -1017,7 +1021,7 @@ fn drive_udp_handshake(
 struct Pumped {
     /// Application data arrived.
     data: bool,
-    /// The socket reported the server gone, or stdout was closed.
+    /// The socket reported the server gone.
     gone: bool,
 }
 
@@ -1033,7 +1037,6 @@ fn pump_udp(
     idle: Duration,
     deadline: Duration,
 ) -> Pumped {
-    let mut stdout = std::io::stdout();
     let mut seen = Pumped {
         data: false,
         gone: false,
@@ -1046,12 +1049,8 @@ fn pump_udp(
                 let plain = conn.recv().unwrap_or_default();
                 if !plain.is_empty() {
                     seen.data = true;
-                    if stdout.write_all(&plain).is_err() {
-                        seen.gone = true;
-                        return seen;
-                    }
+                    crate::util::write_output(None, &plain);
                 }
-                let _ = stdout.flush();
                 dtls_io::flush(conn, link);
             }
             Ok(Step::Quiet | Step::Handoff) => {
@@ -1064,21 +1063,17 @@ fn pump_udp(
                 break;
             }
             Err(e) => {
-                let _ = stdout.flush();
                 die(format!("DTLS error after handshake: {e:?}"));
             }
         }
     }
-    let _ = stdout.flush();
     seen
 }
 
 /// Prints application data that arrives while the driver is waiting for
 /// something else.
 fn print_data(_conn: &mut Connection, plain: Vec<u8>) {
-    let mut stdout = std::io::stdout();
-    let _ = stdout.write_all(&plain);
-    let _ = stdout.flush();
+    crate::util::write_output(None, &plain);
 }
 
 /// Queues `input` as application data, one record per datagram
@@ -1176,10 +1171,11 @@ fn drive_udp_data(conn: &mut Connection, link: &mut Link, clock: &Clock, opts: &
     {
         send_input(conn, link, ed, opts.mtu);
     }
-    let mut input = Vec::new();
-    if !std::io::stdin().is_terminal() {
-        let _ = std::io::stdin().read_to_end(&mut input);
-    }
+    let input = if std::io::stdin().is_terminal() {
+        Vec::new()
+    } else {
+        crate::util::read_stdin_once()
+    };
     if !input.is_empty() {
         send_input(conn, link, &input, opts.mtu);
     }

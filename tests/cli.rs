@@ -4,6 +4,59 @@
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
+/// /dev/full accepts open but rejects the actual write. An empty message
+/// has a short SHA-256 digest with no newline, so stdout buffers it.
+#[cfg(target_os = "linux")]
+#[test]
+fn stdout_failure_is_reported() {
+    let check = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_purecrypto"))
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open("/dev/full")
+                    .unwrap(),
+            )
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains("cannot write stdout"), "{args:?}: {stderr}");
+    };
+    check(&["hash", "sha256", "-binary"]);
+    check(&["hash", "sha256"]);
+    let dir = std::env::temp_dir().join(format!("pc_full_{}", std::process::id()));
+    let (cert, key) = write_dtls_identity(&dir);
+    for (server, client) in [("s_server", "s_client"), ("q_server", "q_client")] {
+        let mut peer = spawn_server_wait_listening(&[
+            server,
+            "-accept",
+            "0",
+            "-cert",
+            &cert,
+            "-key",
+            &key,
+            "-alpn",
+            "h3",
+            "-www",
+        ]);
+        check(&[
+            client,
+            "-connect",
+            &format!("127.0.0.1:{}", peer.port),
+            "-insecure",
+            "-alpn",
+            "h3",
+        ]);
+        // A client exiting on I/O failure cannot finish the QUIC close exchange.
+        let _ = peer.child.kill();
+        peer.finish();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Runs the CLI with `args`, feeding `stdin`, returning `(stdout, success)`.
 fn run(args: &[&str], stdin: &[u8]) -> (String, bool) {
     let (out, _err, ok) = run_capture(args, stdin);

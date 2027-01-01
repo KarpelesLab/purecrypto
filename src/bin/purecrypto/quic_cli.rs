@@ -30,7 +30,7 @@
 //! * `max_datagram_frame_size = 1200` (RFC 9221).
 
 use std::collections::HashMap;
-use std::io::{IsTerminal, Read, Write};
+use std::io::IsTerminal;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -711,10 +711,11 @@ pub(crate) fn run_client(args: Args) {
 
     // The payload: stdin when piped, else empty (finish the stream at once,
     // which is what a `-www` server wants).
-    let mut payload: Vec<u8> = Vec::new();
-    if !std::io::stdin().is_terminal() {
-        let _ = std::io::stdin().read_to_end(&mut payload);
-    }
+    let payload = if std::io::stdin().is_terminal() {
+        Vec::new()
+    } else {
+        crate::util::read_stdin_once()
+    };
 
     let runs = if reconnect { 2 } else { 1 };
     let mut session: Option<QuicSession> = None;
@@ -732,7 +733,6 @@ pub(crate) fn run_client(args: Args) {
         let epoch = Instant::now();
         let mut io = ClientIo::connect(host, port, epoch);
         let start = Instant::now();
-        let mut stdout = std::io::stdout();
 
         // 0-RTT: the first exchange is started before the handshake so its
         // bytes travel in 0-RTT packets alongside the Initial. DATAGRAMs
@@ -882,8 +882,7 @@ pub(crate) fn run_client(args: Args) {
                     break 'runs;
                 }
             }
-            let _ = stdout.write_all(&ex.reply);
-            let _ = stdout.flush();
+            crate::util::write_output(None, &ex.reply);
             if !quiet {
                 eprintln!(
                     "exchange {i}: {} {} bytes sent sha256={}, {} bytes received sha256={}, from {}",

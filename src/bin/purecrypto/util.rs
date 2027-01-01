@@ -675,8 +675,12 @@ pub(crate) fn write_output_with_mode(path: Option<&str>, data: &[u8], private: b
                      or redirect stdout to a file",
                 );
             }
-            std::io::stdout()
+            // Stdout is line-buffered. A short binary write can succeed
+            // even when the device rejects the final flush.
+            let mut stdout = std::io::stdout().lock();
+            stdout
                 .write_all(data)
+                .and_then(|()| stdout.flush())
                 .unwrap_or_else(|e| die(format!("cannot write stdout: {e}")));
         }
     }
