@@ -4,10 +4,10 @@
 //!
 //! Implements the SQIsign specification **version 3.0 (2026-09-01)**, the
 //! round-3 submission, as a port of its reference implementation
-//! (`the-sqisign`, tag `nist-v3`, commit `6d01770`, 2026-09-01). Keys and
-//! signatures are byte-identical to the reference: the tests reproduce all
-//! 3 × 100 official `PQCgenKAT_sign` vectors (key generation, signing and
-//! verification) from the NIST KAT DRBG.
+//! (`the-sqisign`, tag `nist-v3`, commit `6d01770`, 2026-09-01). From the
+//! same seed, keys and signatures are byte-identical to the reference: the
+//! tests reproduce all 3 × 100 official `PQCgenKAT_sign` vectors (key
+//! generation, signing and verification) from the NIST KAT DRBG.
 //!
 //! | Type | NIST level | prime `p` | public key | secret key | signature |
 //! |---|---|---|---|---|---|
@@ -39,6 +39,12 @@
 //! SHAKE-256 streams are derived. [`SqisignL1PrivateKey::from_seed`] exposes
 //! the key-generation derivation; there is deliberately no deterministic
 //! signing API, since reusing signing randomness reuses the commitment.
+//!
+//! Signing is *hedged*, which the reference's is not: the seed it uses is
+//! derived from the RNG output together with the private key and the message
+//! (see [`SqisignL1PrivateKey::sign`]), so a repeated RNG output across two
+//! messages does not reuse the commitment. The KAT tests drive the unhedged
+//! core directly and still match byte for byte.
 //!
 //! # Side channels
 //!
@@ -153,7 +159,9 @@
     clippy::wrong_self_convention
 )]
 
+use crate::hash::{ExtendableOutput, Shake256, XofReader};
 use crate::rng::{CryptoRng, RngCore};
+use crate::zeroize::Zeroizing;
 
 #[cfg(feature = "key")]
 mod key_impl;
@@ -250,8 +258,29 @@ pub enum Error {
 /// reference's single `randombytes(48)` call in `prng_seed()`).
 pub const SEED_SIZE: usize = prng::PRNG_SEED_BYTES;
 
+/// The seed of one signature:
+/// `SHAKE256(label ‖ rnd ‖ secret ‖ len(msg) ‖ msg)`, the length as 8
+/// little-endian bytes. `label` names the level, which fixes the length of
+/// `secret`, the secret part of the encoded private key.
+fn hedged_seed(
+    label: &str,
+    rnd: &[u8; SEED_SIZE],
+    secret: &[u8],
+    msg: &[u8],
+) -> Zeroizing<[u8; SEED_SIZE]> {
+    let mut seed = Zeroizing::new([0u8; SEED_SIZE]);
+    let mut x = Shake256::new();
+    x.update(label.as_bytes());
+    x.update(rnd);
+    x.update(secret);
+    x.update(&(msg.len() as u64).to_le_bytes());
+    x.update(msg);
+    x.finalize_xof().read(&mut seed[..]);
+    seed
+}
+
 macro_rules! sqisign_level {
-    ($lvl:ident, $sk:ident, $pk:ident, $name:literal) => {
+    ($lvl:ident, $sk:ident, $pk:ident, $name:literal, $label:literal) => {
         #[doc = concat!("A ", $name, " private (signing) key.")]
         ///
         /// Holds the reference encoding (the public key followed by the
@@ -295,22 +324,43 @@ macro_rules! sqisign_level {
                 pair
             }
 
-            /// Signs `msg`, drawing 48 bytes of fresh randomness from `rng`.
+            /// Signs `msg`, drawing 48 bytes `rnd` of fresh randomness from
+            /// `rng`.
             ///
-            /// SQIsign signing is randomised and its randomness must never
-            /// repeat for a key (a reused commitment answers two challenges),
-            /// so there is deliberately no deterministic signing entry point.
+            /// SQIsign signing is randomised and a commitment must never be
+            /// used twice (it would answer two challenges), so there is
+            /// deliberately no deterministic signing entry point.
+            ///
+            /// Signing is also *hedged*: the 48-byte seed the reference takes
+            /// from `randombytes` is derived as
+            #[doc = concat!("`SHAKE256(\"", $label, "\" ‖ rnd ‖ sk ‖ len(msg) ‖ msg)`,")]
+            /// with `sk` the secret part of the private key. A repeated or
+            /// predictable RNG output (a forked process, a restored VM
+            /// snapshot) therefore no longer reuses the commitment across two
+            /// different messages, which would compromise the key. With a healthy
+            /// RNG the output distribution is that of the specification, and
+            /// the signatures verify under any SQIsign verifier.
             pub fn sign<R: RngCore + CryptoRng>(
                 &self,
                 rng: &mut R,
                 msg: &[u8],
             ) -> Result<[u8; $lvl::params::SIGNATURE_BYTES], Error> {
-                let mut seed = [0u8; SEED_SIZE];
-                rng.fill_bytes(&mut seed);
+                let mut rnd = Zeroizing::new([0u8; SEED_SIZE]);
+                rng.fill_bytes(&mut rnd[..]);
+                let secret = &self.0[$lvl::params::PUBLICKEY_BYTES..];
+                self.sign_with_seed(&hedged_seed($label, &rnd, secret, msg), msg)
+            }
+
+            /// The reference's signing core, with the 48 bytes of its
+            /// `prng_seed()` used verbatim (the KAT tests drive it with the
+            /// reference's `randombytes` output).
+            fn sign_with_seed(
+                &self,
+                seed: &[u8; SEED_SIZE],
+                msg: &[u8],
+            ) -> Result<[u8; $lvl::params::SIGNATURE_BYTES], Error> {
                 let mut sig = [0u8; $lvl::params::SIGNATURE_BYTES];
-                let ok = $lvl::sign::sign(&seed, &self.0, msg, &mut sig);
-                crate::zeroize::Zeroize::zeroize(&mut seed);
-                if ok {
+                if $lvl::sign::sign(seed, &self.0, msg, &mut sig) {
                     Ok(sig)
                 } else {
                     Err(Error::SigningFailed)
@@ -401,17 +451,20 @@ sqisign_level!(
     lvl1,
     SqisignL1PrivateKey,
     SqisignL1PublicKey,
-    "SQIsign NIST level I"
+    "SQIsign NIST level I",
+    "purecrypto/SQIsign-I/hedge/v1"
 );
 sqisign_level!(
     lvl3,
     SqisignL3PrivateKey,
     SqisignL3PublicKey,
-    "SQIsign NIST level III"
+    "SQIsign NIST level III",
+    "purecrypto/SQIsign-III/hedge/v1"
 );
 sqisign_level!(
     lvl5,
     SqisignL5PrivateKey,
     SqisignL5PublicKey,
-    "SQIsign NIST level V"
+    "SQIsign NIST level V",
+    "purecrypto/SQIsign-V/hedge/v1"
 );

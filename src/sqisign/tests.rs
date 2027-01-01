@@ -112,10 +112,12 @@ verify_kat_test!(verify_kat_lvl5, KAT5, SqisignL5PublicKey);
 
 /// Runs `PQCgenKAT_sign.c` for the first `n` counts: key generation and
 /// signing from the per-count DRBG, compared with the stored vectors; when
-/// `n == 100` also rebuilds the `.rsp` text and checks its digest.
+/// `n == 100` also rebuilds the `.rsp` text and checks its digest. Signing
+/// goes through the unhedged core, with the reference's `randombytes` draw.
 #[cfg(feature = "cipher")]
 macro_rules! sign_kat {
     ($kat:expr, $sk:ident, $pk:ident, $name:literal, $n:expr) => {{
+        use crate::rng::RngCore;
         use crate::rng::nist_kat::NistKatDrbg;
         use core::fmt::Write;
         let recs = parse_kat($kat);
@@ -127,7 +129,9 @@ macro_rules! sign_kat {
             let (sk, pk) = $sk::generate(&mut drbg);
             assert_eq!(hex_upper(sk.to_bytes()), hex_upper(&rec.sk), "sk, count {i}");
             assert_eq!(pk.to_bytes(), &rec.sk[..$pk::LEN], "pk, count {i}");
-            let sig = sk.sign(&mut drbg, msg).unwrap();
+            let mut sig_seed = [0u8; SEED_SIZE];
+            drbg.fill_bytes(&mut sig_seed);
+            let sig = sk.sign_with_seed(&sig_seed, msg).unwrap();
             assert_eq!(hex_upper(&sig), hex_upper(&rec.sig), "sig, count {i}");
             assert!(pk.verify(msg, &sig), "verify, count {i}");
             write!(
@@ -227,6 +231,48 @@ fn sign_kat_lvl5_full() {
         "SQIsign_p664_17",
         100
     );
+}
+
+/// The public `sign` derives its seed from the RNG output, the secret key
+/// and the message: with an RNG that repeats itself, two messages (or two
+/// keys) still get unrelated seeds, and so commitments.
+#[test]
+fn signing_seed_is_hedged() {
+    struct Stuck;
+    impl RngCore for Stuck {
+        fn fill_bytes(&mut self, dest: &mut [u8]) {
+            dest.fill(7);
+        }
+    }
+    impl CryptoRng for Stuck {}
+
+    let rnd = [7u8; SEED_SIZE];
+    let label = "purecrypto/SQIsign-I/hedge/v1";
+    let secret: [u8; lvl1::params::SECRETKEY_BYTES - lvl1::params::PUBLICKEY_BYTES] =
+        core::array::from_fn(|i| i as u8);
+    let seed = hedged_seed(label, &rnd, &secret, b"abc");
+    // Computed with Python's hashlib.
+    assert_eq!(
+        seed[..],
+        unhex(
+            "fe59e69475d82a6e330e1cb103c8bf0ff863886d4d0fb4f1a1a2a72ee7ff9618796ec1315abe715d65621811d27ddbdc"
+        )
+    );
+    assert_ne!(*seed, *hedged_seed(label, &rnd, &secret, b"abd"));
+    assert_ne!(*seed, *hedged_seed(label, &rnd, &secret[1..], b"abc"));
+    assert_ne!(*seed, *hedged_seed(label, &[8; SEED_SIZE], &secret, b"abc"));
+
+    let rec = parse_kat(KAT1).swap_remove(0);
+    let sk = SqisignL1PrivateKey::from_bytes(&rec.sk).unwrap();
+    let pk = sk.public_key();
+    let secret = &rec.sk[SqisignL1PublicKey::LEN..];
+    for msg in [&b"first"[..], b"second"] {
+        let sig = sk.sign(&mut Stuck, msg).unwrap();
+        assert!(pk.verify(msg, &sig));
+        let seed = hedged_seed(label, &rnd, secret, msg);
+        assert_eq!(sk.sign_with_seed(&seed, msg).unwrap(), sig);
+        assert_ne!(sk.sign_with_seed(&rnd, msg).unwrap(), sig);
+    }
 }
 
 #[test]
