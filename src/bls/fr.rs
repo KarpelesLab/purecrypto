@@ -45,7 +45,7 @@ const R3: [u64; 4] = [
 ///
 /// Comparison and selection are constant time; the 32-byte big-endian
 /// encoding ([`to_bytes`](Fr::to_bytes) / [`from_bytes`](Fr::from_bytes))
-/// is canonical.
+/// is canonical. `Debug` prints the value, so do not format a secret scalar.
 #[derive(Clone, Copy)]
 pub struct Fr(pub(crate) [u64; 4]);
 

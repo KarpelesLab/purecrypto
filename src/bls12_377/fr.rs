@@ -17,7 +17,8 @@ use core::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 /// (big-endian [`to_bytes`](Fr::to_bytes) / [`from_bytes`](Fr::from_bytes),
 /// little-endian [`to_bytes_le`](Fr::to_bytes_le) /
 /// [`from_bytes_le`](Fr::from_bytes_le)) are canonical. Scalars are secret
-/// in most protocols: [`Zeroize`] wipes one.
+/// in most protocols: [`Zeroize`] wipes one. `Debug` prints the value, so do
+/// not format a secret scalar.
 #[derive(Clone, Copy)]
 pub struct Fr(pub(crate) [u64; 4]);
 

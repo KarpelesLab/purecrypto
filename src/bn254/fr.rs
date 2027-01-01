@@ -17,7 +17,8 @@ use core::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 /// Comparison and selection are constant time; the 32-byte encodings
 /// ([`to_bytes`](Fr::to_bytes) big-endian, [`to_bytes_le`](Fr::to_bytes_le)
 /// little-endian) are canonical. Implements [`Zeroize`]: wipe secret
-/// scalars when done with them.
+/// scalars when done with them. `Debug` prints the value, so do not format a
+/// secret scalar.
 #[derive(Clone, Copy)]
 pub struct Fr(pub(crate) [u64; 4]);
 

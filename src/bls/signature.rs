@@ -161,7 +161,8 @@ impl SecretKey {
         self.0.to_bytes()
     }
 
-    /// The scalar itself.
+    /// The scalar itself. Unlike this type's, [`Fr`]'s `Debug` prints the
+    /// value: do not log it.
     pub fn scalar(&self) -> &Fr {
         &self.0
     }
