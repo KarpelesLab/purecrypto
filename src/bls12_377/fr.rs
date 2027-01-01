@@ -109,10 +109,13 @@ impl Fr {
     /// Decodes a 32-byte big-endian integer, `None` unless canonical (`< r`).
     #[inline]
     pub fn from_bytes(bytes: &[u8; 32]) -> Option<Fr> {
-        let limbs = mont::from_be_bytes::<4>(bytes);
+        let mut limbs = mont::from_be_bytes::<4>(bytes);
         // The canonicity verdict is public: the caller sees it as `None`.
         let ok = crate::ct::declassify_value(mont::lt_bit(&limbs, &FR_MODULUS) == 1);
-        ok.then(|| Fr(mont::mul(&limbs, &FR_R2, &FR_MODULUS, FR_INV)))
+        let r = ok.then(|| Fr(mont::mul(&limbs, &FR_R2, &FR_MODULUS, FR_INV)));
+        // The canonical limbs of what may be a secret key.
+        limbs.zeroize();
+        r
     }
 
     /// Decodes a 32-byte little-endian integer, `None` unless canonical.
@@ -120,7 +123,9 @@ impl Fr {
     pub fn from_bytes_le(bytes: &[u8; 32]) -> Option<Fr> {
         let mut be = *bytes;
         be.reverse();
-        Fr::from_bytes(&be)
+        let r = Fr::from_bytes(&be);
+        be.zeroize();
+        r
     }
 
     /// Reduces a 64-byte big-endian integer modulo `r` — the uniform way
@@ -130,11 +135,17 @@ impl Fr {
         // value = hi·2^256 + lo, both below 2^256. A Montgomery product of a
         // value below 2^256 with one below r ends below 2r, so the final
         // conditional subtraction makes it canonical.
-        let lo = mont::from_be_bytes::<4>(&bytes[32..]);
-        let hi = mont::from_be_bytes::<4>(&bytes[..32]);
-        let lo_m = mont::mul(&lo, &FR_R2, &FR_MODULUS, FR_INV);
-        let hi_m = mont::mul(&hi, &FR_R3, &FR_MODULUS, FR_INV);
-        Fr(mont::add(&lo_m, &hi_m, &FR_MODULUS))
+        let mut lo = mont::from_be_bytes::<4>(&bytes[32..]);
+        let mut hi = mont::from_be_bytes::<4>(&bytes[..32]);
+        let mut lo_m = mont::mul(&lo, &FR_R2, &FR_MODULUS, FR_INV);
+        let mut hi_m = mont::mul(&hi, &FR_R3, &FR_MODULUS, FR_INV);
+        let r = Fr(mont::add(&lo_m, &hi_m, &FR_MODULUS));
+        // The input is mostly key material (`KeyGen`, a random scalar), and
+        // its caller wipes it: leave no copy here either.
+        for v in [&mut lo, &mut hi, &mut lo_m, &mut hi_m] {
+            v.zeroize();
+        }
+        r
     }
 
     /// A uniformly random scalar (64 bytes from `rng`, reduced).

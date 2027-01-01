@@ -117,9 +117,9 @@ impl G2 {
     /// is three constant-time divisions (`div_rem_ct` in the curve module).
     pub fn mul(&self, k: &Fr) -> G2 {
         let mut limbs = k.to_canonical();
-        let (mut q1, d0) = super::curve::div_rem_ct(&limbs, X as u128);
-        let (mut q2, d1) = super::curve::div_rem_ct(&q1, X as u128);
-        let (mut q3, d2) = super::curve::div_rem_ct(&q2, X as u128);
+        let (mut q1, mut d0) = super::curve::div_rem_ct(&limbs, X as u128);
+        let (mut q2, mut d1) = super::curve::div_rem_ct(&q1, X as u128);
+        let (mut q3, mut d2) = super::curve::div_rem_ct(&q2, X as u128);
         let mut digits = [d0 as u64, d1 as u64, d2 as u64, q3[0]];
         let psi = Self::psi(&self.0);
         let psi2 = Self::psi2(&self.0);
@@ -129,6 +129,10 @@ impl G2 {
         q1.zeroize();
         q2.zeroize();
         q3.zeroize();
+        // `digits` holds copies of these three.
+        d0.zeroize();
+        d1.zeroize();
+        d2.zeroize();
         digits.zeroize();
         r
     }

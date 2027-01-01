@@ -115,23 +115,33 @@ impl Fr {
     /// Decodes a 32-byte big-endian integer, `None` unless canonical (`< r`).
     #[inline]
     pub fn from_bytes(bytes: &[u8; 32]) -> Option<Fr> {
-        let limbs = mont::from_be_bytes::<4>(bytes);
+        let mut limbs = mont::from_be_bytes::<4>(bytes);
         // The canonicity verdict is public: the caller sees it as `None`.
         let ok = crate::ct::declassify_value(mont::lt_bit(&limbs, &MODULUS) == 1);
-        ok.then(|| Fr(mont::mul(&limbs, &R2, &MODULUS, INV)))
+        let r = ok.then(|| Fr(mont::mul(&limbs, &R2, &MODULUS, INV)));
+        // The canonical limbs of what may be a secret key.
+        limbs.zeroize();
+        r
     }
 
     /// Reduces a 48-byte big-endian integer modulo `r` (`OS2IP(OKM) mod r`
     /// in the BLS `KeyGen`).
     pub(crate) fn from_bytes_wide(bytes: &[u8; 48]) -> Fr {
         // value = hi·2^256 + lo, hi being the top 16 bytes.
-        let lo = mont::from_be_bytes::<4>(&bytes[16..]);
-        let hi2 = mont::from_be_bytes::<2>(&bytes[..16]);
-        let hi = [hi2[0], hi2[1], 0, 0];
+        let mut lo = mont::from_be_bytes::<4>(&bytes[16..]);
+        let mut hi2 = mont::from_be_bytes::<2>(&bytes[..16]);
+        let mut hi = [hi2[0], hi2[1], 0, 0];
+        hi2.zeroize();
         // mont(lo, R2) = lo·R; mont(hi, R3) = hi·2^512 = (hi·2^256)·R.
-        let lo_m = mont::mul(&lo, &R2, &MODULUS, INV);
-        let hi_m = mont::mul(&hi, &R3, &MODULUS, INV);
-        Fr(mont::add(&lo_m, &hi_m, &MODULUS))
+        let mut lo_m = mont::mul(&lo, &R2, &MODULUS, INV);
+        let mut hi_m = mont::mul(&hi, &R3, &MODULUS, INV);
+        let r = Fr(mont::add(&lo_m, &hi_m, &MODULUS));
+        // The input is mostly key material (`KeyGen`, a random scalar), and
+        // its caller wipes it: leave no copy here either.
+        for v in [&mut lo, &mut hi, &mut lo_m, &mut hi_m] {
+            v.zeroize();
+        }
+        r
     }
 }
 

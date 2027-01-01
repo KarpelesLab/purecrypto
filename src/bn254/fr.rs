@@ -116,10 +116,13 @@ impl Fr {
     /// Decodes a 32-byte big-endian integer, `None` unless canonical (`< r`).
     #[inline]
     pub fn from_bytes(bytes: &[u8; 32]) -> Option<Fr> {
-        let limbs = mont::from_be_bytes::<4>(bytes);
+        let mut limbs = mont::from_be_bytes::<4>(bytes);
         // The canonicity verdict is public: the caller sees it as `None`.
         let ok = crate::ct::declassify_value(mont::lt_bit(&limbs, &R_MOD) == 1);
-        ok.then(|| Fr(mont::mul(&limbs, &R_R2, &R_MOD, R_INV)))
+        let r = ok.then(|| Fr(mont::mul(&limbs, &R_R2, &R_MOD, R_INV)));
+        // The canonical limbs of what may be a secret key.
+        limbs.zeroize();
+        r
     }
 
     /// Decodes a 32-byte little-endian integer, `None` unless canonical.
@@ -138,12 +141,18 @@ impl Fr {
         // value = hi·2^256 + lo. Each half is below 2^256 and the Montgomery
         // constants below r, so each product is below 2^256·r and the
         // reductions stay canonical.
-        let lo = mont::from_be_bytes::<4>(&bytes[32..]);
-        let hi = mont::from_be_bytes::<4>(&bytes[..32]);
+        let mut lo = mont::from_be_bytes::<4>(&bytes[32..]);
+        let mut hi = mont::from_be_bytes::<4>(&bytes[..32]);
         // mont(lo, R2) = lo·R; mont(hi, R3) = hi·2^512 = (hi·2^256)·R.
-        let lo_m = mont::mul(&lo, &R_R2, &R_MOD, R_INV);
-        let hi_m = mont::mul(&hi, &R_R3, &R_MOD, R_INV);
-        Fr(mont::add(&lo_m, &hi_m, &R_MOD))
+        let mut lo_m = mont::mul(&lo, &R_R2, &R_MOD, R_INV);
+        let mut hi_m = mont::mul(&hi, &R_R3, &R_MOD, R_INV);
+        let r = Fr(mont::add(&lo_m, &hi_m, &R_MOD));
+        // The input is mostly key material (`KeyGen`, a random scalar), and
+        // its caller wipes it: leave no copy here either.
+        for v in [&mut lo, &mut hi, &mut lo_m, &mut hi_m] {
+            v.zeroize();
+        }
+        r
     }
 
     /// A uniformly random scalar (64 bytes from `rng`, reduced).
