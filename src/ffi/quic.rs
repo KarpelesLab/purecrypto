@@ -816,10 +816,12 @@ pub unsafe extern "C" fn pc_quic_is_handshake_complete(
 
 // ---- Timers ---------------------------------------------------------------
 
-/// Reports the duration until the engine's next timer fires (PTO, idle,
-/// etc.). `*has_timeout = 1` when there's a pending timer and the
-/// duration is written to `*seconds_out` / `*nanos_out`; otherwise both
-/// are zero and `*has_timeout = 0`.
+/// Reports the time at which the engine's next timer fires (PTO, idle,
+/// etc.), measured from [`pc_quic_new`] on a monotonic clock — a deadline on
+/// the clock [`pc_quic_on_timeout`] takes, not the time left. `*has_timeout =
+/// 1` when there's a pending timer and its deadline is written to
+/// `*seconds_out` / `*nanos_out`; otherwise both are zero and `*has_timeout =
+/// 0`.
 ///
 /// # Safety
 /// All pointers valid.
@@ -1447,8 +1449,11 @@ pub unsafe extern "C" fn pc_quic_negotiated_alpn(
 }
 
 /// Writes the peer's leaf certificate DER to `out`, or
-/// [`PcStatus::BadEncoding`] when no peer certificate is available
-/// (handshake incomplete, or the engine didn't expose it).
+/// [`PcStatus::BadEncoding`] when the peer has sent none.
+///
+/// The certificate is available as soon as the message arrives, before it
+/// has been verified: only act on it once
+/// [`pc_quic_is_handshake_complete`] reports 1.
 ///
 /// # Safety
 /// All pointers valid.
@@ -1463,8 +1468,7 @@ pub unsafe extern "C" fn pc_quic_peer_certificate(
             return PcStatus::NullPointer;
         }
         // Mirrors `pc_tls_peer_certificate`: leaf certificate DER from the
-        // chain the peer presented, or BadEncoding when none is available
-        // (handshake incomplete, or the peer sent no certificate).
+        // chain the peer presented, or BadEncoding when it sent none (yet).
         let chain: &[Vec<u8>] = unsafe { &*q }.inner.peer_certificates();
         let Some(leaf) = chain.first() else {
             return PcStatus::BadEncoding;

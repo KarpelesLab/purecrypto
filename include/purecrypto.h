@@ -42,9 +42,15 @@
  *    to query the size first.
  *  - Opaque handles are created and freed by the library; pair every
  *    new/generate/from_* with the matching *_free.
- *  - Every entry point catches panics (returned as PC_INTERNAL). That barrier
- *    is the Rust unwinder: a build with panic=abort (or any host that opts out
- *    of unwinding) turns a would-be PC_INTERNAL into a process abort instead.
+ *  - Every entry point catches panics (returned as PC_INTERNAL), except
+ *    pc_malloc, pc_free and the *_free functions, where a panic aborts the
+ *    process. That barrier is the Rust unwinder: a build with panic=abort (or
+ *    any host that opts out of unwinding) turns a would-be PC_INTERNAL into a
+ *    process abort instead.
+ *  - WebAssembly has no unwinder: a panic is a trap (a RuntimeError in
+ *    JavaScript). Discard the module instance after a trap and instantiate a
+ *    new one. Nothing was cleaned up: handles can be half-updated, and keys and
+ *    plaintext are left unwiped in its linear memory.
  *
  * Threading:
  *   The opaque handles minted by this library (PcHash, PcRsaKey, PcEcKey,
@@ -661,9 +667,13 @@ void pc_slhdsa_free(PcSlhDsa *k);
 
 /* ---- SM2 (GB/T 32918 / RFC 8998) ----
  * SM2 is NOT routed through pc_ec_* (which rejects the SM2 curve). These use
- * SM2-DSA (with the Z_A signer identity; id NULL/0 selects the default
- * 1234567812345678) and SM2 hybrid PKE. Private keys are SEC1 'EC PRIVATE KEY'
- * PEM; public keys are 'PUBLIC KEY' SPKI DER. Signatures are DER Ecdsa-Sig-Value.
+ * SM2-DSA (with the Z_A signer identity) and SM2 hybrid PKE. Private keys are
+ * SEC1 'EC PRIVATE KEY' PEM; public keys are 'PUBLIC KEY' SPKI DER. Signatures
+ * are DER Ecdsa-Sig-Value.
+ * id: id == NULL with id_len == 0 selects the default 1234567812345678. A
+ * non-NULL id with id_len == 0 is the EMPTY identity, a different one: a
+ * signature made under it does not verify under the default. Signer and
+ * verifier must pass the same identity.
  */
 PcSm2 *pc_sm2_generate(void);
 PcSm2 *pc_sm2_from_pem(const uint8_t *pem, size_t len);
@@ -916,7 +926,11 @@ pc_status pc_tls_cfg_set_certificate(PcTlsCfg *cfg,
 pc_status pc_tls_cfg_set_alpn(PcTlsCfg *cfg, const char *const *protocols, size_t n);
 /* Key-exchange groups (pc_tls_group codepoints) in preference order: the
  * client's offer, the server's accept-set and selection order. n == 0
- * restores the defaults; an unknown codepoint is PC_UNSUPPORTED. */
+ * restores the defaults; an unknown codepoint is PC_UNSUPPORTED.
+ * NO EFFECT on a PC_TLS_1_2 cfg, although it returns PC_OK there: the TLS 1.2
+ * engines always negotiate from X25519, P-256, P-384 and P-521. To restrict
+ * the group, use TLS 1.3, or check pc_tls_negotiated_group after the
+ * handshake. PC_DTLS_1_2 honours the plain curves in the list. */
 pc_status pc_tls_cfg_set_groups(PcTlsCfg *cfg, const uint16_t *codepoints, size_t n);
 pc_status pc_tls_cfg_set_verify_certificates(PcTlsCfg *cfg, int32_t verify);
 pc_status pc_tls_cfg_set_client_auth(PcTlsCfg *cfg, int32_t required,
@@ -1066,9 +1080,17 @@ pc_status pc_tls_alpn_selected(const PcTls *tls, uint8_t *out, size_t *out_len);
  * with *out_len = 0. The result is a claim: look it up in the list of names
  * you serve. */
 pc_status pc_tls_peer_server_name(const PcTls *tls, uint8_t *out, size_t *out_len);
+/* The peer's leaf certificate (DER), or PC_BAD_ENCODING when it has sent
+ * none. It is available as soon as the message arrives, BEFORE it has been
+ * verified or the peer has proved it holds the key, and stays available after
+ * a handshake that failed on it. Do not act on it (pinning, authorization)
+ * until pc_tls_is_handshake_complete returns 1. */
 pc_status pc_tls_peer_certificate(const PcTls *tls, uint8_t *out, size_t *out_len);
 
-/* DTLS-only: timeout machinery. */
+/* DTLS-only: timeout machinery. All three functions use one monotonic clock of
+ * the caller's that starts at 0 with the connection: pc_dtls_next_timeout
+ * reports the time at which to call pc_dtls_on_timeout, not how long to wait,
+ * and *has_timeout == 0 when no retransmission is scheduled. */
 pc_status pc_dtls_next_timeout(const PcTls *tls,
                                uint64_t *seconds_out, uint32_t *nanos_out,
                                int32_t *has_timeout);
@@ -1198,6 +1220,13 @@ pc_status pc_quic_pop_datagram(PcQuic *q, uint8_t *out, size_t *out_len);
 pc_status pc_quic_handshake(PcQuic *q);
 pc_status pc_quic_is_handshake_complete(const PcQuic *q, int32_t *out);
 
+/* Timers. pc_quic_next_timeout reports WHEN the next timer fires, not how long
+ * to wait: *seconds_out / *nanos_out is the time since pc_quic_new, on a
+ * monotonic clock. *has_timeout == 0 (and both 0) when no timer is armed.
+ * Record a monotonic time T0 right after pc_quic_new, wait until T0 + the
+ * deadline (at once if it has passed), then call pc_quic_on_timeout with the
+ * time elapsed since T0 (seconds, plus nanoseconds below 10^9). Ask again after
+ * every feed, pop and on_timeout: the deadline moves. */
 pc_status pc_quic_next_timeout(const PcQuic *q,
                                uint64_t *seconds_out, uint32_t *nanos_out,
                                int32_t  *has_timeout);
@@ -1273,8 +1302,11 @@ pc_status pc_quic_set_peer_addr(PcQuic *q,
 /* Negotiated ALPN protocol id (e.g. "h3"), written to `out`. While the
  * handshake has not selected one yet, `*out_len` is set to 0 and PC_OK is
  * returned. The peer leaf certificate is the DER as presented in the TLS
- * 1.3 handshake; PC_BAD_ENCODING when none is available (handshake
- * incomplete, or the peer sent no certificate). Both follow the usual
+ * 1.3 handshake, or PC_BAD_ENCODING when the peer has sent none. It is
+ * available as soon as the message arrives, BEFORE it has been verified or
+ * the peer has proved it holds the key, and stays available after a handshake
+ * that failed on it. Do not act on it (pinning, authorization) until
+ * pc_quic_is_handshake_complete reports 1. Both follow the usual
  * out-buffer convention: `*out_len` is capacity in, length out
  * (PC_BUFFER_TOO_SMALL when the capacity is insufficient). */
 pc_status pc_quic_negotiated_alpn(const PcQuic *q, uint8_t *out, size_t *out_len);

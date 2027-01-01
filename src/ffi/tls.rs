@@ -507,7 +507,8 @@ pub unsafe extern "C" fn pc_tls_cfg_set_alpn(
 /// §4.2.7, asking with a HelloRetryRequest for a listed group the client
 /// only advertised). Pass `n == 0` to restore the engine's defaults. A
 /// codepoint the engine does not implement is `Unsupported` and leaves the
-/// configuration unchanged. See `Config::key_exchange_groups`.
+/// configuration unchanged. Has no effect on a TLS 1.2 configuration, whose
+/// engines use a fixed list. See `Config::key_exchange_groups`.
 ///
 /// # Safety
 /// `cfg` valid; `codepoints` valid for `n` entries.
@@ -1485,7 +1486,11 @@ pub unsafe extern "C" fn pc_tls_alpn_selected(
 }
 
 /// Writes the peer's leaf certificate DER to `out`, or
-/// [`PcStatus::BadEncoding`] when no peer certificate is available.
+/// [`PcStatus::BadEncoding`] when the peer has sent none.
+///
+/// The certificate is available as soon as the message arrives, before it
+/// has been verified: only act on it once [`pc_tls_is_handshake_complete`]
+/// returns 1.
 ///
 /// # Safety
 /// All pointers valid.
@@ -1625,7 +1630,8 @@ pub unsafe extern "C" fn pc_tls_renegotiation_limit_exceeded(tls: *const PcTls) 
     })
 }
 
-/// DTLS: returns the next retransmission timeout in `(seconds, nanos)`, with
+/// DTLS: returns the time `(seconds, nanos)` of the next retransmission on the
+/// clock [`pc_dtls_on_timeout`] takes — a deadline, not the time left — with
 /// `has_timeout` set to 1 if a timeout is currently scheduled and 0
 /// otherwise. Returns [`PcStatus::Unsupported`] for TLS connections (all
 /// three outputs are then 0).

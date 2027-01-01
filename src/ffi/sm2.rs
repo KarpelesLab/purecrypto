@@ -17,7 +17,8 @@ use crate::rng::OsRng;
 pub struct PcSm2(Box<Sm2PrivateKey>);
 
 /// Borrows the signer identity from `(id, id_len)`, or the standard default
-/// `1234567812345678` when `id` is NULL / `id_len` is 0.
+/// `1234567812345678` when `id` is NULL and `id_len` is 0. A non-NULL `id`
+/// with `id_len == 0` is the empty identity.
 ///
 /// # Safety
 /// `id` must be valid for `id_len` bytes (or NULL with `id_len == 0`).
