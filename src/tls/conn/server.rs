@@ -3812,6 +3812,8 @@ impl<R: RngCore> ServerConnection<R> {
             self.pending_nst = true;
             self.emit_session_ticket()?;
         }
+        // The ticket's PSK was the resumption master secret's only use.
+        self.rms = None;
         Ok(())
     }
 
@@ -3986,10 +3988,6 @@ impl<R: RngCore> ServerConnection<R> {
                 client_secret: secret(&self.client_app_secret)?,
                 server_secret: secret(&self.server_app_secret)?,
                 exporter_secret: secret(&self.exporter_secret)?,
-                resumption_secret: self
-                    .rms
-                    .as_ref()
-                    .map(|s| Zeroizing::new(s.as_slice().to_vec())),
                 peer_key_updates: self.peer_key_updates,
                 sent_key_updates: self.sent_key_updates,
                 consecutive_key_updates: self.consecutive_key_updates,
@@ -4042,7 +4040,6 @@ impl<R: RngCore> ServerConnection<R> {
         c.client_app_secret = Some(cats);
         c.server_app_secret = Some(sats);
         c.exporter_secret = Some(Secret::new(&d.exporter_secret));
-        c.rms = d.resumption_secret.as_ref().map(|r| Secret::new(r));
         c.alpn_negotiated = st.alpn.clone();
         c.peer_server_name = st.server_name.clone();
         c.negotiated_group = st.group.map(NamedGroup);

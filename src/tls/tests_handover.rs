@@ -632,6 +632,47 @@ fn maximum_record_size_limit_is_carried() {
     }
 }
 
+/// TLSAPI-5: the resumption master secret stays behind — with it the blob's
+/// holder could resume as the client, and no importer has a use for it — but
+/// blobs from exporters that did carry it (tag 35) still import.
+#[test]
+fn tls13_resumption_secret_is_not_exported_but_still_accepted() {
+    const RESUMPTION_SECRET: u8 = 35;
+    let (sb, der) = server();
+    // A server that issued a session ticket, i.e. had a use for the secret.
+    let server_cfg = sb.ticket_key([0x5a; 32]).build();
+    let client_cfg = client(V13, 0x1302, &der).build();
+    let (mut c, s) = connect(&client_cfg, &server_cfg);
+    assert!(c.take_session().is_some(), "no ticket was issued");
+    let blob = s.export_established().unwrap();
+    assert!(
+        fields(blob.as_bytes())
+            .iter()
+            .all(|(tag, _)| *tag != RESUMPTION_SECRET)
+    );
+
+    let old = with_field(blob.as_bytes(), RESUMPTION_SECRET, &[0x11; 48]);
+    drop(s);
+    let mut s = Connection::import_established(&old, &server_cfg).unwrap();
+    assert_eq!(
+        echo(&mut c, &mut s, b"from an older exporter"),
+        b"from an older exporter"
+    );
+    // Ignored, not passed on.
+    let again = s.export_established().unwrap();
+    assert!(
+        fields(again.as_bytes())
+            .iter()
+            .all(|(tag, _)| *tag != RESUMPTION_SECRET)
+    );
+    // Still a field of the format: its length must match the suite.
+    let bad = with_field(blob.as_bytes(), RESUMPTION_SECRET, &[0x11; 32]);
+    assert_eq!(
+        Connection::import_established(&bad, &server_cfg).err(),
+        Some(Error::Decode)
+    );
+}
+
 /// The blob is redacted in `Debug` and its version byte is where the
 /// format docs say.
 #[test]

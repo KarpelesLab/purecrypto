@@ -3962,8 +3962,8 @@ impl<R: RngCore> ServerConnection12<R> {
             .as_ref()
             .and_then(RecordProtection::aead_seq)
             .ok_or(Error::InappropriateState)?;
-        let master = self.master.ok_or(Error::InappropriateState)?;
-        let master = Zeroizing::new(master);
+        let mut master = Zeroizing::new([0u8; 48]);
+        master.copy_from_slice(self.master.as_ref().ok_or(Error::InappropriateState)?);
         Ok(Established {
             version: ProtocolVersion::TLSv1_2,
             suite: suite.suite.0,

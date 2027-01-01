@@ -15,8 +15,8 @@
 //!
 //! * protocol version, cipher suite and role (server only);
 //! * TLS 1.3: the *current* client and server application traffic secrets
-//!   (after any number of `KeyUpdate`s), the exporter master secret and the
-//!   resumption master secret, plus the `KeyUpdate` counters;
+//!   (after any number of `KeyUpdate`s) and the exporter master secret, plus
+//!   the `KeyUpdate` counters;
 //! * TLS 1.2: the master secret, both randoms (the key block is re-derived),
 //!   the extended-master-secret flag and the RFC 5746 `verify_data` pair, so
 //!   secure renegotiation keeps working under the importer's [`Config`];
@@ -31,7 +31,10 @@
 //! corresponding accessors report `false` / `None` on an imported
 //! connection), QUIC and DTLS connections (refused on export), and the TLS
 //! 1.0 / 1.1 CBC suites of the `tls-legacy` feature (refused on export: the
-//! TLS 1.0 chained IV is record-layer state beyond a sequence number).
+//! TLS 1.0 chained IV is record-layer state beyond a sequence number). Nor
+//! is the TLS 1.3 resumption master secret: it only serves to issue session
+//! tickets, which happens as the handshake completes, and whoever held it
+//! could resume as the client long after this connection is gone.
 //!
 //! # Wire format
 //!
@@ -88,6 +91,8 @@ const T_CERT_TYPES: u8 = 14;
 const T13_CLIENT_SECRET: u8 = 32;
 const T13_SERVER_SECRET: u8 = 33;
 const T13_EXPORTER_SECRET: u8 = 34;
+/// The resumption master secret. No longer written — see the module docs —
+/// but older exporters do, so importers accept and ignore it.
 const T13_RESUMPTION_SECRET: u8 = 35;
 const T13_KEY_UPDATES: u8 = 36;
 const T13_PSK_MODE: u8 = 37;
@@ -195,7 +200,6 @@ pub(crate) struct Tls13Detail {
     /// Current `server_application_traffic_secret_N`.
     pub(crate) server_secret: Zeroizing<Vec<u8>>,
     pub(crate) exporter_secret: Zeroizing<Vec<u8>>,
-    pub(crate) resumption_secret: Option<Zeroizing<Vec<u8>>>,
     pub(crate) peer_key_updates: u32,
     pub(crate) sent_key_updates: u32,
     pub(crate) consecutive_key_updates: u32,
@@ -279,9 +283,6 @@ impl Established {
                 f(T13_CLIENT_SECRET, &d.client_secret);
                 f(T13_SERVER_SECRET, &d.server_secret);
                 f(T13_EXPORTER_SECRET, &d.exporter_secret);
-                if let Some(r) = &d.resumption_secret {
-                    f(T13_RESUMPTION_SECRET, r);
-                }
                 let mut ku = [0u8; 12];
                 ku[..4].copy_from_slice(&d.peer_key_updates.to_be_bytes());
                 ku[4..8].copy_from_slice(&d.sent_key_updates.to_be_bytes());
@@ -561,10 +562,9 @@ impl<'a> RawFields<'a> {
                     }
                     Ok(Zeroizing::new(v.to_vec()))
                 };
-                let resumption_secret = match self.t13_resumption {
-                    Some(_) => Some(secret(self.t13_resumption)?),
-                    None => None,
-                };
+                if self.t13_resumption.is_some_and(|r| r.len() != hash_len) {
+                    return Err(Error::Decode);
+                }
                 let ku = req(self.t13_key_updates)?;
                 if ku.len() != 12 {
                     return Err(Error::Decode);
@@ -578,7 +578,6 @@ impl<'a> RawFields<'a> {
                     client_secret: secret(self.t13_client)?,
                     server_secret: secret(self.t13_server)?,
                     exporter_secret: secret(self.t13_exporter)?,
-                    resumption_secret,
                     peer_key_updates: be_u32(&ku[..4])?,
                     sent_key_updates: be_u32(&ku[4..8])?,
                     consecutive_key_updates: be_u32(&ku[8..])?,
@@ -604,9 +603,12 @@ impl<'a> RawFields<'a> {
                     crate::tls::conn::lookup_suite_12(crate::tls::codec::CipherSuite(suite))
                         .ok_or(Error::Decode)?;
                 let cap = crate::tls::crypto::aead12::max_records_for(params.aead);
-                let master: [u8; 48] = req(self.t12_master)?
-                    .try_into()
-                    .map_err(|_| Error::Decode)?;
+                let t12_master = req(self.t12_master)?;
+                let mut master = Zeroizing::new([0u8; 48]);
+                if t12_master.len() != master.len() {
+                    return Err(Error::Decode);
+                }
+                master.copy_from_slice(t12_master);
                 let random = |v: Option<&[u8]>| -> Result<[u8; 32], Error> {
                     v.ok_or(Error::Decode)?
                         .try_into()
@@ -625,7 +627,7 @@ impl<'a> RawFields<'a> {
                     return Err(Error::Decode);
                 }
                 let detail = VersionDetail::Tls12(Tls12Detail {
-                    master: Zeroizing::new(master),
+                    master,
                     client_random: random(self.t12_client_random)?,
                     server_random: random(self.t12_server_random)?,
                     ems: flag(F_EMS),
