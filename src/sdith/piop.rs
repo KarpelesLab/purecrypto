@@ -6,12 +6,16 @@
 //! The prover works on polynomials (coefficient arrays, constant term
 //! first, at most degree 4), the verifier on their evaluations at `Δ2`.
 //! Prover gates are constant time: the secret control bits enter only as
-//! field elements or through all-ones / all-zeros masks.
+//! field elements or through all-ones / all-zeros masks. The constant terms
+//! of the control polynomials are witness bits and the linear ones their VOLE
+//! masks, so the prover gates wipe what they derive from them. The verifier's
+//! gates are separate functions, on public values, and wipe nothing.
 
 use alloc::vec::Vec;
 
 use super::field::Gf;
 use super::params::Params;
+use crate::zeroize::Zeroize;
 
 /// Polynomials of degree ≤ 4 (PIOP degree `d = 4`).
 pub(crate) type Poly<const N: usize> = [Gf<N>; 5];
@@ -32,23 +36,33 @@ fn echelon_poly<const N: usize>(stride: usize, ctrl: &[[Gf<N>; 2]]) -> [Gf<N>; 2
         c[i] = x[0];
         l[i] = x[1];
     }
-    [
+    let out = [
         Gf::echelon_pow2(stride, &c[..ctrl.len()]),
         Gf::echelon_pow2(stride, &l[..ctrl.len()]),
-    ]
+    ];
+    c.zeroize();
+    l.zeroize();
+    out
 }
 
 /// Prover check-unitary gate: `coef · (E1(c) · E_{a−1}(c') + E_a(c'))`
 /// with `c` the `a − 1` control polynomials and `c'` all but the last.
 fn check_unitary<const N: usize>(arity: usize, ctrl: &[[Gf<N>; 2]], coef: &Gf<N>) -> [Gf<N>; 3] {
     let nc = arity - 1;
-    let t1 = echelon_poly(1, &ctrl[..nc]);
-    let t2 = echelon_poly(nc, &ctrl[..nc - 1]);
-    let t3 = echelon_poly(nc + 1, &ctrl[..nc - 1]);
-    let p0 = t1[0].mul(&t2[0]).add(&t3[0]);
-    let p1 = t1[0].mul(&t2[1]).add(&t1[1].mul(&t2[0])).add(&t3[1]);
-    let p2 = t1[1].mul(&t2[1]);
-    [p0.mul(coef), p1.mul(coef), p2.mul(coef)]
+    let mut t1 = echelon_poly(1, &ctrl[..nc]);
+    let mut t2 = echelon_poly(nc, &ctrl[..nc - 1]);
+    let mut t3 = echelon_poly(nc + 1, &ctrl[..nc - 1]);
+    let mut p = [
+        t1[0].mul(&t2[0]).add(&t3[0]),
+        t1[0].mul(&t2[1]).add(&t1[1].mul(&t2[0])).add(&t3[1]),
+        t1[1].mul(&t2[1]),
+    ];
+    let out = [p[0].mul(coef), p[1].mul(coef), p[2].mul(coef)];
+    for t in [&mut t1, &mut t2, &mut t3] {
+        t.zeroize();
+    }
+    p.zeroize();
+    out
 }
 
 /// Prover q-ary MUX gate on inputs of degree `deg`:
@@ -56,22 +70,29 @@ fn check_unitary<const N: usize>(arity: usize, ctrl: &[[Gf<N>; 2]], coef: &Gf<N>
 fn qary_mux<const N: usize>(deg: usize, ctrl: &[[Gf<N>; 2]], inputs: &[Poly<N>]) -> Poly<N> {
     let mut res = inputs[0];
     res[deg + 1] = Gf::zero();
+    let mut diff = Gf::zero();
+    let mut term = Gf::zero();
     for i in 1..inputs.len() {
         let c = &ctrl[i - 1];
         // The constant term is the secret bit itself (as 0 / 1).
         let mask = core::hint::black_box((c[0].0[0] & 1).wrapping_neg());
         for j in 0..=deg {
-            let diff = inputs[i][j].add(&inputs[0][j]);
-            res[j].add_assign(&diff.and_mask(mask));
-            res[j + 1].add_assign(&c[1].mul(&diff));
+            diff = inputs[i][j].add(&inputs[0][j]);
+            term = diff.and_mask(mask);
+            res[j].add_assign(&term);
+            term = c[1].mul(&diff);
+            res[j + 1].add_assign(&term);
         }
     }
+    diff.zeroize();
+    term.zeroize();
     res
 }
 
 /// The prover's MUX tree for one RSD block: `inputs` are the block's
 /// `mux_inputs` degree-1 input polynomials, `chall_h` its `n/w` values
-/// `γᵀ Φ(h_j)`. Returns the block's contribution (degree 4).
+/// `γᵀ Φ(h_j)`. Returns the block's contribution (degree 4). That, `cur` and
+/// `next` depend on the witness: the caller wipes them.
 pub(crate) fn prover_mux<const N: usize>(
     p: &Params,
     inputs: &[[Gf<N>; 2]],
@@ -94,14 +115,18 @@ pub(crate) fn prover_mux<const N: usize>(
         if level > 0 {
             uc = uc.mul(&x32());
         }
-        let u = check_unitary(a, ctrl, &uc);
+        let mut u = check_unitary(a, ctrl, &uc);
         for j in 0..3 {
             result[j].add_assign(&u[j]);
         }
+        u.zeroize();
         next.clear();
+        let mut q = [Gf::<N>::zero(); 5];
         for chunk in cur.chunks(a) {
-            next.push(qary_mux(level, ctrl, chunk));
+            q = qary_mux(level, ctrl, chunk);
+            next.push(q);
         }
+        q.zeroize();
         core::mem::swap(cur, next);
         pos += a - 1;
     }

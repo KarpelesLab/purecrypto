@@ -357,7 +357,7 @@ pub(crate) fn sign<const N: usize>(
     let mi = p.mux_inputs;
     for b in 0..p.w {
         ch.next_block(&mut hblock);
-        let m = prover_mux(
+        let mut m = prover_mux(
             p,
             &inputs[b * mi..(b + 1) * mi],
             &hblock,
@@ -368,6 +368,7 @@ pub(crate) fn sign<const N: usize>(
         for j in 0..5 {
             result[j].add_assign(&m[j]);
         }
+        crate::zeroize::Zeroize::zeroize(&mut m);
     }
     let mut alpha = [Gf::<N>::zero(); 4];
     for i in 0..4 {
