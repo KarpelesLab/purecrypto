@@ -9,6 +9,7 @@
 //! those of the v5.1 reference implementation.
 
 use super::params::Params;
+use crate::zeroize::Zeroize;
 
 /// Bytes of one 128-bit RM(1, 7) codeword.
 const CW_BYTES: usize = 16;
@@ -38,9 +39,10 @@ fn encode_byte(message: u8) -> [u32; 4] {
 /// `n₁·n₂ / 8`-byte concatenated codeword `out`.
 pub(crate) fn encode<P: Params>(out: &mut [u8], msg: &[u8]) {
     let block = P::MULTIPLICITY * CW_BYTES;
+    let mut words = [0u32; 4];
+    let mut cw = [0u8; CW_BYTES];
     for (i, &m) in msg[..P::N1].iter().enumerate() {
-        let words = encode_byte(m);
-        let mut cw = [0u8; CW_BYTES];
+        words = encode_byte(m);
         for (k, w) in words.iter().enumerate() {
             cw[4 * k..4 * k + 4].copy_from_slice(&w.to_le_bytes());
         }
@@ -49,14 +51,18 @@ pub(crate) fn encode<P: Params>(out: &mut [u8], msg: &[u8]) {
             out[off..off + CW_BYTES].copy_from_slice(&cw);
         }
     }
+    // The last symbol of the (secret) Reed–Solomon codeword.
+    words.zeroize();
+    cw.zeroize();
 }
 
-/// Decodes one byte from its `MULTIPLICITY` received copies.
+/// Decodes one byte from its `MULTIPLICITY` received copies. `a` and `b` are
+/// scratch, which the caller wipes.
 #[inline]
-fn decode_byte(copies: &[u8]) -> u8 {
+fn decode_byte(copies: &[u8], a: &mut [i32; 128], b: &mut [i32; 128]) -> u8 {
     // Expand and sum the copies: entry `part·32 + bit` counts the ones at
     // bit position `bit ^ 7` of word `part` over all copies.
-    let mut a = [0i32; 128];
+    a.fill(0);
     for cw in copies.chunks_exact(CW_BYTES) {
         for part in 0..4 {
             let w = u32::from_le_bytes([
@@ -72,13 +78,12 @@ fn decode_byte(copies: &[u8]) -> u8 {
     }
 
     // Fast Hadamard transform (seven butterfly passes).
-    let mut b = [0i32; 128];
     for _ in 0..7 {
         for i in 0..64 {
             b[i] = a[2 * i] + a[2 * i + 1];
             b[i + 64] = a[2 * i] - a[2 * i + 1];
         }
-        core::mem::swap(&mut a, &mut b);
+        core::mem::swap(a, b);
     }
     // Half Hadamard transform: remove the contribution of the all-ones
     // word from the first entry.
@@ -107,9 +112,14 @@ fn decode_byte(copies: &[u8]) -> u8 {
 /// symbols.
 pub(crate) fn decode<P: Params>(out: &mut [u8], cdw: &[u8]) {
     let block = P::MULTIPLICITY * CW_BYTES;
+    let mut a = [0i32; 128];
+    let mut b = [0i32; 128];
     for (i, o) in out[..P::N1].iter_mut().enumerate() {
-        *o = decode_byte(&cdw[i * block..(i + 1) * block]);
+        *o = decode_byte(&cdw[i * block..(i + 1) * block], &mut a, &mut b);
     }
+    // The transform of the last block: its symbol and its noise.
+    a.zeroize();
+    b.zeroize();
 }
 
 #[cfg(test)]
@@ -151,7 +161,8 @@ mod tests {
             for (k, x) in w.iter().enumerate() {
                 cw[4 * k..4 * k + 4].copy_from_slice(&x.to_le_bytes());
             }
-            assert_eq!(decode_byte(&cw), m);
+            let (mut a, mut b) = ([0i32; 128], [0i32; 128]);
+            assert_eq!(decode_byte(&cw, &mut a, &mut b), m);
         }
     }
 }
