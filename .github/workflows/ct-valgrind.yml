@@ -195,7 +195,11 @@ jobs:
 
       - name: Native smoke run
         if: ${{ steps.host.outputs.skip != 'true' }}
-        run: '"$CT_BIN" | tee native.log'
+        run: |
+          # Without `pipefail` the step takes `tee`'s status, and a crash of
+          # the harness would pass.
+          set -euo pipefail
+          "$CT_BIN" | tee native.log
 
       - name: Check the variant under test
         if: ${{ steps.host.outputs.skip != 'true' }}
