@@ -1046,6 +1046,14 @@ impl<R: RngCore> ServerConnection12<R> {
         if context.is_some_and(|c| c.len() > u16::MAX as usize) {
             return Err(Error::IllegalParameter);
         }
+        // The master secret exists as soon as the ClientKeyExchange (or a
+        // ticket in the ClientHello) has been processed, but the client is
+        // only authenticated — and its possession of the secret only proven —
+        // once its Finished verifies. Nothing is exported before that, nor
+        // from a handshake that failed.
+        if !self.handshake_completed {
+            return Err(Error::InappropriateState);
+        }
         // Mid-renegotiation the exporter stays bound to the session whose
         // keys still protect the application data (see `ReplacedSession`).
         let (master, suite, cr, sr) = match &self.replaced {

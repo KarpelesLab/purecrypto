@@ -8669,6 +8669,85 @@ mod tls12_loopback_tests {
         ));
     }
 
+    /// TLS 1.2 twin of `tls_exporter_refused_before_handshake_complete`:
+    /// the master secret exists on the server from the ClientKeyExchange
+    /// and on the client from the ServerHelloDone, but neither side exports
+    /// before the peer's Finished has verified — nor after the handshake
+    /// failed in that window.
+    #[test]
+    fn tls12_exporter_refused_before_handshake_complete() {
+        let pair = |seed: &[u8]| {
+            let (server_config, cert_der) = rsa_server12();
+            let mut roots = RootCertStore::new();
+            roots.add_der(cert_der).unwrap();
+            let mut crng = HmacDrbg::<Sha256>::new(seed, b"c", &[]);
+            let srng = HmacDrbg::<Sha256>::new(seed, b"s", &[]);
+            let client = ClientConnection12::new_with_offer(
+                client_config12(roots),
+                "loopback.example",
+                &mut crng,
+                &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
+                &[NamedGroup::X25519],
+            );
+            (client, ServerConnection12::new(server_config, srng))
+        };
+        let refused = |r: Result<(), crate::tls::Error>| {
+            assert_eq!(r, Err(crate::tls::Error::InappropriateState));
+        };
+        let mut out = [0u8; 32];
+
+        let (mut client, mut server) = pair(b"exp12-early");
+        server.read_tls(&client.write_tls());
+        server.process_new_packets().unwrap();
+        client.read_tls(&server.write_tls());
+        client.process_new_packets().unwrap();
+        // The client has sent its Finished and waits for the server's.
+        assert!(client.master_secret().is_some());
+        assert!(!client.is_handshake_complete());
+        refused(client.tls_exporter(b"EXPORTER-test", None, &mut out));
+
+        // The ClientKeyExchange alone gives the server the master secret.
+        let flight = client.write_tls();
+        let cke_len = 5 + usize::from(u16::from_be_bytes([flight[3], flight[4]]));
+        server.read_tls(&flight[..cke_len]);
+        server.process_new_packets().unwrap();
+        assert!(server.master_secret().is_some());
+        assert!(!server.is_handshake_complete());
+        refused(server.tls_exporter(b"EXPORTER-test", None, &mut out));
+
+        server.read_tls(&flight[cke_len..]);
+        server.process_new_packets().unwrap();
+        assert!(server.is_handshake_complete());
+        server
+            .tls_exporter(b"EXPORTER-test", None, &mut out)
+            .unwrap();
+        client.read_tls(&server.write_tls());
+        client.process_new_packets().unwrap();
+        assert!(client.is_handshake_complete());
+        let mut c_out = [0u8; 32];
+        client
+            .tls_exporter(b"EXPORTER-test", None, &mut c_out)
+            .unwrap();
+        assert_eq!(out, c_out);
+
+        // A forged Finished: the engine holds a master secret for good, and
+        // never exports from it.
+        let (mut client, mut server) = pair(b"exp12-failed");
+        server.read_tls(&client.write_tls());
+        server.process_new_packets().unwrap();
+        client.read_tls(&server.write_tls());
+        client.process_new_packets().unwrap();
+        let mut forged = client.write_tls();
+        *forged.last_mut().unwrap() ^= 1;
+        server.read_tls(&forged);
+        assert!(server.process_new_packets().is_err());
+        assert!(server.master_secret().is_some());
+        refused(server.tls_exporter(b"EXPORTER-test", None, &mut out));
+        client.read_tls(&server.write_tls());
+        assert!(client.process_new_packets().is_err());
+        refused(client.tls_exporter(b"EXPORTER-test", None, &mut out));
+    }
+
     /// A client offering only an unknown cipher suite is rejected with
     /// `HandshakeFailure`.
     #[test]

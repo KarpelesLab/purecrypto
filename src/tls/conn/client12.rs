@@ -1690,10 +1690,9 @@ impl ClientConnection12 {
     /// `context = None` matches openssl's `SSL_export_keying_material` with
     /// `use_context = 0`; `context = Some(_)` matches `use_context = 1`. An
     /// empty `Some(&[])` is *not* equivalent to `None`. Returns
-    /// `Err(InappropriateState)` before the handshake completes (i.e. before
-    /// the master secret has been derived), and `Err(IllegalParameter)` for a
-    /// context longer than 65 535 bytes — the `uint16` length prefix cannot
-    /// encode it.
+    /// `Err(InappropriateState)` until the handshake has completed (and for
+    /// good when it failed), and `Err(IllegalParameter)` for a context longer
+    /// than 65 535 bytes — the `uint16` length prefix cannot encode it.
     pub fn tls_exporter(
         &self,
         label: &[u8],
@@ -1702,6 +1701,13 @@ impl ClientConnection12 {
     ) -> Result<(), Error> {
         if context.is_some_and(|c| c.len() > u16::MAX as usize) {
             return Err(Error::IllegalParameter);
+        }
+        // The master secret is derived when the ServerHelloDone (or a
+        // resuming ServerHello) is processed, before the server's Finished
+        // has confirmed the handshake. Nothing is exported before that, nor
+        // from a handshake that failed.
+        if !self.handshake_completed {
+            return Err(Error::InappropriateState);
         }
         // Mid-renegotiation the exporter stays bound to the session whose
         // keys still protect the application data (see `ReplacedSession`).
