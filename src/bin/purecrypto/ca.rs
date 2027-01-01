@@ -29,8 +29,8 @@ use std::path::{Path, PathBuf};
 
 use crate::pki::{
     MAX_X509_UNIX_TIME, Profile, default_extensions, describe_key, display_dn, format_dn,
-    issuer_ski_bytes, json_escape, parse_sans, parse_subject, random_serial, require_ca_issuer,
-    require_key_matches_cert, screen_requester_subject, screen_subject_key,
+    issuer_ski_bytes, json_escape, parse_sans, parse_subject, random_serial, reject_inapplicable,
+    require_ca_issuer, require_key_matches_cert, screen_requester_subject, screen_subject_key,
     spki_bit_string_contents, validity_days, verify_and_screen_csr,
 };
 use crate::template::{CertTemplate, TemplateError, builtin_names, builtin_source};
@@ -559,6 +559,9 @@ fn run_issue(args: Args) {
     let pub_path = args
         .value("-pubkey")
         .unwrap_or_else(|| die("missing -pubkey <pub.pem>"));
+    if args.value("-cn").is_some() && args.value("-subj").is_some() {
+        die("choose only one of -cn and -subj");
+    }
     let cn = args
         .value("-cn")
         .or_else(|| args.value("-subj"))
@@ -1212,37 +1215,93 @@ NOTES:
     (never overridable).
 ";
 
-pub(crate) fn run(args: Args) {
-    let args = args.declare(
-        &[
+/// Every option of every subcommand, for [`Args::declare`].
+const VALUE_FLAGS: &[&str] = &[
+    "-dir",
+    "-cn",
+    "-algorithm",
+    "-curve",
+    "-days",
+    "-pubkey",
+    "-in",
+    "-out",
+    "-sans",
+    "-addext",
+    "-san",
+    "-subj",
+    "-serial",
+    "-reason",
+    "-template",
+    "-template-file",
+];
+const SWITCHES: &[&str] = &[
+    "-allow-cn-hostname",
+    "-ca",
+    "-force",
+    "-copy-csr-san",
+    "-allow-csr-san",
+];
+
+/// The options `sub` reads; any other one is an error there. `None` for an
+/// unknown subcommand.
+fn applicable_options(sub: &str) -> Option<&'static [&'static str]> {
+    Some(match sub {
+        "init" => &["-dir", "-cn", "-algorithm", "-curve", "-days"],
+        "issue" => &[
             "-dir",
-            "-cn",
-            "-algorithm",
-            "-curve",
-            "-days",
             "-pubkey",
-            "-in",
-            "-out",
-            "-sans",
-            "-addext",
-            "-san",
+            "-cn",
             "-subj",
-            "-serial",
-            "-reason",
+            "-sans",
+            "-san",
+            "-addext",
+            "-days",
+            "-out",
+            "-ca",
             "-template",
             "-template-file",
-        ],
-        &[
-            "-allow-cn-hostname",
-            "-ca",
             "-force",
+        ],
+        "sign-csr" => &[
+            "-dir",
+            "-in",
+            "-subj",
+            "-sans",
+            "-san",
+            "-addext",
             "-copy-csr-san",
             "-allow-csr-san",
+            "-allow-cn-hostname",
+            "-days",
+            "-out",
+            "-ca",
+            "-template",
+            "-template-file",
+            "-force",
         ],
-        USAGE,
-    );
+        "revoke" => &["-dir", "-serial", "-reason", "-force"],
+        "crl" => &["-dir", "-out", "-days", "-force"],
+        "show" => &["-dir"],
+        "list-templates" | "show-template" => &["-out"],
+        "check-template" => &["-template", "-template-file", "-out"],
+        _ => return None,
+    })
+}
+
+pub(crate) fn run(args: Args) {
+    let args = args.declare(VALUE_FLAGS, SWITCHES, USAGE);
     let positionals = args.positionals();
     let sub = positionals.first().copied().unwrap_or("");
+    if let Some(applicable) = applicable_options(sub) {
+        if sub == "sign-csr" && args.value("-cn").is_some() {
+            die(
+                "-cn does not apply to `ca sign-csr`, which certifies the request's own \
+                 subject unless -subj /CN=NAME replaces it",
+            );
+        }
+        let command = format!("`ca {sub}`");
+        reject_inapplicable(&args, VALUE_FLAGS, SWITCHES, applicable, &command);
+    }
     if sub == "show-template" {
         crate::util::reject_extra_positionals(&positionals, 2);
         let name = positionals

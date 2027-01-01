@@ -36,7 +36,9 @@ filename that starts with a dash, as in `purecrypto hash sha256 -- -report`.
   one or more PEM `CERTIFICATE` blocks. Keep identity chains leaf first.
   Empty inputs and unfinished or nested certificate blocks cause an error.
 - **Positional arguments beyond what a subcommand takes are refused** with
-  `unexpected argument(s): ...` rather than silently ignored.
+  `unexpected argument(s): ...` rather than silently ignored. The same goes
+  for an option that belongs to another `ca` subcommand or `x509` mode, such
+  as `ca sign-csr -cn` (use `-subj`) or `x509 -new -CA`.
 - **Strings read out of a certificate, CSR, CRL, PKCS#12 file or the peer
   are printed terminal-safe**: control characters, bidirectional overrides
   and other non-printables appear as escapes (`\u{1b}`, `\r`) and a backslash

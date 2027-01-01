@@ -11541,6 +11541,86 @@ fn ca_sign_csr_ca_flag_with_leaf_template_keeps_the_cn_guard() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Every `ca` subcommand (and every `x509` mode) shares one set of declared
+/// options, and the ones it did not read were dropped: `ca sign-csr -cn X`
+/// certified the requester's subject, `x509 -new -CA …` self-signed.
+#[test]
+fn ca_and_x509_refuse_options_of_sibling_modes() {
+    let (dir, p) = ca_with_leaf_key("sibling");
+    let d = dir.to_str().unwrap();
+    let (key, pubkey, root, root_key) =
+        (p("leaf.key"), p("leaf.pub"), p("root.crt"), p("root.key"));
+    let (csr, fresh, out) = (p("leaf.csr"), p("fresh"), p("out.crt"));
+    assert!(
+        run(
+            &["req", "-key", &key, "-subj", "/CN=Some Admin", "-out", &csr],
+            b""
+        )
+        .1
+    );
+    let sign = ["ca", "sign-csr", "-dir", d, "-in", &csr, "-out", &out];
+    let issue = ["ca", "issue", "-dir", d, "-pubkey", &pubkey, "-out", &out];
+    let new = ["x509", "-new", "-key", &key, "-subj", "/CN=x", "-out", &out];
+    let req = [
+        "x509", "-req", "-in", &csr, "-CA", &root, "-CAkey", &root_key, "-out", &out,
+    ];
+    let init = ["ca", "init", "-dir", &fresh];
+    let revoke = ["ca", "revoke", "-dir", d, "-serial", "1", "-force"];
+    let (crl, show) = (["ca", "crl", "-dir", d], ["ca", "show", "-dir", d]);
+    let check = ["ca", "check-template", "-template", "tls-server"];
+    let inspect = ["x509", "-in", &root];
+
+    for (base, extra) in [
+        (&sign[..], &["-cn", "contractor7"][..]),
+        (&sign, &["--cn=contractor7"]),
+        (&sign, &["-pubkey", &pubkey]),
+        (&issue, &["-cn", "x", "-copy-csr-san"]),
+        (&issue, &["-cn", "x", "-allow-cn-hostname"]),
+        (&issue, &["-cn", "x", "-in", &csr]),
+        (&issue, &["-cn", "x", "-subj", "/CN=y"]),
+        (&init, &["-subj", "/CN=Root"]),
+        (&init, &["-out", &out]),
+        (&revoke, &["-days", "3"]),
+        (&crl, &["-reason", "superseded"]),
+        (&show, &["-out", &out]),
+        (&check, &["-dir", d]),
+        (&["ca", "list-templates"], &["-template", "tls-server"]),
+        (&["ca", "show-template", "tls-server"], &["-dir", d]),
+        (&new, &["-CA", &root, "-CAkey", &root_key]),
+        (&new, &["-in", &csr]),
+        (&new, &["-copy-csr-san"]),
+        (&req, &["-key", &key]),
+        (&inspect, &["-subj", "/CN=x"]),
+        (&inspect, &["-days", "3"]),
+        (&inspect, &["-ca"]),
+    ] {
+        let argv = [base, extra].concat();
+        let (stdout, err, ok) = run_capture(&argv, b"");
+        assert!(!ok && stdout.is_empty(), "{argv:?} was accepted: {stdout}");
+        assert!(
+            err.contains("does not apply") || err.contains("only one of"),
+            "{argv:?}: {err}"
+        );
+    }
+    assert!(!std::path::Path::new(&out).exists() && !std::path::Path::new(&fresh).exists());
+    for name in ["issued.jsonl", "revoked.jsonl"] {
+        assert!(std::fs::read(p(name)).unwrap().is_empty(), "{name}");
+    }
+
+    // The same words still work as values, and where they do apply.
+    for argv in [
+        [&sign[..], &["-subj", "/CN=contractor7"]].concat(),
+        [&issue[..], &["-cn", "-in"]].concat(),
+        [&issue[..], &["-subj", "/CN=y"]].concat(),
+        req.to_vec(),
+        new.to_vec(),
+    ] {
+        let (_o, err, ok) = run_capture(&argv, b"");
+        assert!(ok, "{argv:?}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A SAN without a DNS name does not make the CSR's commonName inert:
 /// OpenSSL up to 3.x still falls back to it. The screen used to stop at "any
 /// SAN at all", so `-san IP:…` certified a requester's `CN=*.bank.example`.

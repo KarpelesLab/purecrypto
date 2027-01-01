@@ -4,7 +4,7 @@ use std::fmt::Write;
 
 use crate::pki::{
     Form, Profile, default_extensions, describe_key, display_dn, form, input_form, load_csr,
-    load_key, parse_sans, parse_subject, random_serial, require_ca_issuer,
+    load_key, parse_sans, parse_subject, random_serial, reject_inapplicable, require_ca_issuer,
     require_key_matches_cert, screen_requester_subject, validity_days, verify_and_screen_csr,
     write_der_or_pem,
 };
@@ -422,6 +422,65 @@ pub(crate) fn run(args: Args) {
         "-fingerprint",
         "-pin",
     ];
+    const VALUE_FLAGS: &[&str] = &[
+        "-days",
+        "-set_serial",
+        "-addext",
+        "-san",
+        "-in",
+        "-CA",
+        "-CAkey",
+        "-subj",
+        "-out",
+        "-key",
+        "-inform",
+        "-outform",
+        "-checkend",
+        "-checkhost",
+    ];
+    // What each mode reads. The inspection fields and checks are refused
+    // with their own message below when a certificate is being issued.
+    const NEW: &[&str] = &[
+        "-new",
+        "-key",
+        "-subj",
+        "-addext",
+        "-san",
+        "-days",
+        "-set_serial",
+        "-ca",
+        "-out",
+        "-outform",
+    ];
+    const REQ: &[&str] = &[
+        "-req",
+        "-in",
+        "-inform",
+        "-CA",
+        "-CAkey",
+        "-force",
+        "-subj",
+        "-addext",
+        "-san",
+        "-copy-csr-san",
+        "-allow-csr-san",
+        "-allow-cn-hostname",
+        "-days",
+        "-set_serial",
+        "-ca",
+        "-out",
+        "-outform",
+    ];
+    const INSPECT: &[&str] = &[
+        "-in",
+        "-inform",
+        "-out",
+        "-outform",
+        "-pubkey",
+        "-noout",
+        "-checkend",
+        "-checkhost",
+    ];
     let mut switches = vec![
         "-allow-cn-hostname",
         "-ca",
@@ -434,26 +493,7 @@ pub(crate) fn run(args: Args) {
         "-noout",
     ];
     switches.extend_from_slice(FIELDS);
-    let args = args.declare(
-        &[
-            "-days",
-            "-set_serial",
-            "-addext",
-            "-san",
-            "-in",
-            "-CA",
-            "-CAkey",
-            "-subj",
-            "-out",
-            "-key",
-            "-inform",
-            "-outform",
-            "-checkend",
-            "-checkhost",
-        ],
-        &switches,
-        USAGE,
-    );
+    let args = args.declare(VALUE_FLAGS, &switches, USAGE);
     crate::util::reject_extra_positionals(&args.positionals(), 0);
     if args.value("-checkend").is_some() || args.value("-checkhost").is_some() {
         crate::util::set_error_exit_status(2);
@@ -479,6 +519,15 @@ pub(crate) fn run(args: Args) {
     if args.flag("-new") && in_form.is_some() {
         die("-inform requires a certificate or CSR input");
     }
+    let (applicable, mode) = if args.flag("-new") {
+        (NEW.to_vec(), "`x509 -new`")
+    } else if args.flag("-req") {
+        (REQ.to_vec(), "`x509 -req`")
+    } else {
+        let mode = "certificate inspection without `-new` or `-req`";
+        ([INSPECT, FIELDS].concat(), mode)
+    };
+    reject_inapplicable(&args, VALUE_FLAGS, &switches, &applicable, mode);
     let is_ca = args.flag("-ca");
 
     // CA-sign a CSR: -req -in csr -CA cert -CAkey key.

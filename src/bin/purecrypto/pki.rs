@@ -32,6 +32,27 @@ pub(crate) fn form(args: &Args, flag: &str) -> Option<Form> {
         })
 }
 
+/// Dies on an option that `command` declares for a sibling mode but does not
+/// read itself. Several modes share one [`Args::declare`], so without this
+/// `ca sign-csr … -cn alice` would certify the requester's own subject and
+/// `x509 -new … -CA ca.crt` would self-sign, both without a word.
+pub(crate) fn reject_inapplicable(
+    args: &Args,
+    value_flags: &[&str],
+    switches: &[&str],
+    applicable: &[&str],
+    command: &str,
+) {
+    let given = value_flags
+        .iter()
+        .filter(|f| !args.values(f).is_empty())
+        .chain(switches.iter().filter(|f| args.flag(f)))
+        .find(|f| !applicable.contains(f));
+    if let Some(flag) = given {
+        die(format!("{flag} does not apply to {command} (try --help)"));
+    }
+}
+
 pub(crate) fn write_der_or_pem(args: &Args, form: Option<Form>, label: &str, bytes: &[u8]) {
     let out = args.value("-out");
     match form.unwrap_or(Form::Pem) {
