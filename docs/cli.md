@@ -490,12 +490,50 @@ purecrypto ca sign-csr -dir DIR -in csr.pem [-out cert.pem] [-days N] [-ca] [-sa
 purecrypto ca revoke   -dir DIR -serial N|0xN [-reason key-compromise|superseded|...] [-force]
 purecrypto ca crl      -dir DIR [-out crl.pem] [-days N]
 purecrypto ca show     -dir DIR
-purecrypto ca list-templates
+purecrypto ca list-templates [-out FILE]
+purecrypto ca show-template NAME [-out FILE]
+purecrypto ca check-template (-template NAME | -template-file PATH) [-out FILE]
 ```
 
-A template file (`-template-file x.toml`, same TOML shape as the built-ins
-`ca list-templates` prints) may scope a sub-CA with a `[name_constraints]`
-section. Each key is a string array of subtrees, one `permitted_*` /
+`list-templates` lists the built-in names and default lifetimes.
+`show-template` prints the [original TOML](../src/bin/purecrypto/templates_builtin/)
+including comments. `check-template` uses the same parser as issuance and
+prints `OK` on success. It checks syntax, field names and values. You still
+need to review the policy and confirm the names to certify. These commands
+work without a CA directory or key.
+
+```sh
+purecrypto ca show-template tls-server -out server.toml
+purecrypto ca check-template -template-file server.toml
+purecrypto ca show-template tls-client | purecrypto ca check-template -template-file -
+```
+
+For example, save this complete profile as `server.toml` and pass
+`-template-file server.toml` to `ca issue` or `ca sign-csr`. A file replaces
+the whole built-in profile when both options are present.
+
+```toml
+name = "development-server"
+default_days = 30
+
+[basic_constraints]
+ca = false
+
+[key_usage]
+critical = true
+digital_signature = true
+
+[extended_key_usage]
+server_auth = true
+
+[subject_alt_name]
+from_csr = false
+dns = ["localhost"]
+ip = ["127.0.0.1", "::1"]
+```
+
+A sub-CA profile may also use a `[name_constraints]` section. Each key
+is a string array of subtrees, one `permitted_*` /
 `excluded_*` pair per name form (RFC 5280 §4.2.1.10):
 
 ```toml

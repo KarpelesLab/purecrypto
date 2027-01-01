@@ -22,7 +22,8 @@
 //! and rewritten through a temp-file rename, so a pre-planted symlink at any
 //! of the paths is refused or replaced instead of being written through.
 //!
-//! Subcommands: `init`, `sign-csr`, `issue`, `revoke`, `crl`, `show`.
+//! Subcommands: `init`, `sign-csr`, `issue`, `revoke`, `crl`, `show`,
+//! `list-templates`, `show-template`, `check-template`.
 
 use std::path::{Path, PathBuf};
 
@@ -32,7 +33,7 @@ use crate::pki::{
     random_serial, require_ca_issuer, require_key_matches_cert, spki_bit_string_contents,
     validity_days, verify_and_screen_csr,
 };
-use crate::template::{CertTemplate, builtin_names};
+use crate::template::{CertTemplate, TemplateError, builtin_names, builtin_source};
 use crate::util::{
     Args, SentinelLock, atomic_overwrite, die, open_nofollow, read_input, set_die_note,
     write_new_file, write_output, write_output_with_mode,
@@ -1138,18 +1139,30 @@ fn run_show(args: Args) {
 }
 
 // ---------------------------------------------------------------------------
-// list-templates
+// Template commands work without a CA directory or signing key.
 
-fn run_list_templates(_args: Args) {
-    println!("Built-in certificate templates:");
+fn run_list_templates(args: Args) {
+    let mut text = String::from("Built-in certificate templates:\n");
     for n in builtin_names() {
         let t = CertTemplate::builtin(n).expect("missing built-in");
         let days = t
             .default_days
             .map(|d| format!("{d}d"))
             .unwrap_or_else(|| "?".into());
-        println!("    {:<18} default_days={days}", n);
+        text.push_str(&format!("    {n:<18} default_days={days}\n"));
     }
+    write_output(args.value("-out"), text.as_bytes());
+}
+
+fn run_check_template(args: Args) {
+    let names = args.values("-template");
+    let paths = args.values("-template-file");
+    if names.len() + paths.len() != 1 {
+        die("ca check-template requires exactly one -template NAME or -template-file PATH");
+    }
+    CertTemplate::resolve(names.first().copied(), paths.first().copied())
+        .unwrap_or_else(|e| die(e.to_string()));
+    write_output(args.value("-out"), b"OK\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -1165,7 +1178,12 @@ USAGE:
     purecrypto ca revoke  -dir DIR -serial N|0xN [-reason key-compromise|superseded|...] [-force]
     purecrypto ca crl     -dir DIR [-out crl.pem] [-days N]
     purecrypto ca show    -dir DIR
-    purecrypto ca list-templates
+    purecrypto ca list-templates [-out FILE]
+    purecrypto ca show-template NAME [-out FILE]
+    purecrypto ca check-template (-template NAME | -template-file PATH) [-out FILE]
+
+    show-template exports TOML. check-template validates its syntax and fields.
+    Use -template-file - to read TOML from stdin.
 
 NOTES:
     Serial numbers are drawn fresh from the OS CSPRNG for every certificate,
@@ -1225,6 +1243,16 @@ pub(crate) fn run(args: Args) {
     );
     let positionals = args.positionals();
     let sub = positionals.first().copied().unwrap_or("");
+    if sub == "show-template" {
+        crate::util::reject_extra_positionals(&positionals, 2);
+        let name = positionals
+            .get(1)
+            .copied()
+            .unwrap_or_else(|| die("ca show-template requires NAME"));
+        let src = builtin_source(name)
+            .unwrap_or_else(|| die(TemplateError::UnknownBuiltin(name.into()).to_string()));
+        return write_output(args.value("-out"), src.as_bytes());
+    }
     crate::util::reject_extra_positionals(&positionals, 1);
 
     match sub {
@@ -1235,6 +1263,7 @@ pub(crate) fn run(args: Args) {
         "crl" => run_crl(args),
         "show" => run_show(args),
         "list-templates" => run_list_templates(args),
+        "check-template" => run_check_template(args),
         "" | "help" | "-h" | "--help" => println!("{USAGE}"),
         other => die(format!(
             "unknown ca subcommand '{other}' (try `purecrypto ca help`)"

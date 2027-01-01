@@ -4249,6 +4249,67 @@ fn ca_list_templates_lists_builtins() {
         "time-stamping",
     ] {
         assert!(out.contains(name), "missing {name} in {out}");
+        let (source, ok) = run(&["ca", "show-template", name], b"");
+        assert!(ok && !source.is_empty());
+        assert_eq!(
+            run(
+                &["ca", "check-template", "-template-file", "-"],
+                source.as_bytes()
+            ),
+            ("OK\n".to_string(), true)
+        );
+        assert!(run(&["ca", "check-template", "-template", name], b"").1);
+    }
+}
+
+#[test]
+fn ca_template_export_and_validation() {
+    let path = std::env::temp_dir().join(format!("pc-template-{}.toml", std::process::id()));
+    let file = path.to_str().unwrap();
+    assert_eq!(
+        run(&["ca", "show-template", "tls-server", "-out", file], b""),
+        (String::new(), true)
+    );
+    assert_eq!(
+        std::fs::read_to_string(file).unwrap(),
+        include_str!("../src/bin/purecrypto/templates_builtin/tls-server.toml")
+    );
+    assert!(run(&["ca", "check-template", "-template-file", file], b"").1);
+    std::fs::remove_file(file).unwrap();
+
+    for args in [
+        &["ca", "show-template"][..],
+        &["ca", "show-template", "missing"],
+        &["ca", "show-template", "tls-server", "extra"],
+        &["ca", "check-template"],
+        &["ca", "check-template", "-template", "missing"],
+        &["ca", "check-template", "-template-file", file],
+        &[
+            "ca",
+            "check-template",
+            "-template",
+            "tls-server",
+            "-template-file",
+            "-",
+        ],
+        &[
+            "ca",
+            "check-template",
+            "-template-file",
+            "-",
+            "-template-file",
+            "-",
+        ],
+    ] {
+        assert!(!run(args, b"").1, "{args:?}");
+    }
+    for (bad, message) in [
+        (&b"[key_usage]\nstale = true"[..], "stale"),
+        (b"[subject_alt_name]\nip = [\"oops\"]", "invalid IP"),
+        (b"\xff", "UTF-8"),
+    ] {
+        let (out, err, ok) = run_capture(&["ca", "check-template", "-template-file", "-"], bad);
+        assert!(!ok && out.is_empty() && err.contains(message), "{err}");
     }
 }
 

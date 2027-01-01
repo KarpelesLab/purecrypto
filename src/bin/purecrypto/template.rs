@@ -86,8 +86,7 @@ impl std::error::Error for TemplateError {}
 
 // --- the built-in catalog --------------------------------------------------
 
-/// Built-in template name → TOML source. Used by `builtin()`,
-/// `BUILTIN_NAMES`, and `ca list-templates`.
+/// Built-in template name → TOML source.
 const BUILTINS: &[(&str, &str)] = &[
     (
         "tls-server",
@@ -122,8 +121,16 @@ const BUILTINS: &[(&str, &str)] = &[
 
 /// The list of built-in template names, in catalog order. Drives
 /// `ca list-templates`.
-pub(crate) fn builtin_names() -> Vec<&'static str> {
-    BUILTINS.iter().map(|(n, _)| *n).collect()
+pub(crate) fn builtin_names() -> impl Iterator<Item = &'static str> {
+    BUILTINS.iter().map(|(n, _)| *n)
+}
+
+/// Preserve comments and formatting when exporting a built-in.
+pub(crate) fn builtin_source(name: &str) -> Option<&'static str> {
+    BUILTINS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, src)| *src)
 }
 
 impl CertTemplate {
@@ -204,18 +211,10 @@ impl CertTemplate {
 
     /// Returns one of the built-in profiles, or `None` if the name is unknown.
     pub(crate) fn builtin(name: &str) -> Option<Self> {
-        for (n, src) in BUILTINS {
-            if *n == name {
-                // The built-ins parse cleanly at build time; an Err here would
-                // be a programmer error — propagate it as a panic in tests but
-                // bubble it to the caller in release.
-                return Some(
-                    Self::from_toml(src)
-                        .unwrap_or_else(|e| panic!("built-in template `{name}` is broken: {e}")),
-                );
-            }
-        }
-        None
+        builtin_source(name).map(|src| {
+            Self::from_toml(src)
+                .unwrap_or_else(|e| panic!("built-in template `{name}` is broken: {e}"))
+        })
     }
 
     /// Resolves a `-template NAME` / `-template-file PATH` pair. When both
@@ -238,9 +237,8 @@ impl CertTemplate {
             return Ok(Some(Self::from_toml(&body)?));
         }
         if let Some(n) = name {
-            return Self::builtin(n)
-                .map(Some)
-                .ok_or_else(|| TemplateError::UnknownBuiltin(n.into()));
+            let src = builtin_source(n).ok_or_else(|| TemplateError::UnknownBuiltin(n.into()))?;
+            return Self::from_toml(src).map(Some);
         }
         Ok(None)
     }
