@@ -61,8 +61,7 @@ fn verify(expected: &[u8], actual: &[u8]) {
     write_output(None, b"OK\n");
 }
 
-/// Absorb the entire input before opening the destination, including
-/// when both paths refer to the same file.
+/// Absorb the entire input before opening the destination.
 fn xof(args: &Args, alg: &str, input: Option<&str>, expected: Option<&[u8]>) {
     let default = match alg {
         "blake3" | "k12" => Some(32),
@@ -163,6 +162,9 @@ pub(crate) fn run(args: Args) {
     let Some(&alg) = pos.first() else { die(USAGE) };
     reject_extra_positionals(&pos, 2);
     let input = pos.get(1).copied();
+    if let Some(path) = input {
+        crate::util::protect_key_file(path.as_ref(), args.value("-out"));
+    }
     if alg.contains(',') {
         return multi(&args, alg, input);
     }

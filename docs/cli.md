@@ -120,7 +120,8 @@ purecrypto hash k12 file.txt -custom 617070 -len 32
 
 `hash` and its alias `dgst` stream a file or stdin in a single pass.
 The default output is one line of lowercase hexadecimal. Use `-binary`
-for raw bytes and `-out PATH` to write to a file. Input, XOF output and
+for raw bytes and `-out PATH` to write to a separate file. The CLI refuses
+to overwrite the input with its digest. Input, XOF output and
 `rand` output use bounded buffers regardless of message or output size.
 
 Pass a comma-separated list of fixed-size algorithms from `HashAlgorithm`
@@ -207,7 +208,8 @@ purecrypto mac -alg hmac-sha256 -keyfile k.bin -in msg.txt -verify "$tag"
 ```
 
 `mac` streams the message from `-in FILE`, a positional file, or stdin.
-The key file contains raw bytes. `-key HEX` emits a warning because the
+The key file contains raw bytes. `-out` may not refer to the message or
+key file. `-key HEX` emits a warning because the
 command line can expose secrets. Output is hex by default or raw bytes
 with `-binary`. `-verify HEX` compares the entire configured tag, prints
 `OK` on success and exits nonzero on mismatch. Supply the same `-len`

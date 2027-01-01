@@ -903,6 +903,49 @@ fn hash_multiple_digests_once_and_verify() {
 }
 
 #[test]
+fn hash_and_mac_preserve_inputs_and_key_files() {
+    let dir = std::env::temp_dir().join(format!("pc_cli_preserve_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let message = dir.join("message");
+    let key = dir.join("key");
+    let alias = dir.join("key-copy");
+    let (msg, key, alias) = (
+        message.to_str().unwrap(),
+        key.to_str().unwrap(),
+        alias.to_str().unwrap(),
+    );
+    std::fs::write(msg, b"message").unwrap();
+    std::fs::write(key, b"secret").unwrap();
+    std::fs::hard_link(key, alias).unwrap();
+    for args in [
+        &["hash", "sha256", msg, "-out", msg][..],
+        &["hash", "sha256,blake3", msg, "-out", msg],
+        &["hash", "shake128", msg, "-len", "33", "-out", msg],
+        &[
+            "mac",
+            "-alg",
+            "hmac-sha256",
+            "-keyfile",
+            key,
+            msg,
+            "-out",
+            msg,
+        ],
+        &["mac", "-alg", "hmac-sha256", "-keyfile", key, "-out", key],
+        &["mac", "-alg", "hmac-sha256", "-keyfile", key, "-out", alias],
+    ] {
+        let (out, err, ok) = run_capture(args, b"");
+        assert!(
+            !ok && out.is_empty() && err.contains("same file"),
+            "{args:?}: {err}"
+        );
+        assert_eq!(std::fs::read(msg).unwrap(), b"message");
+        assert_eq!(std::fs::read(key).unwrap(), b"secret");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn hash_streams_across_input_and_output_boundaries() {
     use purecrypto::hash::{self, ExtendableOutput};
     let dir = std::env::temp_dir().join(format!("pc_stream_{}", std::process::id()));

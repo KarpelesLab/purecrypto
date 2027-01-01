@@ -154,6 +154,9 @@ pub(crate) fn run(args: Args) {
     if expected.is_some() && (args.flag("-binary") || args.value("-out").is_some()) {
         die("-verify cannot be combined with -binary or -out");
     }
+    for path in [input, args.value("-keyfile")].into_iter().flatten() {
+        crate::util::protect_key_file(path.as_ref(), args.value("-out"));
+    }
     let key = Zeroizing::new(match (args.value("-key"), args.value("-keyfile")) {
         (Some(_), Some(_)) => die("use only one of -key and -keyfile"),
         (Some(hex), None) => {
