@@ -108,14 +108,13 @@ pub(crate) fn client_offers_dtls13(body: &[u8]) -> Result<bool, Error> {
     Ok(found)
 }
 
-/// The system clock, when available; `None` for `no_std`.
+/// The system clock, when available; `None` for `no_std`, and under `std`
+/// while it reads before 1970.
 ///
 /// The DTLS client state machines fall back to this when
-/// `verification_time` is unset, so that certificate validity periods and
-/// CRL freshness are actually checked in the default configuration. On
-/// `no_std` there is no clock, and a client that verifies chains without
-/// a pinned `verification_time` fails closed (`BadCertificate`) rather
-/// than silently skipping the date checks.
+/// `verification_time` is unset (see [`verification_now`]), so that
+/// certificate validity periods and CRL freshness are actually checked in
+/// the default configuration.
 #[cfg(feature = "std")]
 pub(crate) fn system_now() -> Option<Time> {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -129,6 +128,25 @@ pub(crate) fn system_now() -> Option<Time> {
 #[cfg(not(feature = "std"))]
 pub(crate) fn system_now() -> Option<Time> {
     None
+}
+
+/// The time a server's chain is verified at: the configured
+/// `verification_time`, else what `clock` (the callers pass
+/// [`system_now`]) reads.
+///
+/// With neither, chain verification would silently skip the validity-period
+/// and CRL-freshness checks although the caller asked for verification, so
+/// it is refused (`BadCertificate`): on `no_std` the caller either pins a
+/// time or opts out of verification explicitly, and a host whose clock is
+/// that wrong cannot tell an expired certificate from a valid one.
+pub(crate) fn verification_now(
+    configured: Option<&Time>,
+    clock: impl FnOnce() -> Option<Time>,
+) -> Result<Time, Error> {
+    configured
+        .cloned()
+        .or_else(clock)
+        .ok_or(Error::BadCertificate)
 }
 
 /// Parses a peer's ECDHE public value as an **uncompressed** SEC1 point on

@@ -186,6 +186,29 @@ fn rejects_certificate_with_mismatched_hostname_12() {
     );
 }
 
+/// With no usable clock at all — none (`no_std`), or a system clock set
+/// before 1970 — and no configured `verification_time`, chain verification
+/// fails closed on every build instead of skipping the validity checks.
+#[test]
+fn chain_verification_needs_a_clock() {
+    use crate::dtls::verification_now;
+    let pinned = Time::utc(2026, 6, 1, 0, 0, 0);
+    let clock = Time::utc(2027, 1, 1, 0, 0, 0);
+    assert_eq!(
+        verification_now(None, || None),
+        Err(crate::tls::Error::BadCertificate)
+    );
+    assert_eq!(
+        verification_now(None, || Some(clock.clone())),
+        Ok(clock.clone())
+    );
+    assert_eq!(
+        verification_now(Some(&pinned), || Some(clock.clone())),
+        Ok(pinned.clone())
+    );
+    assert_eq!(verification_now(Some(&pinned), || None), Ok(pinned));
+}
+
 /// Sanity counterpart to the rejection test: when the requested `server_name`
 /// matches a SAN on the leaf, the handshake completes as normal.
 #[test]
