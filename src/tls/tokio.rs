@@ -4,8 +4,9 @@
 //! [`AsyncRead`] + [`AsyncWrite`] transport (typically a `tokio::net::TcpStream`)
 //! and turns the sans-I/O [`drive`](super::Connection::drive) loop into an
 //! ordinary async stream: [`handshake`](TlsStream::handshake) runs the
-//! handshake to completion, then the value itself implements [`AsyncRead`] +
-//! [`AsyncWrite`] over the TLS record layer.
+//! handshake to completion. The stream implements [`AsyncRead`], [`AsyncBufRead`]
+//! and [`AsyncWrite`] over the TLS record layer. For example,
+//! `tokio::io::AsyncBufReadExt::read_line` works directly on the stream.
 //!
 //! When the server identity is a device-backed [`HandshakeSigner`](super::HandshakeSigner)
 //! (TPM/HSM), the handshake transparently awaits the signer's
@@ -19,7 +20,7 @@ use core::pin::Pin;
 use core::task::{Context, Poll, ready};
 use std::io;
 
-use ::tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use ::tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::{Connection, Error, Step};
 
@@ -169,6 +170,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
         self.conn.negotiated_version()
     }
 
+    /// The application protocol selected by ALPN, if any.
+    pub fn alpn_selected(&self) -> Option<&[u8]> {
+        self.conn.alpn_selected()
+    }
+
+    /// Queue a TLS 1.3 KeyUpdate and ask the peer to update its keys too.
+    /// Call `flush().await` to send it without waiting for the next write.
+    /// An I/O error while flushing leaves the update queued for retry.
+    /// TLS 1.2 has no KeyUpdate and returns [`Error::InappropriateState`].
+    pub fn request_key_update(&mut self) -> Result<(), Error> {
+        self.conn.request_key_update()
+    }
+
     /// Borrow the transport, for example to inspect its peer address.
     pub fn get_ref(&self) -> &S {
         &self.sock
@@ -228,44 +242,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
             self.write_error = Some(e);
         }
     }
-}
 
-impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
+    // Drive inbound TLS until fill_buf can return plaintext or clean EOF.
+    // Keep the borrow of the returned slice outside the loop, so the
+    // engine can freely append to its input queue on each feed.
+    fn poll_input(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         loop {
-            let (plain, _) = this.conn.stream_buffers().expect("established stream TLS");
-            if this.rpos < plain.len() {
-                let n = (plain.len() - this.rpos).min(buf.remaining());
-                buf.put_slice(&plain[this.rpos..this.rpos + n]);
-                this.rpos += n;
-                if this.rpos == plain.len() {
-                    super::conn::wipe(plain);
-                    plain.clear();
-                    this.rpos = 0;
-                }
+            let (plain, _) = self.conn.stream_buffers().expect("established stream TLS");
+            if self.rpos < plain.len() {
                 return Poll::Ready(Ok(()));
             }
             // A read-only application must still retry pending replies
             // (e.g. a KeyUpdate) when the socket becomes writable.
-            this.try_flush(cx);
+            self.try_flush(cx);
             // The peer may keep the transport open after closing its TLS
             // write side. Once all preceding plaintext is drained, the
             // close_notify itself is EOF (RFC 8446 §6.1).
-            if this.conn.received_close_notify() {
+            if self.conn.received_close_notify() {
                 return Poll::Ready(Ok(()));
             }
             // Need more ciphertext from the socket.
             let mut tmp = [0u8; 16 * 1024];
             let mut rb = ReadBuf::new(&mut tmp);
-            match Pin::new(&mut this.sock).poll_read(cx, &mut rb) {
+            match Pin::new(&mut self.sock).poll_read(cx, &mut rb) {
                 Poll::Ready(Ok(())) => {
                     let filled = rb.filled();
                     if filled.is_empty() {
@@ -278,7 +277,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
                     let mut fed = 0;
                     let mut feed_err = None;
                     while fed < filled.len() {
-                        match this.conn.feed(&filled[fed..]) {
+                        match self.conn.feed(&filled[fed..]) {
                             Ok(n) => fed += n,
                             Err(e) => {
                                 feed_err = Some(e);
@@ -288,15 +287,60 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
                     }
                     // Try to deliver replies and fatal alerts even on error.
                     // Never delay or replace the primary protocol error.
-                    this.try_flush(cx);
+                    self.try_flush(cx);
                     if let Some(e) = feed_err {
                         return Poll::Ready(Err(ioerr(e)));
                     }
+                }
+                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
                 }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => return Poll::Pending,
             }
         }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncBufRead for TlsStream<S> {
+    fn poll_fill_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
+        let this = self.get_mut();
+        ready!(this.poll_input(cx))?;
+        let (plain, _) = this.conn.stream_buffers().expect("established stream TLS");
+        Poll::Ready(Ok(&plain[this.rpos..]))
+    }
+
+    fn consume(self: Pin<&mut Self>, amt: usize) {
+        let this = self.get_mut();
+        let (plain, _) = this.conn.stream_buffers().expect("established stream TLS");
+        assert!(
+            amt <= plain.len() - this.rpos,
+            "consumed beyond TLS plaintext"
+        );
+        this.rpos += amt;
+        if this.rpos == plain.len() {
+            super::conn::wipe(plain);
+            plain.clear();
+            this.rpos = 0;
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let plain = ready!(self.as_mut().poll_fill_buf(cx))?;
+        let n = plain.len().min(buf.remaining());
+        buf.put_slice(&plain[..n]);
+        self.consume(n);
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -350,7 +394,8 @@ mod tests {
     use std::io;
 
     use ::tokio::io::{
-        AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex,
+        AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf,
+        duplex,
     };
 
     use super::TlsStream;
@@ -572,6 +617,46 @@ mod tests {
         client.process_new_packets().unwrap();
         assert_eq!(client.take_received_plaintext(), b"world");
         conn.export_established().unwrap();
+    }
+
+    #[::tokio::test]
+    async fn buffered_and_ordinary_reads_share_one_cursor() {
+        let (mut tls, _, mut client, mut pipe) = handshaken_pair().await;
+        client.send_application_data(b"one\ntwo\nthree").unwrap();
+        pipe.write_all(&client.write_tls()).await.unwrap();
+
+        let initial = tls.fill_buf().await.unwrap();
+        assert_eq!(initial, b"one\ntwo\nthree");
+        let ptr = initial.as_ptr();
+        assert_eq!(tls.fill_buf().await.unwrap().as_ptr(), ptr);
+        tls.consume(2);
+        let mut pair = [0; 2];
+        tls.read_exact(&mut pair).await.unwrap();
+        assert_eq!(&pair, b"e\n");
+        let mut line = std::string::String::new();
+        assert_eq!(tls.read_line(&mut line).await.unwrap(), 4);
+        assert_eq!(line, "two\n");
+        assert_eq!(tls.fill_buf().await.unwrap(), b"three");
+        let (mut conn, _) = tls.into_inner();
+        assert_eq!(conn.recv().unwrap(), b"three");
+    }
+
+    #[::tokio::test]
+    async fn buffered_reads_span_records_and_finish_at_tls_eof() {
+        let (mut tls, _, mut client, mut pipe) = handshaken_pair().await;
+        client.send_application_data(&[b'a'; 16384]).unwrap();
+        client.send_application_data(b"b\nlast").unwrap();
+        client.send_close_notify();
+        pipe.write_all(&client.write_tls()).await.unwrap();
+        let mut line = Vec::new();
+        assert_eq!(tls.read_until(b'\n', &mut line).await.unwrap(), 16386);
+        assert!(line[..16384].iter().all(|b| *b == b'a'));
+        assert_eq!(&line[16384..], b"b\n");
+        line.clear();
+        assert_eq!(tls.read_until(b'\n', &mut line).await.unwrap(), 4);
+        assert_eq!(line, b"last");
+        assert!(tls.fill_buf().await.unwrap().is_empty());
+        assert!(tls.fill_buf().await.unwrap().is_empty());
     }
 
     #[::tokio::test]

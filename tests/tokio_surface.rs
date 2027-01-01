@@ -12,7 +12,7 @@ use purecrypto::rng::{HmacDrbg, OsRng};
 use purecrypto::tls::tokio::TlsStream;
 use purecrypto::tls::{Config, Connection, RootCertStore, SigningKey};
 use purecrypto::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 /// A seeded self-signed ECDSA P-256 leaf + its key; the leaf doubles as the
@@ -84,6 +84,71 @@ async fn tls_stream_round_trip() {
     assert_eq!(&buf[..n], b"pong");
 
     server.await.unwrap();
+}
+
+/// Use only the public stream API, with a small pipe to force partial writes.
+#[tokio::test]
+async fn tls_stream_buffered_lines_alpn_and_key_updates() {
+    use purecrypto::tls::{Error, ProtocolVersion};
+    for version in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
+        let (key, leaf) = server_identity(b"tokio-lines", "tokio.example");
+        let protocols = vec![b"line-test".to_vec()];
+        let server = Config::builder()
+            .versions(version, version)
+            .rng(Arc::new(OsRng))
+            .alpn(protocols.clone())
+            .identity(vec![leaf.clone()], SigningKey::Ecdsa(key))
+            .build();
+        let mut roots = RootCertStore::new();
+        roots.add_der(leaf).unwrap();
+        let client = Config::builder()
+            .versions(version, version)
+            .rng(Arc::new(OsRng))
+            .roots(roots)
+            .server_name("tokio.example")
+            .alpn(protocols)
+            .build();
+        let (a, b) = tokio::io::duplex(2048);
+        let serve = async {
+            let mut tls = TlsStream::handshake(Connection::server(&server).unwrap(), a)
+                .await
+                .unwrap();
+            assert_eq!(tls.alpn_selected(), Some(b"line-test".as_slice()));
+            let mut line = String::new();
+            tls.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "request\n");
+            if version == ProtocolVersion::TLSv1_3 {
+                assert_eq!(tls.connection().peer_key_updates(), 1);
+            }
+            tls.write_all(b"response\n").await.unwrap();
+            tls.shutdown().await.unwrap();
+        };
+        let request = async {
+            let mut tls = TlsStream::handshake(Connection::client(&client).unwrap(), b)
+                .await
+                .unwrap();
+            assert_eq!(tls.alpn_selected(), Some(b"line-test".as_slice()));
+            if version == ProtocolVersion::TLSv1_3 {
+                tls.request_key_update().unwrap();
+                tls.flush().await.unwrap();
+            } else {
+                assert_eq!(tls.request_key_update(), Err(Error::InappropriateState));
+            }
+            tls.write_all(b"request\n").await.unwrap();
+            tls.flush().await.unwrap();
+            let mut response = String::new();
+            tls.read_to_string(&mut response).await.unwrap();
+            assert_eq!(response, "response\n");
+            if version == ProtocolVersion::TLSv1_3 {
+                assert_eq!(tls.connection().peer_key_updates(), 1);
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(serve, request);
+        })
+        .await
+        .expect("buffered TLS exchange timed out");
+    }
 }
 
 /// The device-signer path: the server identity is an external `PrivateKey`
