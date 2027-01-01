@@ -99,8 +99,10 @@ jobs:
           workspaces: fuzz
           key: fuzz-${{ matrix.target }}
 
+      # Pinned version, built from its own lockfile. Dependabot does not see
+      # this line; bump it by hand.
       - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz --locked
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
 
       # Persist the corpus libFuzzer builds up so each weekly run starts
       # where the last one left off. The key includes the run id so a
