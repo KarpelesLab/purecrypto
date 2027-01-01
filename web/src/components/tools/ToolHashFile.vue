@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed } from 'vue';
+import { ref, computed, onBeforeUnmount } from 'vue';
 import { state, pc } from '../../store.js';
 
 const dragging = ref(false);
@@ -17,8 +17,24 @@ function fmtSize(n) {
   return `${(n / 1073741824).toFixed(2)} GB`;
 }
 
+let active = null;
+function cancel() {
+  if (!active) return;
+  const job = active;
+  active = null;
+  busy.value = false;
+  file.value = null;
+  job.hash?.dispose();
+  job.reader?.cancel().catch(() => {});
+}
+onBeforeUnmount(cancel);
+
 async function hashFile(f) {
   if (state.status !== 'ready' || !f) return;
+  cancel();
+  const job = {};
+  active = job;
+  copiedRow.value = -1;
   error.value = '';
   results.value = [];
   stats.value = null;
@@ -27,27 +43,35 @@ async function hashFile(f) {
   progress.value = 0;
 
   // One pass: stream chunks, update every hasher from each chunk exactly once.
-  const algos = pc.supportedHashes();
-  const mh = pc.multiHash(algos);
-  const t0 = performance.now();
   try {
-    const reader = f.stream().getReader();
-    let done_ = 0;
+    job.hash = pc.multiHash(pc.supportedHashes());
+    job.reader = f.stream().getReader();
+    const t0 = performance.now();
+    let bytes = 0;
     for (;;) {
-      const { done, value } = await reader.read();
+      const { done, value } = await job.reader.read();
+      if (active !== job) return;
       if (done) break;
-      mh.updateChunk(value);
-      done_ += value.length;
-      progress.value = f.size ? done_ / f.size : 1;
+      job.hash.updateChunk(value);
+      bytes += value.length;
+      progress.value = f.size ? bytes / f.size : 1;
     }
-    results.value = mh.finish();
+    results.value = job.hash.finish();
     const ms = performance.now() - t0;
     stats.value = { ms, mbps: ms > 0 ? f.size / 1048576 / (ms / 1000) : 0 };
     progress.value = 1;
   } catch (e) {
-    error.value = String(e.message || e);
+    if (active === job) {
+      error.value = String(e?.message || e);
+      job.reader?.cancel().catch(() => {});
+    }
   } finally {
-    busy.value = false;
+    job.hash?.dispose();
+    job.reader?.releaseLock();
+    if (active === job) {
+      active = null;
+      busy.value = false;
+    }
   }
 }
 
@@ -58,12 +82,14 @@ function onDrop(e) {
 }
 function onPick(e) {
   const f = e.target.files?.[0];
+  e.target.value = ''; // Permit selecting the same file again after cancellation.
   if (f) hashFile(f);
 }
 
 const copiedRow = ref(-1);
 function copy(row, i) {
   navigator.clipboard?.writeText(row.hex).then(() => {
+    if (results.value[i] !== row) return;
     copiedRow.value = i;
     setTimeout(() => (copiedRow.value = -1), 1200);
   });
@@ -91,10 +117,11 @@ const pct = computed(() => Math.round(progress.value * 100));
     <div v-if="file" class="filebar mono">
       <span class="fn">{{ file.name }}</span>
       <span class="fs">{{ fmtSize(file.size) }}</span>
+      <button v-if="busy" class="mini" @click="cancel">Cancel</button>
       <span v-if="stats" class="fr">{{ stats.ms.toFixed(0) }} ms · {{ stats.mbps.toFixed(0) }} MB/s</span>
     </div>
 
-    <div v-if="busy" class="bar">
+    <div v-if="busy" class="bar" role="progressbar" aria-label="Hashing file" :aria-valuenow="pct">
       <div class="bar-fill" :style="{ width: pct + '%' }"></div>
       <span class="bar-lbl mono">{{ pct }}%</span>
     </div>

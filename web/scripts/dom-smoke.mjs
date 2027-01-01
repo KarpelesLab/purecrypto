@@ -2,6 +2,7 @@
 // + entropy, and assert the app renders and the live demos produce real output.
 import { readFileSync, readdirSync } from 'node:fs';
 import { webcrypto } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { JSDOM } from 'jsdom';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -81,9 +82,65 @@ check('ML-DSA re-sign changes the signature (hedged)', sigBefore && sigAfter && 
 check('tools section present', !!$('#tools') && doc.querySelectorAll('#tools .tab').length >= 4);
 check('hash tool shows a digest', /[0-9a-f]{32}/.test($('#tools .digest')?.textContent || ''));
 
+// Complete a superseded read *after* its replacement. The old reader
+// deliberately ignores cancellation to exercise the component's job guard.
+[...doc.querySelectorAll('#tools .tab')].find((t) => /Hash a file/.test(t.textContent)).click();
+await sleep(0);
+function dropFile(name, reader) {
+  const event = new window.Event('drop', { bubbles: true, cancelable: true });
+  event.dataTransfer = { files: [{ name, size: 3, stream: () => ({ getReader: () => reader }) }] };
+  $('#tools .drop').dispatchEvent(event);
+}
+function pendingReader() {
+  let resolve, reject;
+  const pending = new Promise((ok, fail) => { resolve = ok; reject = fail; });
+  return {
+    resolve, reject,
+    read: () => pending,
+    async cancel() { this.cancelled = true; },
+    releaseLock() { this.released = true; },
+  };
+}
+const first = pendingReader();
+const second = pendingReader();
+dropFile('one', first);
+dropFile('two', second);
+second.reject(new Error('superseded'));
+const third = pendingReader();
+dropFile('three', third);
+await sleep(0);
+check('stale errors leave the active read in progress', !!$('#tools .bar') && !$('#tools .err'));
+third.read = async () => ({ done: true });
+third.resolve({ value: new TextEncoder().encode('abc') });
+await sleep(0);
+first.resolve({ done: true });
+await sleep(0);
+check('superseded readers cancelled and unlocked', first.cancelled && second.cancelled
+  && first.released && second.released && third.released);
+check('latest file owns the displayed digest', $('#tools .fn')?.textContent === 'three'
+  && $('#tools .row .hex')?.textContent === createHash('sha256').update('abc').digest('hex'));
+const failed = pendingReader();
+dropFile('failed', failed);
+failed.reject(new Error('read failed'));
+await sleep(0);
+check('failed reads clear results and release the reader', failed.released
+  && !$('#tools .bar') && !$('#tools .row') && $('#tools .err')?.textContent === 'read failed');
+const cancelled = pendingReader();
+dropFile('cancelled', cancelled);
+await sleep(0);
+$('#tools .filebar button').click();
+cancelled.resolve({ done: true });
+await sleep(0);
+check('manual cancellation clears progress', cancelled.cancelled && cancelled.released
+  && !$('#tools .bar') && !$('#tools .fn') && !$('#tools .row'));
+const switched = pendingReader();
+dropFile('switch', switched);
+
 // Switch to the Key generator tab and generate an Ed25519 key.
 [...doc.querySelectorAll('#tools .tab')].find((t) => /Key generator/.test(t.textContent))?.click();
 await sleep(60);
+check('switching tabs cancels file reading', switched.cancelled);
+switched.resolve({ done: true });
 [...doc.querySelectorAll('#tools button')].find((b) => /Generate keypair/.test(b.textContent))?.click();
 await sleep(250);
 const toolsText = $('#tools').textContent;

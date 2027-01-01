@@ -90,6 +90,21 @@ const sha256 = res.find((r) => r.name === 'SHA-256');
 check('streaming multi-hash == one-shot SHA-256("abc")',
   sha256.hex === 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
 
+const abandoned = pc.multiHash(supp);
+abandoned.updateChunk(pc.utf8('some data'));
+abandoned.dispose();
+abandoned.dispose();
+mh.dispose();
+for (const stream of [abandoned, mh]) {
+  let errors = 0;
+  try { stream.finish(); } catch { errors++; }
+  try { stream.updateChunk(pc.utf8('x')); } catch { errors++; }
+  check('closed hash streams cannot reuse freed handles', errors === 2);
+}
+let invalid = false;
+try { pc.multiHash([supp[0], { id: -1, name: 'invalid' }]); } catch { invalid = true; }
+check('multi-hash reports initialization failures', invalid);
+
 // Key generation across algorithms.
 for (const [kind, param] of [['ed25519', 0], ['ecdsa', 1], ['mldsa', 2], ['slhdsa', 1], ['sm2', 0]]) {
   const k = pc.generateKey(kind, param);

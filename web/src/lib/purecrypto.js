@@ -342,25 +342,54 @@ export function supportedHashes() {
 // ---- streaming multi-hash (one pass over the input) ----------------------
 
 // Hash a stream of chunks under every algorithm in `algs` simultaneously,
-// copying each chunk into linear memory once. Returns { updateChunk, finish }.
+// copying each chunk into linear memory once. finish() releases the
+// contexts. Call dispose() when abandoning a stream before completion.
 export function multiHash(algs) {
-  const hs = algs.map((a) => ({ a, h: wasm.pc_hash_new(a.id) })).filter((x) => x.h);
+  const hs = [];
+  let closed = false;
+  function dispose() {
+    if (closed) return;
+    closed = true;
+    for (const { h } of hs) wasm.pc_hash_free(h);
+  }
+  try {
+    for (const a of algs) {
+      const h = wasm.pc_hash_new(a.id);
+      if (!h) throw new Error(`Cannot initialize ${a.name}`);
+      hs.push({ a, h });
+    }
+  } catch (e) {
+    dispose();
+    throw e;
+  }
   return {
+    dispose,
     updateChunk(chunk) {
+      if (closed) throw new Error('Hash stream closed');
       if (!chunk.length) return;
       const [p, l] = put(chunk);
       try {
-        for (const x of hs) wasm.pc_hash_update(x.h, p, l);
+        for (const { h } of hs) {
+          const status = wasm.pc_hash_update(h, p, l);
+          if (status !== OK) throw new PcError(status);
+        }
+      } catch (e) {
+        dispose();
+        throw e;
       } finally {
         free(p, l);
       }
     },
     finish() {
-      return hs.map((x) => {
-        const digest = withOutput(64, (o, l) => wasm.pc_hash_finish(x.h, o, l));
-        wasm.pc_hash_free(x.h);
-        return { name: x.a.name, hex: toHex(digest), bits: digest.length * 8 };
-      });
+      if (closed) throw new Error('Hash stream closed');
+      try {
+        return hs.map(({ a, h }) => {
+          const digest = withOutput(64, (o, l) => wasm.pc_hash_finish(h, o, l));
+          return { name: a.name, hex: toHex(digest), bits: digest.length * 8 };
+        });
+      } finally {
+        dispose();
+      }
     },
   };
 }
