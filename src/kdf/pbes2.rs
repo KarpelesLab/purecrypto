@@ -31,6 +31,28 @@
 //! AEAD form — [`CipherChoice::Aes256Gcm`] — via [`decrypt_authenticated`]
 //! / [`decrypt_pem_authenticated`], which reject CBC envelopes before any
 //! key derivation.
+//!
+//! # AEAD envelopes and partitioning oracles
+//!
+//! The AEAD form closes the padding oracle, but AES-GCM is not
+//! *key-committing*: whoever chooses the salt, iteration count and nonce can
+//! build one ciphertext whose tag verifies under the keys derived from each
+//! of many candidate passwords (the ciphertext grows by about one block per
+//! candidate). If the sender can tell "the tag verified, but the result is
+//! not a usable key" from [`Error::Decryption`], one such envelope answers
+//! "is the password in this set?", and a dictionary falls to a handful of
+//! large envelopes instead of one online guess per entry (Len, Grubbs and
+//! Ristenpart, *Partitioning Oracle Attacks*, USENIX Security 2021).
+//!
+//! A service that runs [`decrypt_authenticated`] on envelopes it did not
+//! create, under a password the sender must not learn, should therefore:
+//!
+//! * report every failure the same way, whether the tag did not verify or the
+//!   decrypted bytes did not parse as the expected key — in timing too, as
+//!   far as it can;
+//! * cap the envelope size before decrypting (a PKCS#8 private key is rarely
+//!   more than a few KiB), which bounds the candidates one query can test;
+//! * use a high-entropy secret rather than a memorable password where it can.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -285,8 +307,11 @@ pub fn decrypt(encrypted_pkcs8_der: &[u8], password: &[u8]) -> Result<Vec<u8>, E
 /// KDF, so no CBC padding check ever happens. Use this wherever the envelope
 /// comes from an untrusted party: as the
 /// [module docs](self#cbc-envelopes-and-padding-oracles) explain, the
-/// unauthenticated CBC form is a padding-oracle surface. All other checks and
-/// errors are as for [`decrypt`].
+/// unauthenticated CBC form is a padding-oracle surface. Report a later
+/// failure to parse the plaintext exactly like [`Error::Decryption`], or the
+/// difference becomes a
+/// [partitioning oracle](self#aead-envelopes-and-partitioning-oracles) on the
+/// password. All other checks and errors are as for [`decrypt`].
 pub fn decrypt_authenticated(
     encrypted_pkcs8_der: &[u8],
     password: &[u8],
