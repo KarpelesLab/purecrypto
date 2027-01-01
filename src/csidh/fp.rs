@@ -7,9 +7,12 @@
 //! all-zero mask. Exponentiations take *public* exponents (`p − 2`,
 //! `(p − 1)/2`) and may branch on their bits.
 //!
-//! Both CSIDH primes leave at least two spare bits in the top limb
-//! (`p < R/4`), so sums of two reduced elements never carry out of `N` limbs
-//! and the Montgomery product needs no extra carry word.
+//! Both CSIDH primes leave the top bit of the top limb clear (`2p < R`,
+//! checked at compile time in `params`), so the sum of *two* reduced elements
+//! never carries out of `N` limbs, and the Montgomery product, which is below
+//! `2p` before its final subtraction, fits them too. That is the whole margin
+//! for CSIDH-512, whose prime has 511 bits (`R/4 < p < R/2`): a sum of three
+//! unreduced elements could overflow. (CSIDH-1024 has four spare bits.)
 
 use crate::ct::Choice;
 use crate::zeroize::Zeroize;

@@ -6,6 +6,11 @@
 
 use super::fp::Params;
 
+// The field arithmetic relies on `2p < R` (`p < 2^(64N − 1)`): the sum of two
+// reduced elements, and the unreduced Montgomery product, fit in `N` limbs.
+const _: () = assert!(P512.p[7] >> 63 == 0, "CSIDH-512: 2p < R");
+const _: () = assert!(P1024.p[15] >> 63 == 0, "CSIDH-1024: 2p < R");
+
 /// CSIDH-512: `p = 4·∏ ℓi − 1`, 511 bits, 74 primes, exponents in `[−5, 5]`.
 pub(crate) static P512: Params<8, 74> = Params {
     p: [
