@@ -409,6 +409,7 @@ check('CSR tool produced a certificate request', /BEGIN CERTIFICATE REQUEST/.tes
 
 const signedRequest = $('#tools .results pre').textContent;
 const requestPin = $('#tools .summary code').textContent;
+const generatedKey = $('#tools .results pre.secret').textContent;
 // The value(s) under a heading of the request summary.
 const asked = (title) => [...doc.querySelectorAll('#tools .summary dt')]
   .find((el) => el.textContent === title)?.nextElementSibling.textContent;
@@ -438,6 +439,33 @@ check('verification shows key type, CA request and extensions', asked('Public ke
   && asked('Certificate authority') === 'CA certificate requested · path length 0'
   && asked('Requested extensions') === 'subjectAltNamebasicConstraints · criticalkeyUsage · critical · 03020204'
   && asked('Other attributes (not decoded)') === 'challengePassword');
+
+// Build a request with a supplied key. The PEM must not outlive its use.
+const choose = async (label) => {
+  [...doc.querySelectorAll('#tools .seg button')].find((b) => b.textContent.trim() === label).click();
+  await sleep(0);
+};
+await choose('Create');
+await choose('Use my own key');
+check('private key field opts out of form persistence', ['autocomplete', 'autocorrect', 'autocapitalize']
+  .every((name) => $('#csr-key').getAttribute(name) === 'off') && $('#csr-key').getAttribute('spellcheck') === 'false');
+await setValue('csr-key', generatedKey);
+await setValue('csr-key-type', 'rsa');
+$('#tools .build').click();
+await sleep(0);
+check('a failed build keeps the key for another attempt', !!$('#tools .err') && $('#csr-key').value === generatedKey);
+await setValue('csr-key-type', 'ed25519');
+await setValue('csr-cn', 'supplied.example');
+$('#tools .build').click();
+await sleep(0);
+check('the supplied key is cleared once the request is built', !$('#tools .err') && $('#csr-key').value === ''
+  && asked('Subject') === 'CN=supplied.example' && $('#tools .summary code').textContent === requestPin);
+for (const [away, back] of [['Generate a new key', 'Use my own key'], ['Verify a request', 'Create']]) {
+  await setValue('csr-key', generatedKey);
+  await choose(away);
+  await choose(back);
+  check('the supplied key is cleared by leaving for: ' + away, $('#csr-key')?.value === '');
+}
 
 // Switch to the X.509 analyzer, load the example, verify the report renders.
 check('tools now has 5 tabs', doc.querySelectorAll('#tools .tab').length === 5);

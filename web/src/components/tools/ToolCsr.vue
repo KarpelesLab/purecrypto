@@ -55,6 +55,8 @@ const provPem = ref('');
 
 const { generate, busy, cancel } = useKeyGeneration();
 watch([inspecting, source, genKind, genParam, cn, sansRaw], cancel);
+// Do not keep a pasted private key around once its panel is hidden.
+watch([inspecting, source], () => { provPem.value = ''; });
 const error = ref('');
 const out = ref(null); // { csr, priv? }
 
@@ -85,6 +87,7 @@ async function build() {
       } finally {
         key.free();
       }
+      provPem.value = '';
     }
   } catch (e) {
     error.value = e.status === -3
@@ -196,7 +199,8 @@ const spkiUrl = computed(() => result.value ? 'data:application/octet-stream;bas
           </select>
         </div>
         <label for="csr-key">Private key PEM</label>
-        <textarea id="csr-key" v-model="provPem" rows="5" spellcheck="false" placeholder="-----BEGIN PRIVATE KEY-----&#10;…&#10;-----END PRIVATE KEY-----"></textarea>
+        <textarea id="csr-key" v-model="provPem" rows="5" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="-----BEGIN PRIVATE KEY-----&#10;…&#10;-----END PRIVATE KEY-----"></textarea>
+        <p class="hint">The key is cleared from this field once the request is created.</p>
       </div>
 
       <button class="btn btn-primary build" :disabled="busy" @click="build">

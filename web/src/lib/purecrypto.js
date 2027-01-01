@@ -208,6 +208,7 @@ export function load(source) {
           return;
         }
         new Uint8Array(wasm.memory.buffer, ptr, len).set(tmp);
+        tmp.fill(0); // may be the seed of a private key
       },
     },
   };
@@ -230,6 +231,17 @@ const enc = new TextEncoder();
 const dec = new TextDecoder();
 export const utf8 = (s) => enc.encode(s);
 export const fromUtf8 = (b) => dec.decode(b);
+
+// Decode a secret's UTF-8 bytes (a private-key PEM) and zero them. The
+// string itself is immutable: callers drop it as soon as they can.
+function secretText(bytes) {
+  try {
+    return fromUtf8(bytes);
+  } finally {
+    bytes.fill(0);
+  }
+}
+
 const hexByte = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
 export function toHex(input) {
   const bytes = asBytes(input);
@@ -334,7 +346,7 @@ export function ed25519() {
   return {
     publicPem: () => fromUtf8(withOutput(256, (o, l) => wasm.pc_ed25519_public_to_pem(h, o, l))),
     privatePem: () =>
-      fromUtf8(withOutput(256, (o, l) => wasm.pc_ed25519_private_to_pem(h, o, l), true)),
+      secretText(withOutput(256, (o, l) => wasm.pc_ed25519_private_to_pem(h, o, l), true)),
     sign(msg) {
       const [mp, ml] = put(msg);
       try { return withOutput(64, (o, l) => wasm.pc_ed25519_sign(h, mp, ml, o, l)); }
@@ -527,8 +539,8 @@ export function generateKey(kind, param = 0) {
     csrType: impl.csr,
     handle: h,
     // The private-key PEM is the one output that must not be left lying in
-    // linear memory after it has been handed to JS.
-    privatePem: () => fromUtf8(withOutput(6144, (o, l) => impl.pr(h, o, l), true)),
+    // linear memory, or in the byte copy, after it has been handed to JS.
+    privatePem: () => secretText(withOutput(6144, (o, l) => impl.pr(h, o, l), true)),
     publicPem: () => fromUtf8(withOutput(6144, (o, l) => impl.pu(h, o, l))),
     free: () => impl.fr(h),
   };
@@ -561,7 +573,13 @@ const FREE_BY = {
   ed25519: (h) => wasm.pc_ed25519_free(h),
 };
 export function loadPrivatePem(csrType, pem) {
-  const [p, l] = put(utf8(pem));
+  const bytes = utf8(pem);
+  let p, l;
+  try {
+    [p, l] = put(bytes);
+  } finally {
+    bytes.fill(0);
+  }
   try {
     const h = FROM_PEM[csrType](p, l);
     if (!h) throw new Error(`could not parse a ${csrType} private key from that PEM`);

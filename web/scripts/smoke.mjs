@@ -260,6 +260,21 @@ for (const [label, text, tag, message] of [
   check('CSR with ' + label + ' is refused', error.includes(message), error);
 }
 
+// Key material does not linger in the byte copies handed through JS.
+const decoded = [];
+const { decode } = TextDecoder.prototype;
+TextDecoder.prototype.decode = function (bytes) { decoded.push(bytes); return decode.call(this, bytes); };
+let secretPem;
+try { secretPem = pc.generatePem('ed25519', 0).priv; } finally { TextDecoder.prototype.decode = decode; }
+check('private-key PEM bytes are zeroed once decoded', /PRIVATE KEY/.test(secretPem)
+  && decoded.some((b) => b.length === secretPem.length && b.every((x) => x === 0)));
+const encoded = [];
+const { encode } = TextEncoder.prototype;
+TextEncoder.prototype.encode = function (text) { const b = encode.call(this, text); encoded.push(b); return b; };
+try { pc.loadPrivatePem('ed25519', secretPem).free(); } finally { TextEncoder.prototype.encode = encode; }
+check('supplied private-key bytes are zeroed once loaded', encoded.length === 1
+  && encoded[0].length === secretPem.length && encoded[0].every((x) => x === 0));
+
 // X.509 analyzer: parse a real (openssl-generated) cert fixture, inspect it.
 const certPem = readFileSync(path.join(here, 'testcert.pem'), 'utf8');
 const info = pc.analyzeCert(certPem);

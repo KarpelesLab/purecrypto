@@ -60,7 +60,8 @@ generating an RSA key for a certificate request.
 
 The CSR tab accepts DNS names, IPv4 and IPv6 literals, `email:` addresses and
 `URI:` values. Separate entries with commas. You can generate a new key or
-supply a private key. Save any generated private key before leaving the tab.
+supply a private key, which is cleared from the form once the request is
+created. Save any generated private key before leaving the tab.
 
 To check a request without a private key, choose **Verify a request** and
 paste the PEM or select a PEM or DER file. The tool verifies the signature
