@@ -15,6 +15,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::tls::codec::{ClientHello, ExtensionType, extension as ext, hs_type, read_record};
+use crate::tls::conn::MAX_HANDSHAKE_REASSEMBLY;
 use crate::tls::{ContentType, Error};
 
 /// SNI and offered ALPN extracted from a ClientHello by [`peek_client_hello`].
@@ -41,7 +42,22 @@ pub struct ClientHelloInfo {
 ///   [`Config`](crate::tls::Config).
 /// - `Err(_)` — the bytes are not a well-formed TLS client handshake (e.g. the
 ///   first record isn't a handshake record, or the first handshake message
-///   isn't a ClientHello).
+///   isn't a ClientHello), or the ClientHello is larger than any connection
+///   would accept ([`Error::RecordOverflow`], see below). Drop the connection.
+///
+/// # Bounds
+///
+/// The bytes come from an unauthenticated peer, so the wait is bounded: a
+/// ClientHello announcing more than 128 KiB — the limit
+/// [`Connection::server`](crate::tls::Connection::server) itself puts on a
+/// handshake message — is refused as soon as its length is seen, and one that
+/// is still incomplete after 128 KiB of `buf` (record headers included) is
+/// refused too. `Ok(None)` is therefore never returned for a `buf` longer than
+/// 128 KiB. Real ClientHellos are a few KiB; a server may apply a tighter
+/// limit, and should apply a deadline, of its own.
+///
+/// Each call parses `buf` from its start, so call it once per read from the
+/// transport, not once per byte.
 ///
 /// Works for both TLS 1.2 and TLS 1.3 ClientHellos (the message shape is
 /// identical; 1.3 just carries `supported_versions`). The ClientHello is read
@@ -105,8 +121,9 @@ pub(crate) fn client_hello_offers_tls13(ch: &ClientHello) -> Result<bool, Error>
 /// `buf` and decodes it as a [`ClientHello`], **without consuming `buf`**. A
 /// ClientHello may legally span several records (RFC 8446 §5.1). `Ok(None)` =
 /// the message isn't fully buffered yet; `Err` = the first record isn't a
-/// handshake record or the first message isn't a ClientHello. The client's
-/// first flight is never encrypted, so no keys are involved.
+/// handshake record, the first message isn't a ClientHello, or it exceeds the
+/// bounds of [`ClientHelloPeeker::feed`]. The client's first flight is never
+/// encrypted, so no keys are involved.
 ///
 /// One-shot form of [`ClientHelloPeeker`]: every call starts from offset 0, so
 /// a caller that re-invokes it on a growing buffer pays for the whole prefix
@@ -152,6 +169,13 @@ impl ClientHelloPeeker {
     /// a well-formed client first flight (a non-handshake record, a
     /// zero-length handshake fragment — RFC 8446 §5.1 — or a first message
     /// that isn't a ClientHello).
+    ///
+    /// `Err(RecordOverflow)` once the message cannot fit the engines' own
+    /// ceiling ([`MAX_HANDSHAKE_REASSEMBLY`]): immediately when its header
+    /// announces more than that, and when that many bytes of `buf` have not
+    /// completed it. The second check counts record headers, so a hello
+    /// chopped into tiny records cannot make the caller hold several times
+    /// the ceiling.
     pub(crate) fn feed(&mut self, buf: &[u8]) -> Result<Option<ClientHello>, Error> {
         loop {
             if let Some(n) = self.needed
@@ -163,6 +187,9 @@ impl ClientHelloPeeker {
             // wire. `read_record` only looks at the (at most) 5-byte header
             // in this case, so an incomplete tail costs O(1) per call.
             let Some(rec) = read_record(&buf[self.scanned..])? else {
+                if buf.len() > MAX_HANDSHAKE_REASSEMBLY {
+                    return Err(Error::RecordOverflow);
+                }
                 return Ok(None);
             };
             // The client's first flight is handshake records only.
@@ -189,10 +216,7 @@ impl ClientHelloPeeker {
                 if self.handshake[0] != hs_type::CLIENT_HELLO {
                     return Err(Error::UnexpectedMessage);
                 }
-                let body_len = ((self.handshake[1] as usize) << 16)
-                    | ((self.handshake[2] as usize) << 8)
-                    | (self.handshake[3] as usize);
-                let needed = 4 + body_len;
+                let needed = client_hello_len(&self.handshake)?;
                 // The record that completed the header may carry bytes of
                 // whatever follows the ClientHello; keep only the message.
                 self.handshake.truncate(needed);
@@ -200,6 +224,20 @@ impl ClientHelloPeeker {
             }
         }
     }
+}
+
+/// Total length (4-byte header included) of the handshake message starting at
+/// `handshake`, which must hold at least that header. `Err(RecordOverflow)`
+/// when it is more than the engines would ever reassemble.
+fn client_hello_len(handshake: &[u8]) -> Result<usize, Error> {
+    let needed = 4
+        + (((handshake[1] as usize) << 16)
+            | ((handshake[2] as usize) << 8)
+            | (handshake[3] as usize));
+    if needed > MAX_HANDSHAKE_REASSEMBLY {
+        return Err(Error::RecordOverflow);
+    }
+    Ok(needed)
 }
 
 /// Decodes a complete ClientHello out of the accumulated handshake bytes.
@@ -216,12 +254,11 @@ fn decode_first_client_hello(handshake: &[u8]) -> Result<Option<ClientHello>, Er
     if handshake[0] != hs_type::CLIENT_HELLO {
         return Err(Error::UnexpectedMessage);
     }
-    let body_len =
-        ((handshake[1] as usize) << 16) | ((handshake[2] as usize) << 8) | (handshake[3] as usize);
-    if handshake.len() < 4 + body_len {
+    let needed = client_hello_len(handshake)?;
+    if handshake.len() < needed {
         return Ok(None);
     }
-    Ok(Some(ClientHello::decode(&handshake[4..4 + body_len])?))
+    Ok(Some(ClientHello::decode(&handshake[4..needed])?))
 }
 
 #[cfg(test)]
@@ -395,6 +432,64 @@ mod tests {
             "every record is parsed exactly once"
         );
         assert_eq!(peeker.scanned, full.len());
+    }
+
+    /// TLSAPI-2 — the announced length is taken from an unauthenticated peer:
+    /// one the engines would refuse anyway must fail at once, not ask the
+    /// caller to buffer up to 16 MiB.
+    #[test]
+    fn oversized_announced_client_hello_is_rejected_at_once() {
+        let header = |body_len: usize| {
+            let len = (body_len as u32).to_be_bytes();
+            alloc::vec![hs_type::CLIENT_HELLO, len[1], len[2], len[3], 0x03, 0x03]
+        };
+        for body_len in [MAX_HANDSHAKE_REASSEMBLY - 3, 1 << 20, 0xFF_FFFF] {
+            let msg = header(body_len);
+            assert_eq!(
+                peek_client_hello(&records(&msg, 4096)),
+                Err(Error::RecordOverflow),
+                "announced body of {body_len} bytes"
+            );
+            // The same message as QUIC carries it, and split mid-header.
+            assert_eq!(
+                client_hello_info_from_handshake(&msg),
+                Err(Error::RecordOverflow)
+            );
+            assert_eq!(
+                peek_client_hello(&records(&msg, 1)),
+                Err(Error::RecordOverflow)
+            );
+        }
+        // The largest message the engines reassemble is still waited for.
+        let msg = header(MAX_HANDSHAKE_REASSEMBLY - 4);
+        assert_eq!(peek_client_hello(&records(&msg, 4096)), Ok(None));
+        assert_eq!(client_hello_info_from_handshake(&msg), Ok(None));
+    }
+
+    /// TLSAPI-2 — an acceptable announced length drip-fed in one-byte records
+    /// costs the caller six bytes per handshake byte; the wait is bounded by
+    /// what has to be buffered, not by the message length alone.
+    #[test]
+    fn client_hello_incomplete_past_the_ceiling_is_rejected() {
+        let mut msg = sample_client_hello();
+        msg.resize(MAX_HANDSHAKE_REASSEMBLY / 2, 0);
+        let body_len = ((msg.len() - 4) as u32).to_be_bytes();
+        msg[1..4].copy_from_slice(&body_len[1..]);
+        let wire = records(&msg, 1);
+
+        assert_eq!(
+            peek_client_hello(&wire[..MAX_HANDSHAKE_REASSEMBLY]),
+            Ok(None)
+        );
+        assert_eq!(
+            peek_client_hello(&wire[..MAX_HANDSHAKE_REASSEMBLY + 1]),
+            Err(Error::RecordOverflow)
+        );
+
+        // A complete ClientHello is found however much follows it (0-RTT).
+        let mut wire = records(&sample_client_hello(), 4096);
+        wire.resize(2 * MAX_HANDSHAKE_REASSEMBLY, 0);
+        assert!(peek_client_hello(&wire).unwrap().is_some());
     }
 
     #[test]
