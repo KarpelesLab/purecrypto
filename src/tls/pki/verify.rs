@@ -35,7 +35,7 @@ use super::crls::CrlStore;
 use super::store::{RootCertStore, TrustAnchor};
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::Error;
-use crate::x509::{AnyPublicKey, Certificate, Time, Validity, oid};
+use crate::x509::{AnyPublicKey, Certificate, CertificateRevocationList, Time, Validity, oid};
 use alloc::vec::Vec;
 
 /// `keyUsage` bit-0 `digitalSignature` (RFC 5280 §4.2.1.3).
@@ -52,15 +52,19 @@ const KU_CRL_SIGN: u16 = 0x02;
 /// case at a few milliseconds of verification work.
 const MAX_CHAIN_LEN: usize = 10;
 
-/// Upper bound on the number of CRLs consulted for a single (certificate,
-/// issuer) pair. Each candidate CRL costs a public-key signature verification
-/// before any cheap filter can rule it out, and the candidate list is
+/// Upper bound on the number of peer-stapled CRLs verified for a single
+/// (certificate, issuer) pair. Each candidate CRL that passes the cheap
+/// filters costs a public-key signature verification, and the stapled list is
 /// peer-controlled: a malicious TLS 1.3 server can staple hundreds of tiny
 /// CRLs sharing the leaf issuer's DN through the `CRL_RESPONSE` certificate-
 /// entry extension, multiplying by the chain length. Real deployments publish
 /// one CRL (occasionally a couple during a rollover) per issuer, so a low cap
-/// costs nothing and bounds the work at `MAX_CHAIN_LEN * MAX_CRLS_PER_ISSUER`
-/// verifications per handshake.
+/// costs nothing and bounds the peer-caused work at `MAX_CHAIN_LEN *
+/// MAX_CRLS_PER_ISSUER` verifications per handshake.
+///
+/// CRLs the relying party configured itself are not counted: a store that is
+/// refreshed by adding each new CRL would otherwise fill the budget and the
+/// current CRL never be read.
 const MAX_CRLS_PER_ISSUER: usize = 8;
 
 /// The identity of the certificate that issued the end-entity certificate of
@@ -710,9 +714,9 @@ fn verify_parsed_chain(
 /// CRL is skipped (fail closed, exactly as the invalid-signature path does)
 /// rather than being given the deciding vote.
 ///
-/// At most [`MAX_CRLS_PER_ISSUER`] candidate CRLs reach the (expensive)
+/// At most [`MAX_CRLS_PER_ISSUER`] peer-stapled CRLs reach the (expensive)
 /// signature verification; see that constant for why the peer-controlled
-/// candidate list must be bounded.
+/// candidate list must be bounded. Every configured CRL is consulted.
 fn check_revocation(
     cert: &Certificate,
     issuer_key: &AnyPublicKey,
@@ -737,13 +741,21 @@ fn check_revocation(
     {
         return Ok(());
     }
-    // Budget for the expensive step (see `MAX_CRLS_PER_ISSUER`). Only CRLs
-    // that survive every cheap filter and reach the signature verification
-    // consume it, and the store lists locally configured CRLs before
-    // peer-stapled ones — so a peer cannot spend the budget to hide a CRL the
-    // relying party configured itself.
-    let mut verifications_left = MAX_CRLS_PER_ISSUER;
-    for crl in crls.crls_with_issuer(cert_issuer) {
+    // Budget for the expensive step (see `MAX_CRLS_PER_ISSUER`). Only
+    // peer-stapled CRLs that survive every cheap filter and reach the
+    // signature verification consume it, so neither a peer nor a backlog of
+    // old CRLs can hide one the relying party configured itself.
+    let mut stapled_left = MAX_CRLS_PER_ISSUER;
+    for (crl, stapled) in crls.crls_with_issuer(cert_issuer) {
+        // Skip CRLs that are not currently valid (advisory: stale CRL ≈ no
+        // CRL). The dates are still unauthenticated here, but a CRL outside
+        // its window is skipped whatever its signature, so testing them
+        // before the expensive step changes no verdict. Dates that do not
+        // parse prove nothing yet: that error waits for the signature check.
+        let window = now.map_or(Ok(true), |n| crl_covers(crl, n));
+        if matches!(window, Ok(false)) {
+            continue;
+        }
         // RFC 5280 §5.1.1.2: the CRL's `signatureAlgorithm` must be one we
         // accept under `policy` — the same whitelist that gates cert-chain
         // signatures. A CRL signed with e.g. SHA-1-RSA is silently ignored
@@ -765,28 +777,19 @@ fn check_revocation(
         // the chain, so the documented property above still holds: an
         // attacker cannot make us reject a chain by injecting a CRL whose
         // (unsigned, unauthenticated) body fails a later strict parse.
-        if verifications_left == 0 {
-            break;
+        if stapled {
+            // The stapled CRLs come after every configured one.
+            if stapled_left == 0 {
+                break;
+            }
+            stapled_left -= 1;
         }
-        verifications_left -= 1;
         // Skip CRLs not signed by this issuer.
         if crl.verify_signature_with(issuer_key).is_err() {
             continue;
         }
-        // Skip CRLs that are not currently valid (advisory: stale CRL ≈ no CRL).
-        if let Some(n) = now {
-            let this_update = crl.this_update().map_err(|_| Error::BadCertificate)?;
-            let next_update = crl.next_update().map_err(|_| Error::BadCertificate)?;
-            let covers = match next_update {
-                Some(na) => Validity::new(this_update.clone(), na).accepts(n),
-                // No nextUpdate ⇒ treat as not stale (RFC 5280 allows nextUpdate
-                // to be omitted; clients accept indefinite freshness).
-                None => true,
-            };
-            if !covers {
-                continue;
-            }
-        }
+        // The issuer signed it: unreadable dates now fail the chain.
+        window?;
         // A covering, validly-signed CRL gets the deciding vote.
         let revoked = crl.is_revoked(serial).map_err(|_| Error::BadCertificate)?;
         if revoked {
@@ -794,6 +797,18 @@ fn check_revocation(
         }
     }
     Ok(())
+}
+
+/// Whether `now` falls inside the `thisUpdate..=nextUpdate` window of `crl`.
+fn crl_covers(crl: &CertificateRevocationList, now: &Time) -> Result<bool, Error> {
+    let this_update = crl.this_update().map_err(|_| Error::BadCertificate)?;
+    let next_update = crl.next_update().map_err(|_| Error::BadCertificate)?;
+    Ok(match next_update {
+        Some(na) => Validity::new(this_update, na).accepts(now),
+        // No nextUpdate ⇒ treat as not stale (RFC 5280 allows nextUpdate
+        // to be omitted; clients accept indefinite freshness).
+        None => true,
+    })
 }
 
 /// Verifies the signature on `cert` under `issuer_key`, gating on `policy`.
@@ -3236,12 +3251,13 @@ mod tests {
         ));
     }
 
-    /// LOW: the candidate-CRL list is peer-controlled (TLS 1.3 stapled
-    /// `CRL_RESPONSE` entries), and each candidate costs a public-key
-    /// verification before anything cheap can rule it out. `check_revocation`
-    /// bounds that work at [`MAX_CRLS_PER_ISSUER`] verifications per chain
-    /// link. The cap must be comfortably above any real deployment: filler
-    /// below the cap must not hide a genuine revocation.
+    /// LOW: the stapled-CRL list is peer-controlled (TLS 1.3 `CRL_RESPONSE`
+    /// entries), and each fresh candidate costs a public-key verification.
+    /// `check_revocation` bounds that work at [`MAX_CRLS_PER_ISSUER`]
+    /// verifications per chain link. The cap must be comfortably above any
+    /// real deployment: filler below the cap must not hide a genuine
+    /// revocation. CRLs the relying party configured are neither counted nor
+    /// hidden, however many there are and whatever else is stapled.
     #[test]
     fn crl_verification_budget_is_bounded_but_not_tight() {
         use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
@@ -3304,32 +3320,97 @@ mod tests {
         real.revoke(&[77], Time::utc(2026, 1, 2, 0, 0, 0), None);
         let real = real.sign(&root_signer).unwrap().to_der().to_vec();
 
-        // Filler up to one below the cap, genuine CRL last: still revoked.
-        let mut crls = CrlStore::new();
-        for i in 0..(MAX_CRLS_PER_ISSUER - 1) {
-            crls.add_der(junk(i as u8)).unwrap();
-        }
-        crls.add_der(real.clone()).unwrap();
-        assert!(matches!(
-            verify_chain_with_crls(&store, &crls, &chain, Some(&now), &policy()),
-            Err(Error::CertificateRevoked)
-        ));
+        // `filler` junk CRLs, then the genuine one if `with_real`.
+        let build = |filler: usize, with_real: bool| {
+            let mut crls = CrlStore::new();
+            for i in 0..filler {
+                crls.add_der(junk(i as u8)).unwrap();
+            }
+            if with_real {
+                crls.add_der(real.clone()).unwrap();
+            }
+            crls
+        };
+        let check = |configured: &CrlStore, stapled: &CrlStore| {
+            let crls = configured.merged_with(stapled);
+            verify_chain_with_crls(&store, &crls, &chain, Some(&now), &policy()).map(|_| ())
+        };
+        let revoked = |r: Result<(), Error>| matches!(r, Err(Error::CertificateRevoked));
+        let none = CrlStore::new();
+
+        // Stapled filler up to one below the cap, genuine CRL last: revoked.
+        assert!(revoked(check(&none, &build(MAX_CRLS_PER_ISSUER - 1, true))));
+        // At the cap the genuine staple is no longer verified: that is the
+        // bound on the peer's verifications.
+        check(&none, &build(MAX_CRLS_PER_ISSUER, true)).unwrap();
 
         // Sanity: the genuine CRL alone revokes (the filler above is inert).
-        let mut only_real = CrlStore::new();
-        only_real.add_der(real).unwrap();
-        assert!(matches!(
-            verify_chain_with_crls(&store, &only_real, &chain, Some(&now), &policy()),
-            Err(Error::CertificateRevoked)
-        ));
+        assert!(revoked(check(&none, &build(0, true))));
 
         // A pure flood consults nothing valid and leaves the chain accepted —
         // the budget bounds the work rather than changing the verdict.
-        let mut flood = CrlStore::new();
-        for i in 0..(MAX_CRLS_PER_ISSUER * 4) {
-            flood.add_der(junk(i as u8)).unwrap();
+        let flood = build(MAX_CRLS_PER_ISSUER * 4, false);
+        check(&none, &flood).unwrap();
+
+        // Configured CRLs are all consulted, with or without a stapled flood.
+        let configured = build(MAX_CRLS_PER_ISSUER * 4, true);
+        assert!(revoked(check(&configured, &none)));
+        assert!(revoked(check(&configured, &flood)));
+    }
+
+    /// Regression: every candidate CRL spent the verification budget before
+    /// its freshness was looked at, so a store that had accumulated eight
+    /// expired CRLs for an issuer never read the ninth, current one, and the
+    /// certificate it revokes was accepted. Stale CRLs must cost nothing,
+    /// whether they were configured or stapled.
+    #[test]
+    fn stale_crls_do_not_hide_the_current_one() {
+        use crate::tls::pki::CrlStore;
+        use crate::x509::{CertSigner, CrlBuilder};
+        let ca_key = rsa_test_key_a();
+        let ca_name = DistinguishedName::common_name("CRL Test CA");
+        let root = Certificate::self_signed(&ca_key, &ca_name, &validity(), 1, true).unwrap();
+        let leaf = Certificate::issue(
+            &ca_key,
+            &ca_name,
+            &DistinguishedName::common_name("leaf.example"),
+            &rsa_test_key_b().public_key(),
+            &validity(),
+            42,
+            false,
+        )
+        .unwrap();
+        let mut store = RootCertStore::new();
+        store.add_der(root.to_der().to_vec()).unwrap();
+
+        // Daily CRLs for 1..=9 January; the leaf is revoked in the last one.
+        let boxed = ca_key.to_boxed();
+        let mut crls = CrlStore::new();
+        for day in 1..=(MAX_CRLS_PER_ISSUER as u8 + 1) {
+            let mut b = CrlBuilder::new(
+                &ca_name,
+                Time::utc(2026, 1, day, 0, 0, 0),
+                Some(Time::utc(2026, 1, day + 1, 0, 0, 0)),
+            );
+            if day as usize > MAX_CRLS_PER_ISSUER {
+                b.revoke(&[42], Time::utc(2026, 1, day, 0, 0, 0), None);
+            }
+            let crl = b.sign(&CertSigner::Rsa(&boxed)).unwrap();
+            crls.add_der(crl.to_der().to_vec()).unwrap();
         }
-        verify_chain_with_crls(&store, &flood, &chain, Some(&now), &policy()).unwrap();
+        assert_eq!(crls.len(), MAX_CRLS_PER_ISSUER + 1);
+
+        let chain = [leaf.to_der().to_vec()];
+        let now = Time::utc(2026, 1, MAX_CRLS_PER_ISSUER as u8 + 1, 12, 0, 0);
+        for crls in [crls.clone(), CrlStore::new().merged_with(&crls)] {
+            assert!(matches!(
+                verify_chain_with_crls(&store, &crls, &chain, Some(&now), &policy()),
+                Err(Error::CertificateRevoked)
+            ));
+        }
+        // The day before, that CRL is not valid yet and the leaf is fine.
+        let before = Time::utc(2026, 1, MAX_CRLS_PER_ISSUER as u8, 12, 0, 0);
+        verify_chain_with_crls(&store, &crls, &chain, Some(&before), &policy()).unwrap();
     }
 
     /// A chain whose signature algorithm is in the registry but not on the
