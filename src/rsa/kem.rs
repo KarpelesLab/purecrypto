@@ -115,7 +115,9 @@ impl BoxedRsaPublicKey {
     /// secret on the wire). That changes the distribution by under `3/n`.
     ///
     /// # Errors
-    /// [`Error::InvalidLength`] for a zero or over-long `key_len`.
+    /// * [`Error::InvalidLength`] — a zero or over-long `key_len`.
+    /// * [`Error::InvalidKey`] — `n ≤ 3`, which leaves no `z` to draw (only
+    ///   a key from the unvalidated [`new`](Self::new) can hold one).
     pub fn kem_encapsulate<D: Digest, R: RngCore + CryptoRng>(
         &self,
         kdf: RsaKemKdf,
@@ -123,7 +125,7 @@ impl BoxedRsaPublicKey {
         rng: &mut R,
     ) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), Error> {
         let k = self.modulus().bit_len().div_ceil(8);
-        let z = random_z(self.modulus(), k, rng);
+        let z = random_z(self.modulus(), k, rng)?;
         self.kem_encapsulate_z::<D>(kdf, key_len, &z)
     }
 
@@ -195,11 +197,18 @@ impl BoxedRsaPrivateKey {
 /// sampling over `n`'s bit width (each draw succeeds with probability above
 /// one half). The comparisons are constant time; only the accept bit of
 /// each draw — independent of the accepted value — is public.
+///
+/// [`Error::InvalidKey`] when no such `z` exists (`n ≤ 3`), where the
+/// sampling would never end.
 fn random_z<R: RngCore + CryptoRng>(
     n: &crate::bignum::BoxedUint,
     k: usize,
     rng: &mut R,
-) -> Zeroizing<Vec<u8>> {
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    // `n` is odd, so three bits mean `n ≥ 5`.
+    if n.bit_len() < 3 {
+        return Err(Error::InvalidKey);
+    }
     let mut n_minus_1 = n.to_be_bytes(k);
     // `n` is odd: subtracting one only clears the low bit.
     n_minus_1[k - 1] &= 0xfe;
@@ -217,7 +226,7 @@ fn random_z<R: RngCore + CryptoRng>(
         z[0] &= mask;
         // 1 < z < n − 1.
         if ct_lt_be(&one, &z) & ct_lt_be(&z, &n_minus_1) {
-            return z;
+            return Ok(z);
         }
     }
 }
@@ -429,6 +438,22 @@ mod tests {
                 .kem_encapsulate::<Sha256, _>(RsaKemKdf::Kdf3, 0, &mut rng)
                 .is_err()
         );
+    }
+
+    /// `n = 1` and `n = 3` have no `z` with `1 < z < n − 1`: refused, where
+    /// the rejection sampling used to loop forever. `n = 5` is the smallest
+    /// odd modulus with one.
+    #[test]
+    fn encapsulation_refuses_a_modulus_without_a_valid_z() {
+        let mut rng = HmacDrbg::<Sha256>::new(b"rsa-kem-tiny", b"nonce", &[]);
+        let mut encap = |n: u64| {
+            BoxedRsaPublicKey::new(BoxedUint::from_u64(n), BoxedUint::from_u64(3))
+                .kem_encapsulate::<Sha256, _>(RsaKemKdf::Kdf3, 32, &mut rng)
+                .map(|(ct, _)| ct.len())
+        };
+        assert_eq!(encap(1), Err(Error::InvalidKey));
+        assert_eq!(encap(3), Err(Error::InvalidKey));
+        assert_eq!(encap(5), Ok(1));
     }
 
     /// The KDFs against independent expansions: KDF2 is KDF1 shifted by one
