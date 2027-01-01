@@ -284,6 +284,16 @@ For WebAssembly, build the `ffi` feature as a `cdylib` for
 For `wasm32-wasip1` or `wasm32-wasip1-threads`, add `wasi-getrandom` to
 use the WASI preview 1 `random_get` import when building the FFI or CLI.
 
+From a Git checkout, run the WASI CLI smoke test with Node.js 22. It
+preopens a temporary directory, checks file conversions and checksums,
+generates an Ed25519 key and verifies a certificate request.
+
+```sh
+rustup target add wasm32-wasip1
+cargo build --release --target wasm32-wasip1 --features wasi-getrandom --bin purecrypto
+node tools/interop/wasi-smoke.mjs
+```
+
 ## Command-line tool
 
 One binary with OpenSSL-style subcommands. Use `-` to pipe data through

@@ -248,10 +248,20 @@ jobs:
         with:
           key: cross-${{ matrix.target }}
 
-      # `cargo check` only — these targets need no native linker, and the point
-      # is to compile the per-target `cfg` arms, not to run them.
+      # Compile each platform-specific cfg without needing a native linker.
       - name: cargo check target features
         run: cargo check --target ${{ matrix.target }} ${{ matrix.args }}
+
+      - uses: actions/setup-node@v7
+        if: matrix.target == 'wasm32-wasip1'
+        with:
+          node-version: 22
+
+      - name: Run the WASI CLI with Node
+        if: matrix.target == 'wasm32-wasip1'
+        run: |
+          cargo build --release --target wasm32-wasip1 --features wasi-getrandom --bin purecrypto
+          node tools/interop/wasi-smoke.mjs
 
   msrv:
     name: MSRV (Rust 1.95)
