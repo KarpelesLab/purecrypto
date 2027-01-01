@@ -854,7 +854,15 @@ pc_status pc_crl_verify_at(const PcCrl *crl, const PcCert *issuer, uint64_t now_
  * or one issued under another name with the same key, returns PC_OK. Use
  * pc_crl_verify_at before acting on pc_crl_is_revoked. */
 pc_status pc_crl_verify_with(const PcCrl *crl, const PcCert *issuer);
-/* Returns 1 (revoked), 0 (not revoked), or -1 on a CRL parse error. */
+/* Returns 1 (revoked), 0 (not revoked), or -1 (no answer: a NULL argument, a
+ * serial_be of length 0, or a CRL whose entries do not parse). Refuse the
+ * certificate unless the result is 0: a test for `== 1` accepts it when there
+ * was no answer.
+ * serial_be is the serial number as unsigned big-endian bytes. Leading zero
+ * bytes do not count, so the INTEGER contents from the certificate (with or
+ * without its 0x00 sign byte) and a fixed-width, zero-padded form such as an
+ * 8-byte integer or a 20-byte database column all name the same serial.
+ * The CRL is not authenticated here: call pc_crl_verify_at first. */
 int pc_crl_is_revoked(const PcCrl *crl, const uint8_t *serial_be, size_t len);
 void pc_crl_free(PcCrl *crl);
 

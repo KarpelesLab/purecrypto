@@ -176,7 +176,8 @@ pub unsafe extern "C" fn pc_crl_verify_with(crl: *const PcCrl, issuer: *const Pc
 }
 
 /// Returns `1` if the CRL revokes the supplied big-endian serial, `0` if it
-/// does not, and `-1` on a CRL parse error.
+/// does not, and `-1` when there is no answer: a NULL argument, an empty
+/// serial, or a CRL parse error.
 ///
 /// # Safety
 /// All pointers valid for their lengths.
@@ -193,6 +194,11 @@ pub unsafe extern "C" fn pc_crl_is_revoked(
         let Some(s) = (unsafe { slice(serial_be, len) }) else {
             return -1;
         };
+        // No serial is empty, and "not revoked" would be the answer to a
+        // question nobody asked.
+        if s.is_empty() {
+            return -1;
+        }
         match unsafe { &*crl }.0.is_revoked(s) {
             Ok(true) => 1,
             Ok(false) => 0,

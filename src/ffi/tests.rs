@@ -1141,6 +1141,12 @@ fn crl_verify_at_checks_time_issuer_and_key_usage() {
         );
         (t, n, has)
     };
+    let revoked = |s: &[u8]| unsafe { pc_crl_is_revoked(crl, s.as_ptr(), s.len()) };
+    assert_eq!(revoked(&[0x1a, 0x2b]), 1);
+    assert_eq!(revoked(&[0x00, 0x1a, 0x2b]), 1);
+    assert_eq!(revoked(&[0x1a, 0x2c]), 0);
+    assert_eq!(revoked(&[]), -1);
+
     assert_eq!(dates(crl), (this, next, 1));
     assert_eq!(dates(open_ended), (this, 0, 0));
     let (mut t, mut has) = (1u64, 1i32);
