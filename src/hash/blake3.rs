@@ -291,7 +291,7 @@ const MAX_DEPTH: usize = 54;
 /// the scratch on the stack (`MAX_BATCH * 48` bytes, here 6 KiB) keeps
 /// growing.
 #[cfg(any(
-    target_arch = "x86_64",
+    all(target_arch = "x86_64", target_feature = "sse2"),
     all(
         feature = "std",
         target_arch = "aarch64",
@@ -305,7 +305,7 @@ const MAX_BATCH: usize = 128;
 /// hashing, so it is kept small for the small stacks of the targets
 /// concerned (`no_std`, wasm).
 #[cfg(not(any(
-    target_arch = "x86_64",
+    all(target_arch = "x86_64", target_feature = "sse2"),
     all(
         feature = "std",
         target_arch = "aarch64",
@@ -323,7 +323,7 @@ fn simd_lanes(left: usize) -> usize {
     if left < 2 {
         return 0;
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     {
         use super::blake3_simd::{DEGREE, DEGREE16, supported, supported16};
         if supported16() && (left > DEGREE || !supported()) {
@@ -349,7 +349,7 @@ fn simd_lanes(left: usize) -> usize {
 }
 
 /// One kernel pass over the `out.len()` chunks [`simd_lanes`] chose.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 fn simd_chunks(input: &[u8], key: &[u32; 8], base: u64, flags: u32, out: &mut [[u32; 8]]) {
     use super::blake3_simd::{DEGREE, hash_chunks8, hash_chunks16, supported};
     if out.len() > DEGREE || !supported() {
@@ -361,7 +361,7 @@ fn simd_chunks(input: &[u8], key: &[u32; 8], base: u64, flags: u32, out: &mut [[
 
 /// One kernel pass writing the `out.len() / 64` output blocks
 /// [`simd_lanes`] chose.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 fn simd_xof(
     cv: &[u32; 8],
     block: &[u32; 16],
@@ -379,7 +379,7 @@ fn simd_xof(
 }
 
 /// One kernel pass over the `out.len()` parents [`simd_lanes`] chose.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 fn simd_parents(cvs: &[[u32; 8]], key: &[u32; 8], flags: u32, out: &mut [[u32; 8]]) {
     use super::blake3_simd::{DEGREE, hash_parents8, hash_parents16, supported};
     if out.len() > DEGREE || !supported() {
@@ -401,7 +401,7 @@ use super::blake3_neon::{
 
 // No kernels here: `simd_lanes` is always 0, so these are never reached.
 #[cfg(not(any(
-    target_arch = "x86_64",
+    all(target_arch = "x86_64", target_feature = "sse2"),
     all(
         feature = "std",
         target_arch = "aarch64",
@@ -413,7 +413,7 @@ fn simd_chunks(_: &[u8], _: &[u32; 8], _: u64, _: u32, _: &mut [[u32; 8]]) {
     unreachable!("blake3: no SIMD backend on this target")
 }
 #[cfg(not(any(
-    target_arch = "x86_64",
+    all(target_arch = "x86_64", target_feature = "sse2"),
     all(
         feature = "std",
         target_arch = "aarch64",
@@ -425,7 +425,7 @@ fn simd_parents(_: &[[u32; 8]], _: &[u32; 8], _: u32, _: &mut [[u32; 8]]) {
     unreachable!("blake3: no SIMD backend on this target")
 }
 #[cfg(not(any(
-    target_arch = "x86_64",
+    all(target_arch = "x86_64", target_feature = "sse2"),
     all(
         feature = "std",
         target_arch = "aarch64",
@@ -1107,7 +1107,7 @@ mod tests {
     #[cfg(all(
         feature = "std",
         any(
-            target_arch = "x86_64",
+            all(target_arch = "x86_64", target_feature = "sse2"),
             all(target_arch = "aarch64", target_endian = "little")
         )
     ))]
@@ -1126,7 +1126,7 @@ mod tests {
     #[cfg(all(
         feature = "std",
         any(
-            target_arch = "x86_64",
+            all(target_arch = "x86_64", target_feature = "sse2"),
             all(target_arch = "aarch64", target_endian = "little")
         )
     ))]
@@ -1147,7 +1147,7 @@ mod tests {
     #[cfg(all(
         feature = "std",
         any(
-            target_arch = "x86_64",
+            all(target_arch = "x86_64", target_feature = "sse2"),
             all(target_arch = "aarch64", target_endian = "little")
         )
     ))]
@@ -1196,7 +1196,7 @@ mod tests {
     /// The kernels are driven directly rather than through `update`, so an
     /// AVX-512 host still covers the 8-wide path (the dispatcher would rarely
     /// reach it) and vice versa.
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[cfg(all(feature = "std", target_arch = "x86_64", target_feature = "sse2"))]
     #[test]
     fn simd_kernels_match_scalar() {
         use super::super::blake3_simd::{
@@ -1262,7 +1262,7 @@ mod tests {
     #[cfg(all(
         feature = "std",
         any(
-            target_arch = "x86_64",
+            all(target_arch = "x86_64", target_feature = "sse2"),
             all(target_arch = "aarch64", target_endian = "little")
         )
     ))]
@@ -1295,7 +1295,7 @@ mod tests {
     /// Each x86 XOF kernel, at every lane count from one to its width and at
     /// counters that carry into the high word, must write exactly the scalar
     /// output blocks.
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[cfg(all(feature = "std", target_arch = "x86_64", target_feature = "sse2"))]
     #[test]
     fn simd_xof_kernels_match_scalar() {
         use super::super::blake3_simd::{

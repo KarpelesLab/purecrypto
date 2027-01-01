@@ -287,7 +287,7 @@ impl Rijndael256 {
 /// the per-half `ShiftRows` acts as Rijndael-256's, and the final round is a
 /// plain `AESENCLAST`. Four blocks are interleaved to fill the AES pipeline.
 /// The shuffle masks are constants, so the kernel is constant time.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[allow(unsafe_code)]
 mod x86 {
     use super::PERM;
@@ -373,7 +373,7 @@ mod x86 {
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
 mod x86 {
     #[inline]
     pub(super) fn available() -> bool {

@@ -69,7 +69,7 @@ impl Poly1305 {
         // the vector setup; the tail (< 128 bytes of full blocks plus any
         // partial block) falls through to the scalar paths. Control flow
         // depends only on the public message length.
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if data.len() >= ifma::MIN_LEN && ifma::supported() {
             let vec_len = data.len() & !127;
             ifma::blocks(&mut self.st, &data[..vec_len]);
@@ -114,14 +114,14 @@ impl Poly1305 {
     /// Whether ChaCha20-Poly1305's stitched loop can run: AVX-512 IFMA (and
     /// so AVX-512F) is available and the state is block-aligned. Public
     /// facts only.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     pub(super) fn stitch_ready(&self) -> bool {
         self.leftover == 0 && ifma::supported()
     }
 
     /// Starts ChaCha20-Poly1305's stitched loop (see [`ifma::Stitch`]).
     /// Only valid once [`stitch_ready`](Self::stitch_ready) said so.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     pub(super) fn stitch(&mut self) -> ifma::Stitch<'_> {
         debug_assert!(self.stitch_ready());
         ifma::Stitch::new(&mut self.st)
@@ -402,7 +402,7 @@ mod imp {
         /// `[r, r², r⁴, r⁸, r¹⁶, r³²]` (lazily reduced limbs), the IFMA
         /// kernel's seeds for its lane power vectors. The caller wipes the
         /// result.
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         pub(super) fn r_pows(&self) -> [[u64; 3]; 6] {
             let mut p = [self.r, self.r2, [0; 3], [0; 3], [0; 3], [0; 3]];
             for k in 2..6 {
@@ -413,14 +413,14 @@ mod imp {
         }
 
         /// The raw (lazily reduced) radix-2⁴⁴ accumulator.
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         pub(super) fn h44(&self) -> [u64; 3] {
             self.h
         }
 
         /// Loads `h` from radix-2⁴⁴ limbs of up to 2⁶⁰ each, carrying them
         /// back under the lazy bounds the scalar steps assume.
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         pub(super) fn set_h44(&mut self, l: [u64; 3]) {
             let [mut h0, mut h1, mut h2] = l;
             let c = h0 >> 44;
@@ -439,7 +439,7 @@ mod imp {
         }
 
         /// `r` as five 26-bit limbs, for the AVX2 kernel's power table.
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         pub(super) fn r26(&self) -> [u32; 5] {
             let r = u128::from(self.r[0])
                 | (u128::from(self.r[1]) << 44)
@@ -448,7 +448,7 @@ mod imp {
         }
 
         /// `h` as five lazily reduced 26-bit limbs (each below 2²⁷).
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         pub(super) fn h26(&self) -> [u32; 5] {
             let [h0, h1, h2] = self.carry();
             [
@@ -461,7 +461,7 @@ mod imp {
         }
 
         /// Loads `h` from five lazily reduced 26-bit limbs (each below 2²⁸).
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         pub(super) fn set_h26(&mut self, l: [u32; 5]) {
             let l = l.map(u64::from);
             // Sum (not OR) the correctly weighted pieces, so lazily reduced
@@ -652,7 +652,7 @@ mod imp {
 ///
 /// Pinned to the scalar path by a differential test over every length in
 /// `0..=1100`, large messages, extreme limbs and odd-sized streaming chunks.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[allow(unsafe_code)]
 pub(super) mod ifma {
     use super::imp;
@@ -1039,7 +1039,7 @@ pub(super) mod ifma {
 /// large and chunked-streaming cases. The scalar state is radix 2⁴⁴ on this
 /// target; `r` and `h` are converted to and from 26-bit limbs at the
 /// kernel boundary.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[allow(unsafe_code)]
 mod simd {
     use super::Poly1305;
@@ -1468,7 +1468,7 @@ mod tests {
     /// from a zero and from a non-zero accumulator. Then the dispatcher
     /// itself, under one-shot and odd-sized streaming updates that straddle
     /// the leftover buffer, the vector thresholds and the scalar tail.
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[cfg(all(feature = "std", target_arch = "x86_64", target_feature = "sse2"))]
     #[test]
     fn simd_matches_scalar() {
         use alloc::vec::Vec;

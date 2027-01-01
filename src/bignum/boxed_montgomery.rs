@@ -12,7 +12,7 @@ use crate::zeroize::Zeroizing;
 use alloc::vec;
 use alloc::vec::Vec;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 use super::ifma::{self, IfmaModulus, Job};
 
 /// Best-effort wipe of a secret-dependent `Vec<Limb>` scratch buffer.
@@ -80,7 +80,7 @@ pub struct BoxedMontModulus {
     /// The AVX-512 IFMA form of the modulus, built when the CPU has IFMA
     /// (see `bignum::ifma`); the exponentiations use it whenever the
     /// portable-dispatch override is off.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     ifma: Option<IfmaModulus>,
 }
 
@@ -141,11 +141,11 @@ impl BoxedMontModulus {
             n_prime,
             r2: vec![0 as Limb; limbs],
             limbs,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             ifma: None,
         };
         m.r2 = m.compute_r2();
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if ifma::supported() {
             // The bit length is public (see `compute_r2`).
             let top = crate::ct::declassify_value(m.n[limbs - 1].leading_zeros()) as usize;
@@ -162,14 +162,14 @@ impl BoxedMontModulus {
     }
 
     /// The IFMA parameters, when present and the kernels may run now.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     #[inline]
     fn ifma(&self) -> Option<&IfmaModulus> {
         self.ifma.as_ref().filter(|_| ifma::enabled())
     }
 
     /// Runs one exponentiation job on the IFMA backend, if available.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     fn ifma_job(&self, job: Job<'_>) -> Option<BoxedUint> {
         let im = self.ifma()?;
         let mut out = vec![0 as Limb; self.limbs];
@@ -424,7 +424,7 @@ impl BoxedMontModulus {
     /// radix kernels of `bignum::ifma` (5-bit windows, 32-entry table), with
     /// the identical constant-time structure.
     pub fn pow_bits(&self, base: &BoxedUint, exp: &BoxedUint, bits: usize) -> BoxedUint {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         {
             let l = self.limbs;
             let mut b = base.limbs_resized(l);
@@ -491,7 +491,7 @@ impl BoxedMontModulus {
         y: &BoxedUint,
         bits: usize,
     ) -> BoxedUint {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         {
             let l = self.limbs;
             let (mut al, mut bl) = (a.limbs_resized(l), b.limbs_resized(l));
@@ -641,7 +641,7 @@ impl BoxedMontModulus {
     /// multiply) run left-to-right binary, multiplying only on set bits;
     /// wider ones a fixed 4-bit window that skips zero windows.
     pub fn pow_public(&self, base: &BoxedUint, exp: &BoxedUint) -> BoxedUint {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if exp.bit_len() <= 64
             && let Some(im) = self.ifma()
         {
@@ -734,7 +734,7 @@ impl BoxedMontModulus {
         exp_b: &BoxedUint,
         bits: usize,
     ) -> (BoxedUint, BoxedUint) {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if let (Some(ia), Some(ib)) = (ma.ifma(), mb.ifma())
             && ia.pairs_with(ib)
         {
@@ -781,7 +781,7 @@ impl BoxedMontModulus {
         (a2, x2, b2, y2): (&BoxedUint, &BoxedUint, &BoxedUint, &BoxedUint),
         bits: usize,
     ) -> (BoxedUint, BoxedUint) {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if let (Some(ia), Some(ib)) = (ma.ifma(), mb.ifma())
             && ia.pairs_with(ib)
         {

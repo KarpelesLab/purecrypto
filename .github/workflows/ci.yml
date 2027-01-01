@@ -91,7 +91,10 @@ jobs:
         # thumbv7em-none-eabi is a 32-bit bare-metal target: it catches both
         # accidental `std` dependencies and 64-bit-only arithmetic (e.g.
         # `usize` shifts that overflow when `usize` is 32 bits wide).
-        target: [x86_64-unknown-linux-gnu, thumbv7em-none-eabi]
+        # x86_64-unknown-none has a soft-float ABI. Rust rejects SSE even
+        # for functions behind a run-time CPU check on this target.
+        # The same restriction applies to NEON on soft-float AArch64.
+        target: [x86_64-unknown-linux-gnu, thumbv7em-none-eabi, x86_64-unknown-none, aarch64-unknown-none-softfloat]
     steps:
       - uses: actions/checkout@v7
 
@@ -152,6 +155,10 @@ jobs:
         run: |
           cargo check --lib --target ${{ matrix.target }} --no-default-features --features der,mldsa,mlkem,slhdsa
           cargo check --lib --target ${{ matrix.target }} --no-default-features --features alloc,der,mldsa,mlkem,slhdsa
+
+      - name: Check portable backends on soft-float targets
+        if: matrix.target == 'x86_64-unknown-none' || matrix.target == 'aarch64-unknown-none-softfloat'
+        run: cargo check --lib --target ${{ matrix.target }} --no-default-features --features tls,dtls,hqc,bike,sdith,faest,mqom
 
       # `aez` without alloc: encrypt/decrypt into caller buffers.
       - name: Build aez without alloc

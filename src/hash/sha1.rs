@@ -27,14 +27,14 @@ pub(crate) const K1: [u32; 4] = [0x5a82_7999, 0x6ed9_eba1, 0x8f1b_bcdc, 0xca62_c
 #[inline]
 #[cfg_attr(
     any(
-        target_arch = "x86_64",
+        all(target_arch = "x86_64", target_feature = "sse2"),
         all(target_arch = "aarch64", any(feature = "std", target_feature = "sha2"))
     ),
     allow(unsafe_code)
 )]
 pub(super) fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
     #[cfg(any(
-        target_arch = "x86_64",
+        all(target_arch = "x86_64", target_feature = "sse2"),
         all(target_arch = "aarch64", any(feature = "std", target_feature = "sha2"))
     ))]
     if super::sha_hw::sha1_supported() {
@@ -54,7 +54,7 @@ pub(super) fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
 #[inline]
 #[cfg_attr(
     any(
-        target_arch = "x86_64",
+        all(target_arch = "x86_64", target_feature = "sse2"),
         all(target_arch = "aarch64", any(feature = "std", target_feature = "sha2"))
     ),
     allow(unsafe_code)
@@ -62,7 +62,7 @@ pub(super) fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
 fn compress_blocks(state: &mut [u32; 5], data: &[u8]) {
     debug_assert!(data.len().is_multiple_of(64));
     #[cfg(any(
-        target_arch = "x86_64",
+        all(target_arch = "x86_64", target_feature = "sse2"),
         all(target_arch = "aarch64", any(feature = "std", target_feature = "sha2"))
     ))]
     if super::sha_hw::sha1_supported() {
@@ -227,7 +227,13 @@ mod tests {
     /// The hardware SHA-1 compression must produce identical state to the
     /// software path for every block, across all initial-state / message
     /// combinations exercised here. Runs only where the extension exists.
-    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        feature = "std",
+        any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            target_arch = "aarch64"
+        )
+    ))]
     #[test]
     #[allow(unsafe_code)] // calls the `unsafe` hardware backend directly
     fn sha1_hardware_matches_software() {

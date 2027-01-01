@@ -100,7 +100,10 @@ mod ccm;
 mod cfb;
 mod chacha20;
 mod chacha20poly1305;
-#[cfg(any(target_arch = "x86_64", all(feature = "std", target_arch = "aarch64")))]
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(feature = "std", target_arch = "aarch64")
+))]
 pub(crate) mod clmul;
 mod cmac;
 mod ctr;

@@ -50,7 +50,7 @@ fn clmul_soft(a: u64, b: u64) -> (u64, u64) {
     (lo, hi)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod hw {
     #![allow(unsafe_code)]
 
@@ -109,14 +109,20 @@ mod hw {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Clmul {
     Soft,
-    #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", feature = "std")))]
+    #[cfg(any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "aarch64", feature = "std")
+    ))]
     Hw,
 }
 
 impl Clmul {
     /// The fastest constant-time multiplier available on this CPU.
     pub(crate) fn detect() -> Self {
-        #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", feature = "std")))]
+        #[cfg(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(target_arch = "aarch64", feature = "std")
+        ))]
         if hw::available() {
             return Clmul::Hw;
         }
@@ -127,7 +133,10 @@ impl Clmul {
     fn mul(self, a: u64, b: u64) -> (u64, u64) {
         match self {
             Clmul::Soft => clmul_soft(a, b),
-            #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", feature = "std")))]
+            #[cfg(any(
+                all(target_arch = "x86_64", target_feature = "sse2"),
+                all(target_arch = "aarch64", feature = "std")
+            ))]
             Clmul::Hw => hw::clmul(a, b),
         }
     }

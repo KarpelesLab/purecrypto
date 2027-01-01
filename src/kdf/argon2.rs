@@ -803,16 +803,16 @@ enum Backend {
     /// Scalar `u64` code, any target.
     Portable,
     /// 256-bit lanes: one BLAKE2b row (16 words) in four `ymm`.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     Avx2,
     /// 512-bit lanes, with `vprorq` rotations.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     Avx512,
 }
 
 impl Backend {
     fn detect() -> Self {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if !crate::ct::force_portable() {
             if simd::avx512_supported() {
                 return Backend::Avx512;
@@ -847,11 +847,11 @@ impl Backend {
                 drop(hint);
                 compress_portable(s, refb, next, xor_into)
             }
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             Backend::Avx2 => {
                 simd::compress_avx2(&mut s.state, &mut s.xy, refb, next, xor_into, hint)
             }
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             Backend::Avx512 => {
                 simd::compress_avx512(&mut s.state, &mut s.xy, refb, next, xor_into, hint)
             }
@@ -1088,7 +1088,7 @@ mod hugepages {
 ///   `(Y1,Y3,Y5,Y7)`, and the diagonal step only needs in-lane `vpalignr`
 ///   (and a swap of `Y4`/`Y5`). The AVX-512 kernel does chunks `2k` and
 ///   `2k+1` together, which is exactly one 64-byte load per row.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[allow(unsafe_code)]
 mod simd {
     use super::BLOCK;
@@ -1684,7 +1684,7 @@ mod tests {
     fn backends() -> Vec<Backend> {
         #[allow(unused_mut)]
         let mut v = vec![Backend::Portable];
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         {
             if simd::avx2_supported() {
                 v.push(Backend::Avx2);

@@ -83,18 +83,21 @@ impl BaseMul for Soft {
 /// aarch64) as the base case. Both are data-independent in latency, like
 /// the portable kernel. Detection honours the constant-time harness's
 /// `force_portable` switch.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
 mod hw {
     #![allow(unsafe_code)]
 
     /// Whether the instructions are available.
     #[inline]
     pub(super) fn supported() -> bool {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         {
             !crate::ct::force_portable() && crate::cpu::pclmulqdq() && crate::cpu::sse2()
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         {
             !crate::ct::force_portable() && crate::cpu::aes() && crate::cpu::neon()
         }
@@ -102,7 +105,7 @@ mod hw {
 
     /// Schoolbook product `r[..2n] = a · b`. The caller has checked
     /// [`supported`].
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     #[target_feature(enable = "pclmulqdq,sse2")]
     unsafe fn schoolbook(r: &mut [u64], a: &[u64], b: &[u64]) {
         use core::arch::x86_64::*;
@@ -120,7 +123,7 @@ mod hw {
 
     /// Schoolbook product `r[..2n] = a · b`. The caller has checked
     /// [`supported`].
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     #[target_feature(enable = "aes,neon")]
     unsafe fn schoolbook(r: &mut [u64], a: &[u64], b: &[u64]) {
         use core::arch::aarch64::vmull_p64;
@@ -198,13 +201,19 @@ pub(crate) fn mul<P: Params>(o: &mut [u64], a: &[u64], b: &[u64]) {
     let w = P::W;
     let mut unreduced = [0u64; 2 * MAX_W];
     let mut scratch = [0u64; SCRATCH_WORDS];
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    ))]
     if hw::supported() {
         karatsuba::<hw::Hw>(&mut unreduced[..2 * w], &a[..w], &b[..w], &mut scratch);
     } else {
         karatsuba::<Soft>(&mut unreduced[..2 * w], &a[..w], &b[..w], &mut scratch);
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    )))]
     karatsuba::<Soft>(&mut unreduced[..2 * w], &a[..w], &b[..w], &mut scratch);
 
     let shift = P::N % 64;
@@ -274,7 +283,10 @@ mod tests {
             Soft::schoolbook(&mut r1, &a[..n], &b[..n]);
             karatsuba::<Soft>(&mut r2, &a[..n], &b[..n], &mut scratch);
             assert_eq!(&r1[..2 * n], &r2[..2 * n], "n = {n}");
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            #[cfg(any(
+                all(target_arch = "x86_64", target_feature = "sse2"),
+                all(target_arch = "aarch64", target_feature = "neon")
+            ))]
             if hw::supported() {
                 let mut r3 = [0u64; 554];
                 hw::Hw::schoolbook(&mut r3, &a[..n], &b[..n]);

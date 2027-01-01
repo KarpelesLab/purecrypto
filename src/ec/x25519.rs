@@ -64,13 +64,13 @@ pub fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] {
     ub[31] &= 127;
     let x1 = Fe::from_bytes(&ub);
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     let (mut x2, mut z2) = if crate::ec::curve25519::ifma::supported() {
         crate::ec::curve25519::ifma::ladder(&k, &x1)
     } else {
         ladder(&k, &x1)
     };
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
     let (mut x2, mut z2) = ladder(&k, &x1);
 
     // result = x2 / z2 (or 0 if z2 == 0).
@@ -360,7 +360,7 @@ mod tests {
     /// and random scalars and u-coordinates: 0, 1, p − 1, the
     /// non-canonical p, p + 1, 2^255 − 1 (after masking), the small-order
     /// u values, and random ones.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     #[test]
     fn ifma_ladder_matches_portable() {
         use crate::ec::curve25519::ifma;

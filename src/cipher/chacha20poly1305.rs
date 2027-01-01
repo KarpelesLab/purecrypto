@@ -80,7 +80,7 @@ impl ChaCha20Poly1305 {
     /// stitched loop where the hardware allows; returns the bytes covered
     /// (0 if it did nothing). The caller has checked the message length
     /// against the counter limit.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     fn stitched(&self, mac: &mut Poly1305, nonce: &[u8; 12], buf: &mut [u8], open: bool) -> usize {
         if buf.len() < 1024 || !mac.stitch_ready() {
             return 0;
@@ -137,9 +137,9 @@ impl ChaCha20Poly1305 {
     fn encrypt_inner(&self, nonce: &[u8; 12], aad: &[u8], buffer: &mut [u8]) -> [u8; 16] {
         let mut otk = self.poly_key(nonce);
         let mut mac = Self::mac_with_aad(&otk, aad);
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         let done = self.stitched(&mut mac, nonce, buffer, false);
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
         let done = 0;
         // The rest (all of it without the stitched loop) in two passes.
         let rest = &mut buffer[done..];
@@ -206,9 +206,9 @@ impl ChaCha20Poly1305 {
         // a mismatch that prefix is re-encrypted below, so the caller still
         // only ever sees ciphertext or verified plaintext (the buffer is
         // exclusively borrowed for the whole call).
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         let done = self.stitched(&mut mac, nonce, buffer, true);
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
         let done = 0;
         mac.update(&buffer[done..]);
         let expected = Self::finish_tag(mac, aad.len(), buffer.len());
@@ -242,7 +242,7 @@ impl ChaCha20Poly1305 {
 /// The CPU must support AVX-512F and AVX-512 IFMA, `mac` must be
 /// [`stitch_ready`](Poly1305::stitch_ready), and the 32-bit block counter
 /// must not wrap over `buf`.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "avx512f,avx512ifma")]
 #[allow(unsafe_code)]
 unsafe fn stitched_avx512(
@@ -333,7 +333,7 @@ only one tip for the future, sunscreen would be it.",
     #[test]
     fn matches_two_pass_reference() {
         use alloc::vec::Vec;
-        #[cfg(all(feature = "std", target_arch = "x86_64"))]
+        #[cfg(all(feature = "std", target_arch = "x86_64", target_feature = "sse2"))]
         if super::super::poly1305::Poly1305::new(&[0; 32]).stitch_ready() {
             std::eprintln!("chacha20poly1305: RUNNING stitched avx512-ifma loop vs reference");
         } else {

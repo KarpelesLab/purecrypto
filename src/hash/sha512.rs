@@ -354,7 +354,7 @@ macro_rules! round_portable {
 /// `Σ0(a)` on the path through `a`. (LLVM reassociates the sums as it sees
 /// fit; pinning this exact order with an empty `asm!` barrier measured slower
 /// with the AVX-512VL kernel.)
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 macro_rules! round_x86 {
     ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $wk:expr) => {
         let hk = $h.wrapping_add($wk);
@@ -406,7 +406,7 @@ pub(crate) fn compress512(h: &mut [u64; 8], block: &[u8; 128]) {
 #[inline]
 #[cfg_attr(
     any(
-        target_arch = "x86_64",
+        all(target_arch = "x86_64", target_feature = "sse2"),
         all(target_arch = "aarch64", any(feature = "std", target_feature = "sha2"))
     ),
     allow(unsafe_code)
@@ -421,7 +421,7 @@ pub(crate) fn compress512_blocks(h: &mut [u64; 8], data: &[u8]) {
         }
         return;
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     match x86_backend() {
         // SAFETY: `x86_backend()` checked AVX2, AVX-512F/VL, BMI1 and BMI2.
         X86Backend::Avx512 => return unsafe { x86::compress_blocks_avx512(h, data) },
@@ -433,7 +433,7 @@ pub(crate) fn compress512_blocks(h: &mut [u64; 8], data: &[u8]) {
 }
 
 /// The x86_64 SHA-512 backends, best first.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum X86Backend {
     Avx512,
@@ -443,7 +443,7 @@ enum X86Backend {
 
 /// The best x86_64 backend this CPU runs (the portable one when the
 /// constant-time harness forces it).
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[inline]
 fn x86_backend() -> X86Backend {
     use crate::cpu;
@@ -529,7 +529,7 @@ pub(crate) fn compress512_soft_blocks(state: &mut [u64; 8], data: &[u8]) {
 ///
 /// No data-dependent branches or memory indices: constant-time like the
 /// portable path, which it matches word for word (pinned by tests).
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[allow(unsafe_code)]
 mod x86 {
     use super::{K512, rotr};
@@ -1001,7 +1001,7 @@ mod tests {
     /// Each x86_64 kernel (not just the one this CPU dispatches to) must equal
     /// the portable compression for random states and 1–7 blocks, which
     /// covers the paired and the odd-last-block paths.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     #[test]
     #[allow(unsafe_code)] // calls the `unsafe` kernels directly
     fn x86_kernels_match_portable() {

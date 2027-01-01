@@ -13,9 +13,11 @@
 //!   read with `XGETBV`. The SSE-class extensions (SHA-NI, AES-NI, PCLMULQDQ,
 //!   SSSE3, SSE4.1) use only the XMM registers. A target whose ABI does not
 //!   itself use SSE (`target_feature = "sse2"` off, e.g. a soft-float kernel
-//!   target, which may run with the FPU disabled) reports nothing at all,
-//!   and so does an SGX enclave target (`target_env = "sgx"`): `CPUID` and
-//!   `XGETBV` raise #UD inside an enclave, so they are never executed there
+//!   target, which may run with the FPU disabled) reports nothing at all.
+//!   Its no_std SIMD backends also require `target_feature = "sse2"` at
+//!   compile time because Rust rejects even unused SSE functions there.
+//!   An SGX enclave target (`target_env = "sgx"`) also reports nothing.
+//!   `CPUID` and `XGETBV` raise #UD in enclaves, so they are never executed there
 //!   and every backend takes its portable path. On Intel, BMI1/BMI2 are
 //!   reported only alongside usable AVX (see `detect`). In all of this the
 //!   run-time answer is meant to match `std::is_x86_feature_detected!`,

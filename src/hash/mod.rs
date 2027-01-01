@@ -85,7 +85,7 @@ mod blake3;
     target_endian = "little"
 ))]
 mod blake3_neon;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod blake3_simd;
 mod block;
 pub mod compress;
@@ -142,16 +142,16 @@ pub(crate) mod sha512;
     feature = "slhdsa"
 ))]
 pub(crate) mod sha512_mb;
-// SHA-NI / aarch64 SHA: x86_64 always (run-time CPUID detection needs no
+// SHA-NI / aarch64 SHA: x86_64 with SSE2 (run-time CPUID needs no
 // `std`); aarch64 with `std` (OS detection) or with the `sha2` target feature
 // enabled at compile time (see `crate::cpu`).
 #[cfg(any(
-    target_arch = "x86_64",
+    all(target_arch = "x86_64", target_feature = "sse2"),
     all(target_arch = "aarch64", any(feature = "std", target_feature = "sha2"))
 ))]
 mod sha_hw;
 mod shake;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod simd_x86;
 mod sm3;
 #[cfg(feature = "legacy-hashes")]

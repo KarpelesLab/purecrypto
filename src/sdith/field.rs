@@ -48,7 +48,7 @@ fn clmul_soft(a: u64, b: u64) -> (u64, u64) {
     (lo, hi)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod hw {
     #![allow(unsafe_code)]
 
@@ -112,7 +112,10 @@ mod hw {
 /// `t ^= a · b` (carry-less, `2N` limbs).
 #[inline]
 fn mul_wide<const N: usize>(a: &[u64; N], b: &[u64; N], t: &mut [u64; 8]) {
-    #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", feature = "std")))]
+    #[cfg(any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "aarch64", feature = "std")
+    ))]
     if hw::available() {
         hw::mul_wide(a, b, t);
         return;

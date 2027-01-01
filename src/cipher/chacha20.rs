@@ -330,7 +330,7 @@ impl ChaCha20 {
     /// `p` must be valid for 1024 bytes of reads and writes, the counter
     /// must not wrap within the pass, and the caller must be compiled with
     /// AVX-512F.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     #[inline(always)]
     #[allow(unsafe_code)]
     pub(super) unsafe fn xor_pass_avx512<H: FnMut(usize)>(
@@ -369,7 +369,7 @@ impl ChaCha20 {
         // The scalar loop is also the whole path in the constant-time
         // harness's forced-portable mode. Every choice here depends only on
         // the public buffer length.
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         let (done, mut block_counter) = if buf.len() > 64 && simd512::supported() {
             simd512::apply_keystream(&self.key, nonce, counter, buf)
         } else if buf.len() > 128 && simd::supported() {
@@ -384,7 +384,7 @@ impl ChaCha20 {
             (0, counter)
         };
         #[cfg(not(any(
-            target_arch = "x86_64",
+            all(target_arch = "x86_64", target_feature = "sse2"),
             all(target_arch = "aarch64", target_feature = "neon")
         )))]
         let (done, mut block_counter) = (0, counter);
@@ -482,7 +482,7 @@ impl XChaCha20 {
 /// the scalar path; anything longer gets a (partial) 16-way pass, which on
 /// Zen 5 costs no more than an 8-way one.
 /// Pinned byte-for-byte against the scalar path by a differential test.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[allow(unsafe_code)]
 mod simd512 {
     use super::CONSTANTS;
@@ -723,7 +723,7 @@ mod simd512 {
 /// (`vpshufb`), the others shift/shift/or. As in the AVX-512 kernel the blocks
 /// are transposed back in registers and XORed straight into the buffer. Pinned
 /// byte-for-byte by a differential test.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[allow(unsafe_code)]
 mod simd {
     use super::CONSTANTS;
@@ -920,7 +920,7 @@ mod simd {
 }
 
 /// The three nonce words (state words 13–15).
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[inline]
 fn nonce_words(nonce: &[u8; 12]) -> [u32; 3] {
     core::array::from_fn(|i| {
@@ -1543,7 +1543,7 @@ only one tip for the future, sunscreen would be it.";
     /// scalar block path for every length in `0..=1100` and for multi-pass
     /// buffers, including partial blocks and partial 8-/16-block passes, and
     /// across counter values near the 32-bit boundary.
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[cfg(all(feature = "std", target_arch = "x86_64", target_feature = "sse2"))]
     #[test]
     fn simd_matches_scalar() {
         use alloc::vec::Vec;

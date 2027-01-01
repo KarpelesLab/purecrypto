@@ -602,7 +602,7 @@ impl Field {
         not(feature = "ed25519-table")
     ))]
     pub(crate) fn scalar_mult(&self, scalar: &[u8; 32], p: &Point) -> Point {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if super::ifma::supported() {
             let mut digits = radix16_signed(scalar);
             let out = super::ifma::scalar_mult(&digits, p);
@@ -722,7 +722,7 @@ impl Field {
     #[cfg(feature = "ed25519-table")]
     pub(crate) fn mul_base(&self, scalar: &[u8; 32]) -> Point {
         let mut digits = radix16_signed(scalar);
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if super::ifma::supported() {
             let out = super::ifma::mul_base(&digits);
             digits.zeroize();
@@ -823,7 +823,7 @@ impl Field {
         else {
             return self.identity();
         };
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if super::ifma::supported() {
             #[cfg(feature = "ed25519-table")]
             let base = ();
@@ -1338,7 +1338,7 @@ mod tests {
     /// reference test above already pins `scalar_mult`, which dispatches to
     /// it when supported; this pins the two backends against each other
     /// directly, on edge digits and random scalars over several points).
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     #[test]
     fn ifma_scalar_mult_matches_portable() {
         use crate::hash::Sha256;

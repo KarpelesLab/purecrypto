@@ -71,7 +71,7 @@ fn schoolbook_soft(out: &mut [u64], a: &[u64], b: &[u64]) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod hw {
     #![allow(unsafe_code)]
     use core::arch::x86_64::{__m128i, _mm_clmulepi64_si128, _mm_set_epi64x, _mm_storeu_si128};
@@ -108,7 +108,7 @@ mod hw {
 /// Schoolbook product, through the hardware kernel when `hw` is set.
 #[inline]
 fn schoolbook(out: &mut [u64], a: &[u64], b: &[u64], hw: bool) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if hw {
         // SAFETY: `hw` is only set after `hw::supported()` returned true.
         #[allow(unsafe_code)]
@@ -165,9 +165,9 @@ fn karatsuba(out: &mut [u64], a: &[u64], b: &[u64], scratch: &mut [u64], hw: boo
 /// `a · b` in `R`.
 pub(crate) fn mul(p: &Params, a: &Poly, b: &Poly) -> Poly {
     let qw = p.qw;
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     let hw = hw::supported();
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
     let hw = false;
 
     let mut prod = [0u64; 2 * MAX_QW];
@@ -369,7 +369,7 @@ mod tests {
         );
         schoolbook_soft(&mut y[..2 * p.qw], &a[..p.qw], &b[..p.qw]);
         assert_eq!(x, y);
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if hw::supported() {
             let mut z = [0u64; 2 * MAX_QW];
             karatsuba(

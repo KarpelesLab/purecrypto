@@ -45,7 +45,7 @@ const SR: [u8; 32] = {
 /// The permutation `Q` with `AES-ShiftRows(Q(x)) = Rijndael256-ShiftRows(x)`
 /// on each 128-bit half (`y[i] = x[Q[i]]`), so that one `AESENC` per half
 /// computes a Rijndael-256 round.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 const Q: [u8; 32] = {
     let mut t = [0u8; 32];
     let mut h = 0;
@@ -72,7 +72,10 @@ pub(crate) struct R256 {
     key: [u8; 32],
     rk: [u8; 480],
     /// Whether the AES-NI path is used (always false off x86-64).
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    #[cfg_attr(
+        not(all(target_arch = "x86_64", target_feature = "sse2")),
+        allow(dead_code)
+    )]
     hw: bool,
 }
 
@@ -141,7 +144,7 @@ fn mix_columns2(x: u64) -> u64 {
     xtime8(t) ^ r1 ^ rot_col(t, 2)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod hw {
     #![allow(unsafe_code)]
     use core::arch::x86_64::*;
@@ -440,7 +443,7 @@ mod hw {
 /// tree and the leaf expansion; the hardware path interleaves the keys).
 pub(crate) fn encrypt_multi(lb: usize, keys: &[u8], n: usize, buf: &mut [u8], nblk: usize) {
     assert!(n <= MULTI && keys.len() >= n * lb);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if hw::available() {
         hw::multi(lb, keys, n, buf, nblk);
         return;
@@ -477,7 +480,7 @@ fn expand_with(key: &[u8; 32], rk: &mut [u8; 480], sub: impl Fn(u32) -> u32) {
 impl R256 {
     /// Keys Rijndael-256 with a 32-byte key.
     pub(crate) fn new(key: &[u8; 32]) -> Self {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if hw::available() {
             return R256 {
                 key: *key,
@@ -497,7 +500,7 @@ impl R256 {
     /// Encrypts every 32-byte block of `blocks` in place.
     pub(crate) fn encrypt_blocks(&self, blocks: &mut [u8]) {
         debug_assert_eq!(blocks.len() % 32, 0);
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if self.hw {
             hw::r256_one(&self.key, blocks);
             return;

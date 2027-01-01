@@ -54,7 +54,10 @@ fn inc32(block: u128) -> u128 {
 /// trait method, so a safe third-party implementation could return anything;
 /// the kernel dereferences the schedule through a raw pointer for
 /// `16 * (nr + 1)` bytes, so nothing may be taken on trust.
-#[cfg(any(target_arch = "x86_64", all(feature = "std", target_arch = "aarch64")))]
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(feature = "std", target_arch = "aarch64")
+))]
 fn fused_schedule_ok(rk: &[u8], nr: usize) -> bool {
     matches!(nr, 10 | 12 | 14) && rk.len() >= 16 * (nr + 1)
 }
@@ -62,10 +65,13 @@ fn fused_schedule_ok(rk: &[u8], nr: usize) -> bool {
 /// Whether this CPU implements the AES instruction-set extension the fused
 /// kernel executes (AES-NI on x86_64, FEAT_AES on aarch64). Re-checked here
 /// rather than trusting `hw_aes_schedule`'s word for it.
-#[cfg(any(target_arch = "x86_64", all(feature = "std", target_arch = "aarch64")))]
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(feature = "std", target_arch = "aarch64")
+))]
 #[inline]
 fn hw_aes_available() -> bool {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     {
         crate::cpu::aes()
     }
@@ -85,23 +91,29 @@ pub struct Gcm<C: BlockCipher> {
     /// once at construction; the software `gf_mul` is the fallback. Only
     /// present on the targets that have a hardware GHASH backend (x86_64 and
     /// aarch64, with `std` for the runtime feature probe).
-    #[cfg(any(target_arch = "x86_64", all(feature = "std", target_arch = "aarch64")))]
+    #[cfg(any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(feature = "std", target_arch = "aarch64")
+    ))]
     ghash_hw: bool,
     /// Precomputed hash-subkey powers for the aggregated (multi-block,
     /// single-reduction) hardware GHASH, computed once here so neither the
     /// bulk hash nor the fused CTR+GHASH loop rederives them per message. On
     /// aarch64 `hpow[i] = H^{i+1}`; on x86_64 the wide kernels' table (see
     /// `wide_x86::ghash_table`). All zero when the hardware backend is absent.
-    #[cfg(any(target_arch = "x86_64", all(feature = "std", target_arch = "aarch64")))]
+    #[cfg(any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(feature = "std", target_arch = "aarch64")
+    ))]
     hpow: HTable,
     /// The x86_64 kernel tier probed at construction (`Some` exactly when
     /// `ghash_hw` is set): the proof the wide kernels may run.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     tier: Option<super::aes::wide_x86::Tier>,
 }
 
 /// The hash-key power table of the hardware GHASH.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 type HTable = super::aes::wide_x86::HTable;
 #[cfg(all(feature = "std", target_arch = "aarch64"))]
 type HTable = [u128; 8];
@@ -113,7 +125,7 @@ impl<C: BlockCipher> Gcm<C> {
         let mut h = [0u8; 16];
         cipher.encrypt_block(&mut h);
         let h = u128::from_be_bytes(h);
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         let (ghash_hw, hpow, tier) = {
             let tier = super::aes::wide_x86::tier();
             let hp = match tier {
@@ -140,22 +152,31 @@ impl<C: BlockCipher> Gcm<C> {
         Gcm {
             cipher,
             h,
-            #[cfg(any(target_arch = "x86_64", all(feature = "std", target_arch = "aarch64")))]
+            #[cfg(any(
+                all(target_arch = "x86_64", target_feature = "sse2"),
+                all(feature = "std", target_arch = "aarch64")
+            ))]
             ghash_hw,
-            #[cfg(any(target_arch = "x86_64", all(feature = "std", target_arch = "aarch64")))]
+            #[cfg(any(
+                all(target_arch = "x86_64", target_feature = "sse2"),
+                all(feature = "std", target_arch = "aarch64")
+            ))]
             hpow,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             tier,
         }
     }
 
     /// Aggregated hardware GHASH of the whole blocks `blocks` into `x`. Only
     /// called with `ghash_hw` set.
-    #[cfg(any(target_arch = "x86_64", all(feature = "std", target_arch = "aarch64")))]
+    #[cfg(any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(feature = "std", target_arch = "aarch64")
+    ))]
     #[allow(unsafe_code)]
     #[inline]
     fn ghash_bulk(&self, x: u128, blocks: &[u8]) -> u128 {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         {
             match self.tier {
                 Some(t) => super::aes::wide_x86::hash_blocks::<true>(t, &self.hpow, x, blocks),
@@ -177,7 +198,10 @@ impl<C: BlockCipher> Gcm<C> {
     #[inline]
     #[allow(unsafe_code)]
     fn mul_h(&self, x: u128) -> u128 {
-        #[cfg(any(target_arch = "x86_64", all(feature = "std", target_arch = "aarch64")))]
+        #[cfg(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(feature = "std", target_arch = "aarch64")
+        ))]
         if self.ghash_hw {
             // SAFETY: `ghash_hw` is only set when `clmul::supported()` confirmed
             // the PCLMULQDQ/SSSE3 features this function requires.
@@ -216,7 +240,10 @@ impl<C: BlockCipher> Gcm<C> {
         // blocks via the aggregated-reduction path (one reduction per four
         // blocks), leaving any partial trailing block to the serial multiply.
         // NB: keep `ct` intact — the length block below reads `ct.len()`.
-        #[cfg(any(target_arch = "x86_64", all(feature = "std", target_arch = "aarch64")))]
+        #[cfg(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(feature = "std", target_arch = "aarch64")
+        ))]
         let tail = if self.ghash_hw {
             let full = ct.len() & !15;
             x = self.ghash_bulk(x, &ct[..full]);
@@ -224,7 +251,10 @@ impl<C: BlockCipher> Gcm<C> {
         } else {
             ct
         };
-        #[cfg(not(any(target_arch = "x86_64", all(feature = "std", target_arch = "aarch64"))))]
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(feature = "std", target_arch = "aarch64")
+        )))]
         let tail = ct;
         for chunk in tail.chunks(16) {
             x = self.mul_h(x ^ load_block(chunk));
@@ -244,7 +274,10 @@ impl<C: BlockCipher> Gcm<C> {
     /// whole blocks until the last call.
     #[allow(unsafe_code)]
     pub(super) fn ghash_fold(&self, mut x: u128, data: &[u8]) -> u128 {
-        #[cfg(any(target_arch = "x86_64", all(feature = "std", target_arch = "aarch64")))]
+        #[cfg(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(feature = "std", target_arch = "aarch64")
+        ))]
         let tail = if self.ghash_hw {
             let full = data.len() & !15;
             x = self.ghash_bulk(x, &data[..full]);
@@ -252,7 +285,10 @@ impl<C: BlockCipher> Gcm<C> {
         } else {
             data
         };
-        #[cfg(not(any(target_arch = "x86_64", all(feature = "std", target_arch = "aarch64"))))]
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(feature = "std", target_arch = "aarch64")
+        )))]
         let tail = data;
         for chunk in tail.chunks(16) {
             x = self.mul_h(x ^ load_block(chunk));
@@ -299,7 +335,10 @@ impl<C: BlockCipher> Gcm<C> {
     /// Folds `data` (any length; the final partial block is zero-padded) into
     /// the GHASH accumulator `x` via the aggregated hardware path. Only called
     /// from the fused path, i.e. with `ghash_hw` set.
-    #[cfg(any(target_arch = "x86_64", all(feature = "std", target_arch = "aarch64")))]
+    #[cfg(any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(feature = "std", target_arch = "aarch64")
+    ))]
     #[allow(unsafe_code)]
     fn ghash_partial(&self, mut x: u128, data: &[u8]) -> u128 {
         let full = data.len() & !15;
@@ -324,7 +363,10 @@ impl<C: BlockCipher> Gcm<C> {
     /// falls back to the generic path. NB: on decrypt the tag is computed but
     /// NOT verified here — and the buffer has already been decrypted — so the
     /// caller must check the tag and restore the ciphertext on mismatch.
-    #[cfg(any(target_arch = "x86_64", all(feature = "std", target_arch = "aarch64")))]
+    #[cfg(any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(feature = "std", target_arch = "aarch64")
+    ))]
     #[allow(unsafe_code)]
     fn crypt_fused(
         &self,
@@ -348,7 +390,7 @@ impl<C: BlockCipher> Gcm<C> {
         }
         // The wide kernels' tier also covers AES-NI (and VAES for the wider
         // ones), checked against the CPU at construction.
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         let tier = self.tier?;
         let total_len = buffer.len();
 
@@ -358,7 +400,7 @@ impl<C: BlockCipher> Gcm<C> {
 
         // x86_64: the wide kernels take every whole block, stitched in
         // groups of eight vectors with their own shorter tail groups.
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         let fused = {
             let full = total_len & !15;
             x = super::aes::wide_x86::gcm_crypt(
@@ -494,7 +536,10 @@ impl<C: BlockCipher> Gcm<C> {
     ) -> Result<[u8; 16], AeadError> {
         Self::validate(nonce, buffer)?;
         let j0 = self.j0(nonce);
-        #[cfg(any(target_arch = "x86_64", all(feature = "std", target_arch = "aarch64")))]
+        #[cfg(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(feature = "std", target_arch = "aarch64")
+        ))]
         if let Some(tag) = self.crypt_fused(j0, aad, buffer, true) {
             return Ok(tag);
         }
@@ -626,7 +671,10 @@ impl<C: BlockCipher> Gcm<C> {
         Self::validate(nonce, buffer)?;
         let t = tag.len();
         let j0 = self.j0(nonce);
-        #[cfg(any(target_arch = "x86_64", all(feature = "std", target_arch = "aarch64")))]
+        #[cfg(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(feature = "std", target_arch = "aarch64")
+        ))]
         if let Some(expected) = self.crypt_fused(j0, aad, buffer, false) {
             // The accept/reject verdict is the public outcome of decryption.
             if expected[..t].ct_eq(tag).declassify() {
@@ -659,7 +707,10 @@ impl<C: BlockCipher> Drop for Gcm<C> {
         // them as dead stores; the key itself lives in `cipher`, whose own
         // `Drop` wipes it.
         self.h.zeroize();
-        #[cfg(any(target_arch = "x86_64", all(feature = "std", target_arch = "aarch64")))]
+        #[cfg(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(feature = "std", target_arch = "aarch64")
+        ))]
         {
             self.hpow.zeroize();
         }
@@ -686,7 +737,13 @@ mod tests {
     /// The hardware (PCLMULQDQ) GHASH multiply must return exactly the same
     /// value as the constant-time software `gf_mul` for every input — this pins
     /// the reflected bit-order/reduction. Runs only where the extension exists.
-    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        feature = "std",
+        any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            target_arch = "aarch64"
+        )
+    ))]
     #[test]
     #[allow(unsafe_code)]
     fn ghash_hardware_matches_software() {
@@ -725,7 +782,13 @@ mod tests {
     ///
     /// Gated like its only caller below: without the carryless-multiply
     /// backend there is no aggregated path to cross-check.
-    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        feature = "std",
+        any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            target_arch = "aarch64"
+        )
+    ))]
     fn ghash_serial_ref(h: u128, aad: &[u8], ct: &[u8]) -> u128 {
         let mut x = 0u128;
         for chunk in aad.chunks(16) {
@@ -744,7 +807,13 @@ mod tests {
     /// — spanning every full/partial 4-block group residue and multiple groups —
     /// and AAD lengths that exercise the AAD→CT accumulator handoff. The shipped
     /// NIST KATs only hit the 0-remainder and single-4-block-group cases.
-    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        feature = "std",
+        any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            target_arch = "aarch64"
+        )
+    ))]
     #[test]
     fn aggregated_ghash_matches_serial_reference() {
         use std::vec::Vec;
@@ -795,7 +864,13 @@ mod tests {
     /// buffer untouched (the fused decrypt must restore the ciphertext).
     /// Without the hardware features both sides take the generic path and the
     /// test still holds trivially.
-    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        feature = "std",
+        any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            target_arch = "aarch64"
+        )
+    ))]
     #[test]
     fn fused_matches_two_pass() {
         use std::vec::Vec;
@@ -859,7 +934,13 @@ mod tests {
     /// pointer, so GCM must validate the pair and fall back to the generic
     /// path instead of reading out of bounds. Under Miri/ASan a regression
     /// here is an OOB read; without them it still shows up as a wrong tag.
-    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        feature = "std",
+        any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            target_arch = "aarch64"
+        )
+    ))]
     #[test]
     fn bogus_hw_schedule_falls_back() {
         use std::vec::Vec;
@@ -913,7 +994,7 @@ mod tests {
     }
 
     /// Deterministic filler for the x86_64 tier tests.
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[cfg(all(feature = "std", target_arch = "x86_64", target_feature = "sse2"))]
     fn fill(seed: u64, out: &mut [u8]) {
         let mut x = seed | 1;
         for b in out.iter_mut() {
@@ -927,7 +1008,7 @@ mod tests {
     /// The wide GHASH kernel of every tier the host supports against the
     /// serial software multiply, over every chunk / vector remainder (chunks
     /// are 8, 16 or 32 blocks) and a non-zero starting accumulator.
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[cfg(all(feature = "std", target_arch = "x86_64", target_feature = "sse2"))]
     #[test]
     #[allow(unsafe_code)]
     fn wide_ghash_tiers_match_serial() {
@@ -959,7 +1040,7 @@ mod tests {
     /// reference (AES on each `inc32` counter, serial software GHASH of the
     /// ciphertext), with the counter's low 32 bits starting just below the
     /// wrap so it rolls over inside groups, tails and single blocks.
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[cfg(all(feature = "std", target_arch = "x86_64", target_feature = "sse2"))]
     #[test]
     fn wide_gcm_kernel_counter_wrap() {
         use crate::cipher::aes::wide_x86::{self, test_cap};
@@ -1015,7 +1096,7 @@ mod tests {
     /// AAD lengths that are not multiples of 16, non-96-bit nonces, an
     /// unaligned buffer, all three key sizes, and decrypt /
     /// reject-and-restore.
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[cfg(all(feature = "std", target_arch = "x86_64", target_feature = "sse2"))]
     #[test]
     fn wide_gcm_tiers_match_portable() {
         use crate::cipher::aes::wide_x86::test_cap;
