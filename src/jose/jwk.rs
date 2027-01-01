@@ -1209,20 +1209,36 @@ impl JwkSet {
     pub fn from_object(obj: &Object) -> Result<Self, Error> {
         let items = obj.get_array("keys")?.ok_or(Error::Malformed)?;
         let mut set = JwkSet::new();
+        // The `kid`s seen so far. `push` would compare each key with every
+        // earlier one, which is quadratic in a count the text controls.
+        let mut kids = BTreeSet::new();
         for item in items {
             let o = item.as_object().ok_or(Error::Malformed)?;
-            set.push(Jwk::from_object(o)?)?;
+            let key = Jwk::from_object(o)?;
+            if let Some(kid) = o.get_str("kid")?
+                && !kids.insert(kid)
+            {
+                return Err(Error::DuplicateKid);
+            }
+            set.push_unique(key)?;
         }
         Ok(set)
     }
 
     /// Adds a key, rejecting a duplicate `kid` and a public/private mix.
+    /// Each call compares the `kid` with those of the keys already present.
     pub fn push(&mut self, key: Jwk) -> Result<(), Error> {
         if let Some(kid) = key.kid()
             && self.keys.iter().any(|k| k.kid() == Some(kid))
         {
             return Err(Error::DuplicateKid);
         }
+        self.push_unique(key)
+    }
+
+    /// [`push`](Self::push) for a key whose `kid` is known not to be in the
+    /// set.
+    fn push_unique(&mut self, key: Jwk) -> Result<(), Error> {
         if let Some(first) = self.keys.first()
             && first.is_private() != key.is_private()
         {
@@ -1456,6 +1472,37 @@ mod tests {
         );
         assert_eq!(set.select(None, |_| true).unwrap_err(), Error::Ambiguous);
         assert!(set.select(None, |k| k.key().kty() == "RSA").is_ok());
+    }
+
+    /// A large set parses in order (in `n log n`, not the quadratic scan
+    /// per key it used to take), and the set rules still hold throughout it.
+    #[test]
+    fn large_set() {
+        const N: usize = 20_000;
+        let text = |last: &str| {
+            let mut text = String::from(r#"{"keys":["#);
+            for i in 0..N {
+                text.push_str(&alloc::format!(r#"{{"kty":"oct","k":"AA","kid":"k{i}"}},"#));
+            }
+            text.push_str(last);
+            text.push_str("]}");
+            text
+        };
+        // Any number of keys may come without a `kid`.
+        let set = JwkSet::parse(&text(r#"{"kty":"oct","k":"AA"},{"kty":"oct","k":"AA"}"#)).unwrap();
+        assert_eq!(set.keys().len(), N + 2);
+        assert_eq!(set.keys()[N - 1].kid(), Some("k19999"));
+        assert_eq!(
+            JwkSet::parse(&text(r#"{"kty":"oct","k":"AA","kid":"k0"}"#)).unwrap_err(),
+            Error::DuplicateKid
+        );
+        assert_eq!(
+            JwkSet::parse(&text(
+                r#"{"kty":"OKP","crv":"X25519","kid":"Bob","x":"3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08"}"#
+            ))
+            .unwrap_err(),
+            Error::MixedKeySet
+        );
     }
 
     #[test]
