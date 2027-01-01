@@ -126,7 +126,7 @@ pub use keylog::KeyLog;
 #[cfg(feature = "std")]
 pub use keylog::{WriterKeyLog, file_keylog};
 pub use peek::{ClientHelloInfo, peek_client_hello};
-pub use pki::{CrlStore, PolicyOptions, RootCertStore};
+pub use pki::{CrlStore, PolicyOptions, RootCertStore, verify_hostname};
 pub use psk::{ExternalPsk, PskKeyExchangeMode};
 pub use reneg::{RenegotiationLimit, RenegotiationLimitAction, RenegotiationPolicy};
 pub use secret::Secret32;

@@ -51,3 +51,21 @@ for flag in '' -b -z; do
     fi
 done
 echo 'GNU SHA-256 checksums match'
+
+# Preserve the exact certificate and SPKI bytes, including the encoding
+# used for SHA-256 fingerprints and curl-compatible public-key pins.
+openssl x509 -in ca.crt -outform DER -out openssl.der
+"$pc" x509 -in ca.crt -outform DER -out pure.der
+cmp openssl.der pure.der
+"$pc" x509 -in pure.der -outform PEM -out pure.pem
+openssl x509 -in pure.pem -outform DER -out roundtrip.der
+cmp roundtrip.der openssl.der
+openssl x509 -in ca.crt -pubkey -noout | openssl pkey -pubin -outform DER > expected.spki
+"$pc" x509 -in pure.der -pubkey -outform DER -out pure.spki
+cmp expected.spki pure.spki
+fingerprint=$(openssl x509 -in ca.crt -fingerprint -sha256 -noout | cut -d= -f2)
+test "$("$pc" x509 -in ca.crt -fingerprint | cut -d= -f2)" = "$fingerprint"
+pin=$(openssl dgst -sha256 -binary expected.spki | openssl base64 -A)
+test "$("$pc" x509 -in ca.crt -pin)" = "sha256//$pin"
+"$pc" x509 -in ca.crt -checkhost leaf.example -checkhost ::1 -checkend 60
+echo 'Certificate DER, SPKI, fingerprint and pin match'

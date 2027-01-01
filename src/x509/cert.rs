@@ -516,8 +516,7 @@ impl Certificate {
     ///   first magnitude byte is set. CAs that issue 21+ octet serials are
     ///   non-conformant and have been used in past trust-store confusion
     ///   attacks to collide with shorter serials in CRL/OCSP comparisons.
-    #[allow(dead_code)]
-    pub(crate) fn serial_bytes(&self) -> Result<&[u8], Error> {
+    pub fn serial_bytes(&self) -> Result<&[u8], Error> {
         let tbs = self.parts()?.tbs;
         let mut outer = Reader::new(tbs);
         let mut seq = outer.read_sequence()?;

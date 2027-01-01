@@ -1,5 +1,7 @@
 //! `purecrypto x509` — inspect, self-sign, or CA-sign certificates.
 
+use std::fmt::Write;
+
 use crate::pki::{
     Profile, default_extensions, describe_key, display_dn, guard_requester_chosen_cn, load_key,
     parse_sans, parse_subject, random_serial, require_ca_issuer, require_key_matches_cert,
@@ -38,7 +40,7 @@ fn sans_from_args(args: &Args) -> Vec<GeneralName> {
 /// Prints a human-readable certificate summary. When `with_ext` is true,
 /// every v3 extension is dumped (oid + critical bit + a short decoded
 /// summary for the well-known kinds, raw hex for unknown ones).
-fn dump(cert: &Certificate, with_ext: bool) {
+fn dump(text: &mut String, cert: &Certificate, with_ext: bool) {
     let subject = cert
         .subject()
         .unwrap_or_else(|e| die(format!("bad subject: {e}")));
@@ -55,39 +57,45 @@ fn dump(cert: &Certificate, with_ext: bool) {
         eprintln!("purecrypto: cannot display subjectAltName: {e}");
         Vec::new()
     });
-    println!("Certificate:");
+    writeln!(text, "Certificate:").unwrap();
     // Everything below is read out of the certificate: attacker-controlled
     // when the file is someone else's, so it is printed terminal-safe.
-    println!("    Subject:   {}", display_dn(&subject));
-    println!("    Issuer:    {}", display_dn(&issuer));
-    println!(
+    writeln!(text, "    Subject:   {}", display_dn(&subject)).unwrap();
+    writeln!(text, "    Issuer:    {}", display_dn(&issuer)).unwrap();
+    writeln!(
+        text,
         "    Not Before: {}",
         terminal_safe(validity.not_before.as_str())
-    );
-    println!(
+    )
+    .unwrap();
+    writeln!(
+        text,
         "    Not After:  {}",
         terminal_safe(validity.not_after.as_str())
-    );
-    println!("    Public Key: {}", describe_key(&key));
+    )
+    .unwrap();
+    writeln!(text, "    Public Key: {}", describe_key(&key)).unwrap();
     if !sans.is_empty() {
-        println!(
+        writeln!(
+            text,
             "    Subject Alternative Names: {}",
             crate::pki::display_sans(&sans)
-        );
+        )
+        .unwrap();
     }
     if with_ext {
         match cert.extensions() {
-            Ok(exts) => print_extensions(&exts),
-            Err(e) => println!("    (could not read extensions: {e})"),
+            Ok(exts) => print_extensions(text, &exts),
+            Err(e) => writeln!(text, "    (could not read extensions: {e})").unwrap(),
         }
     }
 }
 
-fn print_extensions(exts: &[Extension]) {
+fn print_extensions(text: &mut String, exts: &[Extension]) {
     if exts.is_empty() {
         return;
     }
-    println!("    X509v3 extensions:");
+    writeln!(text, "    X509v3 extensions:").unwrap();
     for e in exts {
         let oid_str = e
             .oid
@@ -99,14 +107,14 @@ fn print_extensions(exts: &[Extension]) {
         let crit = if e.critical { ", critical" } else { "" };
         match decode_known_extension(e) {
             Some(body) => {
-                println!("        {label} ({oid_str}{crit}):");
+                writeln!(text, "        {label} ({oid_str}{crit}):").unwrap();
                 for line in body.lines() {
-                    println!("            {line}");
+                    writeln!(text, "            {line}").unwrap();
                 }
             }
             None => {
-                println!("        {label} ({oid_str}{crit}):");
-                println!("            {}", hex(&e.value));
+                writeln!(text, "        {label} ({oid_str}{crit}):").unwrap();
+                writeln!(text, "            {}", hex(&e.value)).unwrap();
             }
         }
     }
@@ -262,24 +270,249 @@ fn hex_digit(n: u8) -> char {
     }
 }
 
+const USAGE: &str = "\
+usage: purecrypto x509 -in FILE [-inform PEM|DER] [-out FILE]
+          [-text] [-ext] [-subject] [-issuer] [-serial] [-dates] [-fingerprint]
+          [-pin] [-checkend SECONDS] [-checkhost NAME] [-noout]
+       purecrypto x509 -in FILE [-inform PEM|DER] [-pubkey] -outform PEM|DER [-out FILE]
+       purecrypto x509 -new -key FILE -subj /CN=NAME [-san NAMES] [-outform PEM|DER]
+       purecrypto x509 -req -in FILE -CA FILE -CAkey FILE [-san NAMES] [-outform PEM|DER]
+
+Inspection defaults to a text summary. -pubkey defaults to PEM.
+-checkhost checks a DNS name or IP address only. -checkend checks expiration.
+Neither checks the trust chain.";
+
+#[derive(Clone, Copy)]
+enum Form {
+    Pem,
+    Der,
+}
+
+fn form(args: &Args, flag: &str) -> Option<Form> {
+    args.value(flag)
+        .map(|name| match name.to_ascii_uppercase().as_str() {
+            "PEM" => Form::Pem,
+            "DER" => Form::Der,
+            _ => die(format!("{flag} requires PEM or DER")),
+        })
+}
+
+fn write_der_or_pem(args: &Args, form: Option<Form>, label: &str, bytes: &[u8]) {
+    let out = args.value("-out");
+    match form.unwrap_or(Form::Pem) {
+        Form::Der => write_output(out, bytes),
+        Form::Pem => write_output(out, purecrypto::der::pem_encode(label, bytes).as_bytes()),
+    }
+}
+
+fn load_certificate(raw: Vec<u8>, form: Option<Form>) -> Certificate {
+    let form = form.unwrap_or_else(|| {
+        if raw.first() == Some(&0x30) {
+            Form::Der
+        } else {
+            Form::Pem
+        }
+    });
+    let cert = match form {
+        Form::Pem => Certificate::from_pem(
+            core::str::from_utf8(&raw).unwrap_or_else(|_| die("cert is not PEM")),
+        ),
+        Form::Der => Certificate::from_der(raw),
+    }
+    .unwrap_or_else(|e| die(format!("cannot parse certificate: {e}")));
+    // from_der initially checks only the outer SEQUENCE. Make sure the
+    // certificate fields exist even for a format conversion or fingerprint.
+    cert.spki_der()
+        .unwrap_or_else(|e| die(format!("bad certificate: {e}")));
+    cert
+}
+
+fn inspect(args: &Args, cert: &Certificate, out_form: Option<Form>, fields: bool) {
+    use purecrypto::hash::{Digest, Sha256};
+    if args.flag("-pubkey") || out_form.is_some() {
+        if fields || (args.flag("-noout") && !args.flag("-pubkey")) {
+            die("certificate or public-key output cannot be combined with text fields or checks");
+        }
+        if args.flag("-pubkey") {
+            let spki = cert
+                .spki_der()
+                .unwrap_or_else(|e| die(format!("bad public key: {e}")));
+            return write_der_or_pem(args, out_form, "PUBLIC KEY", spki);
+        }
+        return write_der_or_pem(args, out_form, "CERTIFICATE", cert.to_der());
+    }
+
+    let mut text = String::new();
+    if args.flag("-text") || args.flag("-ext") || (!fields && !args.flag("-noout")) {
+        dump(&mut text, cert, args.flag("-ext"));
+    }
+    if args.flag("-subject") {
+        let name = cert
+            .subject()
+            .unwrap_or_else(|e| die(format!("bad subject: {e}")));
+        writeln!(text, "subject={}", display_dn(&name)).unwrap();
+    }
+    if args.flag("-issuer") {
+        let name = cert
+            .issuer()
+            .unwrap_or_else(|e| die(format!("bad issuer: {e}")));
+        writeln!(text, "issuer={}", display_dn(&name)).unwrap();
+    }
+    if args.flag("-serial") {
+        let serial = cert
+            .serial_bytes()
+            .unwrap_or_else(|e| die(format!("bad serial: {e}")));
+        let magnitude = match serial {
+            [0, rest @ ..] if !rest.is_empty() => rest,
+            _ => serial,
+        };
+        writeln!(
+            text,
+            "serial={}",
+            crate::util::to_hex(magnitude).to_ascii_uppercase()
+        )
+        .unwrap();
+    }
+    if args.flag("-dates") {
+        let validity = cert
+            .validity()
+            .unwrap_or_else(|e| die(format!("bad validity: {e}")));
+        writeln!(
+            text,
+            "notBefore={}",
+            terminal_safe(validity.not_before.as_str())
+        )
+        .unwrap();
+        writeln!(
+            text,
+            "notAfter={}",
+            terminal_safe(validity.not_after.as_str())
+        )
+        .unwrap();
+    }
+    if args.flag("-fingerprint") {
+        let fingerprint = hex(&Sha256::digest(cert.to_der())).to_ascii_uppercase();
+        writeln!(text, "sha256 Fingerprint={fingerprint}").unwrap();
+    }
+    if args.flag("-pin") {
+        let spki = cert
+            .spki_der()
+            .unwrap_or_else(|e| die(format!("bad public key: {e}")));
+        let digest = purecrypto::der::base64_encode(&Sha256::digest(spki));
+        writeln!(text, "sha256//{digest}").unwrap();
+    }
+    let mut passed = true;
+    for host in args.values("-checkhost") {
+        if host.is_empty() {
+            die("-checkhost requires a DNS name or IP address");
+        }
+        let matches = purecrypto::tls::verify_hostname(cert, host).is_ok();
+        passed &= matches;
+        let result = if matches { "matches" } else { "does not match" };
+        writeln!(text, "{} {result}", terminal_safe(host)).unwrap();
+    }
+    if let Some(seconds) = args.value("-checkend") {
+        let interval: u64 = seconds
+            .parse()
+            .unwrap_or_else(|_| die("-checkend requires nonnegative seconds"));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_else(|_| die("system clock is before the Unix epoch"))
+            .as_secs();
+        let end = now
+            .checked_add(interval)
+            .unwrap_or_else(|| die("-checkend interval is too large"));
+        let validity = cert
+            .validity()
+            .unwrap_or_else(|e| die(format!("bad validity: {e}")));
+        let valid = validity
+            .not_after
+            .to_unix_checked()
+            .is_some_and(|t| t > end);
+        passed &= valid;
+        text.push_str(if valid {
+            "Certificate will not expire\n"
+        } else {
+            "Certificate will expire\n"
+        });
+    }
+    if !text.is_empty() {
+        write_output(args.value("-out"), text.as_bytes());
+    }
+    if !passed {
+        std::process::exit(1);
+    }
+}
+
 pub(crate) fn run(args: Args) {
-    let args = args.declare(&[
-        "-days",
-        "-set_serial",
-        "-addext",
-        "-san",
-        "-in",
-        "-CA",
-        "-CAkey",
-        "-subj",
-        "-out",
-        "-key",
-    ], &["-allow-cn-hostname", "-ca", "-ext", "-force", "-new", "-req", "-text", "-copy-csr-san", "-allow-csr-san"], "usage: purecrypto x509 -in FILE [-text] [-ext]\n       purecrypto x509 -new -key FILE -subj /CN=NAME [-san NAMES]\n       purecrypto x509 -req -in FILE -CA FILE -CAkey FILE [-san NAMES]");
+    const FIELDS: &[&str] = &[
+        "-text",
+        "-ext",
+        "-subject",
+        "-issuer",
+        "-serial",
+        "-dates",
+        "-fingerprint",
+        "-pin",
+    ];
+    let mut switches = vec![
+        "-allow-cn-hostname",
+        "-ca",
+        "-force",
+        "-new",
+        "-req",
+        "-copy-csr-san",
+        "-allow-csr-san",
+        "-pubkey",
+        "-noout",
+    ];
+    switches.extend_from_slice(FIELDS);
+    let args = args.declare(
+        &[
+            "-days",
+            "-set_serial",
+            "-addext",
+            "-san",
+            "-in",
+            "-CA",
+            "-CAkey",
+            "-subj",
+            "-out",
+            "-key",
+            "-inform",
+            "-outform",
+            "-checkend",
+            "-checkhost",
+        ],
+        &switches,
+        USAGE,
+    );
     crate::util::reject_extra_positionals(&args.positionals(), 0);
-    let is_ca = args.flag("--ca") || args.flag("-ca");
+    if args.value("-checkend").is_some() || args.value("-checkhost").is_some() {
+        crate::util::set_error_exit_status(2);
+    }
+    for flag in ["-checkend", "-inform", "-outform"] {
+        if args.values(flag).len() > 1 {
+            die(format!("specify {flag} only once"));
+        }
+    }
+    let in_form = form(&args, "-inform");
+    let out_form = form(&args, "-outform");
+    let fields = FIELDS.iter().any(|f| args.flag(f))
+        || args.value("-checkend").is_some()
+        || args.value("-checkhost").is_some();
+    if args.flag("-new") && args.flag("-req") {
+        die("choose only one of -new and -req");
+    }
+    if (args.flag("-new") || args.flag("-req"))
+        && (fields || in_form.is_some() || args.flag("-pubkey") || args.flag("-noout"))
+    {
+        die("inspect an existing certificate separately from -new or -req");
+    }
+    let is_ca = args.flag("-ca");
 
     // CA-sign a CSR: -req -in csr -CA cert -CAkey key.
-    if args.flag("-req") || args.flag("--req") {
+    if args.flag("-req") {
         let csr_path = args
             .value("-in")
             .unwrap_or_else(|| die("missing -in <csr.pem>"));
@@ -367,12 +600,12 @@ pub(crate) fn run(args: Args) {
             &exts,
         )
         .unwrap_or_else(|e| die(format!("cannot issue certificate: {e}")));
-        write_output(args.value("-out"), cert.to_pem().as_bytes());
+        write_der_or_pem(&args, out_form, "CERTIFICATE", cert.to_der());
         return;
     }
 
     // Self-sign a new certificate: -new -key key -subj "/CN=...".
-    if args.flag("-new") || args.flag("--new") {
+    if args.flag("-new") {
         let key_path = args
             .value("-key")
             .unwrap_or_else(|| die("missing -key <key.pem>"));
@@ -399,7 +632,7 @@ pub(crate) fn run(args: Args) {
             &exts,
         )
         .unwrap_or_else(|e| die(format!("cannot self-sign: {e}")));
-        write_output(args.value("-out"), cert.to_pem().as_bytes());
+        write_der_or_pem(&args, out_form, "CERTIFICATE", cert.to_der());
         return;
     }
 
@@ -421,11 +654,6 @@ pub(crate) fn run(args: Args) {
              keyUsage keyCertSign) and -CAkey must be its key; -force signs under a non-CA anyway.",
         )
     });
-    let raw = read_input(Some(path));
-    let cert = Certificate::from_pem(
-        core::str::from_utf8(&raw).unwrap_or_else(|_| die("cert is not PEM")),
-    )
-    .unwrap_or_else(|e| die(format!("cannot parse certificate: {e}")));
-    let with_ext = args.flag("-ext") || args.flag("--ext");
-    dump(&cert, with_ext);
+    let cert = load_certificate(read_input(Some(path)), in_form);
+    inspect(&args, &cert, out_form, fields);
 }

@@ -1614,7 +1614,10 @@ fn names_differ(cert: &Certificate, issuer: &Certificate) -> Result<bool, Error>
 /// `subjectAltName` entries (RFC 6125); the subject commonName is consulted
 /// only when the certificate carries **no subjectAltName extension at all**
 /// (see `Certificate::has_subject_alt_name`).
-pub(crate) fn verify_hostname(cert: &Certificate, host: &str) -> Result<(), Error> {
+///
+/// This checks only the reference name. It does not verify the chain,
+/// certificate validity or key usage. IP literals must match an IP SAN.
+pub fn verify_hostname(cert: &Certificate, host: &str) -> Result<(), Error> {
     // If the caller asked for an IP-literal host, the only spec-correct
     // SAN slot that can authorise it is iPAddress ([7]). Dispatch
     // accordingly; dNSName entries and the CN fallback are not consulted

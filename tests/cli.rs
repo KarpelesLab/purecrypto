@@ -225,6 +225,186 @@ fn spawn_server_wait_listening(args: &[&str]) -> ServerProc {
 }
 
 #[test]
+fn x509_converts_exact_der_and_reports_certificate_fields() {
+    use purecrypto::hash::{Digest, Sha256};
+    use purecrypto::x509::Certificate;
+    let dir = std::env::temp_dir().join(format!("pc_fields_{}", std::process::id()));
+    let (_, key) = write_dtls_identity(&dir);
+    let der_path = dir.join("leaf.der");
+    let der_path = der_path.to_str().unwrap();
+    let (out, err, ok) = run_capture(
+        &[
+            "x509",
+            "-new",
+            "-subj",
+            "/CN=example.test",
+            "-key",
+            &key,
+            "-set_serial",
+            "128",
+            "-days",
+            "10",
+            "-san",
+            "example.test,127.0.0.1,::1",
+            "-outform",
+            "der",
+            "-out",
+            der_path,
+        ],
+        b"",
+    );
+    assert!(ok && out.is_empty(), "{err}");
+    let der = std::fs::read(der_path).unwrap();
+    let leaf = Certificate::from_der(der.clone()).unwrap();
+    assert_eq!(leaf.serial_bytes().unwrap(), &[0, 128]);
+    assert_eq!(
+        run(&["x509", "-in", "-", "-outform", "pem"], &der),
+        (leaf.to_pem(), true)
+    );
+    assert_eq!(
+        run(
+            &[
+                "x509", "-in", der_path, "-inform", "DER", "-pubkey", "-noout"
+            ],
+            b""
+        ),
+        (
+            purecrypto::der::pem_encode("PUBLIC KEY", leaf.spki_der().unwrap()),
+            true
+        )
+    );
+    let spki = dir.join("public.der");
+    assert!(
+        run(
+            &[
+                "x509",
+                "-in",
+                "-",
+                "-inform",
+                "PEM",
+                "-pubkey",
+                "-outform",
+                "DER",
+                "-out",
+                spki.to_str().unwrap()
+            ],
+            leaf.to_pem().as_bytes()
+        )
+        .1
+    );
+    assert_eq!(std::fs::read(spki).unwrap(), leaf.spki_der().unwrap());
+
+    let (out, err, ok) = run_capture(
+        &[
+            "x509",
+            "-in",
+            der_path,
+            "-subject",
+            "-issuer",
+            "-serial",
+            "-dates",
+            "-fingerprint",
+            "-pin",
+            "-noout",
+        ],
+        b"",
+    );
+    assert!(ok && err.is_empty(), "{out} {err}");
+    let fingerprint = Sha256::digest(&der)
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(":");
+    let pin = purecrypto::der::base64_encode(&Sha256::digest(leaf.spki_der().unwrap()));
+    for field in [
+        "subject=",
+        "issuer=",
+        "serial=80\n",
+        "notBefore=",
+        "notAfter=",
+        &format!("sha256 Fingerprint={fingerprint}"),
+        &format!("sha256//{pin}"),
+    ] {
+        assert!(out.contains(field), "missing {field} in {out}");
+    }
+    assert!(!out.contains("Certificate:"));
+    let summary = dir.join("summary");
+    assert_eq!(
+        run(
+            &[
+                "x509",
+                "-in",
+                der_path,
+                "-text",
+                "-ext",
+                "-out",
+                summary.to_str().unwrap()
+            ],
+            b""
+        ),
+        (String::new(), true)
+    );
+    assert!(
+        std::fs::read_to_string(summary)
+            .unwrap()
+            .contains("Subject Alternative Names:")
+    );
+
+    let check = |opts: &[&str]| {
+        let mut args = vec!["x509", "-in", der_path];
+        args.extend(opts);
+        run_status(&args)
+    };
+    let (out, err, status) = check(&[
+        "-checkhost",
+        "example.test",
+        "-checkhost",
+        "::1",
+        "-checkhost",
+        "127.0.0.1",
+        "-checkend",
+        "3600",
+    ]);
+    assert!(
+        status == Some(0)
+            && out.matches(" matches").count() == 3
+            && out.contains("will not expire"),
+        "{out} {err}"
+    );
+    let (out, err, status) = check(&[
+        "-checkhost",
+        "wrong.test",
+        "-checkhost",
+        "::1",
+        "-checkend",
+        "9999999",
+    ]);
+    assert!(
+        status == Some(1)
+            && out.contains("does not match")
+            && out.contains("::1 matches")
+            && out.contains("will expire"),
+        "{out} {err}"
+    );
+    for interval in ["-1", "bad", "18446744073709551615"] {
+        assert_eq!(check(&["-checkend", interval]).2, Some(2));
+    }
+    for args in [
+        &["-outform", "bad"][..],
+        &["-inform", "pem"],
+        &["-pubkey", "-text"],
+        &["-pin", "-outform", "DER"],
+        &["-outform", "pem", "-outform", "der"],
+        &["-checkend", "1", "-checkend", "0"],
+        &["-checkhost", ""],
+    ] {
+        assert_ne!(check(args).2, Some(0), "{args:?}");
+    }
+    assert!(!run(&["x509", "-in", "-", "-fingerprint"], &[0x30, 0]).1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn hash_sha256_stdin() {
     let (out, ok) = run(&["hash", "sha256"], b"abc");
     assert!(ok);

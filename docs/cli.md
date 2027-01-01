@@ -473,9 +473,44 @@ purecrypto x509 -req -in leaf.csr -CA ca.crt -CAkey ca.pem \
 purecrypto x509 -req -in leaf.csr -CA ca.crt -CAkey ca.pem \
                 -subj "/CN=Leaf, Inc." -san leaf.example -out leaf.crt
 
-# Inspect a certificate
-purecrypto x509 -in leaf.crt -text [-ext]
+# Inspect a certificate and select individual fields
+purecrypto x509 -in leaf.crt -text -ext
+purecrypto x509 -in leaf.crt -subject -issuer -serial -dates -fingerprint
+
+# Convert a certificate or export its public key
+purecrypto x509 -in leaf.crt -outform DER -out leaf.der
+purecrypto x509 -inform DER -in leaf.der -outform PEM -out leaf.pem
+purecrypto x509 -in leaf.crt -pubkey -out public.pem
+purecrypto x509 -in leaf.der -pin
+
+# Check the reference name and whether the certificate expires within a week
+purecrypto x509 -in leaf.crt -checkhost leaf.example -checkend 604800
 ```
+
+Inspection accepts PEM or DER automatically. Use `-inform PEM|DER` to
+require a specific encoding. Without an output option, the command shows
+a text summary. `-text` includes the summary alongside selected fields and
+`-ext` also decodes extensions. `-noout` suppresses the default summary.
+`-out PATH` works for reports and conversions. `-outform PEM|DER` writes
+the certificate in the chosen encoding and also works with `-new` and
+`-req`. The input to `-req` remains a PEM request.
+
+- `-serial` prints the unsigned serial in uppercase hex. `-dates` prints
+  the two original ASN.1 timestamps.
+- `-fingerprint` prints the SHA-256 digest of the certificate DER in
+  colon-separated hex. `-pin` prints `sha256//` and the Base64-encoded
+  SHA-256 digest of the original SubjectPublicKeyInfo (SPKI).
+- `-pubkey` emits the original SPKI in PEM by default or raw DER with
+  `-outform DER`. Key and certificate exports are separate from reports.
+- Each `-checkhost NAME` uses the TLS name matcher. IP addresses must match
+  an IP SAN. A DNS name can match the common name only when the certificate
+  has no SAN extension.
+- `-checkend N` requires expiration to be more than N seconds away. With
+  checks enabled, a failed check exits 1. An unreadable certificate or
+  invalid interval exits 2. All requested checks must pass for exit 0.
+
+The name and expiration checks do **not** verify the signature, trust
+chain, revocation status, key usage or start of validity.
 
 `-CA` must be a CA certificate (basicConstraints CA:TRUE and, when keyUsage
 is present, keyCertSign) and `-CAkey` must be its key; a mismatched key is
