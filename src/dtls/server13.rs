@@ -89,8 +89,8 @@ use super::client13::{
 };
 use super::cookie::{CookieGenerator, build_ch_fingerprint};
 use super::epoch13::{
-    KEY_UPDATE_WINDOW, MAX_KEY_UPDATES_RECEIVED, PREV_EPOCH_GRACE_RECORDS, PREV_EPOCH_GRACE_TIME,
-    ReadEpoch, select_read_epoch,
+    AuthFailure, KEY_UPDATE_WINDOW, MAX_KEY_UPDATES_RECEIVED, PREV_EPOCH_GRACE_RECORDS,
+    PREV_EPOCH_GRACE_TIME, ReadEpoch, select_read_epoch,
 };
 use super::reassembly::{
     HandshakeFragment, MAX_HS_MSG_SEQ, PreCookieBuffer, Reassembler, read_fragment,
@@ -1448,7 +1448,9 @@ impl<R: RngCore> DtlsServerConnection13<R> {
             // AEAD authentication failed — a single spoofed datagram must
             // not kill the connection (RFC 9147 §4.5.2): silent drop. The
             // replay window was deliberately not advanced.
+            let failure = ctx.note_auth_failure();
             self.rx_scratch = plain;
+            self.on_auth_failure(failure, is_prev || is_early)?;
             return Ok(consumed);
         };
         // RFC 9147 §4.5.1: AEAD verified — now commit to the window.
@@ -1622,6 +1624,35 @@ impl<R: RngCore> DtlsServerConnection13<R> {
             }
             ContentType::Alert => self.process_peer_alert(plain),
             _ => Err(Error::UnexpectedMessage),
+        }
+    }
+
+    /// Acts on a record that failed authentication under the current read
+    /// epoch, or under one being retired (`retired`), per RFC 9147 §4.5.3:
+    /// such records are dropped silently, but only so many of them.
+    fn on_auth_failure(&mut self, failure: AuthFailure, retired: bool) -> Result<(), Error> {
+        match failure {
+            AuthFailure::Drop => Ok(()),
+            AuthFailure::RequestUpdate => {
+                // Refused while a KeyUpdate of ours is unacknowledged, and
+                // before the handshake is over; then there is only the limit.
+                if !retired {
+                    let _ = self.request_key_update(true);
+                }
+                Ok(())
+            }
+            AuthFailure::Exhausted if retired => {
+                // All that still arrives under such keys is early data and
+                // retransmissions of what we already have.
+                self.prev_read = None;
+                self.prev_read_deadline = None;
+                self.early_read = None;
+                Ok(())
+            }
+            AuthFailure::Exhausted => {
+                self.state = State::Closed;
+                Err(Error::TooManyRecords)
+            }
         }
     }
 
@@ -3469,6 +3500,16 @@ impl<R: RngCore> DtlsServerConnection13<R> {
     #[cfg(test)]
     pub(crate) fn holds_handshake_secrets_for_test(&self) -> bool {
         self.ks.is_some() || self.client_hs_secret.is_some() || self.server_hs_secret.is_some()
+    }
+
+    /// Test-only: sets how many records have failed authentication under
+    /// the current read epoch.
+    #[cfg(test)]
+    pub(crate) fn set_auth_failures_for_test(&mut self, n: u64) {
+        self.read
+            .as_mut()
+            .expect("read keys installed")
+            .auth_failures = n;
     }
 
     /// Test-only: the bytes held by the post-cookie reassembler.

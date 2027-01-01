@@ -67,6 +67,28 @@ pub(crate) const MAX_KEY_UPDATES_RECEIVED: u32 = 64;
 /// behaviour of a per-connection cap (fail-closed, never fail-open).
 pub(crate) const KEY_UPDATE_WINDOW: core::time::Duration = core::time::Duration::from_secs(60);
 
+/// Records that may fail authentication under one epoch's read keys (RFC
+/// 9147 §4.5.3: 2^36 for every AEAD this crate negotiates). Each one is a
+/// forgery attempt against those keys; at the limit they are given up — a
+/// retired epoch's are dropped, the current epoch's close the connection.
+pub(crate) const MAX_AUTH_FAILURES: u64 = 1 << 36;
+
+/// Failures after which the peer is asked to replace the keys with a
+/// `KeyUpdate` (§4.5.3: "Endpoints SHOULD initiate a key update with
+/// update_requested before reaching this limit").
+pub(crate) const AUTH_FAILURES_BEFORE_UPDATE: u64 = MAX_AUTH_FAILURES / 2;
+
+/// What [`ReadEpoch::note_auth_failure`] asks of the engine.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AuthFailure {
+    /// Drop the record; nothing else.
+    Drop,
+    /// Ask the peer for new keys.
+    RequestUpdate,
+    /// The keys have reached [`MAX_AUTH_FAILURES`].
+    Exhausted,
+}
+
 /// Read-side record protection state for one epoch: the AEAD, the
 /// sequence-number encryption key (RFC 9147 §4.2.3), the highest sequence
 /// number seen (for 16-bit → 48-bit reconstruction, §4.2.2) and the
@@ -79,6 +101,8 @@ pub(crate) struct ReadEpoch {
     /// Highest sequence number successfully authenticated in this epoch.
     pub(crate) seq: u64,
     pub(crate) replay: AntiReplayWindow,
+    /// Records that failed authentication (see [`MAX_AUTH_FAILURES`]).
+    pub(crate) auth_failures: u64,
 }
 
 impl ReadEpoch {
@@ -97,6 +121,17 @@ impl ReadEpoch {
             sn_key: SnKey::new(suite.aead, derive_sn_key(suite.hash, secret, sn_len)),
             seq: 0,
             replay: AntiReplayWindow::new(),
+            auth_failures: 0,
+        }
+    }
+
+    /// Counts a record that failed authentication under this epoch's keys.
+    pub(crate) fn note_auth_failure(&mut self) -> AuthFailure {
+        self.auth_failures = self.auth_failures.saturating_add(1);
+        match self.auth_failures {
+            MAX_AUTH_FAILURES.. => AuthFailure::Exhausted,
+            AUTH_FAILURES_BEFORE_UPDATE => AuthFailure::RequestUpdate,
+            _ => AuthFailure::Drop,
         }
     }
 

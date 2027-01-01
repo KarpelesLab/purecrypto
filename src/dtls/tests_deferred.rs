@@ -690,6 +690,54 @@ fn key_updates_received_are_bounded_13() {
     }
 }
 
+/// RFC 9147 §4.5.3: records that fail authentication are dropped, but
+/// counted per epoch. Half-way to the AEAD's limit the receiver asks for
+/// new keys, which start a new count; at the limit the connection closes.
+#[test]
+fn authentication_failures_are_limited_per_epoch_13() {
+    use crate::dtls::epoch13::{AUTH_FAILURES_BEFORE_UPDATE, MAX_AUTH_FAILURES};
+
+    let forge = |client: &mut DtlsClientConnection13| -> Vec<u8> {
+        client.send(b"to be tampered with").unwrap();
+        let mut dg = client.pop_outbound_datagrams().remove(0);
+        *dg.last_mut().unwrap() ^= 1;
+        dg
+    };
+    let (mut client, mut server) = connected_pair();
+
+    // Far from the limits: a silent drop.
+    assert_eq!(server.feed_datagram(&forge(&mut client)), Ok(()));
+    assert!(server.pop_outbound_datagrams().is_empty());
+
+    server.set_auth_failures_for_test(AUTH_FAILURES_BEFORE_UPDATE - 1);
+    assert_eq!(server.feed_datagram(&forge(&mut client)), Ok(()));
+    assert!(server.key_update_pending());
+    assert!(pump13(&mut client, &mut server));
+    assert_eq!(server.read_epoch(), Some(4), "the client updated its keys");
+    app_data_round_trip(&mut client, &mut server);
+
+    server.set_auth_failures_for_test(MAX_AUTH_FAILURES - 2);
+    assert_eq!(server.feed_datagram(&forge(&mut client)), Ok(()));
+    app_data_round_trip(&mut client, &mut server);
+    assert_eq!(
+        server.feed_datagram(&forge(&mut client)),
+        Err(crate::tls::Error::TooManyRecords)
+    );
+    assert!(server.is_closed_for_test());
+
+    // The client counts too.
+    let (mut client, mut server) = connected_pair();
+    client.set_auth_failures_for_test(MAX_AUTH_FAILURES - 1);
+    server.send(b"to be tampered with").unwrap();
+    let mut dg = server.pop_outbound_datagrams().remove(0);
+    *dg.last_mut().unwrap() ^= 1;
+    assert_eq!(
+        client.feed_datagram(&dg),
+        Err(crate::tls::Error::TooManyRecords)
+    );
+    assert!(client.is_closed_for_test());
+}
+
 /// RFC 9147 4.2.2 / RFC 8446 4.6: application data is never protected with
 /// the handshake keys. Epoch 2 stays readable after the handshake only so a
 /// retransmitted peer flight can be re-ACKed; application data arriving

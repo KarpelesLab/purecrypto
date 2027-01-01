@@ -88,8 +88,8 @@ use super::cid::{
     draw_cid_pool, negotiate_client,
 };
 use super::epoch13::{
-    KEY_UPDATE_WINDOW, MAX_KEY_UPDATES_RECEIVED, PREV_EPOCH_GRACE_RECORDS, PREV_EPOCH_GRACE_TIME,
-    ReadEpoch, select_read_epoch,
+    AuthFailure, KEY_UPDATE_WINDOW, MAX_KEY_UPDATES_RECEIVED, PREV_EPOCH_GRACE_RECORDS,
+    PREV_EPOCH_GRACE_TIME, ReadEpoch, select_read_epoch,
 };
 use super::reassembly::{
     DTLS13_PLAINTEXT_MAX_IN_PROGRESS, DTLS13_PLAINTEXT_MAX_MESSAGE_LEN, HandshakeFragment,
@@ -1469,7 +1469,9 @@ impl DtlsClientConnection13 {
             // AEAD authentication failed — a single spoofed datagram must
             // not kill the connection (RFC 9147 §4.5.2): silent drop. The
             // replay window was deliberately not advanced.
+            let failure = ctx.note_auth_failure();
             self.rx_scratch = plain;
+            self.on_auth_failure(failure, is_prev)?;
             return Ok(consumed);
         };
 
@@ -1575,6 +1577,34 @@ impl DtlsClientConnection13 {
         }
         self.rx_scratch = plain;
         Ok(consumed)
+    }
+
+    /// Acts on a record that failed authentication under the current read
+    /// epoch, or under one being retired (`retired`), per RFC 9147 §4.5.3:
+    /// such records are dropped silently, but only so many of them.
+    fn on_auth_failure(&mut self, failure: AuthFailure, retired: bool) -> Result<(), Error> {
+        match failure {
+            AuthFailure::Drop => Ok(()),
+            AuthFailure::RequestUpdate => {
+                // Refused while a KeyUpdate of ours is unacknowledged, and
+                // before the handshake is over; then there is only the limit.
+                if !retired {
+                    let _ = self.request_key_update(true);
+                }
+                Ok(())
+            }
+            AuthFailure::Exhausted if retired => {
+                // Only retransmissions of what we already have still arrive
+                // under these keys.
+                self.prev_read = None;
+                self.prev_read_deadline = None;
+                Ok(())
+            }
+            AuthFailure::Exhausted => {
+                self.state = State::Closed;
+                Err(Error::TooManyRecords)
+            }
+        }
     }
 
     /// Initiates a key update (RFC 9147 §8 / RFC 8446 §4.6.3): sends a
@@ -3262,6 +3292,16 @@ impl DtlsClientConnection13 {
     #[cfg(test)]
     pub(crate) fn reassembler_buffered_bytes_for_test(&self) -> usize {
         self.reassembler.buffered_bytes()
+    }
+
+    /// Test-only: sets how many records have failed authentication under
+    /// the current read epoch.
+    #[cfg(test)]
+    pub(crate) fn set_auth_failures_for_test(&mut self, n: u64) {
+        self.read
+            .as_mut()
+            .expect("read keys installed")
+            .auth_failures = n;
     }
 
     /// Test-only: whether the connection has closed.
