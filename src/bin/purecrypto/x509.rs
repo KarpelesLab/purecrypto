@@ -3,9 +3,10 @@
 use std::fmt::Write;
 
 use crate::pki::{
-    Form, Profile, default_extensions, describe_key, display_dn, form, guard_requester_chosen_cn,
-    input_form, load_csr, load_key, parse_sans, parse_subject, random_serial, require_ca_issuer,
-    require_key_matches_cert, validity_days, verify_and_screen_csr, write_der_or_pem,
+    Form, Profile, default_extensions, describe_key, display_dn, form, input_form, load_csr,
+    load_key, parse_sans, parse_subject, random_serial, require_ca_issuer,
+    require_key_matches_cert, screen_requester_subject, validity_days, verify_and_screen_csr,
+    write_der_or_pem,
 };
 use crate::util::{Args, die, read_input, terminal_safe, write_output};
 use purecrypto::x509::extension::{Extension, GeneralName};
@@ -522,7 +523,7 @@ pub(crate) fn run(args: Args) {
         // subject DN: the names then come from the CA, not the requester.
         let subject_override = args.value("-subj").map(parse_subject);
         let subject_is_operators = subject_override.is_some();
-        let subject = subject_override.unwrap_or(csr_subject);
+        let mut subject = subject_override.unwrap_or(csr_subject);
         let subject_key = csr
             .public_key()
             .unwrap_or_else(|e| die(format!("bad CSR key: {e}")));
@@ -537,14 +538,15 @@ pub(crate) fn run(args: Args) {
         //     `-ca`, and keyUsage + EKU for a leaf.
         let sans = crate::pki::resolve_csr_sans(&args, &csr, sans_from_args(&args));
         let profile = if is_ca { Profile::SubCa } else { Profile::Leaf };
-        // With no vetted SAN the leaf carries no subjectAltName extension at
-        // all — the one condition under which hostname verification falls
-        // back to the subject commonName (RFC 6125 §6.4.4). Certifying the
-        // request's own CN there would let the requester pick the name.
+        // `sans` is the leaf's whole subjectAltName. Without a DNS name in it
+        // hostname verification falls back to the subject commonName (RFC
+        // 6125 §6.4.4), and without an e-mail one to the subject's
+        // emailAddress: certifying the request's own values there would let
+        // the requester pick the name.
         if !is_ca && !subject_is_operators {
-            guard_requester_chosen_cn(
-                &subject,
-                !sans.is_empty(),
+            subject = screen_requester_subject(
+                subject,
+                &sans,
                 args.flag("-allow-cn-hostname") || args.flag("--allow-cn-hostname"),
                 "x509 -req",
             );
@@ -606,7 +608,7 @@ pub(crate) fn run(args: Args) {
              [-copy-csr-san] [-subj /CN=...] [-allow-cn-hostname] [-days N] [-ca] [-force] \
              [-out f]\n\n\
              A CSR's requested subjectAltName is NOT certified unless -copy-csr-san is given; \
-             name the SANs with -san instead. A leaf with no vetted SAN whose CSR commonName \
+             name the SANs with -san instead. A leaf with no vetted DNS SAN whose CSR commonName \
              looks like a host name is refused (the CN fallback would certify it): pass -san, \
              -copy-csr-san, -subj to supply your own subject, or -allow-cn-hostname. \
              -ca emits a pathLen:0 sub-CA with \

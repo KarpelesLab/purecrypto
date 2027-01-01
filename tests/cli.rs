@@ -11514,6 +11514,143 @@ fn ca_sign_csr_ca_flag_with_leaf_template_keeps_the_cn_guard() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A SAN without a DNS name does not make the CSR's commonName inert:
+/// OpenSSL up to 3.x still falls back to it. The screen used to stop at "any
+/// SAN at all", so `-san IP:…` certified a requester's `CN=*.bank.example`.
+/// It now goes by the types in the final SAN list, template names included.
+#[test]
+fn ca_and_x509_screen_the_csr_commonname_by_san_type() {
+    let (dir, p) = ca_with_leaf_key("cnsantype");
+    let d = dir.to_str().unwrap().to_string();
+    let (key, root, root_key) = (p("leaf.key"), p("root.crt"), p("root.key"));
+    let csr = |name: &str, subj: &str, san: Option<&str>| {
+        let out = p(name);
+        let mut argv = vec!["req", "-key", &key, "-subj", subj, "-out", &out];
+        argv.extend(san.map(|s| ["-san", s]).into_iter().flatten());
+        assert!(run(&argv, b"").1, "{argv:?}");
+        out
+    };
+    let wild = csr("wild.csr", "/CN=*.bank.example", None);
+    let wild_email = csr(
+        "email.csr",
+        "/CN=*.bank.example",
+        Some("email:me@x.example"),
+    );
+    let ip = csr("ip.csr", "/CN=192.0.2.1", None);
+    for (name, body) in [
+        ("ip.toml", "ip = [\"192.0.2.1\"]"),
+        ("dns.toml", "ip = [\"192.0.2.1\"]\ndns = [\"ok.example\"]"),
+    ] {
+        std::fs::write(p(name), format!("[subject_alt_name]\n{body}\n")).unwrap();
+    }
+    let (ip_tmpl, dns_tmpl) = (p("ip.toml"), p("dns.toml"));
+    let out = p("out.crt");
+
+    for (csr, extra, accepted) in [
+        (&wild, &["-san", "IP:192.0.2.1"][..], false),
+        (&wild, &["-san", "email:a@b.example"], false),
+        (&wild, &["-san", "URI:https://b.example/"], false),
+        (&wild_email, &["-copy-csr-san"], false),
+        (&wild, &["-template-file", &ip_tmpl], false),
+        (&wild, &["-san", "IP:192.0.2.1,ok.example"], true),
+        (&wild, &["-template-file", &dns_tmpl], true),
+        (&wild, &["-san", "IP:192.0.2.1", "-allow-cn-hostname"], true),
+        (
+            &wild,
+            &["-san", "IP:192.0.2.1", "-subj", "/CN=b.example"],
+            true,
+        ),
+        // The commonName is an address the operator did certify...
+        (&ip, &["-san", "192.0.2.1"], true),
+        // ...and one they did not.
+        (&ip, &["-san", "192.0.2.2"], false),
+    ] {
+        let mut ca = vec!["ca", "sign-csr", "-dir", &d, "-in", csr, "-out", &out];
+        let mut x509 = vec![
+            "x509", "-req", "-in", csr, "-CA", &root, "-CAkey", &root_key,
+        ];
+        x509.extend(["-out", &out]);
+        ca.extend(extra);
+        x509.extend(extra);
+        for argv in [ca, x509] {
+            if argv[0] == "x509" && extra[0] == "-template-file" {
+                continue; // `x509 -req` takes no template
+            }
+            let ledger = std::fs::read_to_string(p("issued.jsonl")).unwrap();
+            let (_o, err, ok) = run_capture(&argv, b"");
+            assert_eq!(ok, accepted, "{argv:?}: {err}");
+            assert_eq!(std::path::Path::new(&out).exists(), accepted, "{argv:?}");
+            if accepted {
+                std::fs::remove_file(&out).unwrap();
+            } else {
+                assert!(err.contains("commonName") && err.contains("DNS"), "{err}");
+                assert_eq!(std::fs::read_to_string(p("issued.jsonl")).unwrap(), ledger);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The CSR subject's `emailAddress` is a mailbox claim relying parties match
+/// when the SAN has no e-mail entry, so it is certified only next to one, or
+/// when the operator supplied the subject.
+#[test]
+fn ca_and_x509_drop_an_unvetted_csr_email_address() {
+    use purecrypto::x509::Certificate;
+    let (dir, p) = ca_with_leaf_key("csremail");
+    let d = dir.to_str().unwrap().to_string();
+    let (key, root, root_key) = (p("leaf.key"), p("root.crt"), p("root.key"));
+    let (csr, only, out) = (p("mail.csr"), p("only.csr"), p("out.crt"));
+    for (subj, path) in [
+        ("/CN=Alice Smith/emailAddress=ceo@corp.example", &csr),
+        ("/emailAddress=ceo@corp.example", &only),
+    ] {
+        assert!(run(&["req", "-key", &key, "-subj", subj, "-out", path], b"").1);
+    }
+
+    for (extra, kept) in [
+        (&["-san", "alice.example"][..], None),
+        (&["-template", "email-protection"], None),
+        (
+            &["-san", "email:ceo@corp.example"],
+            Some("ceo@corp.example"),
+        ),
+        (
+            &["-subj", "/CN=Alice/emailAddress=alice@corp.example"],
+            Some("alice@corp.example"),
+        ),
+    ] {
+        let mut ca = vec!["ca", "sign-csr", "-dir", &d, "-in", &csr, "-out", &out];
+        let mut x509 = vec![
+            "x509", "-req", "-in", &csr, "-CA", &root, "-CAkey", &root_key,
+        ];
+        x509.extend(["-out", &out]);
+        ca.extend(extra);
+        x509.extend(extra);
+        for argv in [ca, x509] {
+            if argv[0] == "x509" && extra[0] == "-template" {
+                continue;
+            }
+            let (_o, err, ok) = run_capture(&argv, b"");
+            assert!(ok, "{argv:?}: {err}");
+            assert_eq!(err.contains("dropping the emailAddress"), kept.is_none());
+            let cert = Certificate::from_pem(&std::fs::read_to_string(&out).unwrap()).unwrap();
+            let subject = cert.subject().unwrap();
+            assert_eq!(subject.email_address.as_deref(), kept, "{argv:?}");
+            if argv[0] == "ca" {
+                let ledger = std::fs::read_to_string(p("issued.jsonl")).unwrap();
+                let row = ledger.lines().last().unwrap();
+                assert_eq!(row.contains("emailAddress="), kept.is_some(), "{row}");
+            }
+        }
+    }
+
+    // Nothing would be left of this subject.
+    let (_o, err, ok) = run_capture(&["ca", "sign-csr", "-dir", &d, "-in", &only], b"");
+    assert!(!ok && err.contains("emailAddress"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `enc -alg AES-*-SIV` parsed `-aad` / `-aadfile` and then dropped them:
 /// only the nonce went into the RFC 5297 header vector, so the ciphertext was
 /// not bound to the AAD and decrypted under any `-aad` at all. The AAD is now

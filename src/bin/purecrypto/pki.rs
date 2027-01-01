@@ -658,21 +658,16 @@ pub(crate) fn parse_sans(spec: &str) -> Vec<GeneralName> {
 /// matches them like any other host name.
 ///
 /// This is the shape that RFC 6125 §6.4.4's deprecated commonName fallback
-/// still matches: a relying party (this crate's own `tls::pki::verify`
-/// included) that finds *no* subjectAltName extension falls back to the
-/// subject CN, so a CN of this shape in a SAN-less certificate authenticates
-/// that name.
+/// still matches: a relying party that finds no dNSName in the
+/// subjectAltName (this crate's own `tls::pki::verify`: no subjectAltName at
+/// all) falls back to the subject CN, so a CN of this shape in such a
+/// certificate authenticates that name.
 pub(crate) fn cn_is_host_identifier(cn: &str) -> bool {
     let cn = cn.trim();
     if cn.is_empty() {
         return false;
     }
-    // IP literal, bare or in the `[::1]` bracketed form.
-    let ip = cn
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(cn);
-    if ip.parse::<core::net::IpAddr>().is_ok() {
+    if cn_ip_literal(cn).is_some() {
         return true;
     }
     // dNSName shape: one or more LDH(+underscore) labels separated by dots,
@@ -693,32 +688,100 @@ pub(crate) fn cn_is_host_identifier(cn: &str) -> bool {
     })
 }
 
+/// The address a commonName spells, bare or in the `[::1]` bracketed form.
+fn cn_ip_literal(cn: &str) -> Option<core::net::IpAddr> {
+    let cn = cn.trim();
+    cn.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(cn)
+        .parse()
+        .ok()
+}
+
+/// Screens the subject a CSR supplied before it goes into an end-entity
+/// certificate, and returns the subject to certify.
+///
+/// The request's DN is the requester's claim, and two of its attributes are
+/// still read as *identities* by relying parties when the subjectAltName
+/// holds no name of the matching type: the commonName as a host name and
+/// `emailAddress` as a mailbox. `sans` must therefore be the **final** SAN
+/// list of the certificate — operator, copied and template names merged —
+/// and it is judged by name type, not by whether it is empty.
+///
+/// * commonName: see [`guard_requester_chosen_cn`] (dies, unless `allow_cn`).
+/// * `emailAddress`: dropped with a note on stderr unless `sans` has an
+///   rfc822Name, the way a requested subjectAltName is ignored without an
+///   opt-in. OpenSSL's `X509_check_email` matches the DN attribute whenever
+///   the SAN has no e-mail entry.
+///
+/// Not for a subject the operator gave with `-subj`.
+pub(crate) fn screen_requester_subject(
+    mut subject: DistinguishedName,
+    sans: &[GeneralName],
+    allow_cn: bool,
+    label: &str,
+) -> DistinguishedName {
+    guard_requester_chosen_cn(&subject, sans, allow_cn, label);
+    if sans.iter().any(|n| matches!(n, GeneralName::Email(_))) {
+        return subject;
+    }
+    if let Some(email) = subject.email_address.take() {
+        let email = crate::util::terminal_safe(&email);
+        if subject == DistinguishedName::new() {
+            die(format!(
+                "refusing to certify the CSR's own emailAddress `{email}`: it is the whole \
+                 subject, and no e-mail subjectAltName vouches for it. Name the mailbox you \
+                 verified with `-san email:ADDRESS`, or replace the subject with \
+                 `-subj /CN=...` ({label})"
+            ));
+        }
+        eprintln!(
+            "purecrypto: note: dropping the emailAddress `{email}` from the CSR's subject; \
+             pass -san email:ADDRESS to certify a mailbox you have verified, or -subj to \
+             supply the whole subject yourself"
+        );
+    }
+    subject
+}
+
+/// Whether `cn` cannot widen what a certificate carrying `sans`
+/// authenticates: a dNSName stops the commonName fallback, and a CN that
+/// spells one of the certified IP addresses adds no name to it.
+fn cn_is_covered(cn: &str, sans: &[GeneralName]) -> bool {
+    use core::net::IpAddr;
+    let ip = cn_ip_literal(cn);
+    sans.iter().any(|name| match name {
+        GeneralName::Dns(_) => true,
+        GeneralName::IpV4(v4) => ip == Some(IpAddr::from(*v4)),
+        GeneralName::IpV6(v6) => ip == Some(IpAddr::from(*v6)),
+        _ => false,
+    })
+}
+
 /// Refuses to certify a **requester-chosen** `commonName` as a hostname.
 ///
-/// A CSR's subject DN is copied verbatim into the certificate it is signed
-/// into, and with no operator-vetted SAN list the issued certificate carries
-/// no subjectAltName extension at all — which is exactly the condition under
-/// which hostname verification falls back to the CN (RFC 6125 §6.4.4). A
-/// request for `CN=*.bank.example` would therefore come back as a chain-valid
-/// certificate for `*.bank.example` that the operator never vetted.
+/// A CSR's subject DN is copied into the certificate it is signed into, and
+/// hostname verification falls back to the CN (RFC 6125 §6.4.4) when that
+/// certificate carries no *dNSName* subjectAltName — not merely when it
+/// carries no SAN at all: OpenSSL up to 3.x, among others, still consults the
+/// CN of a certificate whose SAN lists only IP addresses, mailboxes or URIs.
+/// A request for `CN=*.bank.example` signed with `-san IP:10.0.0.5` would
+/// therefore come back as a chain-valid certificate for `*.bank.example` that
+/// the operator never vetted.
 ///
-/// `sans_vetted` says whether the issuance will carry an operator-approved
-/// subjectAltName (an explicit `-san`, `-copy-csr-san`, or a template's own
-/// list); a SAN-bearing certificate's CN is inert. `allow` is the explicit
-/// `-allow-cn-hostname` override. `label` names the flags the caller offers.
-pub(crate) fn guard_requester_chosen_cn(
+/// `sans` is the final SAN list (see [`screen_requester_subject`]). `allow`
+/// is the explicit `-allow-cn-hostname` override. `label` names the flags the
+/// caller offers.
+fn guard_requester_chosen_cn(
     subject: &DistinguishedName,
-    sans_vetted: bool,
+    sans: &[GeneralName],
     allow: bool,
     label: &str,
 ) {
-    if sans_vetted {
-        return;
-    }
     let Some(cn) = subject.common_name.as_deref() else {
         return;
     };
-    if !cn_is_host_identifier(cn) {
+    if !cn_is_host_identifier(cn) || cn_is_covered(cn, sans) {
         return;
     }
     // From here on the name is only printed, and it is the requester's.
@@ -726,7 +789,7 @@ pub(crate) fn guard_requester_chosen_cn(
     if allow {
         eprintln!(
             "purecrypto: WARNING: -allow-cn-hostname given — certifying the request's own \
-             commonName `{cn}` in a certificate with no subjectAltName. Relying parties that \
+             commonName `{cn}` in a certificate with no DNS subjectAltName. Relying parties that \
              still honour the RFC 6125 §6.4.4 commonName fallback will accept this \
              certificate for the host `{cn}`."
         );
@@ -734,11 +797,12 @@ pub(crate) fn guard_requester_chosen_cn(
     }
     die(format!(
         "refusing to certify the CSR's own commonName `{cn}` as a host name: it looks like a \
-         DNS name / IP literal, the certificate would carry no subjectAltName, and hostname \
+         DNS name / IP literal, the certificate would carry no DNS subjectAltName, and hostname \
          verification then falls back to the commonName — so the requester, not you, would \
-         have chosen the name this certificate authenticates. Name the SANs you verified with \
-         `-san NAME[,NAME]`, take the request's list with `-copy-csr-san`, replace the subject \
-         with `-subj /CN=...`, or pass `-allow-cn-hostname` to certify it anyway ({label})"
+         have chosen the name this certificate authenticates. Name the DNS SANs you verified \
+         with `-san NAME[,NAME]`, take the request's list with `-copy-csr-san`, replace the \
+         subject with `-subj /CN=...`, or pass `-allow-cn-hostname` to certify it anyway \
+         ({label})"
     ));
 }
 

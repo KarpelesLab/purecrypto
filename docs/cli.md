@@ -627,15 +627,22 @@ even when `-copy-csr-san` is present.
 | `-san a,b` | Certify exactly these SANs — the operator's list, not the request's. |
 | `-copy-csr-san` | Take the CSR's requested SAN list as-is (each copied entry is named in a stderr warning). |
 | `-subj "/CN=..."` | Replace the request's **whole** subject with this one. |
-| `-allow-cn-hostname` | Escape hatch: certify a host-like CSR commonName with no vetted SAN anyway. |
+| `-allow-cn-hostname` | Escape hatch: certify a host-like CSR commonName with no vetted DNS SAN anyway. |
 
-A leaf with **no** vetted subjectAltName whose CSR commonName looks like a
-DNS name, a wildcard, or an IP literal is **refused**. Hostname verification
-falls back to the commonName exactly when a certificate carries no SAN, so
-issuing such a certificate would silently certify a host name the requester
-picked. Supply your own names with `-san`, accept the request's with
-`-copy-csr-san`, replace the subject with `-subj /CN=...`, or override the
-check with `-allow-cn-hostname`.
+A leaf with **no** vetted DNS subjectAltName whose CSR commonName looks like
+a DNS name, a wildcard, or an IP literal is **refused**. purecrypto's own
+verifier falls back to the commonName only when a certificate carries no SAN
+at all, but other relying parties (OpenSSL up to 3.x, and RFC 6125 §6.4.4)
+do so whenever the SAN lists no *DNS* name. Adding only IP, `email:` or
+`URI:` names is therefore not enough: the certificate would still be accepted
+for a host name the requester picked. Supply your own DNS names with `-san`,
+accept the request's with `-copy-csr-san`, replace the subject with
+`-subj /CN=...`, or override the check with `-allow-cn-hostname`. A
+commonName that spells one of the certified IP addresses is accepted.
+
+An `emailAddress` in the request's subject is the same kind of claim. It is
+left out of a leaf, with a note on stderr, unless the certificate carries an
+`email:` SAN or the subject comes from `-subj`.
 
 "Looks like a host name" means the commonName consists only of letters,
 digits, `-` and `_` (dot-separated labels, optionally a leading `*.` and a
@@ -771,8 +778,9 @@ checks as `x509 -req` apply.
 `ca sign-csr` applies the same subject and SAN vetting as
 [`x509 -req`](#subject-and-san-vetting-on--req): the request's
 subjectAltName is not certified unless `-copy-csr-san` is given, and a leaf
-with no vetted SAN whose CSR commonName looks like a DNS name, wildcard, or
-IP literal is refused. `-subj "/CN=..."` replaces the request's whole subject
+with no vetted DNS SAN (from `-san`, the request or the template) whose CSR
+commonName looks like a DNS name, wildcard, or IP literal is refused.
+`-subj "/CN=..."` replaces the request's whole subject
 with an operator-supplied one; `-allow-cn-hostname` is the escape hatch that
 certifies the host-like commonName anyway. The check applies whenever the
 certificate being issued is not a CA: `-ca` is shorthand for

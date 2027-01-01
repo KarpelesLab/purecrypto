@@ -29,9 +29,9 @@ use std::path::{Path, PathBuf};
 
 use crate::pki::{
     MAX_X509_UNIX_TIME, Profile, default_extensions, describe_key, display_dn, format_dn,
-    guard_requester_chosen_cn, issuer_ski_bytes, json_escape, parse_sans, parse_subject,
-    random_serial, require_ca_issuer, require_key_matches_cert, spki_bit_string_contents,
-    validity_days, verify_and_screen_csr,
+    issuer_ski_bytes, json_escape, parse_sans, parse_subject, random_serial, require_ca_issuer,
+    require_key_matches_cert, screen_requester_subject, spki_bit_string_contents, validity_days,
+    verify_and_screen_csr,
 };
 use crate::template::{CertTemplate, TemplateError, builtin_names, builtin_source};
 use crate::util::{
@@ -684,7 +684,7 @@ fn run_sign_csr(args: Args) {
         .unwrap_or_else(|e| die(format!("bad CSR subject: {e}")));
     let subject_override = args.value("-subj").map(parse_subject);
     let subject_is_operators = subject_override.is_some();
-    let subject_from_csr = subject_override.unwrap_or(subject_from_csr);
+    let mut subject = subject_override.unwrap_or(subject_from_csr);
 
     // Which names end up in the certificate. A CSR's `subjectAltName` is the
     // requester's *claim* — certifying it verbatim turns a request for
@@ -694,27 +694,27 @@ fn run_sign_csr(args: Args) {
     // template lists them.
     let sans = crate::pki::resolve_csr_sans(&args, &csr, parse_sans_arg(&args));
 
-    // ...and the subject `commonName` is the requester's claim too. With no
-    // vetted SAN list at all the issued leaf carries NO subjectAltName, and
-    // hostname verification then falls back to the CN — so a CSR asking for
-    // `CN=*.bank.example` would be certified for that name. Screen before
-    // `allocate_index`: a refused request must not consume an audit index.
+    // ...and the subject DN is the requester's claim too: relying parties
+    // fall back to its `commonName` (host name) and `emailAddress` (mailbox)
+    // when the certificate has no subjectAltName of that type. Screen it
+    // against the names that will really be issued, template names included,
+    // and before `allocate_index`: a refused request must not consume an
+    // audit index.
     //
     // Whether that applies is decided by what will actually be issued, not
     // by the `-ca` flag: `-ca -template tls-server` resolves to a leaf
     // profile (an explicit `-template` wins over the `-ca` shorthand), and
     // keying the guard on the flag let that combination skip it.
-    let tmpl_names_sans = template
-        .as_ref()
-        .is_some_and(|t| !t.san_explicit.is_empty());
     let issues_ca = match &template {
         Some(t) => t.basic_constraints.is_some_and(|bc| bc.ca),
         None => is_ca_flag,
     };
+    let (exts, issued_sans) =
+        issuance_extensions(template, is_ca_flag, sans, &root_cert, &subject_key);
     if !issues_ca && !subject_is_operators {
-        guard_requester_chosen_cn(
-            &subject_from_csr,
-            !sans.is_empty() || tmpl_names_sans,
+        subject = screen_requester_subject(
+            subject,
+            &issued_sans,
             args.flag("-allow-cn-hostname") || args.flag("--allow-cn-hostname"),
             "ca sign-csr",
         );
@@ -725,12 +725,10 @@ fn run_sign_csr(args: Args) {
     let validity = validity_days(days_n);
     let serial = random_serial();
 
-    let (exts, issued_sans) =
-        issuance_extensions(template, is_ca_flag, sans, &root_cert, &subject_key);
     let cert = Certificate::issue_with_extensions(
         &root_key.signer(),
         &issuer_dn,
-        &subject_from_csr,
+        &subject,
         &subject_key,
         &validity,
         serial,
@@ -740,7 +738,7 @@ fn run_sign_csr(args: Args) {
 
     // Deliver first so a failed write cannot consume an index or leave a ledger row.
     write_output(args.value("-out"), cert.to_pem().as_bytes());
-    record_issued(&ca, serial, &subject_from_csr, &validity, issued_sans);
+    record_issued(&ca, serial, &subject, &validity, issued_sans);
 }
 
 // ---------------------------------------------------------------------------
@@ -1194,11 +1192,14 @@ NOTES:
     copied entry goes to stderr).
 
     The same goes for the request's subject commonName: `ca sign-csr` refuses
-    to issue a leaf with NO vetted subjectAltName when the CSR's CN looks like
-    a DNS name, wildcard, or IP literal, because hostname verification falls
-    back to the commonName exactly when a certificate has no SAN. Pass `-san`,
-    `-copy-csr-san`, `-subj /CN=...` (which replaces the request's whole
-    subject with your own), or `-allow-cn-hostname` to certify it anyway.
+    to issue a leaf with NO vetted DNS subjectAltName when the CSR's CN looks
+    like a DNS name, wildcard, or IP literal, because relying parties fall
+    back to the commonName when a certificate has no DNS SAN, even if it has
+    IP, email or URI ones. Pass a DNS name with `-san`, `-copy-csr-san`,
+    `-subj /CN=...` (which replaces the request's whole subject with your
+    own), or `-allow-cn-hostname` to certify it anyway. An emailAddress in the
+    request's subject is dropped unless an email SAN is issued or `-subj` is
+    given.
 
     Submitted CSRs must carry a >= 2048-bit RSA key and a signature that is
     not SHA-1/MD5-based; `ca revoke` refuses a serial that is absent from
