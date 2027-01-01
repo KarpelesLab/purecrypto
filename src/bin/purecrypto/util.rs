@@ -576,7 +576,7 @@ pub(crate) fn read_stdin_once() -> Vec<u8> {
     buf
 }
 
-fn claim_stdin() {
+pub(crate) fn claim_stdin() {
     if STDIN_CONSUMED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         die(
             "stdin (`-`) is already used by another input; only one input per \
@@ -587,22 +587,35 @@ fn claim_stdin() {
 
 /// Feed a digest or MAC in bounded chunks without retaining the message.
 pub(crate) fn stream_input(path: Option<&str>, update: &mut dyn FnMut(&[u8])) {
-    match path {
-        Some(p) if p != "-" => std::fs::File::open(p)
-            .and_then(|mut f| read_chunks(&mut f, update))
-            .unwrap_or_else(|e| die(format!("cannot read {p}: {e}"))),
-        _ => {
-            claim_stdin();
-            read_chunks(&mut std::io::stdin().lock(), update)
-                .unwrap_or_else(|e| die(format!("cannot read stdin: {e}")));
-        }
-    }
+    let path = path.unwrap_or("-");
+    stream_with_buffer(path, &mut vec![0; STREAM_BUFFER], update).unwrap_or_else(|e| {
+        let label = if path == "-" { "stdin" } else { path };
+        die(format!("cannot read {}: {e}", terminal_safe(label)))
+    });
 }
 
-fn read_chunks(input: &mut dyn Read, update: &mut dyn FnMut(&[u8])) -> std::io::Result<()> {
-    let mut chunk = vec![0u8; 64 * 1024];
+pub(crate) const STREAM_BUFFER: usize = 64 * 1024;
+
+/// Reuse the same buffer across files. The caller decides how to report
+/// unreadable files, e.g. when checking a complete checksum manifest.
+pub(crate) fn stream_with_buffer(
+    path: &str,
+    chunk: &mut [u8],
+    update: &mut dyn FnMut(&[u8]),
+) -> std::io::Result<()> {
+    assert!(!chunk.is_empty());
+    let mut file;
+    let mut stdin;
+    let input: &mut dyn Read = if path == "-" {
+        claim_stdin();
+        stdin = std::io::stdin().lock();
+        &mut stdin
+    } else {
+        file = std::fs::File::open(path)?;
+        &mut file
+    };
     loop {
-        match input.read(&mut chunk) {
+        match input.read(chunk) {
             Ok(0) => return Ok(()),
             Ok(n) => update(&chunk[..n]),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,

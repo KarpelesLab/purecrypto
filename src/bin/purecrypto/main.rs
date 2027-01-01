@@ -28,6 +28,7 @@ mod s_client;
 mod s_dtls_client;
 mod s_dtls_server;
 mod s_server;
+mod sum;
 mod template;
 mod tlsinfo;
 mod toml;
@@ -44,6 +45,7 @@ USAGE:
 
 COMMANDS:
     hash <alg> [file]    Stream a digest or XOF over a file or stdin (-list)
+    sum <alg> [files]    Create or check a checksum file (-check)
     mac                  Compute or verify a MAC (HMAC, CMAC, GMAC, KMAC, …)
     kdf <subcmd>         HKDF / PBKDF2 / scrypt / Argon2 key derivation
     enc                  AEAD encrypt/decrypt + AES-KW/KWP wrap/unwrap
@@ -94,6 +96,7 @@ fn main() {
 
     match cmd {
         Some("hash") | Some("dgst") => hash::run(rest),
+        Some("sum") => sum::run(rest),
         Some("mac") => mac::run(rest),
         Some("kdf") => kdf::run(rest),
         Some("enc") => enc::run(rest),

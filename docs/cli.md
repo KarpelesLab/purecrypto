@@ -103,6 +103,36 @@ Aliases such as `sha-256` and `sha512/256` also work.
 XOF outputs are limited to 1 GiB per invocation. A customization value
 is a hex encoding of bytes, for example `617070` for the text `app`.
 
+## `sum`
+
+```sh
+purecrypto sum sha256 app.tar.gz notes.txt -out SHA256SUMS
+purecrypto sum sha256 -check SHA256SUMS
+sha256sum -c SHA256SUMS
+sha256sum app.tar.gz notes.txt | purecrypto sum sha256 -c -quiet
+purecrypto sum blake3 -zero -- -report "file with spaces" > BLAKE3SUMS
+purecrypto sum blake3 -check -zero BLAKE3SUMS
+```
+
+`sum ALGORITHM [FILE ...]` streams each file through one reusable buffer
+and writes GNU untagged checksums. Choose a fixed-size digest from
+[`HashAlgorithm`](../src/hash/algorithm.rs). The default separator is two
+spaces. `-binary` (`-b`) uses a space and `*` instead. Both hash the original
+bytes. Newlines, carriage returns and backslashes in filenames are escaped.
+Use `-zero` (`-z`) on both commands for NUL-separated records with literal
+filenames. Filenames must be UTF-8.
+
+`-check` (`-c`) accepts one checksum file. It resolves paths from the
+current working directory, reports each result and exits nonzero on any
+mismatch, read error, malformed record or empty list. `-quiet` hides matches.
+Blank lines and lines starting with `#` are skipped. Each record can be up
+to 1 MiB. Use a trusted list, since it names the files the command opens.
+Checksums alone do not authenticate a download.
+
+With no path, generation reads the message from stdin and checking reads
+the checksum file from stdin. An explicit `-` also means stdin. A record
+naming `-` can check piped data when the list itself comes from a file.
+
 ## `mac`
 
 ```sh

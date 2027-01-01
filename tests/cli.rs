@@ -27,6 +27,7 @@ fn stdout_failure_is_reported() {
     };
     check(&["hash", "sha256", "-binary"]);
     check(&["hash", "sha256"]);
+    check(&["sum", "sha256"]);
     let dir = std::env::temp_dir().join(format!("pc_full_{}", std::process::id()));
     let (cert, key) = write_dtls_identity(&dir);
     for (server, client) in [("s_server", "s_client"), ("q_server", "q_client")] {
@@ -231,6 +232,121 @@ fn hash_sha256_stdin() {
         out.trim(),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
+}
+
+#[test]
+fn sum_streams_checks_and_reports_each_file() {
+    let dir = std::env::temp_dir().join(format!("pc_sum_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("large file α");
+    let b = dir.join("empty");
+    let manifest = dir.join("manifest");
+    let (a, b, manifest) = (
+        a.to_str().unwrap(),
+        b.to_str().unwrap(),
+        manifest.to_str().unwrap(),
+    );
+    std::fs::write(a, vec![42; 131073]).unwrap();
+    std::fs::write(b, b"").unwrap();
+
+    for zero in [false, true] {
+        let mut make = vec!["sum", "sha256", "-out", manifest, a, b];
+        let mut verify = vec!["sum", "SHA-256", "-c", manifest];
+        if zero {
+            make.extend(["-z", "-b"]);
+            verify.push("-zero");
+        }
+        assert_eq!(run(&make, b""), (String::new(), true));
+        let (out, err, ok) = run_capture(&verify, b"");
+        assert!(ok && out.matches(": OK").count() == 2, "{out} {err}");
+        verify.push("-quiet");
+        assert_eq!(run(&verify, b""), (String::new(), true));
+    }
+    assert!(!run(&["sum", "sha256", a, "-out", a], b"").1);
+    assert_eq!(std::fs::metadata(a).unwrap().len(), 131073);
+    std::fs::write(a, b"changed").unwrap();
+    std::fs::remove_file(b).unwrap();
+    let (out, err, ok) = run_capture(&["sum", "sha256", "-cz", manifest], b"");
+    assert!(!ok && out.is_empty() && err.contains("unknown option"));
+    let (out, err, ok) = run_capture(&["sum", "sha256", "-check", "-z", manifest, "-quiet"], b"");
+    assert!(
+        !ok && out.matches(": FAILED").count() == 2 && err.contains("2 of 2"),
+        "{out} {err}"
+    );
+    let saved = std::fs::read(manifest).unwrap();
+    assert!(!run(&["sum", "sha256", a, b, "-out", manifest], b"").1);
+    assert_eq!(std::fs::read(manifest).unwrap(), saved);
+
+    let (sum, ok) = run(&["sum", "sha256", "-binary"], b"abc");
+    assert!(ok);
+    assert_eq!(
+        sum,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad *-\n"
+    );
+    std::fs::write(
+        manifest,
+        format!("# comment\r\n\r\n{}\r\n", sum.trim_end().to_uppercase()),
+    )
+    .unwrap();
+    assert_eq!(
+        run(&["sum", "sha256", "-check", manifest], b"abc"),
+        ("-: OK\n".into(), true)
+    );
+    // The manifest and a listed file cannot both be read from stdin.
+    assert!(!run(&["sum", "sha256", "-check"], sum.as_bytes()).1);
+    assert!(!run(&["sum", "sha256", "-", "-"], b"abc").1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sum_rejects_malformed_records_and_invalid_modes() {
+    let digest = "0".repeat(64);
+    for bad in [
+        String::new(),
+        "# no records\n".into(),
+        "1234  file".into(),
+        format!("{digest}  "),
+        format!("{digest} xfile"),
+        format!("{digest}  a\0b"),
+        format!("\\{digest}  illegal\\q"),
+        format!("{}é  a", "0".repeat(63)),
+        format!("{}  a", "z".repeat(64)),
+        "x".repeat(1024 * 1024 + 1),
+    ] {
+        let (out, err, ok) = run_capture(&["sum", "sha256", "-c"], bad.as_bytes());
+        assert!(!ok && out.is_empty() && err.contains("checksum"), "{err}");
+    }
+    for args in [
+        &["sum", "shake128"][..],
+        &["sum", "sha256", "-quiet"],
+        &["sum", "sha256", "-check", "-binary"],
+        &["sum", "sha256", "-check", "-", "-"],
+        &["sum", "sha256", "-check", "-out", "-"],
+    ] {
+        assert!(!run(args, b"").1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn sum_handles_escaped_paths_and_unterminated_lines() {
+    let path = std::env::temp_dir().join(format!("pc_sum_{}_\n\r\\_end ", std::process::id()));
+    let file = path.to_str().unwrap();
+    std::fs::write(file, b"abc").unwrap();
+    let (sum, ok) = run(&["sum", "blake3", file], b"");
+    assert!(ok && sum.starts_with('\\') && sum.contains("\\n\\r\\\\_end "));
+    let (out, err, ok) = run_capture(
+        &["sum", "blake3", "-check", "-"],
+        sum.trim_end_matches('\n').as_bytes(),
+    );
+    assert!(
+        ok && out.lines().count() == 1 && out.ends_with(": OK\n"),
+        "{out} {err}"
+    );
+    let (raw, ok) = run(&["sum", "blake3", "-zero", file], b"");
+    assert!(ok && raw.ends_with(&format!("  {file}\0")));
+    assert!(run(&["sum", "blake3", "-check", "-zero"], raw.as_bytes()).1);
+    std::fs::remove_file(file).unwrap();
 }
 
 #[test]
@@ -6696,6 +6812,7 @@ fn cli_rejects_unknown_options_and_reports_help_before_io() {
     for command in [
         "hash",
         "dgst",
+        "sum",
         "mac",
         "kdf",
         "enc",
@@ -6740,6 +6857,7 @@ fn cli_subcommand_table_help() {
     // surface so a rename or accidental removal is caught here.
     for sub in [
         "hash",
+        "sum",
         "mac",
         "kdf",
         "enc",

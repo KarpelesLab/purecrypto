@@ -35,3 +35,19 @@ for cert in ca.crt x509.crt; do
     openssl verify -CAfile ca/root.crt -verify_ip 127.0.0.1 "$cert"
     openssl verify -CAfile ca/root.crt -verify_ip ::1 "$cert"
 done
+
+# GNU untagged format, including names that need escaping and the binary flag.
+files=('a plain file' $'new\nline' $'windows\\path')
+for file in "${files[@]}"; do printf 'message\0bytes' > "$file"; done
+for flag in '' -b -z; do
+    sha256sum ${flag:+"$flag"} -- "${files[@]}" > GNU
+    "$pc" sum sha256 ${flag:+"$flag"} -- "${files[@]}" > pure
+    cmp GNU pure
+    if [[ $flag == -z ]]; then
+        "$pc" sum sha256 -c -z -quiet GNU
+    else
+        "$pc" sum sha256 -c -quiet GNU
+        sha256sum -c --quiet pure
+    fi
+done
+echo 'GNU SHA-256 checksums match'
