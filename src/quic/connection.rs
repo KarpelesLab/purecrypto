@@ -6845,7 +6845,7 @@ impl QuicConnection {
                     //    (the packet-threshold rule keys off it), and skip it
                     //    otherwise: nothing it reads has changed, so it would
                     //    find nothing a previous pass (or the loss timer,
-                    //    which `on_ack_received` just re-armed) did not.
+                    //    which is still armed) did not.
                     //    A packet can carry ~240 minimal duplicate ACK
                     //    frames; each used to cost a full loss-detection
                     //    pass and a persistent-congestion evaluation.
@@ -11380,6 +11380,7 @@ mod tests {
         s.dispatch_frames(Level::OneRtt, 1, &ack_of(500))
             .expect("first ACK");
         let after_first = s.endpoint.loss.detect_lost_visits;
+        let history_visits = s.endpoint.loss.lost_history_visits;
         assert!(after_first > 0, "the first ACK runs loss detection");
         assert!(
             !s.endpoint.loss.per_space[app as usize]
@@ -11396,6 +11397,10 @@ mod tests {
         assert_eq!(
             s.endpoint.loss.detect_lost_visits, after_first,
             "duplicate ACK frames must not rerun loss detection"
+        );
+        assert_eq!(
+            s.endpoint.loss.lost_history_visits, history_visits,
+            "nor look at the packets already declared lost"
         );
         // An ACK that does advance `largest_acked` still runs it.
         s.dispatch_frames(Level::OneRtt, 3, &ack_of(900))

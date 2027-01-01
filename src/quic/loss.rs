@@ -24,7 +24,7 @@
 //! connection refreshes before the timer is recomputed.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use core::ops::RangeInclusive;
 use core::time::Duration;
@@ -55,6 +55,13 @@ pub(crate) const PTO_BACKOFF_CAP: u32 = 16;
 /// MAY send up to two full-sized datagrams containing ack-eliciting
 /// packets". RFC 9002 §7.5 exempts these from the congestion window.
 pub(crate) const K_PTO_PROBES: u8 = 2;
+
+/// Most entries [`LossState::lost_history`] holds. How many packets are
+/// declared lost, and how far back the history reaches (the peer's
+/// `max_ack_delay` scales the persistent-congestion duration), are both up
+/// to the peer, so the history needs a cap of its own. Past it the history
+/// is thinned rather than truncated ([`LossState::remember_lost`]).
+const MAX_LOST_HISTORY: usize = 4096;
 
 /// RFC 9000 §13.3: retransmit the original sequence, even if the issuer has
 /// since requested another rotation. The ID and token live in the local pool.
@@ -277,7 +284,7 @@ pub(crate) struct LossState {
     /// packet threshold keeps the oldest in-flight packet within a few
     /// packet numbers of the largest acknowledged one, and the history is
     /// time-bounded, which keeps this short.
-    acked_send_times: Vec<AckedSpan>,
+    acked_send_times: VecDeque<AckedSpan>,
     /// Packets declared lost by earlier batches that could still be the
     /// older edge of a persistent-congestion period. The reference §B.8
     /// judges each `DetectAndRemoveLostPackets` batch on its own, but a
@@ -287,7 +294,9 @@ pub(crate) struct LossState {
     /// history and the new batch. [`Self::prune_lost_history`] keeps it to
     /// packets sent within twice [`Self::persistent_congestion_duration`]
     /// and after the last declaration, so a period is declared once.
-    lost_history: Vec<LostRecord>,
+    /// Ordered by send time, so what has aged out is always a prefix, and
+    /// at most [`MAX_LOST_HISTORY`] long.
+    lost_history: VecDeque<LostRecord>,
     /// When persistent congestion was last declared. Packets sent before it
     /// belong to that period, which has been acted on.
     persistent_congestion_declared: Option<Duration>,
@@ -298,6 +307,10 @@ pub(crate) struct LossState {
     /// so tests can pin down the cost of loss detection per ACK.
     #[cfg(test)]
     pub(crate) detect_lost_visits: u64,
+    /// Test-only: [`Self::lost_history`] entries [`Self::prune_lost_history`]
+    /// has examined, so tests can pin down what the history costs per ACK.
+    #[cfg(test)]
+    pub(crate) lost_history_visits: u64,
 }
 
 /// The connection-level facts RFC 9002 Appendix A reads while arming the
@@ -356,12 +369,14 @@ impl LossState {
             ],
             probe_space: None,
             probe_credit: 0,
-            acked_send_times: Vec::new(),
-            lost_history: Vec::new(),
+            acked_send_times: VecDeque::new(),
+            lost_history: VecDeque::new(),
             persistent_congestion_declared: None,
             ctx: LossContext::default(),
             #[cfg(test)]
             detect_lost_visits: 0,
+            #[cfg(test)]
+            lost_history_visits: 0,
         }
     }
 
@@ -515,6 +530,14 @@ impl LossState {
             None => frame_largest,
         });
 
+        // §A.7: "Nothing to do if there are no newly acked packets." The
+        // peer decides how many such ACK frames it sends, and a packet holds
+        // some 240 of them, so they must not cost more than the lookups
+        // above.
+        if newly_acked.is_empty() {
+            return newly_acked;
+        }
+
         // RTT sample: §A.7 step "If the largest acknowledged is newly
         // acked and at least one ack-eliciting packet was newly acked".
         let largest_newly_acked_sent = newly_acked
@@ -551,15 +574,13 @@ impl LossState {
         // acknowledged but whose Handshake packets were not keeps backing
         // off, so the anti-deadlock probes do not hammer an amplification-
         // limited server.
-        if !newly_acked.is_empty() {
-            if space == PnSpaceId::Handshake {
-                self.ctx.peer_handshake_acked = true;
-            }
-            if self.peer_completed_address_validation() {
-                self.pto_count = 0;
-            }
-            self.clear_probe();
+        if space == PnSpaceId::Handshake {
+            self.ctx.peer_handshake_acked = true;
         }
+        if self.peer_completed_address_validation() {
+            self.pto_count = 0;
+        }
+        self.clear_probe();
 
         // §A.7 final step: re-arm loss-detection timer.
         self.set_loss_detection_timer(now);
@@ -752,17 +773,21 @@ impl LossState {
         // §7.6.2 span pre-check: the period's edges are two ack-eliciting
         // losses sent after `floor` at least `duration` apart, so when the
         // earliest and the latest candidate edge are closer than that no
-        // pair can be. One O(history + batch) pass settles the overwhelmingly
-        // common case — every loss batch of an ordinarily lossy path — before
-        // anything is gathered or sorted.
+        // pair can be. Looking at the two ends of the (ordered) history and
+        // at the batch settles the overwhelmingly common case — every loss
+        // batch of an ordinarily lossy path — before anything is gathered or
+        // sorted.
         let (mut earliest, mut latest) = (Duration::MAX, Duration::ZERO);
-        let edges = self
-            .lost_history
-            .iter()
-            .filter(|r| r.ack_eliciting)
-            .map(|r| r.time_sent)
-            .chain(lost.iter().filter(|p| p.ack_eliciting).map(|p| p.time_sent))
-            .filter(|&t| t > floor);
+        let is_edge = |r: &&LostRecord| r.ack_eliciting && r.time_sent > floor;
+        let edges = [
+            self.lost_history.iter().find(is_edge),
+            self.lost_history.iter().rev().find(is_edge),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|r| r.time_sent)
+        .chain(lost.iter().filter(|p| p.ack_eliciting).map(|p| p.time_sent))
+        .filter(|&t| t > floor);
         for t in edges {
             earliest = earliest.min(t);
             latest = latest.max(t);
@@ -809,7 +834,7 @@ impl LossState {
         // packet-number space packet-number order is send order, so each
         // space's in-flight send times come out sorted as well (checked —
         // a clock that is not monotonic is tolerated, not relied upon).
-        let acked: &[AckedSpan] = &self.acked_send_times;
+        let acked = &self.acked_send_times;
         let outstanding: [Vec<Duration>; 3] = core::array::from_fn(|i| {
             let mut v: Vec<Duration> = self.per_space[i]
                 .sent_packets
@@ -870,39 +895,92 @@ impl LossState {
     /// ([`Self::in_persistent_congestion`]), then folds it into that history
     /// — or, once persistent congestion is established, clears the history
     /// and records the declaration, so one period collapses the window
-    /// once. Returns whether the caller must collapse it.
+    /// once. Returns whether the caller must collapse it. An empty batch is
+    /// no loss event (§A.7) and decides nothing.
     pub(crate) fn record_lost_batch(
         &mut self,
         space: PnSpaceId,
         lost: &[SentPacket],
         now: Duration,
     ) -> bool {
+        if lost.is_empty() {
+            return false;
+        }
         self.prune_lost_history(now);
         let established = self.in_persistent_congestion(lost);
         if established {
             self.lost_history.clear();
             self.persistent_congestion_declared = Some(now);
         } else {
-            self.lost_history.extend(lost.iter().map(|p| LostRecord {
-                time_sent: p.time_sent,
-                space,
-                ack_eliciting: p.ack_eliciting,
-            }));
+            self.remember_lost(space, lost);
             self.prune_lost_history(now);
         }
         established
+    }
+
+    /// Adds `lost` to [`Self::lost_history`], keeping it in send-time order
+    /// and within [`MAX_LOST_HISTORY`] entries.
+    ///
+    /// An overfull history loses evenly spaced entries, never the oldest or
+    /// the newest: those are the edges a persistent-congestion period is
+    /// measured between, and a loss missing from the middle can only make
+    /// [`Self::in_persistent_congestion`] see more progress between its
+    /// neighbours, not less, so thinning never declares a period the full
+    /// history would not have.
+    fn remember_lost(&mut self, space: PnSpaceId, lost: &[SentPacket]) {
+        // Within a space packets are declared lost in send order; only a
+        // batch from another space (or a clock that stepped back) can
+        // interleave with what is already recorded.
+        let newest = self
+            .lost_history
+            .back()
+            .map_or(Duration::ZERO, |r| r.time_sent);
+        let in_order =
+            lost[0].time_sent >= newest && lost.is_sorted_by_key(|p: &SentPacket| p.time_sent);
+        self.lost_history.extend(lost.iter().map(|p| LostRecord {
+            time_sent: p.time_sent,
+            space,
+            ack_eliciting: p.ack_eliciting,
+        }));
+        if !in_order {
+            self.lost_history
+                .make_contiguous()
+                .sort_by_key(|r| r.time_sent);
+        }
+        let len = self.lost_history.len();
+        if len > MAX_LOST_HISTORY {
+            // Down to half the cap, so this runs once per `MAX / 2` losses.
+            let step = len.div_ceil(MAX_LOST_HISTORY / 2);
+            let mut i = 0usize;
+            self.lost_history.retain(|_| {
+                let keep = i.is_multiple_of(step) || i + 1 == len;
+                i += 1;
+                keep
+            });
+        }
     }
 
     /// Drops the recorded losses that can no longer be the older edge of a
     /// persistent-congestion period: packets sent more than twice
     /// [`Self::persistent_congestion_duration`] ago (a period reaching `now`
     /// is established by newer losses alone) or before the last declaration.
+    /// Those are a prefix of the history, so each entry is looked at once
+    /// when it goes, plus one per call.
     fn prune_lost_history(&mut self, now: Duration) {
         let horizon = now.saturating_sub(self.persistent_congestion_duration().saturating_mul(2));
         let floor = self
             .persistent_congestion_declared
             .map_or(horizon, |declared| horizon.max(declared));
-        self.lost_history.retain(|r| r.time_sent > floor);
+        while let Some(oldest) = self.lost_history.front() {
+            #[cfg(test)]
+            {
+                self.lost_history_visits += 1;
+            }
+            if oldest.time_sent > floor {
+                break;
+            }
+            self.lost_history.pop_front();
+        }
     }
 
     /// Records the send time of an acknowledged packet in
@@ -911,12 +989,12 @@ impl LossState {
     /// last span or starts a new one; an older packet acknowledged late
     /// either already lies within a span or becomes a span of its own.
     fn record_acked_send_time(&mut self, time_sent: Duration) {
-        match self.acked_send_times.last_mut() {
+        match self.acked_send_times.back_mut() {
             Some(span) if time_sent >= span.last => {
                 if time_sent - span.last < K_GRANULARITY {
                     span.last = time_sent;
                 } else {
-                    self.acked_send_times.push(AckedSpan {
+                    self.acked_send_times.push_back(AckedSpan {
                         first: time_sent,
                         last: time_sent,
                     });
@@ -936,7 +1014,7 @@ impl LossState {
                     );
                 }
             }
-            None => self.acked_send_times.push(AckedSpan {
+            None => self.acked_send_times.push_back(AckedSpan {
                 first: time_sent,
                 last: time_sent,
             }),
@@ -953,7 +1031,7 @@ impl LossState {
             .per_space
             .iter()
             .filter_map(|ps| ps.sent_packets.values().next().map(|p| p.time_sent))
-            .chain(self.lost_history.iter().map(|r| r.time_sent))
+            .chain(self.lost_history.front().map(|r| r.time_sent))
             .min();
         match oldest {
             Some(t) => {
@@ -1366,6 +1444,68 @@ mod tests {
         assert!(s.detect_lost(app, ms(110)).is_empty());
         assert_eq!(s.detect_lost_visits, 1, "only packet 5 is eligible");
         assert_eq!(s.per_space[app as usize].sent_packets.len(), 2);
+    }
+
+    /// The peer chooses how many packets to leave unacknowledged and how
+    /// many ACK frames to send (some 240 fit in one packet), so what an ACK
+    /// frame costs must not depend on how much has been lost: every frame,
+    /// duplicates included, used to walk the whole, uncapped history twice.
+    #[test]
+    fn ack_frames_do_not_walk_the_lost_history() {
+        let app = PnSpaceId::Application;
+        let mut s = state_with_rtt_sample();
+        // The longest `max_ack_delay` a peer may advertise (RFC 9000 §18.2)
+        // keeps losses on record for over a minute and a half.
+        s.set_peer_params(ms(16_383), 3);
+        let (mut pn, mut t) = (0u64, 200u64);
+        // 20 000 packets; the peer acknowledges every hundredth.
+        for _ in 0..200 {
+            for _ in 0..100 {
+                pn += 1;
+                t += 1;
+                s.on_packet_sent(app, mk_packet(pn, true, true, ms(t)));
+            }
+            let acked = s.on_ack_received(app, &[pn..=pn], Duration::ZERO, ms(t + 50));
+            assert_eq!(acked.len(), 1);
+            let lost = s.detect_lost(app, ms(t + 50));
+            assert!(lost.len() >= 97);
+            assert!(!s.record_lost_batch(app, &lost, ms(t + 50)));
+            assert!(s.lost_history.len() <= MAX_LOST_HISTORY);
+        }
+        assert!(
+            s.lost_history.len() > MAX_LOST_HISTORY / 4,
+            "test premise: a long history, got {}",
+            s.lost_history.len()
+        );
+        assert!(s.lost_history.iter().is_sorted_by_key(|r| r.time_sent));
+
+        // A packet's worth of ACK frames that acknowledge nothing new.
+        let before = s.lost_history_visits;
+        for _ in 0..240 {
+            let acked = s.on_ack_received(app, &[pn..=pn], Duration::ZERO, ms(t + 60));
+            assert!(acked.is_empty());
+        }
+        assert_eq!(s.lost_history_visits, before, "duplicates look at nothing");
+
+        // And frames that each acknowledge one more packet: one look each,
+        // to find that nothing has aged out.
+        for _ in 0..240 {
+            pn += 1;
+            s.on_packet_sent(app, mk_packet(pn, true, true, ms(t + 60)));
+        }
+        let first = pn - 239;
+        for p in first..=pn {
+            let acked = s.on_ack_received(app, &[p..=p], Duration::ZERO, ms(t + 90));
+            assert_eq!(acked.len(), 1);
+            let lost = s.detect_lost(app, ms(t + 90));
+            assert!(p == first || lost.is_empty());
+            let _ = s.record_lost_batch(app, &lost, ms(t + 90));
+        }
+        assert!(
+            s.lost_history_visits - before <= 240 + 8,
+            "{} entries examined for 240 ACK frames",
+            s.lost_history_visits - before
+        );
     }
 
     /// Test 1 — RFC 9002 §6.2.2: `pto = smoothed_rtt + max(4 × rttvar,
@@ -2238,6 +2378,49 @@ mod tests {
             .count();
         assert!(within >= 3, "test premise: the horizon keeps most of them");
         assert_eq!(s.lost_history.len(), within);
+        assert!(
+            s.lost_history.iter().is_sorted_by_key(|r| r.time_sent),
+            "batches from two spaces interleave in send order"
+        );
+    }
+
+    /// Capping the history must not hide a period from §7.6: a burst far
+    /// larger than the cap is lost in one batch, and a later batch with a
+    /// single packet supplies the other edge. The history gives up entries
+    /// in between, never the oldest.
+    #[test]
+    fn persistent_congestion_survives_a_thinned_history() {
+        let app = PnSpaceId::Application;
+        let mut s = state_with_rtt_sample();
+        const BURST: u64 = 2 * MAX_LOST_HISTORY as u64 + 1000;
+        for pn in 1..=BURST {
+            let at = ms(200) + Duration::from_micros(20 * pn);
+            s.on_packet_sent(app, mk_packet(pn, true, true, at));
+        }
+        for (pn, t) in [(1, 1395), (2, 1400), (3, 1410), (4, 1420)] {
+            s.on_packet_sent(app, mk_packet(BURST + pn, true, true, ms(t)));
+        }
+        let ack = |s: &mut LossState, pn: u64, now: u64| {
+            let pn = BURST + pn;
+            let acked = s.on_ack_received(app, &[pn..=pn], Duration::ZERO, ms(now));
+            assert_eq!(acked.len(), 1);
+            let lost = s.detect_lost(app, ms(now));
+            (lost.len() as u64, s.record_lost_batch(app, &lost, ms(now)))
+        };
+        assert_eq!(ack(&mut s, 2, 1500), (BURST, false), "the burst alone");
+        assert!(s.lost_history.len() <= MAX_LOST_HISTORY);
+        assert_eq!(
+            s.lost_history.front().map(|r| r.time_sent),
+            Some(ms(200) + Duration::from_micros(20)),
+            "the oldest loss stays"
+        );
+        assert_eq!(
+            s.lost_history.back().map(|r| r.time_sent),
+            Some(ms(200) + Duration::from_micros(20 * BURST)),
+            "and so does the newest"
+        );
+        assert_eq!(ack(&mut s, 4, 1520), (1, true), "the 1395 ms packet");
+        assert!(s.lost_history.is_empty());
     }
 
     /// The loss history and the acknowledged-send-time record it pins are
