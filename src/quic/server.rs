@@ -307,7 +307,20 @@ pub struct QuicServer {
     /// parsed (RFC 9000 §17.3 does not encode it on the wire).
     local_cids: LocalCidSource,
     next_id: u64,
+    /// The clock Retry tokens are stamped with and checked against, in UNIX
+    /// seconds: the host's ([`Self::set_now_secs`]) once it has supplied
+    /// one, the system clock as of the last long-header datagram until then.
     now_secs: u64,
+    /// True while `now_secs` is the host's and must be left alone.
+    host_clock: bool,
+}
+
+/// The system clock in UNIX seconds, or 0 — the engine's "no clock" value —
+/// when it reads earlier than the epoch.
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Bound on the closed-connection reports kept for [`QuicServer::drain_closed`].
@@ -382,6 +395,7 @@ impl QuicServer {
             local_cids: LocalCidSource::random(),
             next_id: 0,
             now_secs: 0,
+            host_clock: false,
         })
     }
 
@@ -515,13 +529,24 @@ impl QuicServer {
         }
     }
 
-    /// Sets the coarse wall-clock seconds source used for Retry-token minting
-    /// (see [`QuicConnection::set_now_secs`]), propagated to every connection.
+    /// Supplies the clock Retry tokens are stamped with and checked against
+    /// (see [`QuicConnection::set_now_secs`]), propagated to every
+    /// connection. Calling this is optional: by default the server reads the
+    /// system clock for itself as datagrams arrive, which is what
+    /// [`QuicConfig::require_retry`] needs.
     ///
-    /// Until this has been called with a nonzero value,
-    /// [`QuicConfig::require_retry`] is not enforced: connections are
-    /// accepted on their first Initial, without a Retry.
+    /// Once this has been called with a nonzero value the server uses that
+    /// value, unchanged, until the next call. The host then has to keep two
+    /// properties the system clock has by itself, or tokens are accepted
+    /// again long after their 30 seconds: the value must be *absolute* (UNIX
+    /// time, never seconds since process start, which repeat after a restart
+    /// and across processes sharing the
+    /// [`retry_secret`](crate::quic::QuicConfig::retry_secret)), and it must
+    /// *advance*, i.e. be set again before every [`Self::recv`].
+    ///
+    /// Passing 0 hands the clock back to the server.
     pub fn set_now_secs(&mut self, secs: u64) {
+        self.host_clock = secs != 0;
         self.now_secs = secs;
         for h in self.conns.values_mut() {
             h.conn.set_now_secs(secs);
@@ -569,6 +594,12 @@ impl QuicServer {
                 self.push_pending(from, EcnCodepoint::NotEct, vn);
                 self.version_negotiations = self.version_negotiations.saturating_add(1);
                 return Ok(());
+            }
+            // Only an Initial (always a long header) reaches the Retry-token
+            // checks, so this is where the clock behind them has to be
+            // current; `accept` and `feed` hand it to the connection.
+            if !self.host_clock {
+                self.now_secs = unix_now_secs();
             }
             // A version we offer — the full type-aware parse is valid.
             let hdr = match LongHeader::parse(datagram) {
@@ -860,6 +891,9 @@ impl QuicServer {
     fn feed(&mut self, id: u64, from: SocketAddr, ecn: EcnCodepoint, datagram: &[u8]) {
         let (wanted, prev_routes) = match self.conns.get_mut(&id) {
             Some(h) => {
+                if !self.host_clock {
+                    h.conn.set_now_secs(self.now_secs);
+                }
                 // Per-packet decode/auth errors are non-fatal: drop the bad
                 // packet, keep the connection (RFC 9000 §5.2). A *fatal*
                 // error — one raised by a packet that authenticated, so a
@@ -2134,9 +2168,17 @@ mod server_tests {
 
     const RETRY_RESET_KEY: [u8; 32] = [0x61; 32];
 
-    /// A router whose connections require a Retry (RFC 9000 §8.1.2).
+    /// A router whose connections require a Retry (RFC 9000 §8.1.2), on a
+    /// host-supplied clock.
     fn retry_server() -> QuicServer {
-        let mut srv = QuicServer::with_reset_key(RETRY_RESET_KEY, || {
+        let mut srv = clockless_retry_server();
+        srv.set_now_secs(1_000);
+        srv
+    }
+
+    /// The same, from a host that supplies no clock.
+    fn clockless_retry_server() -> QuicServer {
+        QuicServer::with_reset_key(RETRY_RESET_KEY, || {
             Ok(QuicConfig {
                 tls: server_identity().0,
                 transport_params: tp(),
@@ -2145,9 +2187,7 @@ mod server_tests {
                 ..QuicConfig::default()
             })
         })
-        .expect("server build");
-        srv.set_now_secs(1_000);
-        srv
+        .expect("server build")
     }
 
     /// Sends the client's first Initial and hands it the Retry that comes
@@ -2168,6 +2208,95 @@ mod server_tests {
         c.feed_datagram_from(addr(443), &retry).unwrap();
         assert!(c.retry_used());
         retry_scid
+    }
+
+    /// Without a clock from the host the router reads the system's, so
+    /// `require_retry` is enforced and tokens age against real time. It used
+    /// to stay at the "no clock" value, which silently turned Retry off.
+    #[test]
+    fn retry_tokens_use_the_system_clock_by_default() {
+        let (_, cert) = server_identity();
+        let mut srv = clockless_retry_server();
+        let mut c = client(&cert);
+        let ca = addr(43500);
+        let before = unix_now_secs();
+        let scid = exchange_retry(&mut srv, &mut c, ca);
+        assert!((before..=unix_now_secs()).contains(&srv.now_secs));
+
+        // Tokens minted at a given time, presented to the router now.
+        let mut redeem = |minted_at: u64| {
+            let token = crate::quic::retry::mint(
+                &[0x62; 32],
+                &crate::quic::retry::encode_addr(&ca),
+                &[0x11; 8],
+                scid.as_slice(),
+                QUIC_V1,
+                minted_at,
+            );
+            // The clock is read for this datagram, not kept from the last.
+            srv.now_secs = minted_at;
+            srv.recv(ca, EcnCodepoint::NotEct, &initial_with_token(&scid, &token))
+                .unwrap();
+            assert!(srv.now_secs >= before);
+            srv.conns[&0].conn.is_address_validated()
+        };
+        assert!(!redeem(before - 60), "a minute old: expired");
+        assert!(redeem(unix_now_secs()), "fresh");
+
+        // And a whole handshake works with nothing configured.
+        let mut srv = clockless_retry_server();
+        let mut c = client(&cert);
+        drive_router(&mut srv, &mut c, ca);
+        assert!(c.retry_used());
+    }
+
+    /// A clock the host supplied is used as is, however far it is from the
+    /// system's, until the host sets another value or hands it back.
+    #[test]
+    fn host_supplied_retry_clock_is_never_overridden() {
+        let (_, cert) = server_identity();
+        let mut srv = retry_server(); // at 1_000
+        let mut c = client(&cert);
+        let ca = addr(43510);
+        // Minted at 1_000 and redeemed at 1_000: under the system clock the
+        // token would be decades old.
+        exchange_retry(&mut srv, &mut c, ca);
+        drive_router(&mut srv, &mut c, ca);
+        assert!(c.is_handshake_complete() && c.retry_used());
+        assert_eq!(srv.now_secs, 1_000);
+
+        // The host's clock is also the one that expires tokens.
+        let mut srv = retry_server();
+        let mut c = client(&cert);
+        exchange_retry(&mut srv, &mut c, ca);
+        srv.set_now_secs(1_000 + crate::quic::retry::MAX_TOKEN_AGE_SECS + 1);
+        srv.recv(ca, EcnCodepoint::NotEct, &c.pop_datagram())
+            .unwrap();
+        assert!(srv.poll_transmit().is_none(), "expired token, no answer");
+
+        // 0 gives the clock back to the router.
+        srv.set_now_secs(0);
+        srv.recv(ca, EcnCodepoint::NotEct, &client(&cert).pop_datagram())
+            .unwrap();
+        assert!(srv.now_secs > 1_000_000_000);
+    }
+
+    /// A 1200-byte datagram holding an Initial for `dcid` with `token` and
+    /// an undecryptable payload: enough to reach the token check.
+    fn initial_with_token(dcid: &ConnectionId, token: &[u8]) -> Vec<u8> {
+        let payload = MIN_INITIAL_DATAGRAM;
+        let (mut pkt, _) = crate::quic::pkt::build_long_header(
+            LongType::Initial,
+            QuicVersion::V1,
+            dcid.as_slice(),
+            &[0x22; 8],
+            token,
+            0,
+            1,
+            payload as u64 + 1,
+        );
+        pkt.resize(pkt.len() + payload, 0x33);
+        pkt
     }
 
     /// A 1-RTT-shaped datagram addressed to `dcid`.

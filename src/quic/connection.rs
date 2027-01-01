@@ -211,11 +211,10 @@ pub struct QuicConfig {
     /// echo a server-minted token (RFC 9000 §8.1.2). Defaults to `false`.
     ///
     /// **Requires a clock.** Retry tokens are time-bounded (30-second
-    /// lifetime) and the engine has no implicit time source: the server
-    /// MUST call [`QuicConnection::set_now_secs`] (or
-    /// [`QuicServer::set_now_secs`](crate::quic::QuicServer::set_now_secs))
-    /// with a nonzero, monotonically non-decreasing seconds value before
-    /// feeding datagrams, and keep it updated.
+    /// lifetime). A [`QuicServer`](crate::quic::QuicServer) reads the system
+    /// clock on its own. A standalone [`QuicConnection`] has no implicit time
+    /// source: the host MUST call [`QuicConnection::set_now_secs`] with the
+    /// current UNIX time before every datagram it feeds.
     ///
     /// **Without a clock this setting is not enforced.** While the clock
     /// is unset (`now_secs == 0`) no Retry is emitted and no token is
@@ -881,7 +880,7 @@ pub struct QuicConnection {
     /// Remote CID pool — CIDs the peer issued to us. Initialized after
     /// the handshake (peer's first long-header SCID becomes seq=0).
     cid_remote: Option<CidPool>,
-    /// Monotonic seconds counter used for retry-token timestamping, set by
+    /// UNIX time in seconds, used for retry-token timestamping and set by
     /// the caller via [`Self::set_now_secs`]. `0` means "no clock
     /// configured" and disables the stateless-Retry path: no token is
     /// minted or accepted, and `require_retry` is not enforced (see
@@ -1649,13 +1648,21 @@ impl QuicConnection {
         self.peer_addr_validated = true;
     }
 
-    /// Sets the monotonic seconds counter used for retry-token
-    /// timestamping. Production servers should pass the wall-clock
-    /// seconds since process start, OR
-    /// `std::time::SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()`,
-    /// before calling [`Self::feed_datagram`] / [`Self::pop_datagram`],
-    /// and keep it updated (re-set it before each feed) so token expiry
-    /// is enforced against real elapsed time.
+    /// Sets the clock Retry tokens are stamped with and checked against: the
+    /// current UNIX time in seconds,
+    /// `std::time::SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()`.
+    /// Set it again before every [`Self::feed_datagram`]: a token expires
+    /// only as far as this value advances, so one that is set once and then
+    /// left alone accepts the same token forever.
+    ///
+    /// The value must be absolute. Seconds since process start repeat after
+    /// every restart, and in every other process sharing the
+    /// [`QuicConfig::retry_secret`], and each time they do, tokens minted at
+    /// the same reading before are accepted again.
+    ///
+    /// A connection hosted by a [`QuicServer`](crate::quic::QuicServer) is
+    /// given the router's clock; set that one instead
+    /// ([`QuicServer::set_now_secs`](crate::quic::QuicServer::set_now_secs)).
     ///
     /// The default value 0 means "no clock configured" and disables the
     /// stateless-Retry path: with `now_secs == 0` the server neither emits

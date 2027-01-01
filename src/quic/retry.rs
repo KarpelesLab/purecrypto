@@ -17,7 +17,7 @@
 //!   scid_len           (1 byte)    -- 0..=20
 //!   scid_bytes         (scid_len)  -- the SCID of the Retry packet we sent
 //!   version_be         (4 bytes)   -- the QUIC version the Retry was sent in
-//!   timestamp_be       (8 bytes)   -- u64 seconds since server start (big-endian)
+//!   timestamp_be       (8 bytes)   -- u64 seconds of the server's clock (big-endian)
 //!   tag                (16 bytes)  -- HMAC-SHA256( retry_secret, body )[..16]
 //! ```
 //!
@@ -40,9 +40,9 @@
 //! ## Lifetime
 //!
 //! Tokens older than [`MAX_TOKEN_AGE_SECS`] (30 seconds) are
-//! rejected even if the HMAC is valid. The server picks a monotonic
-//! `now_secs` reading (e.g. seconds since the engine started) and threads
-//! it through both [`mint`] and [`validate`]. A 30-second window is short
+//! rejected even if the HMAC is valid. The server threads its clock reading
+//! `now_secs` through both [`mint`] and [`validate`] (see *Clock
+//! requirement* below). A 30-second window is short
 //! enough that an attacker who somehow exfiltrates a token cannot replay
 //! it indefinitely, yet long enough that a slow legitimate client doesn't
 //! get bounced — a Retry token is redeemed by the very next flight, one
@@ -51,6 +51,22 @@
 //! would need a longer life; this engine issues none.)
 //!
 //! ## Clock requirement
+//!
+//! The comparison of the token's timestamp with `now_secs` is the *only*
+//! freshness rule, so it is worth exactly as much as the clock behind it.
+//! `now_secs` must be **absolute** and must **advance**: seconds since the
+//! UNIX epoch, read anew for every datagram.
+//!
+//! * A process-relative clock ("seconds since start") runs through the same
+//!   values again after every restart, and in every sibling process sharing
+//!   the `retry_secret`. A token minted at uptime `t` is then valid again
+//!   whenever such a clock passes `[t, t + 30]`, and its cleartext timestamp
+//!   says when that is.
+//! * A clock set once and never updated keeps `now_secs - timestamp` at
+//!   zero, so tokens never expire.
+//!
+//! Neither can be detected here. [`QuicServer`](crate::quic::QuicServer)
+//! therefore reads the system clock itself unless the host supplies one.
 //!
 //! `now_secs == 0` is the engine's "no clock configured" sentinel (the
 //! connection's counter defaults to 0 until
