@@ -261,6 +261,28 @@ fn a_torn_ledger_row_stops_the_next_record() {
     assert_eq!(ca.read("revoked.jsonl"), row);
 }
 
+#[test]
+fn crl_reports_its_next_update() {
+    use purecrypto::x509::CertificateRevocationList;
+    let ca = Ca::new("nextupdate");
+    for args in [&["crl", "-days", "7"][..], &["crl", "-out", "-"]] {
+        let out = ca.output(args, "");
+        assert!(out.status.success());
+        let (stdout, stderr) = (out.stdout, out.stderr);
+        let crl = CertificateRevocationList::from_pem(&ca.read("crl.pem")).unwrap();
+        // With `-out -` stdout carries the PEM and nothing else.
+        let report = if args.contains(&"-out") {
+            assert_eq!(stdout, crl.to_pem().as_bytes());
+            stderr
+        } else {
+            stdout
+        };
+        let next = crl.next_update().unwrap().unwrap();
+        let want = format!("0 revocations, nextUpdate {})", next.as_str());
+        assert!(String::from_utf8(report).unwrap().contains(&want), "{want}");
+    }
+}
+
 /// A truncated ledger, or one restored from an old backup, is still
 /// well-formed. Signing from it would publish a newer CRL that un-revokes
 /// what the previous one revoked.

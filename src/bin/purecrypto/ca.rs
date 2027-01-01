@@ -1158,6 +1158,7 @@ fn run_crl(args: Args) {
             ))
         });
     let next_update = Time::from_unix(next_update_unix);
+    let valid_until = next_update.as_str().to_string();
     let mut b = CrlBuilder::with_issuer_der(issuer, this_update, Some(next_update))
         .unwrap_or_else(|e| die(format!("bad CA subject: {e}")));
 
@@ -1201,13 +1202,18 @@ fn run_crl(args: Args) {
         .unwrap_or_else(|e| die(format!("cannot sign CRL: {e}")));
     let pem = crl.to_pem();
     replace_state_file(&ca.crl_pem(), &pem);
+    // nextUpdate is how long relying parties may go by this list: say which
+    // date the default (or `-days`) came to.
+    let summary = format!(
+        "wrote {} (CRL number {crl_number}, {emitted} revocations, nextUpdate {valid_until})",
+        ca.crl_pem().display(),
+    );
     if let Some(out) = args.value("-out") {
         write_output(Some(out), pem.as_bytes());
+        // `-out -` puts the PEM on stdout; keep that clean.
+        eprintln!("{summary}");
     } else {
-        println!(
-            "wrote {} (CRL number {crl_number}, {emitted} revocations)",
-            ca.crl_pem().display(),
-        );
+        println!("{summary}");
     }
 }
 

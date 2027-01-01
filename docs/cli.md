@@ -789,7 +789,12 @@ CRL, and `ca crl` refuses to sign a list that lacks a serial the current
 again with `ca revoke -serial N -force`.
 
 `ca crl` emits a CRL carrying a monotonic `cRLNumber` from `DIR/crlnumber`.
-The same CA-certificate and key checks as `x509 -req` apply.
+The same CA-certificate and key checks as `x509 -req` apply. The command
+prints the list's `nextUpdate`, which `-days` sets (365 days by default, for
+offline roots). Until that date a relying party may keep using the list, and
+an attacker who controls its download can keep serving it after a newer one
+revoked more certificates, so a CA that can publish on a schedule should
+choose a short lifetime, such as `-days 7`.
 
 `ca sign-csr` applies the same subject and SAN vetting as
 [`x509 -req`](#subject-and-san-vetting-on--req): the request's
