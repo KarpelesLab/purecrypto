@@ -172,7 +172,11 @@ impl core::fmt::Debug for ConnectionId {
 ///   random part large (QUIC-LB recommends at least 8 bytes of entropy),
 ///   and accept that an observer can learn which server a CID routes to. A
 ///   generated CID that duplicates one the connection already issued is not
-///   announced.
+///   announced. One that duplicates another live connection's is beyond what
+///   the connection can see: a [`QuicServer`](crate::quic::QuicServer) leaves
+///   its route with the connection that had it first, and drops a new
+///   connection whose handshake CID is such a duplicate (the client's next
+///   Initial is given another).
 pub trait ConnectionIdGenerator: Send + Sync {
     /// The length of every CID this generator produces, in `1..=20`.
     fn cid_len(&self) -> usize;

@@ -113,7 +113,7 @@ pub(crate) fn set_cids_from_first_initial(
 }
 
 use core::time::Duration;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::time::Instant;
 
@@ -208,9 +208,11 @@ const MAX_PENDING_DATAGRAMS: usize = 256;
 struct Hosted {
     conn: QuicConnection,
     addr: SocketAddr,
-    /// The local connection IDs currently routed to this connection. Kept so
-    /// `by_cid` can drop the entries for CIDs the peer has retired instead of
-    /// growing without bound (M-5).
+    /// The local connection IDs last seen on this connection, each routed to
+    /// it or, should it duplicate an earlier connection's, waiting for that
+    /// route (see `QuicServer::route_cid`). Kept so `by_cid` can drop the
+    /// entries for CIDs the peer has retired instead of growing without bound
+    /// (M-5).
     cids: Vec<ConnectionId>,
     /// The exact `by_initial` keys this connection owns: `addr` paired with
     /// each pre-handshake connection ID it answers to — the client's own
@@ -285,6 +287,9 @@ pub struct QuicServer {
     tx_polls: u64,
     /// Our issued local CIDs → connection id (primary routing table).
     by_cid: HashMap<ConnectionId, u64>,
+    /// Connections that list a CID `by_cid` routes to an earlier one, in
+    /// accept order. Empty unless a [`ConnectionIdGenerator`] repeats itself.
+    cid_waiters: HashMap<ConnectionId, BTreeSet<u64>>,
     /// Source address → connection id. Fallback for short-header packets
     /// whose DCID we no longer recognise.
     by_addr: HashMap<SocketAddr, u64>,
@@ -407,6 +412,7 @@ impl QuicServer {
             #[cfg(test)]
             tx_polls: 0,
             by_cid: HashMap::new(),
+            cid_waiters: HashMap::new(),
             by_addr: HashMap::new(),
             by_initial: HashMap::new(),
             initial_cid_refs: HashMap::new(),
@@ -958,8 +964,10 @@ impl QuicServer {
             }
         }
         // Before any route is touched or any reply leaves: a connection whose
-        // handle turns out to be another's is dropped without a trace.
-        if !self.claim_original_dcid(id) {
+        // handle turns out to be another's is dropped without a trace, and so
+        // is one whose handshake CID is, which its client could never reach
+        // it by (the client's next Initial gets a new one).
+        if !self.claim_original_dcid(id) || self.handshake_cid_taken(id) {
             self.remove_conn(id);
             return;
         }
@@ -1106,13 +1114,63 @@ impl QuicServer {
         // each time; inserting cumulatively left every superseded CID in the
         // routing table for the life of the process.
         for old in prev_cids {
-            if !cids.contains(&old) && self.by_cid.get(&old) == Some(&id) {
-                self.by_cid.remove(&old);
+            if !cids.contains(&old) {
+                self.unroute_cid(&old, id);
             }
         }
         for cid in cids {
-            self.by_cid.insert(cid, id);
+            self.route_cid(cid, id);
         }
+    }
+
+    /// Routes `cid` to connection `id` — unless an earlier connection answers
+    /// to it already. The CIDs a [`ConnectionIdGenerator`] supplies are meant
+    /// to be unique, but should one repeat, the route stays where it is:
+    /// moving it would cut the earlier connection off, and once the later one
+    /// retired the CID it would be routed nowhere, so that anyone naming it
+    /// drew the earlier connection's live stateless-reset token. The later
+    /// connection waits for the route instead.
+    fn route_cid(&mut self, cid: ConnectionId, id: u64) {
+        let owner = *self.by_cid.entry(cid).or_insert(id);
+        if owner != id {
+            self.cid_waiters.entry(cid).or_default().insert(id);
+        }
+    }
+
+    /// Ends connection `id`'s claim on `cid`. The route passes to the next
+    /// connection that lists the CID, if there is one; it is dropped only
+    /// once nobody does.
+    fn unroute_cid(&mut self, cid: &ConnectionId, id: u64) {
+        let mut next = None;
+        if let Some(waiters) = self.cid_waiters.get_mut(cid) {
+            if self.by_cid.get(cid) == Some(&id) {
+                next = waiters.pop_first();
+            } else {
+                waiters.remove(&id);
+            }
+            if waiters.is_empty() {
+                self.cid_waiters.remove(cid);
+            }
+        }
+        if let Some(next) = next {
+            self.by_cid.insert(*cid, next);
+        } else if self.by_cid.get(cid) == Some(&id) {
+            self.by_cid.remove(cid);
+        }
+    }
+
+    /// Whether the CID connection `id` has just adopted for its handshake
+    /// (sequence 0, the first one it lists) is routed to another connection.
+    fn handshake_cid_taken(&self, id: u64) -> bool {
+        self.conns.get(&id).is_some_and(|h| {
+            h.cids.is_empty()
+                && h.conn
+                    .local_cids()
+                    .next()
+                    .and_then(ConnectionId::from_slice)
+                    .and_then(|cid| self.by_cid.get(&cid))
+                    .is_some_and(|&owner| owner != id)
+        })
     }
 
     fn accept(
@@ -1339,9 +1397,7 @@ impl QuicServer {
         // `feed` leaves claimed, `h.initial_routes` the pre-handshake keys.
         // A key another connection has since taken over is left alone.
         for cid in &h.cids {
-            if self.by_cid.get(cid) == Some(&id) {
-                self.by_cid.remove(cid);
-            }
+            self.unroute_cid(cid, id);
         }
         if self.by_addr.get(&h.addr) == Some(&id) {
             self.by_addr.remove(&h.addr);
@@ -1365,6 +1421,15 @@ impl QuicServer {
     fn assert_tables_consistent(&self, removed: Option<u64>) {
         let live = |id: &u64| self.conns.contains_key(id) && Some(*id) != removed;
         assert!(self.by_cid.values().all(live), "stale by_cid entry");
+        for (id, h) in &self.conns {
+            for cid in &h.cids {
+                let waiting = self.cid_waiters.get(cid).is_some_and(|w| w.contains(id));
+                assert_ne!(self.by_cid.get(cid) == Some(id), waiting);
+            }
+        }
+        let listed: usize = self.conns.values().map(|h| h.cids.len()).sum();
+        let waiting: usize = self.cid_waiters.values().map(BTreeSet::len).sum();
+        assert_eq!(listed, self.by_cid.len() + waiting);
         assert!(self.by_addr.values().all(live), "stale by_addr entry");
         assert!(self.by_initial.values().all(live), "stale by_initial entry");
         for cid in self.by_initial.keys().map(|(_, c)| c) {
@@ -3147,6 +3212,116 @@ mod server_tests {
             out[0] = self.prefix;
             OsRng.fill_bytes(&mut out[1..]);
         }
+    }
+
+    /// A generator that breaks its contract on demand: it hands out the
+    /// queued CIDs first, whatever they collide with, then random ones.
+    #[derive(Default)]
+    struct ScriptedGen(std::sync::Mutex<VecDeque<[u8; 8]>>);
+
+    impl ScriptedGen {
+        fn queue(&self, cids: &[[u8; 8]]) {
+            self.0.lock().unwrap().extend(cids);
+        }
+    }
+
+    impl ConnectionIdGenerator for ScriptedGen {
+        fn cid_len(&self) -> usize {
+            8
+        }
+
+        fn generate(&self, out: &mut [u8]) {
+            match self.0.lock().unwrap().pop_front() {
+                Some(cid) => out.copy_from_slice(&cid),
+                None => OsRng.fill_bytes(out),
+            }
+        }
+    }
+
+    /// A CID minted twice used to move its route to the connection that got
+    /// it last; once that one retired it the CID was routed nowhere, although
+    /// the first connection still answered to it, and a probe naming it drew
+    /// that connection's live stateless-reset token. The route now stays with
+    /// the first connection, and is dropped only when nobody lists the CID.
+    #[test]
+    fn a_duplicate_cid_never_takes_or_drops_another_connections_route() {
+        const SPARE: [u8; 8] = [0xA1; 8];
+        let (_, cert) = server_identity();
+        let mut srv = server([0x39; 32]);
+        let cids = alloc::sync::Arc::new(ScriptedGen::default());
+        srv.set_connection_id_generator(cids.clone()).unwrap();
+        let spare = ConnectionId::from_slice(&SPARE).unwrap();
+        // Each connection mints its handshake CID, then one spare.
+        let connect = |srv: &mut QuicServer, n: u8, port: u16| {
+            cids.queue(&[[0xA0 + 0x10 * n; 8], SPARE]);
+            let mut c = client(&cert);
+            drive_router(srv, &mut c, addr(port));
+            assert!(c.switch_connection_id().is_ok(), "it was given the spare");
+            (c, *srv.conns.keys().next_back().unwrap())
+        };
+        let retire_spare = |srv: &mut QuicServer, id: u64| {
+            let h = srv.conns.get_mut(&id).unwrap();
+            h.conn.retire_local_cid_for_test(1);
+            let from = h.addr;
+            srv.feed(id, from, EcnCodepoint::NotEct, &[]);
+            srv.assert_tables_consistent(None);
+        };
+        let probe = |srv: &mut QuicServer| {
+            srv.recv(addr(42766), EcnCodepoint::NotEct, &short_header_for(&spare))
+                .unwrap();
+            !srv.pending.is_empty()
+        };
+
+        let (_, first) = connect(&mut srv, 0, 42700);
+        assert_eq!(srv.by_cid.get(&spare), Some(&first));
+        let (_, second) = connect(&mut srv, 1, 42701);
+        let (_, third) = connect(&mut srv, 2, 42702);
+        let (_, fourth) = connect(&mut srv, 3, 42703);
+        srv.assert_tables_consistent(None);
+        assert_eq!(srv.by_cid.get(&spare), Some(&first), "first come");
+
+        // A later holder retires it, another goes away: nothing changes.
+        retire_spare(&mut srv, second);
+        srv.remove_conn(third);
+        assert_eq!(srv.by_cid.get(&spare), Some(&first));
+        assert!(!probe(&mut srv), "the CID is still in use: no reset");
+
+        // The owner lets go: the remaining holder takes the route over.
+        retire_spare(&mut srv, first);
+        assert_eq!(srv.by_cid.get(&spare), Some(&fourth));
+        assert!(!probe(&mut srv));
+        srv.remove_conn(fourth);
+        assert!(!srv.by_cid.contains_key(&spare) && srv.cid_waiters.is_empty());
+        assert!(probe(&mut srv), "nobody lists it any more");
+    }
+
+    /// A new connection whose handshake CID duplicates a live one could never
+    /// be reached by it: every packet would be routed to the first owner. It
+    /// is dropped unanswered, and the client's retransmission tries again.
+    #[test]
+    fn a_duplicate_handshake_cid_drops_the_new_connection() {
+        const TAKEN: [u8; 8] = [0xB0; 8];
+        let (_, cert) = server_identity();
+        let mut srv = server([0x3a; 32]);
+        let cids = alloc::sync::Arc::new(ScriptedGen::default());
+        srv.set_connection_id_generator(cids.clone()).unwrap();
+        let (ca, cb) = (addr(42800), addr(42801));
+        cids.queue(&[TAKEN]);
+        let mut a = client(&cert);
+        drive_router(&mut srv, &mut a, ca);
+
+        cids.queue(&[TAKEN]);
+        let mut b = client(&cert);
+        let initial = b.pop_datagram();
+        srv.recv(cb, EcnCodepoint::NotEct, &initial).unwrap();
+        assert_eq!(srv.connection_count(), 1);
+        assert!(srv.poll_transmit().is_none());
+        srv.assert_tables_consistent(None);
+
+        srv.recv(cb, EcnCodepoint::NotEct, &initial).unwrap();
+        drive_router(&mut srv, &mut b, cb);
+        assert_still_served(&mut srv, &mut b, cb, b"b");
+        assert_still_served(&mut srv, &mut a, ca, b"a");
     }
 
     /// #97 — with a [`ConnectionIdGenerator`] installed, every CID the server
