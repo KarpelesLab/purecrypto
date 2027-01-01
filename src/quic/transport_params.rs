@@ -215,6 +215,15 @@ pub struct TransportParameters {
     /// `max_idle_timeout` (0x01) — milliseconds; 0 disables.
     pub max_idle_timeout_ms: Option<u64>,
     /// `stateless_reset_token` (0x02) — server only; 16 bytes.
+    ///
+    /// A per-connection secret: whoever knows it can end the connection, and
+    /// RFC 9000 §10.3.2 forbids using one token for two connection IDs.
+    /// Leave it `None` and the server derives one from
+    /// [`QuicConfig::reset_key`](crate::quic::QuicConfig::reset_key). A value
+    /// set here is advertised as is by
+    /// [`QuicConnection::server`](crate::quic::QuicConnection::server), so it
+    /// must differ for every connection;
+    /// [`QuicServer`](crate::quic::QuicServer) ignores it.
     pub stateless_reset_token: Option<[u8; 16]>,
     /// `max_udp_payload_size` (0x03) — default 65527.
     pub max_udp_payload_size: Option<u64>,
@@ -239,6 +248,14 @@ pub struct TransportParameters {
     /// `preferred_address` (0x0D) — server only. Held in its RFC 9000 §18.2
     /// wire form; build one with [`PreferredAddress::encode`] and read it
     /// back with [`PreferredAddress::decode`].
+    ///
+    /// Carries a connection ID and its stateless-reset token, both of which
+    /// must differ for every connection (see
+    /// [`Self::stateless_reset_token`]).
+    /// [`QuicConnection::server`](crate::quic::QuicConnection::server)
+    /// advertises the value as is; [`QuicServer`](crate::quic::QuicServer)
+    /// keeps only the addresses and supplies a fresh connection ID and token
+    /// for each connection it accepts.
     pub preferred_address: Option<Vec<u8>>,
     /// `active_connection_id_limit` (0x0E) — default 2.
     pub active_connection_id_limit: Option<u64>,

@@ -19,7 +19,7 @@ use crate::quic::cid::{CidPair, ConnectionId, ConnectionIdGenerator, LocalCidSou
 use crate::quic::crypto::{AeadAlg, derive_dir_keys, derive_initial_secrets};
 use crate::quic::endpoint::Endpoint;
 use crate::quic::tls_glue::{HookHandle, build_hooks};
-use crate::quic::transport_params::TransportParameters;
+use crate::quic::transport_params::{PreferredAddress, TransportParameters};
 use crate::quic::version::QuicVersion;
 use crate::rng::OsRng;
 use crate::tls::Error;
@@ -335,6 +335,12 @@ impl QuicServer {
     /// transport parameters each time — the TLS [`Config`](crate::tls::Config)
     /// is not `Clone`, hence a factory). The server overrides `reset_key` on
     /// each config so every hosted connection shares one stateless-reset key.
+    ///
+    /// The same parameters each time are fine because the server also
+    /// replaces the values RFC 9000 requires to be unique per connection: a
+    /// `stateless_reset_token` the factory set is discarded (each connection
+    /// derives its own), and of a `preferred_address` only the addresses are
+    /// kept, paired with a fresh connection ID and its token.
     pub fn new<F>(make_config: F) -> Result<Self, Error>
     where
         F: FnMut() -> Result<QuicConfig, Error> + 'static,
@@ -1007,6 +1013,20 @@ impl QuicServer {
             && g.cid_len() != self.local_cids.len()
         {
             return Err(Error::IllegalParameter);
+        }
+        // RFC 9000 §10.3.2: "The same stateless reset token MUST NOT be used
+        // for multiple connection IDs." The factory typically returns the
+        // same parameters every time, so a token taken from them would be
+        // shared by every client, and any one of them could reset all the
+        // others. Cleared here, the connection derives its own; the
+        // preferred address gets a connection ID and token of its own too.
+        cfg.transport_params.stateless_reset_token = None;
+        if let Some(raw) = cfg.transport_params.preferred_address.take() {
+            let mut pa = PreferredAddress::decode(&raw).map_err(|_| Error::IllegalParameter)?;
+            let cid = LocalCidSource::new(cfg.connection_id_generator.clone())?.mint();
+            pa.connection_id = cid.as_slice().to_vec();
+            pa.stateless_reset_token = stateless_reset_token(self.reset_key.as_bytes(), &cid);
+            cfg.transport_params.preferred_address = Some(pa.encode());
         }
         let mut conn = QuicConnection::server(cfg)?;
         conn.set_peer_addr(from);
@@ -1693,6 +1713,95 @@ mod server_tests {
             }
         }
         assert!(c.is_handshake_complete(), "handshake must complete");
+    }
+
+    /// RFC 9000 §10.3.2 — a reset token belongs to one connection ID. A
+    /// config factory naturally returns the same transport parameters for
+    /// every connection, so a `stateless_reset_token` or `preferred_address`
+    /// it pins must not reach the wire as is: the first client to complete a
+    /// handshake would learn the token that resets every other client, and
+    /// every connection would claim the same sequence-1 CID in the router.
+    #[test]
+    fn factory_pinned_tokens_and_cids_are_not_shared_between_connections() {
+        const KEY: [u8; 32] = [0x5a; 32];
+        const PINNED: [u8; 16] = [0xA5; 16];
+        let pinned = PreferredAddress {
+            ipv4: Some(std::net::SocketAddrV4::new([192, 0, 2, 7].into(), 8443)),
+            ipv6: None,
+            // Another length than the router's 8: could never be routed.
+            connection_id: alloc::vec![0xC1; 5],
+            stateless_reset_token: PINNED,
+        };
+        let raw = pinned.encode();
+        let (_, cert) = server_identity();
+        let mut srv = QuicServer::with_reset_key(KEY, move || {
+            Ok(QuicConfig {
+                tls: server_identity().0,
+                transport_params: TransportParameters {
+                    stateless_reset_token: Some(PINNED),
+                    preferred_address: Some(raw.clone()),
+                    ..tp()
+                },
+                ..QuicConfig::default()
+            })
+        })
+        .expect("server build");
+
+        let mut seen_tokens: Vec<[u8; 16]> = Vec::new();
+        let mut seen_cids: Vec<Vec<u8>> = Vec::new();
+        let mut clients = Vec::new();
+        for port in [43400u16, 43401] {
+            let mut c = client(&cert);
+            drive_router(&mut srv, &mut c, addr(port));
+            let pa = c.server_preferred_address().expect("advertised");
+            assert_eq!(pa.ipv4, pinned.ipv4, "the addresses are the factory's");
+            assert_eq!(pa.ipv6, None);
+            assert_eq!(pa.connection_id.len(), srv.local_cid_len());
+            let cid = ConnectionId::from_slice(&pa.connection_id).unwrap();
+            assert_eq!(
+                pa.stateless_reset_token,
+                stateless_reset_token(&KEY, &cid),
+                "derived like every other token of this router"
+            );
+            assert!(srv.by_cid.contains_key(&cid), "and the CID is routed");
+            let mut tokens = client_reset_tokens(&c);
+            tokens.push(pa.stateless_reset_token);
+            for t in tokens {
+                assert_ne!(t, PINNED, "the pinned token never reaches a client");
+                assert!(!seen_tokens.contains(&t), "token shared by two clients");
+                seen_tokens.push(t);
+            }
+            assert!(!seen_cids.contains(&pa.connection_id));
+            seen_cids.push(pa.connection_id);
+            clients.push(c);
+        }
+        // Each preferred-address CID routes to its own connection.
+        let owner = |raw: &[u8]| srv.by_cid[&ConnectionId::from_slice(raw).unwrap()];
+        assert_ne!(owner(&seen_cids[0]), owner(&seen_cids[1]));
+    }
+
+    /// A `preferred_address` that does not decode (RFC 9000 §18.2) cannot be
+    /// given a connection ID of its own, so the config is refused.
+    #[test]
+    fn malformed_factory_preferred_address_is_refused() {
+        let (_, cert) = server_identity();
+        let mut srv = QuicServer::with_reset_key([0x5b; 32], || {
+            Ok(QuicConfig {
+                tls: server_identity().0,
+                transport_params: TransportParameters {
+                    preferred_address: Some(alloc::vec![0u8; 7]),
+                    ..tp()
+                },
+                ..QuicConfig::default()
+            })
+        })
+        .expect("server build");
+        let first = client(&cert).pop_datagram();
+        assert!(matches!(
+            srv.recv(addr(43410), EcnCodepoint::NotEct, &first),
+            Err(Error::IllegalParameter)
+        ));
+        assert_eq!(srv.connection_count(), 0);
     }
 
     #[test]
