@@ -23,7 +23,8 @@ use crate::sqisign::prng::PrngDomain;
 // and signatures (and about a thousand times the mean), so for well-formed
 // inputs the chance of reaching one is astronomically small; they only stop
 // a corrupted secret key from looping forever. Reaching a cap makes signing
-// fail with the usual "retry" error.
+// fail with the usual "retry" error. The second Qlapoty loop is the one
+// search without a cap; see `quat_qlapoty_loop_two` for the reason.
 
 /// Equivalent-ideal enumeration (KAT maximum 2156).
 pub(crate) const EQUIV_SEARCH_CAP: u32 = 1 << 18;

@@ -412,6 +412,15 @@ fn quat_qlapoty_loop_one(
 /// computation is constant time and its verdict is declassified once (and
 /// the primality and Cornacchia verdicts where the reference tests them).
 /// See docs/validation.md for the argument.
+///
+/// Unlike the other searches this one has no cap of its own, only the
+/// reference's bound on `λ`, which is out of reach. Its length has a heavy
+/// tail (over 1,200 key-generation ideals at level III the mean was 2,600
+/// and the maximum 44,000), so a cap low enough to matter would make some
+/// honest signatures fail. An imported key does not steer the search: both
+/// runs of a signature work on ideals randomised for that signature, and
+/// test keys with ideal norms from 2 to `8·FP_ENCODED_BYTES` bits gave
+/// lengths in the same range.
 fn quat_qlapoty_loop_two(
     prng_default: &mut PrngDomain,
     alpha0: &QuatAlgElem,
@@ -440,8 +449,8 @@ fn quat_qlapoty_loop_two(
     let mut sc_tc = None;
     let mut target = IbzVec2::new();
     // Declassified: `λ` is public (it is `2·i − 1` at step `i`), and the
-    // bound `√(2^e / r)` is astronomically far beyond the few thousand steps
-    // the search takes, so the test is never false.
+    // bound `√(2^e / r)` is astronomically far beyond the steps the search
+    // takes, so the test is never false.
     while crate::ct::declassify_value(ct_mask(lambda.cmp(&bound) <= 0)) != 0 {
         lambda = lambda.add(&Ibz::TWO);
         lambda.set_bound(50);

@@ -114,6 +114,11 @@ pub(crate) fn secret_key_to_bytes(enc: &mut [u8], sk: &SecretKey, pk: &PublicKey
 /// generated key passes; a corrupted key that fails would otherwise feed
 /// zero moduli and degenerate ideals into the signing arithmetic.
 ///
+/// The size of `N` is deliberately not checked beyond its encoding:
+/// `2^QUAT_EQUIV_NORM_BITS` does not bound honest norms. In 80,000 sampled
+/// level-I key ideals the share of norms above `2^t·√p` fell only as `4^−t`,
+/// which puts several honest keys in a million above it.
+///
 /// Every check runs on every key and only the combined verdict is
 /// declassified (it is the public outcome of the import).
 fn secret_key_is_well_formed(sk: &SecretKey) -> bool {
