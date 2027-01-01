@@ -306,7 +306,7 @@ pub(crate) fn step(
             Step::Datagram
         }
         Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Step::Quiet,
-        Err(e) if e.kind() == ErrorKind::Interrupted => Step::Quiet,
+        Err(e) if crate::net::receive_again(&e) => Step::Quiet,
         // Windows reports an ICMP port-unreachable for an *earlier* send as
         // WSAECONNRESET on the next recv, even on an unconnected socket —
         // e.g. the reply that raced a client's rebind to its old, now

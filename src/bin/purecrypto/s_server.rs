@@ -796,7 +796,10 @@ fn recv_client_hello(
                     e.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            // (On Windows a reset is an ICMP port-unreachable for something
+            // sent earlier, to a client that has left; see `dtls_io::step`.)
+            Err(e) if net::receive_again(&e) || e.kind() == std::io::ErrorKind::ConnectionReset => {
+            }
             Err(_) => return None,
         }
     }

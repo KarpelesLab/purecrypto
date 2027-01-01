@@ -256,18 +256,29 @@ mod imp {
 )))]
 mod imp {
     use super::*;
-    use std::net::UdpSocket;
+    use std::net::{Ipv4Addr, UdpSocket};
 
     /// No-op: ECN marking is unavailable without the Linux syscall path.
     pub(crate) fn configure(_sock: &UdpSocket) {}
 
     /// Plain `recv_from`, reporting `NotEct` (no ECN information available).
+    ///
+    /// A datagram longer than `buf` is dropped — reported as 0 bytes — where
+    /// the system says so (Windows); the others hand over its prefix, which
+    /// fails authentication like any damaged packet.
     pub(crate) fn recv_ecn(
         sock: &UdpSocket,
         buf: &mut [u8],
     ) -> io::Result<(usize, SocketAddr, EcnCodepoint)> {
-        let (n, addr) = sock.recv_from(buf)?;
-        Ok((n, addr, EcnCodepoint::NotEct))
+        match sock.recv_from(buf) {
+            Ok((n, addr)) => Ok((n, addr, EcnCodepoint::NotEct)),
+            // (The failed call does not report the sender.)
+            Err(e) if crate::net::datagram_too_long(&e) => {
+                let unknown = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+                Ok((0, unknown, EcnCodepoint::NotEct))
+            }
+            Err(e) => Err(e),
+        }
     }
 }
 

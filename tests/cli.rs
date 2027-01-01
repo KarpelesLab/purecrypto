@@ -11250,6 +11250,36 @@ fn dtls_naccept_server_ignores_a_foreign_client_hello() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A datagram longer than the receive buffer, from anyone at all, is
+/// dropped like any other that does not authenticate. Windows reports it as
+/// a receive error, on which the UDP servers used to exit.
+#[test]
+fn udp_servers_survive_an_oversized_datagram() {
+    let dir = std::env::temp_dir().join(format!("pc_udp_oversized_{}", std::process::id()));
+    let (cert, key) = write_dtls_identity(&dir);
+    for (version, extra) in [("-dtls1_3", &[][..]), ("-quic", &["-alpn", "t"])] {
+        let mut args = vec![
+            "s_server", version, "-cert", &cert, "-key", &key, "-accept", "0",
+        ];
+        args.extend(extra);
+        let server = spawn_server_wait_listening(&args);
+        let stranger = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        stranger
+            .send_to(&[0x5a; 4000], ("127.0.0.1", server.port))
+            .unwrap();
+        let connect = format!("127.0.0.1:{}", server.port);
+        let mut args = vec!["s_client", version, "-connect", &connect, "-insecure"];
+        args.extend(extra);
+        let (out, err, ok) = run_capture(&args, b"hello\n");
+        let server_err = server.finish_with_stderr();
+        assert!(
+            ok && out.contains("hello"),
+            "{version}: {out:?}\n{err}\nserver:\n{server_err}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Secrets belong in files, not on argv (`/proc/<pid>/cmdline` is readable
 /// by every user): `-psk_file FILE` carries an external PSK on both ends,
 /// while the `-psk HEX` and `pkcs12 -pass* pass:STR` forms still work but

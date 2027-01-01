@@ -2,6 +2,7 @@
 
 use crate::util::{Args, die};
 use purecrypto::tls::ProtocolVersion as PcVersion;
+use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -125,6 +126,21 @@ pub(crate) fn connect_udp(peer: impl ToSocketAddrs) -> UdpSocket {
         Some((addr, e)) => die(format!("UDP connect to {addr} failed: {e}")),
         None => die("UDP peer resolved to no addresses"),
     }
+}
+
+/// Windows fails the receive of a datagram longer than the buffer
+/// (`WSAEMSGSIZE`), where Unix cuts the datagram short.
+pub(crate) fn datagram_too_long(e: &io::Error) -> bool {
+    const WSAEMSGSIZE: i32 = 10040;
+    cfg!(windows) && e.raw_os_error() == Some(WSAEMSGSIZE)
+}
+
+/// Whether a failed UDP receive says nothing about the socket or the peer,
+/// so the loop just receives again: a signal arrived, or anyone at all sent
+/// a datagram too long for the buffer — which is thereby dropped, as an
+/// unauthenticated one must be.
+pub(crate) fn receive_again(e: &io::Error) -> bool {
+    e.kind() == ErrorKind::Interrupted || datagram_too_long(e)
 }
 
 #[cfg(test)]
