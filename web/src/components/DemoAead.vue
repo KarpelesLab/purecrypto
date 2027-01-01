@@ -11,13 +11,10 @@ const algo = ref('AES256_GCM');
 const message = ref('attack at dawn');
 const aad = ref('v1');
 
-const key = ref(new Uint8Array(32));
-const nonce = ref(new Uint8Array(12));
+const key = ref(null);
+const nonce = ref(null);
 function reseed() {
-  crypto.getRandomValues(key.value);
-  crypto.getRandomValues(nonce.value);
-  key.value = key.value.slice();
-  nonce.value = nonce.value.slice();
+  key.value = crypto.getRandomValues(new Uint8Array(32));
 }
 reseed();
 
@@ -27,6 +24,9 @@ function run(tamper = false) {
   if (state.status !== 'ready') return;
   out.err = '';
   try {
+    // Two messages under one key and nonce give away their XOR and, with
+    // GCM, the authentication key. Draw a fresh nonce for every encryption.
+    nonce.value = crypto.getRandomValues(new Uint8Array(12));
     const ctTag = pc.aeadEncrypt(
       pc.AEAD[algo.value],
       key.value,
@@ -54,7 +54,7 @@ function run(tamper = false) {
   }
 }
 
-watch([algo, message, aad, key, nonce, () => state.status], () => run(false), { immediate: true });
+watch([algo, message, aad, key, () => state.status], () => run(false), { immediate: true });
 </script>
 
 <template>
@@ -90,10 +90,10 @@ watch([algo, message, aad, key, nonce, () => state.status], () => run(false), { 
         <code class="hex secret">{{ pc.toHex(key) }}</code>
       </div>
       <div>
-        <span class="tag">nonce · 96-bit</span>
-        <code class="hex">{{ pc.toHex(nonce) }}</code>
+        <span class="tag">nonce · 96-bit · fresh per encryption</span>
+        <code class="hex">{{ nonce ? pc.toHex(nonce) : '—' }}</code>
       </div>
-      <button class="btn small" @click="reseed">↻ new key & nonce</button>
+      <button class="btn small" @click="reseed">↻ new key</button>
     </div>
 
     <div class="out">

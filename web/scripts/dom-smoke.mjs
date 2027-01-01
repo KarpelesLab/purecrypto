@@ -82,6 +82,13 @@ check('repeated retry shares one load and clears errors', requests === 2 && !!$(
 check('hero produced a live digest (hex bytes)', doc.querySelectorAll('.instrument .byte').length >= 16
   && /[0-9a-f]{2}/.test($('.instrument .byte')?.textContent || ''));
 check('AEAD demo decrypted round-trip', /decrypt →/.test(text) && !/authentication failed/.test(text));
+const aead = () => [...cardBy('D.01').querySelectorAll('.keys .hex')].map((el) => el.textContent);
+const beforeEdit = aead();
+await setValue('aead-plaintext', 'attack at dusk');
+const afterEdit = aead();
+check('AEAD demo draws a fresh nonce for every plaintext', /^[0-9a-f]{24}$/.test(afterEdit[1])
+  && beforeEdit[0] === afterEdit[0] && beforeEdit[1] !== afterEdit[1]
+  && cardBy('D.01').querySelector('.val').textContent === 'attack at dusk');
 check('Ed25519 verified', !!cardBy('D.02') && /signature valid/.test(cardBy('D.02').textContent));
 check('ML-KEM secrets agreed', /shared secrets match/.test(text));
 const demoFields = [...doc.querySelectorAll('#demos input, #demos select, #demos textarea')];
