@@ -477,10 +477,9 @@ pub struct DtlsServerConnection12<R: RngCore> {
     client_finished: Option<[u8; 12]>,
     /// Current logical time the caller has reported.
     last_now: Duration,
-    /// True once the caller has driven the clock via [`Self::set_now`] /
-    /// [`Self::on_timeout`]. Governs the cookie-clock fallback — see
-    /// [`Self::cookie_now_minutes`].
-    clock_driven: bool,
+    /// Overrides the cookie clock (see [`Self::cookie_now_minutes`]).
+    #[cfg(test)]
+    cookie_minutes_for_test: Option<u32>,
 
     /// RFC 7627 §5.1 — set when the client offered `extended_master_secret`
     /// and we echoed it. Drives the master-secret derivation choice.
@@ -589,7 +588,8 @@ impl<R: RngCore> DtlsServerConnection12<R> {
             final_flight_resends: 0,
             client_finished: None,
             last_now: Duration::from_secs(0),
-            clock_driven: false,
+            #[cfg(test)]
+            cookie_minutes_for_test: None,
             ems_negotiated: false,
             alpn_negotiated: None,
             negotiated_group: None,
@@ -908,48 +908,43 @@ impl<R: RngCore> DtlsServerConnection12<R> {
         self.retransmit.next_timeout()
     }
 
-    /// Advances the connection's monotonic clock to `now`. Callers SHOULD
-    /// invoke this (or [`Self::on_timeout`]) regularly so the cookie
-    /// generator sees a current time. Idempotent in the rewind direction
-    /// (older times are ignored).
+    /// Advances the connection's monotonic clock to `now` (the same clock
+    /// [`Self::on_timeout`] is driven with), which its timers run on.
+    /// Idempotent in the rewind direction (older times are ignored).
     ///
-    /// Cookie-clock contract: once this (or `on_timeout`) has been called,
-    /// the caller's clock stamps and validates HelloVerifyRequest cookies.
-    /// If the caller NEVER drives the clock, the server falls back to wall
-    /// time under `std` so the cookie max-age bound (RFC 6347 §4.2.1)
-    /// stays real; on `no_std` builds with no caller clock, cookies are
-    /// issued and validated at `TS = 0` and therefore never expire — drive
-    /// this method if cookie expiry matters there. Avoid switching from
-    /// the never-driven mode to the caller-driven mode while a cookie
-    /// exchange is in flight: a cookie stamped from one clock will not
-    /// validate against the other.
+    /// Under `std` the clock's epoch is free: HelloVerifyRequest cookies are
+    /// stamped and validated from the system clock, never from `now`, so
+    /// their max-age (RFC 6347 §4.2.1) holds across all of a listener's
+    /// connections. Without a system clock (`no_std`) `now` is the cookie
+    /// clock too: it must then be an absolute, advancing clock shared by
+    /// every connection of the listener. One that starts over with each
+    /// connection, or is never driven, leaves a captured cookie valid for
+    /// as long as the cookie secret is in use.
     pub fn set_now(&mut self, now: Duration) {
-        self.clock_driven = true;
         if now > self.last_now {
             self.last_now = now;
         }
     }
 
     /// Clock used to stamp / validate HelloVerifyRequest cookies, in
-    /// minutes. Uses the caller-driven sans-I/O clock when the caller has
-    /// ever advanced it; otherwise (under `std`) falls back to wall time so
-    /// that with `last_now` stuck at 0 every cookie would not be issued AND
-    /// validated at `TS = 0`, which would silently disable the 10-minute
-    /// cookie max-age replay bound.
+    /// minutes (see [`super::cookie::clock_minutes`]).
     fn cookie_now_minutes(&self) -> u32 {
-        #[cfg(feature = "std")]
-        if !self.clock_driven
-            && let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        {
-            return (d.as_secs() / 60) as u32;
+        #[cfg(test)]
+        if let Some(minutes) = self.cookie_minutes_for_test {
+            return minutes;
         }
-        (self.last_now.as_secs() / 60) as u32
+        super::cookie::clock_minutes(self.last_now)
+    }
+
+    /// Test-only: pins the cookie clock to `minutes`.
+    #[cfg(test)]
+    pub(crate) fn set_cookie_minutes_for_test(&mut self, minutes: u32) {
+        self.cookie_minutes_for_test = Some(minutes);
     }
 
     /// Drives the retransmit machine. Any retransmitted datagrams land in
     /// `pop_outbound_datagrams`.
     pub fn on_timeout(&mut self, now: Duration) {
-        self.clock_driven = true;
         self.last_now = now;
         match self.retransmit.on_timeout(now) {
             super::reliability::Action::Retransmit => {

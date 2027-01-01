@@ -2343,14 +2343,24 @@ impl Connection {
     /// monotonic clock as [`next_timeout`](Self::next_timeout) and
     /// [`on_timeout`](Self::on_timeout) (any epoch, e.g. the time since the
     /// connection was created — but one epoch for the connection's whole
-    /// life). No-op on TLS variants; older times are ignored.
+    /// life; see below for servers without a system clock). No-op on TLS
+    /// variants; older times are ignored.
     ///
-    /// The engine never reads a clock by itself. A flight queued while a
+    /// The engine never reads a clock for its timers. A flight queued while a
     /// datagram is processed arms its retransmission timer at "now + 1 s"
     /// (RFC 9147 §5.8.2 / RFC 6347 §4.2.4.1), and "now" is the last time
     /// the engine was told: call this before [`feed`](Self::feed) (and
     /// before [`request_key_update`](Self::request_key_update)), or those
     /// timers start from the time of the last `on_timeout` instead.
+    ///
+    /// A server's address-validation cookies expire on the system clock, not
+    /// on this one. Where there is no system clock (builds without the `std`
+    /// feature, `wasm32-unknown-unknown`) this clock stamps and validates
+    /// them as well, and a cookie is minted by one connection and may be
+    /// presented to another: there, drive all of a listener's connections
+    /// from one absolute, advancing clock (the time since boot, say), never
+    /// from one that starts over with each connection. Otherwise a captured
+    /// cookie stays valid until the cookie secret is replaced.
     #[cfg_attr(not(feature = "dtls"), allow(unused_variables))]
     pub fn set_now(&mut self, now: Duration) {
         match &mut self.inner {

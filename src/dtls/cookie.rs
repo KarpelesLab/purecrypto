@@ -55,7 +55,8 @@
 //! Validation rejects cookies whose `now - TS > max_age_minutes`; this
 //! upper-bounds the replay window even if the secret is never rotated. The
 //! HMAC binds `TS` so an attacker can't extend a cookie's lifetime by
-//! editing the timestamp.
+//! editing the timestamp. Both readings come from [`clock_minutes`], a clock
+//! every connection object of a listener shares.
 //!
 //! The variable-length `aux` payload lets the server carry the small bundle
 //! of state (selected suite, selected group, `Hash(CH1)` for the
@@ -266,6 +267,32 @@ impl CookieGenerator {
     }
 }
 
+/// The cookie clock, in minutes: what a server stamps into the cookies it
+/// issues and measures their age against.
+///
+/// A cookie is minted by one connection object and may be presented to any
+/// later one holding the same secret, so its timestamp only means something
+/// on a clock all of a listener's connections share. That is the system
+/// clock wherever there is one. The engine's own clock (`caller_now`, from
+/// `set_now` / `on_timeout`) is not: its epoch is the caller's choice and
+/// commonly the connection's creation, in which case every cookie is stamped
+/// and checked near zero and never expires.
+///
+/// Without a system clock — `no_std`, `wasm32-unknown-unknown` (where
+/// `SystemTime::now` panics), or one set before 1970 — the caller's clock is
+/// all there is. The cookie lifetime is then enforced only if the caller
+/// drives every connection of a listener from one absolute, advancing clock.
+pub(crate) fn clock_minutes(caller_now: core::time::Duration) -> u32 {
+    #[cfg(all(
+        feature = "std",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        return (d.as_secs() / 60) as u32;
+    }
+    (caller_now.as_secs() / 60) as u32
+}
+
 /// Length prefix for a variable-length cookie-MAC input.
 ///
 /// The MAC input is a concatenation, and the client address is an opaque
@@ -331,6 +358,29 @@ type _Sha256ForHmac = Sha256;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where there is a system clock, the caller's has no say in the cookie
+    /// timestamp; without one it is the only source.
+    #[test]
+    fn cookie_clock_source() {
+        use core::time::Duration;
+        #[cfg(feature = "std")]
+        {
+            let wall = || {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+                    / 60
+            };
+            for caller in [Duration::ZERO, Duration::from_secs(300)] {
+                let (before, got, after) = (wall(), clock_minutes(caller), wall());
+                assert!((before..=after).contains(&u64::from(got)));
+            }
+        }
+        #[cfg(not(feature = "std"))]
+        assert_eq!(clock_minutes(Duration::from_secs(300)), 5);
+    }
 
     fn fixed_secret() -> [u8; 32] {
         let mut s = [0u8; 32];

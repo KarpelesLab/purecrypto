@@ -312,64 +312,69 @@ fn forged_record_does_not_burn_replay_slot_dtls12() {
     assert_eq!(client.take_received(), b"two");
 }
 
-/// DTLS-3 (DTLS 1.2): `set_now` advances the cookie generator's clock.
-/// Without this hook, a server with no firing timeouts would issue cookies
-/// with a stale timestamp forever, defeating the embedded-TS age check.
+/// Regression (cookie max-age vs a per-connection clock), DTLS 1.2: the
+/// clock given to `set_now` commonly starts at zero with each connection,
+/// and stamping cookies from it made every one of them eternally fresh. Two
+/// server objects sharing a secret, both driven from zero: a cookie minted
+/// by the first is refused by the second once it is older than the max-age
+/// on the clock they share, and accepted until then.
 #[test]
-fn set_now_advances_cookie_clock_dtls12() {
+fn cookie_expires_across_connections_driven_from_zero_12() {
+    use crate::dtls::cookie::DEFAULT_MAX_AGE_MIN;
     use core::time::Duration;
-    let (server_cfg, cert) = make_server();
-    let server_cfg = server_cfg
-        .with_cookie_secret([0xa5; 32])
-        .require_cookie_exchange(true);
+    const MINTED: u32 = 30_000_000;
+    let (_, cert) = make_server();
+    let new_server = |cookie_minutes: u32| {
+        let (cfg, _) = make_server();
+        let cfg = cfg
+            .with_cookie_secret([0xa5; 32])
+            .require_cookie_exchange(true);
+        let rng = HmacDrbg::<Sha256>::new(b"dtls12-cookie-age", b"nonce", &[]);
+        let mut server = DtlsServerConnection12::new(Arc::new(cfg), b"client-addr".to_vec(), rng);
+        server.set_cookie_minutes_for_test(cookie_minutes);
+        server.set_now(Duration::ZERO);
+        server
+    };
+
     let mut client = make_client(&cert);
-    let srng = HmacDrbg::<Sha256>::new(b"dtls12-server-set-now", b"nonce", &[]);
-    let mut server =
-        DtlsServerConnection12::new(Arc::new(server_cfg), b"client-addr".to_vec(), srng);
-
-    // CH1 → HVR(cookie) at t=0.
-    let c1 = client.pop_outbound_datagrams();
-    for dg in &c1 {
-        server.feed_datagram(dg).unwrap();
+    let mut first = new_server(MINTED);
+    for dg in client.pop_outbound_datagrams() {
+        first.feed_datagram(&dg).unwrap();
     }
-    let hvr_at_zero = server.pop_outbound_datagrams();
-    assert!(!hvr_at_zero.is_empty());
-
-    // Advance clock by 5 minutes — cookie TS field (in minutes) changes.
-    server.set_now(Duration::from_secs(60 * 5));
-
-    let mut other_client = make_client(&cert);
-    let other_c1 = other_client.pop_outbound_datagrams();
-    for dg in &other_c1 {
-        server.feed_datagram(dg).unwrap();
+    for dg in first.pop_outbound_datagrams() {
+        client.feed_datagram(&dg).unwrap();
     }
-    let hvr_at_five = server.pop_outbound_datagrams();
-    assert!(!hvr_at_five.is_empty());
-    assert_ne!(hvr_at_zero, hvr_at_five);
+    let ch2 = client.pop_outbound_datagrams();
+    assert!(!ch2.is_empty());
 
-    // Rewind is a no-op.
-    server.set_now(Duration::from_secs(0));
-    let mut third_client = make_client(&cert);
-    let third_c1 = third_client.pop_outbound_datagrams();
-    for dg in &third_c1 {
-        server.feed_datagram(dg).unwrap();
+    for (age, accepted) in [
+        (DEFAULT_MAX_AGE_MIN, true),
+        (DEFAULT_MAX_AGE_MIN + 1, false),
+    ] {
+        let mut second = new_server(MINTED + age);
+        for dg in &ch2 {
+            assert_eq!(second.feed_datagram(dg), Ok(()));
+        }
+        assert_eq!(
+            !second.pop_outbound_datagrams().is_empty(),
+            accepted,
+            "cookie {age} minutes old"
+        );
     }
-    let hvr_rewound = server.pop_outbound_datagrams();
-    assert!(!hvr_rewound.is_empty());
 }
 
-/// Regression (cookie max-age vs a never-driven clock), DTLS 1.2 flavour
-/// of `dtls13::stale_ts_zero_cookie_rejected_without_caller_clock_13`:
-/// under `std` a server whose sans-I/O clock was never driven stamps and
-/// validates HelloVerifyRequest cookies with wall time, so a `TS = 0`
+/// Regression (cookie max-age vs the caller's clock), DTLS 1.2 flavour of
+/// `dtls13::stale_ts_zero_cookie_rejected_13`: under `std` a server stamps
+/// and validates HelloVerifyRequest cookies with wall time, whether its
+/// sans-I/O clock was never driven or is driven from zero, so a `TS = 0`
 /// cookie is rejected as expired instead of validating forever.
 #[cfg(feature = "std")]
 #[test]
-fn stale_ts_zero_cookie_rejected_without_caller_clock_12() {
+fn stale_ts_zero_cookie_rejected_12() {
     use core::time::Duration;
     let secret = [0x42u8; 32];
 
-    // Server B: caller-driven clock pinned at t=0 → issues TS=0 cookies.
+    // Server B: cookie clock pinned at 0 → issues TS=0 cookies.
     let (cfg_b, cert) = make_server();
     let cfg_b = cfg_b
         .with_cookie_secret(secret)
@@ -377,7 +382,7 @@ fn stale_ts_zero_cookie_rejected_without_caller_clock_12() {
     let mut client = make_client(&cert);
     let rng_b = HmacDrbg::<Sha256>::new(b"dtls12-cookie-clk-b", b"nonce", &[]);
     let mut server_b = DtlsServerConnection12::new(Arc::new(cfg_b), b"client-addr".to_vec(), rng_b);
-    server_b.set_now(Duration::from_secs(0));
+    server_b.set_cookie_minutes_for_test(0);
 
     // CH1 → B → HVR(TS=0 cookie) → client → CH2 echoing the cookie.
     for dg in client.pop_outbound_datagrams() {
@@ -391,22 +396,29 @@ fn stale_ts_zero_cookie_rejected_without_caller_clock_12() {
     let ch2 = client.pop_outbound_datagrams();
     assert!(!ch2.is_empty());
 
-    // Server A: same cookie secret + peer address, clock NEVER driven →
-    // wall time. The TS=0 cookie is decades past the 10-minute window: it
-    // must be rejected (no server flight, no error).
-    let (cfg_a, _) = make_server();
-    let cfg_a = cfg_a
-        .with_cookie_secret(secret)
-        .require_cookie_exchange(true);
-    let rng_a = HmacDrbg::<Sha256>::new(b"dtls12-cookie-clk-a", b"nonce", &[]);
-    let mut server_a = DtlsServerConnection12::new(Arc::new(cfg_a), b"client-addr".to_vec(), rng_a);
-    for dg in &ch2 {
-        assert_eq!(server_a.feed_datagram(dg), Ok(()));
+    // Server A: same cookie secret + peer address, wall-clock cookies —
+    // whether or not its own clock is driven. The TS=0 cookie is decades
+    // past the 10-minute window: it must be rejected (no server flight, no
+    // error).
+    for driven in [false, true] {
+        let (cfg_a, _) = make_server();
+        let cfg_a = cfg_a
+            .with_cookie_secret(secret)
+            .require_cookie_exchange(true);
+        let rng_a = HmacDrbg::<Sha256>::new(b"dtls12-cookie-clk-a", b"nonce", &[]);
+        let mut server_a =
+            DtlsServerConnection12::new(Arc::new(cfg_a), b"client-addr".to_vec(), rng_a);
+        if driven {
+            server_a.set_now(Duration::ZERO);
+        }
+        for dg in &ch2 {
+            assert_eq!(server_a.feed_datagram(dg), Ok(()));
+        }
+        assert!(
+            server_a.pop_outbound_datagrams().is_empty(),
+            "expired TS=0 cookie must be silently rejected (clock driven: {driven})"
+        );
     }
-    assert!(
-        server_a.pop_outbound_datagrams().is_empty(),
-        "expired TS=0 cookie must be silently rejected under a wall clock"
-    );
 
     // Control: the TS=0-clock server still accepts its own cookie.
     for dg in &ch2 {
@@ -414,7 +426,7 @@ fn stale_ts_zero_cookie_rejected_without_caller_clock_12() {
     }
     assert!(
         !server_b.pop_outbound_datagrams().is_empty(),
-        "control: TS=0 cookie validates on the t=0 caller-clock server"
+        "control: TS=0 cookie validates on the server whose cookie clock is 0"
     );
 }
 
@@ -2092,27 +2104,27 @@ mod dtls13 {
         assert!(server.send(b"after fatal alert").is_err());
     }
 
-    /// Regression (cookie max-age vs a never-driven clock): with the
-    /// sans-I/O clock never driven, cookies used to be issued AND validated
-    /// at `TS = 0`, which disabled the 10-minute max-age replay bound
-    /// entirely. Under `std` the server now falls back to wall time, so a
-    /// cookie stamped `TS = 0` is rejected as expired (silent drop — the
-    /// epoch-0 path is spoofable), while a server whose caller pinned the
-    /// clock at t=0 still accepts it.
+    /// Regression (cookie max-age vs the caller's clock): with the sans-I/O
+    /// clock never driven, or driven from zero, cookies used to be issued
+    /// AND validated at `TS = 0`, which disabled the 10-minute max-age
+    /// replay bound entirely. Under `std` the server uses wall time either
+    /// way, so a cookie stamped `TS = 0` is rejected as expired (silent
+    /// drop — the epoch-0 path is spoofable), while a server whose cookie
+    /// clock is pinned at 0 still accepts it.
     #[cfg(feature = "std")]
     #[test]
-    fn stale_ts_zero_cookie_rejected_without_caller_clock_13() {
+    fn stale_ts_zero_cookie_rejected_13() {
         use core::time::Duration;
         let secret = [0x42u8; 32];
 
-        // Server B: caller-driven clock pinned at t=0 → issues TS=0 cookies.
+        // Server B: cookie clock pinned at 0 → issues TS=0 cookies.
         let (cfg_b, cert) = make_server13();
         let cfg_b = cfg_b.with_cookie_secret(secret);
         let mut client = make_client13(&cert);
         let rng_b = HmacDrbg::<Sha256>::new(b"dtls13-cookie-clk-b", b"nonce", &[]);
         let mut server_b =
             DtlsServerConnection13::new(Arc::new(cfg_b), b"client-addr".to_vec(), rng_b);
-        server_b.set_now(Duration::from_secs(0));
+        server_b.set_cookie_minutes_for_test(0);
 
         // CH1 → B → HRR(TS=0 cookie) → client → CH2 echoing the cookie.
         for dg in client.pop_outbound_datagrams() {
@@ -2126,21 +2138,27 @@ mod dtls13 {
         let ch2 = client.pop_outbound_datagrams();
         assert!(!ch2.is_empty());
 
-        // Server A: same cookie secret + peer address, clock NEVER driven →
-        // wall time. The TS=0 cookie is decades past the 10-minute window:
-        // it must be rejected (no server flight, no error).
-        let (cfg_a, _) = make_server13();
-        let cfg_a = cfg_a.with_cookie_secret(secret);
-        let rng_a = HmacDrbg::<Sha256>::new(b"dtls13-cookie-clk-a", b"nonce", &[]);
-        let mut server_a =
-            DtlsServerConnection13::new(Arc::new(cfg_a), b"client-addr".to_vec(), rng_a);
-        for dg in &ch2 {
-            assert_eq!(server_a.feed_datagram(dg), Ok(()));
+        // Server A: same cookie secret + peer address, wall-clock cookies —
+        // whether or not its own clock is driven. The TS=0 cookie is
+        // decades past the 10-minute window: it must be rejected (no server
+        // flight, no error).
+        for driven in [false, true] {
+            let (cfg_a, _) = make_server13();
+            let cfg_a = cfg_a.with_cookie_secret(secret);
+            let rng_a = HmacDrbg::<Sha256>::new(b"dtls13-cookie-clk-a", b"nonce", &[]);
+            let mut server_a =
+                DtlsServerConnection13::new(Arc::new(cfg_a), b"client-addr".to_vec(), rng_a);
+            if driven {
+                server_a.set_now(Duration::ZERO);
+            }
+            for dg in &ch2 {
+                assert_eq!(server_a.feed_datagram(dg), Ok(()));
+            }
+            assert!(
+                server_a.pop_outbound_datagrams().is_empty(),
+                "expired TS=0 cookie must be silently rejected (clock driven: {driven})"
+            );
         }
-        assert!(
-            server_a.pop_outbound_datagrams().is_empty(),
-            "expired TS=0 cookie must be silently rejected under a wall clock"
-        );
 
         // Control: the TS=0-clock server still accepts its own cookie.
         for dg in &ch2 {
@@ -2148,7 +2166,7 @@ mod dtls13 {
         }
         assert!(
             !server_b.pop_outbound_datagrams().is_empty(),
-            "control: TS=0 cookie validates on the t=0 caller-clock server"
+            "control: TS=0 cookie validates on the server whose cookie clock is 0"
         );
     }
 
@@ -3277,55 +3295,50 @@ mod dtls13 {
         assert!(!cg.validate(addr, &rand, &fp2, ts, &cookie));
     }
 
-    /// DTLS-3: the cookie generator's `now_minutes` must advance even when
-    /// no timeouts fire. `set_now` provides that hook.
+    /// Regression (cookie max-age vs a per-connection clock): the DTLS 1.3
+    /// twin of `cookie_expires_across_connections_driven_from_zero_12`.
     #[test]
-    fn set_now_advances_cookie_clock() {
+    fn cookie_expires_across_connections_driven_from_zero_13() {
+        use crate::dtls::cookie::DEFAULT_MAX_AGE_MIN;
         use core::time::Duration;
-        let (server_cfg, cert) = make_server13();
-        let server_cfg = server_cfg.with_cookie_secret([0xa5; 32]);
+        const MINTED: u32 = 30_000_000;
+        let (_, cert) = make_server13();
+        let new_server = |cookie_minutes: u32| {
+            let (cfg, _) = make_server13();
+            let cfg = cfg.with_cookie_secret([0xa5; 32]);
+            let rng = HmacDrbg::<Sha256>::new(b"dtls13-cookie-age", b"nonce", &[]);
+            let mut server =
+                DtlsServerConnection13::new(Arc::new(cfg), b"client-addr".to_vec(), rng);
+            server.set_cookie_minutes_for_test(cookie_minutes);
+            server.set_now(Duration::ZERO);
+            server
+        };
+
         let mut client = make_client13(&cert);
-        let srng = HmacDrbg::<Sha256>::new(b"dtls13-server-set-now", b"nonce", &[]);
-        let mut server =
-            DtlsServerConnection13::new(Arc::new(server_cfg), b"client-addr".to_vec(), srng);
-
-        // Drive CH1 → HRR(cookie) at t=0.
-        let c1 = client.pop_outbound_datagrams();
-        for dg in &c1 {
-            server.feed_datagram(dg).unwrap();
+        let mut first = new_server(MINTED);
+        for dg in client.pop_outbound_datagrams() {
+            first.feed_datagram(&dg).unwrap();
         }
-        let hrr_at_zero = server.pop_outbound_datagrams();
-        assert!(!hrr_at_zero.is_empty());
-
-        // Advance the server's clock far enough that a cookie issued NOW
-        // would have a different TS field than the one above. (Cookie TS
-        // is in minutes, so we need at least a minute.)
-        server.set_now(Duration::from_secs(60 * 5));
-
-        // Drive CH1 from a fresh client. The server must use the new clock.
-        let mut other_client = make_client13(&cert);
-        let other_c1 = other_client.pop_outbound_datagrams();
-        for dg in &other_c1 {
-            server.feed_datagram(dg).unwrap();
+        for dg in first.pop_outbound_datagrams() {
+            client.feed_datagram(&dg).unwrap();
         }
-        let hrr_at_five = server.pop_outbound_datagrams();
-        assert!(!hrr_at_five.is_empty());
-        // The two cookies (with different TS) must differ.
-        // We compare the raw HRR datagrams — the cookie extension is the
-        // only varying field given fixed random/addr (and the random does
-        // differ here, so the test is "at least different"). Strict
-        // equality would only hold if we could pin the client randoms.
-        assert_ne!(hrr_at_zero, hrr_at_five);
+        let ch2 = client.pop_outbound_datagrams();
+        assert!(!ch2.is_empty());
 
-        // set_now is monotonic: rewinding is a no-op.
-        server.set_now(Duration::from_secs(0));
-        let mut third_client = make_client13(&cert);
-        let third_c1 = third_client.pop_outbound_datagrams();
-        for dg in &third_c1 {
-            server.feed_datagram(dg).unwrap();
+        for (age, accepted) in [
+            (DEFAULT_MAX_AGE_MIN, true),
+            (DEFAULT_MAX_AGE_MIN + 1, false),
+        ] {
+            let mut second = new_server(MINTED + age);
+            for dg in &ch2 {
+                assert_eq!(second.feed_datagram(dg), Ok(()));
+            }
+            assert_eq!(
+                !second.pop_outbound_datagrams().is_empty(),
+                accepted,
+                "cookie {age} minutes old"
+            );
         }
-        let hrr_after_rewind = server.pop_outbound_datagrams();
-        assert!(!hrr_after_rewind.is_empty(), "clock rewind is a no-op");
     }
 
     /// DTLS-1 (DTLS 1.3 read path): a forged record with a fresh seq number
