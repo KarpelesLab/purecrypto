@@ -2909,9 +2909,17 @@ impl<R: RngCore> ServerConnection12<R> {
         if let Some(t) = self.test_ticket_now {
             return Some(t);
         }
-        #[cfg(feature = "std")]
+        // `wasm32-unknown-unknown` has `std` but no clock: `SystemTime::now`
+        // panics there, so it takes the configured time like `no_std` does.
+        #[cfg(all(
+            feature = "std",
+            not(all(target_arch = "wasm32", target_os = "unknown"))
+        ))]
         let now = system_now();
-        #[cfg(not(feature = "std"))]
+        #[cfg(not(all(
+            feature = "std",
+            not(all(target_arch = "wasm32", target_os = "unknown"))
+        )))]
         let now = self.config.verification_time.clone();
         now.and_then(|t| t.to_unix_checked()).filter(|t| *t != 0)
     }
