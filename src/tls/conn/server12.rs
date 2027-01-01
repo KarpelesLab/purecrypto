@@ -1421,21 +1421,21 @@ impl<R: RngCore> ServerConnection12<R> {
     /// record written here — the new handshake's messages and our
     /// ChangeCipherSpec — is protected under it instead, fragmented to the
     /// client's `record_size_limit`. A protection failure (the record
-    /// sequence cap) closes the connection.
-    fn write_plain_record(&mut self, ct: ContentType, payload: &[u8]) {
+    /// sequence cap) is returned, and ends the handshake like any other
+    /// error in it: the caller must not carry on with a flight the
+    /// client will not see all of.
+    fn write_plain_record(&mut self, ct: ContentType, payload: &[u8]) -> Result<(), Error> {
         if self.server_crypter.is_some() {
             let cap = super::client12::record_fragment_cap(self.peer_record_size_limit);
             for chunk in fragments(payload, cap) {
-                if self.emit_encrypted(ct, chunk).is_err() {
-                    self.close();
-                    return;
-                }
+                self.emit_encrypted(ct, chunk)?;
             }
-            return;
+            return Ok(());
         }
         for chunk in fragments(payload, MAX_PLAINTEXT_FRAGMENT) {
-            let _ = write_record(&mut self.outbuf, ct, self.negotiated_version, chunk);
+            write_record(&mut self.outbuf, ct, self.negotiated_version, chunk)?;
         }
+        Ok(())
     }
 
     /// Encrypts `payload` under the installed `server_crypter` and frames it.
@@ -1484,6 +1484,15 @@ impl<R: RngCore> ServerConnection12<R> {
         }
     }
 
+    /// Test-only: fast-forwards the write sequence number, to reach the
+    /// per-key record cap.
+    #[cfg(test)]
+    pub(super) fn test_set_write_seq(&mut self, seq: u64) {
+        if let Some(RecordProtection::Aead(c)) = self.server_crypter.as_mut() {
+            c.set_seq(seq);
+        }
+    }
+
     /// Test-only: whether any ephemeral key-exchange secret is still held.
     #[cfg(test)]
     pub(super) fn test_holds_ephemeral_keys(&self) -> bool {
@@ -1522,8 +1531,7 @@ impl<R: RngCore> ServerConnection12<R> {
         if self.server_crypter.is_some() {
             self.emit_encrypted(ContentType::Alert, body)
         } else {
-            self.write_plain_record(ContentType::Alert, body);
-            Ok(())
+            self.write_plain_record(ContentType::Alert, body)
         }
     }
 
@@ -2289,7 +2297,7 @@ impl<R: RngCore> ServerConnection12<R> {
             self.send_server_hello()?;
 
             // Our CCS + Finished, encrypted under the new server crypter.
-            self.write_plain_record(ContentType::ChangeCipherSpec, &[0x01]);
+            self.write_plain_record(ContentType::ChangeCipherSpec, &[0x01])?;
             self.server_crypter = self.pending_server_crypter.take();
 
             let th = self.transcript.current_hash();
@@ -2347,19 +2355,19 @@ impl<R: RngCore> ServerConnection12<R> {
         // ServerHelloDone. Per RFC 5246 §7.3, CertificateRequest comes
         // AFTER ServerKeyExchange and BEFORE ServerHelloDone.
         self.send_server_hello()?;
-        self.send_certificate();
+        self.send_certificate()?;
         // RFC 6066 §8: `CertificateStatus` (type 22) is sent right after
         // `Certificate`, before `ServerKeyExchange`. We only get here when
         // we echoed `status_request` in SH (gated on both peer offer and
         // configured staple), so emit the staple unconditionally now.
         if self.peer_offered_ocsp_staple && self.config.stapled_ocsp_response.is_some() {
-            self.send_certificate_status();
+            self.send_certificate_status()?;
         }
         self.send_server_key_exchange()?;
         if self.config.client_auth.is_some() {
-            self.send_certificate_request();
+            self.send_certificate_request()?;
         }
-        self.send_server_hello_done();
+        self.send_server_hello_done()?;
 
         // mTLS: the client's first message after our SHDone is Certificate.
         self.state = if self.config.client_auth.is_some() {
@@ -2513,11 +2521,11 @@ impl<R: RngCore> ServerConnection12<R> {
         self.server_random = Some(server_random);
 
         self.send_server_hello_legacy(ls)?;
-        self.send_certificate();
+        self.send_certificate()?;
         // RFC 6066 §8: `CertificateStatus` sits right after `Certificate`;
         // emitted iff the ServerHello echoed `status_request`.
         if self.peer_offered_ocsp_staple && self.config.stapled_ocsp_response.is_some() {
-            self.send_certificate_status();
+            self.send_certificate_status()?;
         }
         if ls.kx == LegacyKx::EcdheRsa {
             self.send_server_key_exchange_legacy(group.expect("ecdhe group set"))?;
@@ -2525,9 +2533,9 @@ impl<R: RngCore> ServerConnection12<R> {
         // mTLS (RFC 5246 §7.4.4): request a client certificate when configured.
         // The TLS 1.0/1.1 CertificateRequest carries no signature_algorithms.
         if self.config.client_auth.is_some() {
-            self.send_certificate_request_legacy();
+            self.send_certificate_request_legacy()?;
         }
-        self.send_server_hello_done();
+        self.send_server_hello_done()?;
 
         self.state = if self.config.client_auth.is_some() {
             State::WaitClientCertificate
@@ -2541,7 +2549,7 @@ impl<R: RngCore> ServerConnection12<R> {
     /// (rsa_sign + ecdsa_sign) and an empty CA list. Unlike TLS 1.2 there is no
     /// `supported_signature_algorithms` field.
     #[cfg(feature = "tls-legacy")]
-    fn send_certificate_request_legacy(&mut self) {
+    fn send_certificate_request_legacy(&mut self) -> Result<(), Error> {
         let mut msg = alloc::vec![hs_type::CERTIFICATE_REQUEST];
         with_len_u24(&mut msg, |b| {
             // certificate_types<1..2^8-1>: rsa_sign (1), ecdsa_sign (64).
@@ -2553,7 +2561,8 @@ impl<R: RngCore> ServerConnection12<R> {
             b.push(0);
         });
         self.transcript.update(&msg);
-        self.write_plain_record(ContentType::Handshake, &msg);
+        self.write_plain_record(ContentType::Handshake, &msg)?;
+        Ok(())
     }
 
     /// Emits the legacy `ServerHello` carrying the negotiated `server_version`
@@ -2590,7 +2599,7 @@ impl<R: RngCore> ServerConnection12<R> {
         }
         .encode_versioned(self.negotiated_version.as_u16());
         self.transcript.update(&sh);
-        self.write_plain_record(ContentType::Handshake, &sh);
+        self.write_plain_record(ContentType::Handshake, &sh)?;
         Ok(())
     }
 
@@ -2646,7 +2655,7 @@ impl<R: RngCore> ServerConnection12<R> {
         }
         .encode_legacy();
         self.transcript.update(&ske);
-        self.write_plain_record(ContentType::Handshake, &ske);
+        self.write_plain_record(ContentType::Handshake, &ske)?;
         Ok(())
     }
 
@@ -2811,7 +2820,7 @@ impl<R: RngCore> ServerConnection12<R> {
         }
         self.transcript.update(raw);
 
-        self.write_plain_record(ContentType::ChangeCipherSpec, &[0x01]);
+        self.write_plain_record(ContentType::ChangeCipherSpec, &[0x01])?;
         self.server_crypter = self.pending_server_crypter.take();
 
         let verify_data = self.legacy_verify_data(&master, false);
@@ -3198,18 +3207,18 @@ impl<R: RngCore> ServerConnection12<R> {
         }
         .encode();
         self.transcript.update(&sh);
-        self.write_plain_record(ContentType::Handshake, &sh);
+        self.write_plain_record(ContentType::Handshake, &sh)?;
         Ok(())
     }
 
-    fn send_certificate(&mut self) {
+    fn send_certificate(&mut self) -> Result<(), Error> {
         // RFC 7250 §3: under a negotiated `RawPublicKey` the body is our
         // bare SPKI (negotiation already required it to be configured).
         if self.negotiated_server_cert_type == cert_type::RAW_PUBLIC_KEY {
             let msg = encode_raw_public_key_certificate(self.config.raw_public_key_spki.as_deref());
             self.transcript.update(&msg);
-            self.write_plain_record(ContentType::Handshake, &msg);
-            return;
+            self.write_plain_record(ContentType::Handshake, &msg)?;
+            return Ok(());
         }
         // TLS 1.2 Certificate body: u24-length list of u24-length cert DERs
         // (no per-cert extensions).
@@ -3222,7 +3231,8 @@ impl<R: RngCore> ServerConnection12<R> {
             });
         });
         self.transcript.update(&msg);
-        self.write_plain_record(ContentType::Handshake, &msg);
+        self.write_plain_record(ContentType::Handshake, &msg)?;
+        Ok(())
     }
 
     /// RFC 6066 §8: emit a `CertificateStatus` handshake message carrying the
@@ -3230,7 +3240,7 @@ impl<R: RngCore> ServerConnection12<R> {
     /// caller is expected to have echoed an empty `status_request` in SH and
     /// ensured `peer_offered_ocsp_staple && config.stapled_ocsp_response`
     /// holds.
-    fn send_certificate_status(&mut self) {
+    fn send_certificate_status(&mut self) -> Result<(), Error> {
         let ocsp = self
             .config
             .stapled_ocsp_response
@@ -3240,7 +3250,8 @@ impl<R: RngCore> ServerConnection12<R> {
         let mut msg = alloc::vec![hs_type::CERTIFICATE_STATUS];
         with_len_u24(&mut msg, |b| b.extend_from_slice(&body));
         self.transcript.update(&msg);
-        self.write_plain_record(ContentType::Handshake, &msg);
+        self.write_plain_record(ContentType::Handshake, &msg)?;
+        Ok(())
     }
 
     /// RFC 5246 §7.4.4: emit a `CertificateRequest` listing the cert types
@@ -3255,7 +3266,7 @@ impl<R: RngCore> ServerConnection12<R> {
     /// of the signature list say whether one is welcome. Schemes with no
     /// TLS 1.2 definition (RFC 8734 Brainpool, ML-DSA) are left out, and
     /// `on_client_cert_verify` holds the client to the list sent here.
-    fn send_certificate_request(&mut self) {
+    fn send_certificate_request(&mut self) -> Result<(), Error> {
         let cert_types = alloc::vec![1u8, 64u8]; // rsa_sign, ecdsa_sign
         let sig_schemes = crate::tls::crypto::sign::tls12_certificate_request_schemes(
             &self.config.signature_policy,
@@ -3268,7 +3279,8 @@ impl<R: RngCore> ServerConnection12<R> {
         };
         let bytes = cr.encode();
         self.transcript.update(&bytes);
-        self.write_plain_record(ContentType::Handshake, &bytes);
+        self.write_plain_record(ContentType::Handshake, &bytes)?;
+        Ok(())
     }
 
     /// mTLS: process the client's `Certificate` message. An empty chain is
@@ -3552,14 +3564,15 @@ impl<R: RngCore> ServerConnection12<R> {
         }
         .encode();
         self.transcript.update(&ske);
-        self.write_plain_record(ContentType::Handshake, &ske);
+        self.write_plain_record(ContentType::Handshake, &ske)?;
         Ok(())
     }
 
-    fn send_server_hello_done(&mut self) {
+    fn send_server_hello_done(&mut self) -> Result<(), Error> {
         let shd = ServerHelloDone.encode();
         self.transcript.update(&shd);
-        self.write_plain_record(ContentType::Handshake, &shd);
+        self.write_plain_record(ContentType::Handshake, &shd)?;
+        Ok(())
     }
 
     fn on_client_key_exchange(
@@ -3707,7 +3720,7 @@ impl<R: RngCore> ServerConnection12<R> {
 
         // Emit our CCS (plaintext, outside the transcript) and install the
         // server write crypter.
-        self.write_plain_record(ContentType::ChangeCipherSpec, &[0x01]);
+        self.write_plain_record(ContentType::ChangeCipherSpec, &[0x01])?;
         self.server_crypter = self.pending_server_crypter.take();
 
         // Compute and emit our Finished under the freshly installed crypter.
@@ -3845,7 +3858,7 @@ impl<R: RngCore> ServerConnection12<R> {
         // the transcript so the server's Finished signs over it (and the
         // client's expected verify_data matches).
         self.transcript.update(&nst);
-        self.write_plain_record(ContentType::Handshake, &nst);
+        self.write_plain_record(ContentType::Handshake, &nst)?;
         Ok(())
     }
 }

@@ -1160,6 +1160,48 @@ fn resumed_client_session_pins_the_original_server_certificate() {
     }
 }
 
+/// A renegotiation's messages go out under the current keys, which can hit
+/// their record cap (2^24.5 for AES-GCM) in the middle of a flight. That
+/// fails the handshake there and then: the engine closes, still describing
+/// the session it had, instead of carrying on with a closed connection's
+/// state — which, on a server whose session was resumed (no key-exchange
+/// group on record), used to panic.
+#[test]
+fn renegotiation_flight_at_the_record_cap_fails_cleanly() {
+    const CAP: u64 = 23_726_566;
+    // No record left, and one: the flight breaks off after the ServerHello.
+    for seq in [CAP, CAP - 1] {
+        let (mut client, mut server, _) = resumed_pair(enabled(), |_| {});
+        let before = server_view(&server);
+        server.test_set_write_seq(seq);
+        client.renegotiate().unwrap();
+        server.read_tls(&client.write_tls());
+        assert_eq!(server.process_new_packets(), Err(Error::TooManyRecords));
+        assert!(!server.is_renegotiating() && !server.is_handshaking());
+        assert_eq!(server_view(&server), before);
+    }
+
+    // The client, at its ClientHello: the connection is over.
+    let (mut client, _server) = connected_pair();
+    let before = client_view(&client);
+    client.test_set_write_seq(CAP);
+    assert_eq!(client.renegotiate(), Err(Error::TooManyRecords));
+    assert!(!client.is_renegotiating() && !client.is_handshaking());
+    assert_eq!(client_view(&client), before);
+
+    // And at its ClientKeyExchange.
+    let (mut client, mut server) = connected_pair();
+    let before = client_view(&client);
+    client.renegotiate().unwrap();
+    server.read_tls(&client.write_tls());
+    server.process_new_packets().unwrap();
+    client.test_set_write_seq(CAP);
+    client.read_tls(&server.write_tls());
+    assert_eq!(client.process_new_packets(), Err(Error::TooManyRecords));
+    assert!(!client.is_renegotiating() && !client.is_handshaking());
+    assert_eq!(client_view(&client), before);
+}
+
 /// A resumed session whose stored form carries no pin gives the client
 /// nothing to hold a renegotiation's certificate to. Unless the policy
 /// allows the certificate to change, the client does not renegotiate such a

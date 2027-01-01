@@ -1228,7 +1228,7 @@ impl ClientConnection12 {
         // `Transcript` buffers the bytes and applies the hash on demand once
         // `set_alg` is called (when we process SH).
         conn.transcript.update(&hello);
-        conn.write_plain_record(ContentType::Handshake, &hello);
+        conn.write_plain_record(ContentType::Handshake, &hello)?;
         Ok(conn)
     }
 
@@ -2101,21 +2101,21 @@ impl ClientConnection12 {
     /// record written here — the new handshake's messages and our
     /// ChangeCipherSpec — is protected under it instead, fragmented to the
     /// server's `record_size_limit`. A protection failure (the record
-    /// sequence cap) closes the connection.
-    fn write_plain_record(&mut self, ct: ContentType, payload: &[u8]) {
+    /// sequence cap) is returned, and ends the handshake like any other
+    /// error in it: the caller must not carry on with a flight the
+    /// server will not see all of.
+    fn write_plain_record(&mut self, ct: ContentType, payload: &[u8]) -> Result<(), Error> {
         if self.client_crypter.is_some() {
             let cap = record_fragment_cap(self.peer_record_size_limit);
             for chunk in fragments(payload, cap) {
-                if self.emit_encrypted(ct, chunk).is_err() {
-                    self.close();
-                    return;
-                }
+                self.emit_encrypted(ct, chunk)?;
             }
-            return;
+            return Ok(());
         }
         for chunk in fragments(payload, MAX_PLAINTEXT_FRAGMENT) {
-            let _ = write_record(&mut self.outbuf, ct, self.negotiated_version, chunk);
+            write_record(&mut self.outbuf, ct, self.negotiated_version, chunk)?;
         }
+        Ok(())
     }
 
     /// Encrypts `payload` under the installed `client_crypter` and frames it.
@@ -2135,8 +2135,7 @@ impl ClientConnection12 {
         if self.client_crypter.is_some() {
             self.emit_encrypted(ContentType::Alert, body)
         } else {
-            self.write_plain_record(ContentType::Alert, body);
-            Ok(())
+            self.write_plain_record(ContentType::Alert, body)
         }
     }
 
@@ -2472,12 +2471,18 @@ impl ClientConnection12 {
     /// issued the ticket; one whose stored form carries no such pin is
     /// eligible only when the policy sets
     /// [`allow_peer_certificate_change`](crate::tls::RenegotiationPolicy::allow_peer_certificate_change).
+    /// Any other error (the record cap of the current keys, say) means the
+    /// ClientHello could not be sent, and ends the connection.
     pub fn renegotiate(&mut self) -> Result<(), Error> {
         if !self.config.renegotiation.enabled || !self.renegotiation_eligible() {
             return Err(Error::InappropriateState);
         }
         self.reneg.solicited = false;
-        self.start_renegotiation()
+        let started = self.start_renegotiation();
+        if let Err(e) = &started {
+            self.fail(e);
+        }
+        started
     }
 
     /// Completed renegotiations on this connection.
@@ -2551,7 +2556,7 @@ impl ClientConnection12 {
         let groups = self.offered_groups.clone();
         let hello = self.build_client_hello(&suites, &groups)?;
         self.transcript.update(&hello);
-        self.write_plain_record(ContentType::Handshake, &hello);
+        self.write_plain_record(ContentType::Handshake, &hello)?;
         Ok(())
     }
 
@@ -3167,7 +3172,7 @@ impl ClientConnection12 {
         // `CertificateVerify` (over CH..CKE) follows it — but only when we
         // actually present a key. An empty `Certificate` (no client cert
         // configured) is allowed; the server then decides per its policy.
-        let send_cert_verify = self.cert_request_received && self.send_client_certificate();
+        let send_cert_verify = self.cert_request_received && self.send_client_certificate()?;
 
         let premaster: Vec<u8> = match ls.kx {
             LegacyKx::EcdheRsa => {
@@ -3179,7 +3184,7 @@ impl ClientConnection12 {
                 let (pm, our_point) = self.ecdhe(group, &peer_point)?;
                 let cke = ClientKeyExchange { point: our_point }.encode();
                 self.transcript.update(&cke);
-                self.write_plain_record(ContentType::Handshake, &cke);
+                self.write_plain_record(ContentType::Handshake, &cke)?;
                 pm
             }
             LegacyKx::Rsa => {
@@ -3204,7 +3209,7 @@ impl ClientConnection12 {
                 }
                 .encode(self.negotiated_version == ProtocolVersion::SSLv3);
                 self.transcript.update(&cke);
-                self.write_plain_record(ContentType::Handshake, &cke);
+                self.write_plain_record(ContentType::Handshake, &cke)?;
                 pm
             }
         };
@@ -3238,7 +3243,7 @@ impl ClientConnection12 {
             kl.log("CLIENT_RANDOM", &cr, &master);
         }
         let crypters = build_legacy_crypters(ls, self.negotiated_version, &master, &cr, &sr);
-        self.write_plain_record(ContentType::ChangeCipherSpec, &[0x01]);
+        self.write_plain_record(ContentType::ChangeCipherSpec, &[0x01])?;
         self.client_crypter = Some(crypters.client.into());
         self.pending_server_crypter = Some(crypters.server.into());
         self.master = Some(master);
@@ -3299,7 +3304,7 @@ impl ClientConnection12 {
             with_len_u16(b, |s| s.extend_from_slice(&signature));
         });
         self.transcript.update(&msg);
-        self.write_plain_record(ContentType::Handshake, &msg);
+        self.write_plain_record(ContentType::Handshake, &msg)?;
         Ok(())
     }
 
@@ -3328,6 +3333,15 @@ impl ClientConnection12 {
     pub(super) fn test_corrupt_renegotiation_binding(&mut self) {
         if let Some(b) = self.reneg.client_verify_data.first_mut() {
             *b ^= 1;
+        }
+    }
+
+    /// Test-only: fast-forwards the write sequence number, to reach the
+    /// per-key record cap.
+    #[cfg(test)]
+    pub(super) fn test_set_write_seq(&mut self, seq: u64) {
+        if let Some(RecordProtection::Aead(c)) = self.client_crypter.as_mut() {
+            c.set_seq(seq);
         }
     }
 
@@ -3602,7 +3616,7 @@ impl ClientConnection12 {
         // Certificate FIRST (RFC 5246 §7.3) — feed it into the transcript
         // before the CKE so the EMS session_hash includes it.
         let suite = self.suite.expect("suite set");
-        let presented = self.cert_request_received && self.send_client_certificate();
+        let presented = self.cert_request_received && self.send_client_certificate()?;
 
         // Emit ClientKeyExchange.
         let cke = ClientKeyExchange { point: our_point }.encode();
@@ -3613,7 +3627,7 @@ impl ClientConnection12 {
         if self.ems_negotiated {
             self.ems_session_hash = Some(self.transcript.current_hash().as_slice().to_vec());
         }
-        self.write_plain_record(ContentType::Handshake, &cke);
+        self.write_plain_record(ContentType::Handshake, &cke)?;
 
         // Derive master_secret. RFC 7627 §4 vs RFC 5246 §8.1 — the choice
         // depends on whether both peers offered/echoed EMS.
@@ -3652,7 +3666,7 @@ impl ClientConnection12 {
         }
 
         // Emit ChangeCipherSpec (plaintext, outside the transcript).
-        self.write_plain_record(ContentType::ChangeCipherSpec, &[0x01]);
+        self.write_plain_record(ContentType::ChangeCipherSpec, &[0x01])?;
 
         // Install the client crypter — subsequent outbound records are
         // encrypted (starting with our Finished).
@@ -3731,7 +3745,7 @@ impl ClientConnection12 {
     /// bare SPKI instead — or nothing, when no SPKI is configured. Returns
     /// whether a key was presented, i.e. whether a `CertificateVerify` must
     /// follow the `ClientKeyExchange`.
-    fn send_client_certificate(&mut self) -> bool {
+    fn send_client_certificate(&mut self) -> Result<bool, Error> {
         let rpk = self.negotiated_client_cert_type == cert_type::RAW_PUBLIC_KEY;
         // Nothing to present unless the request admits our key (see
         // `suitable_client_cert_scheme`).
@@ -3757,8 +3771,8 @@ impl ClientConnection12 {
             (msg, client_cert.is_some())
         };
         self.transcript.update(&msg);
-        self.write_plain_record(ContentType::Handshake, &msg);
-        presented
+        self.write_plain_record(ContentType::Handshake, &msg)?;
+        Ok(presented)
     }
 
     /// mTLS: emit `CertificateVerify` (RFC 5246 §7.4.8). The signature is
@@ -3818,7 +3832,7 @@ impl ClientConnection12 {
             with_len_u16(b, |s| s.extend_from_slice(&signature));
         });
         self.transcript.update(&msg);
-        self.write_plain_record(ContentType::Handshake, &msg);
+        self.write_plain_record(ContentType::Handshake, &msg)?;
         Ok(())
     }
 
@@ -3928,7 +3942,7 @@ impl ClientConnection12 {
         // client's final flight comes AFTER the server's Finished on a
         // resumed handshake.
         if self.state == State::WaitResumedServerFinished {
-            self.write_plain_record(ContentType::ChangeCipherSpec, &[0x01]);
+            self.write_plain_record(ContentType::ChangeCipherSpec, &[0x01])?;
             // Re-derive the client crypter from the same master_secret +
             // randoms we computed in `on_server_hello`.
             let cr = self.client_random;
