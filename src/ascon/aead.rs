@@ -81,6 +81,8 @@ impl AsconAead128 {
 
     /// Finalization phase (SP 800-232 Alg. 3): XOR `K` into `S2 ‖ S3`, `p12`,
     /// then `T ← (S3 ‖ S4) ⊕ K`.
+    ///
+    /// Wipes the state: `(S3 ‖ S4) ⊕ T` is the key, and `T` is public.
     fn finalize(&self, s: &mut State) -> [u8; 16] {
         s.0[2] ^= self.k0;
         s.0[3] ^= self.k1;
@@ -88,6 +90,7 @@ impl AsconAead128 {
         let mut tag = [0u8; 16];
         tag[0..8].copy_from_slice(&(s.0[3] ^ self.k0).to_le_bytes());
         tag[8..16].copy_from_slice(&(s.0[4] ^ self.k1).to_le_bytes());
+        s.0.zeroize();
         tag
     }
 
@@ -117,6 +120,7 @@ impl AsconAead128 {
         rate_bytes[0..8].copy_from_slice(&s.0[0].to_le_bytes());
         rate_bytes[8..16].copy_from_slice(&s.0[1].to_le_bytes());
         rem.copy_from_slice(&rate_bytes[..rem.len()]);
+        rate_bytes.zeroize();
 
         self.finalize(&mut s)
     }
@@ -187,9 +191,12 @@ impl AsconAead128 {
         s.0[0] = u64::from_le_bytes(rate_bytes[0..8].try_into().unwrap());
         s.0[1] = u64::from_le_bytes(rate_bytes[8..16].try_into().unwrap());
 
-        let expected = self.finalize(&mut s);
+        let mut expected = self.finalize(&mut s);
         // The accept/reject verdict is the public outcome of decryption.
-        let result = if expected.ct_eq(tag).declassify() {
+        let ok = expected.ct_eq(tag).declassify();
+        // For a forgery this is the tag the forger was missing.
+        expected.zeroize();
+        let result = if ok {
             // Authentic: commit the recovered plaintext tail.
             buffer[full..full + rem_len].copy_from_slice(&plain[..rem_len]);
             Ok(())
@@ -212,6 +219,7 @@ impl AsconAead128 {
                 s2.permute8();
                 k += RATE;
             }
+            s2.0.zeroize();
             Err(TagMismatch)
         };
         // `plain` held the last recovered (and, on failure, unauthenticated)
@@ -285,6 +293,18 @@ mod tests {
         let mut dec = buf.clone();
         cipher.decrypt(&NONCE, &aad, &mut dec, &tag).unwrap();
         assert_eq!(dec, pt, "decrypt round-trip mismatch");
+    }
+
+    /// The final state and the (public) tag together are the key, so
+    /// finalization must leave nothing of the state behind.
+    #[test]
+    fn finalize_wipes_the_state() {
+        let cipher = AsconAead128::new(&KEY);
+        let mut s = cipher.init(&NONCE);
+        AsconAead128::absorb_ad(&mut s, b"aad");
+        assert_ne!(s.0, [0; 5]);
+        cipher.finalize(&mut s);
+        assert_eq!(s.0, [0; 5]);
     }
 
     // Count 1: empty PT, empty AD.

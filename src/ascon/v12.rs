@@ -86,6 +86,8 @@ impl Core {
     }
 
     /// `S ⊕= 0ʳ ‖ K ‖ 0*`, `p¹²`, `T ← (S3 ‖ S4) ⊕ (last 128 key bits)`.
+    ///
+    /// Wipes the state: `(S3 ‖ S4) ⊕ T` is those key bits, and `T` is public.
     fn finalize(&self, p: &Params, s: &mut State) -> [u8; 16] {
         match (p.key_len, p.rate) {
             (16, 8) => {
@@ -107,6 +109,7 @@ impl Core {
         let mut tag = [0u8; 16];
         tag[0..8].copy_from_slice(&(s.0[3] ^ self.k1).to_be_bytes());
         tag[8..16].copy_from_slice(&(s.0[4] ^ self.k2).to_be_bytes());
+        s.0.zeroize();
         tag
     }
 
@@ -151,9 +154,12 @@ impl Core {
         set_rate(p, &mut s, &ks);
         ks.zeroize();
 
-        let expected = self.finalize(p, &mut s);
+        let mut expected = self.finalize(p, &mut s);
         // The accept/reject verdict is the public outcome of decryption.
-        if expected.ct_eq(tag).declassify() {
+        let ok = expected.ct_eq(tag).declassify();
+        // For a forgery this is the tag the forger was missing.
+        expected.zeroize();
+        if ok {
             return Ok(());
         }
         // Inauthentic: the buffer now holds unauthenticated plaintext. Run
@@ -161,6 +167,7 @@ impl Core {
         let mut s = self.init(p, nonce);
         absorb_ad(p, &mut s, aad);
         encrypt_data(p, &mut s, buffer);
+        s.0.zeroize();
         Err(TagMismatch)
     }
 }
@@ -414,6 +421,21 @@ mod tests {
     // 32-byte AD). Key 000102…0F, nonce 000102…0F.
     const K: &str = "000102030405060708090A0B0C0D0E0F";
     const N: &str = "000102030405060708090A0B0C0D0E0F";
+
+    /// The final state and the (public) tag together are the last 128 key
+    /// bits, so finalization must leave nothing of the state behind.
+    #[test]
+    fn finalize_wipes_the_state() {
+        let key = [0x42u8; 20];
+        let nonce = from_hex::<16>(N);
+        for p in [&Ascon128::PARAMS, &Ascon128a::PARAMS, &Ascon80pq::PARAMS] {
+            let core = Core::from_key(&key[..p.key_len]);
+            let mut s = core.init(p, &nonce);
+            assert_ne!(s.0, [0; 5]);
+            core.finalize(p, &mut s);
+            assert_eq!(s.0, [0; 5]);
+        }
+    }
 
     #[test]
     fn ascon128_kat_empty() {
