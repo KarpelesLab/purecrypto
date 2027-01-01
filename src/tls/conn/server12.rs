@@ -753,6 +753,9 @@ pub struct ServerConnection12<R: RngCore> {
     /// mTLS: the client's leaf public key, recovered from the chain. `None`
     /// when the chain is empty.
     client_leaf_key: Option<AnyPublicKey>,
+    /// mTLS: the client's `CertificateVerify` has verified under
+    /// `client_leaf_key`, i.e. it holds the key of the chain it presented.
+    client_cert_verified: bool,
     /// The scheme our `ServerKeyExchange` is signed under, chosen against
     /// the client's `signature_algorithms` on the ClientHello.
     ske_scheme: Option<SignatureScheme>,
@@ -877,6 +880,7 @@ impl<R: RngCore> ServerConnection12<R> {
             pending_server_crypter: None,
             client_cert_chain: Vec::new(),
             client_leaf_key: None,
+            client_cert_verified: false,
             ske_scheme: None,
             cert_request_schemes: Vec::new(),
             peer_signature_scheme: None,
@@ -897,18 +901,25 @@ impl<R: RngCore> ServerConnection12<R> {
         }
     }
 
-    /// The client's certificate chain in wire order (DER), leaf first. Empty
-    /// when no mTLS was negotiated or the client offered an empty
-    /// `Certificate`.
+    /// The client's certificate chain in wire order (DER), leaf first — on a
+    /// resumed handshake, the leaf its ticket recorded. Empty when no mTLS
+    /// was negotiated, when the client offered an empty `Certificate`, and
+    /// after a handshake that failed.
     ///
-    /// During a renegotiation this — like every other accessor describing
-    /// the session — keeps reporting the handshake being replaced until the
-    /// new one's `Finished` has verified: a `Certificate` the client has not
-    /// yet proven possession of is never exposed.
+    /// A `Certificate` the client has not yet proven possession of is never
+    /// exposed. A chain is public, so it only says who the peer is once its
+    /// `CertificateVerify` has verified; so is a ticket (it can be replayed
+    /// from someone else's ClientHello), which takes the client's `Finished`.
+    /// And during a renegotiation this — like every other accessor
+    /// describing the session — keeps reporting the handshake being replaced
+    /// until the new one's `Finished` has verified.
     pub fn peer_certificates(&self) -> &[Vec<u8>] {
         match &self.replaced {
             Some(prev) => &prev.client_cert_chain,
-            None => &self.client_cert_chain,
+            None if self.client_cert_verified || self.handshake_completed => {
+                &self.client_cert_chain
+            }
+            None => &[],
         }
     }
 
@@ -923,12 +934,13 @@ impl<R: RngCore> ServerConnection12<R> {
     }
 
     /// `true` if this handshake resumed a prior session via RFC 5077
-    /// session ticket.
+    /// session ticket. `false` until the client's `Finished` has verified:
+    /// a ticket alone is not proof that its sender holds the session.
     #[allow(dead_code)] // introspection not yet surfaced by the public connection wrapper
     pub fn did_resume(&self) -> bool {
         match &self.replaced {
             Some(prev) => prev.resumed,
-            None => self.resumed,
+            None => self.handshake_completed && self.resumed,
         }
     }
 
@@ -1230,6 +1242,9 @@ impl<R: RngCore> ServerConnection12<R> {
     /// cleared with it, so a closed engine never looks like one that is
     /// still renegotiating (and still reading application data): what the
     /// caller queued for after the renegotiation is dropped unsent.
+    ///
+    /// An initial handshake that dies here leaves no session to describe:
+    /// the client identity it was establishing is dropped.
     fn close(&mut self) {
         self.state = State::Closed;
         self.reneg.active = false;
@@ -1254,6 +1269,10 @@ impl<R: RngCore> ServerConnection12<R> {
             self.ems_negotiated = prev.ems_negotiated;
             self.pending_client_crypter = None;
             self.pending_server_crypter = None;
+        } else if !self.handshake_completed {
+            self.client_cert_chain = Vec::new();
+            self.client_leaf_key = None;
+            self.resumed = false;
         }
     }
 
@@ -1838,6 +1857,7 @@ impl<R: RngCore> ServerConnection12<R> {
         self.peer_offered_reneg_info = false;
         self.peer_offered_record_size_limit = false;
         self.client_leaf_key = None;
+        self.client_cert_verified = false;
         self.ske_scheme = None;
         self.cert_request_schemes = Vec::new();
         self.peer_offered_session_ticket = false;
@@ -3333,6 +3353,7 @@ impl<R: RngCore> ServerConnection12<R> {
             other => other,
         })?;
         self.peer_signature_scheme = Some(scheme);
+        self.client_cert_verified = true;
 
         self.transcript.update(raw);
         self.state = State::WaitClientFinished;
@@ -3383,6 +3404,7 @@ impl<R: RngCore> ServerConnection12<R> {
             // and none for ECDSA under SSL 3.0.
             _ => return Err(Error::HandshakeFailure),
         }
+        self.client_cert_verified = true;
         self.transcript.update(raw);
         self.state = State::WaitClientFinished;
         Ok(())

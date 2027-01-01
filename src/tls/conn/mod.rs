@@ -13550,6 +13550,128 @@ mod audit_regression_tests {
         );
     }
 
+    /// The TLS 1.2 engines name a peer only once it has proven who it is. A
+    /// certificate chain and a ticket are both replayable by anyone who saw
+    /// them on the wire, so neither a `Certificate` without its proof of
+    /// possession (CertificateVerify, ServerKeyExchange signature) nor a
+    /// resuming ClientHello without a Finished says who is at the other end
+    /// — and a handshake that failed never did.
+    // Session tickets need a wall clock (see the test above).
+    #[cfg(feature = "std")]
+    #[test]
+    fn tls12_unproven_peer_identity_is_not_exposed() {
+        use crate::tls::conn::{
+            ClientCertConfig, ClientConnection12, ServerConnection12, StoredSession12,
+        };
+
+        fn records(mut wire: &[u8]) -> Vec<Vec<u8>> {
+            let mut out = Vec::new();
+            while !wire.is_empty() {
+                let len = 5 + usize::from(u16::from_be_bytes([wire[3], wire[4]]));
+                out.push(wire[..len].to_vec());
+                wire = &wire[len..];
+            }
+            out
+        }
+
+        let (client_cert_der, _) = ed25519_client_cert(b"unproven-12");
+        let (_, server_der) = server12_cfg([0x4eu8; 32], None);
+        let pair = |tag: &[u8], session: Option<StoredSession12>| {
+            let (cfg, server_der) = server12_cfg([0x4eu8; 32], Some(&client_cert_der));
+            let mut roots = RootCertStore::new();
+            roots.add_der(server_der).unwrap();
+            let (der, key) = ed25519_client_cert(b"unproven-12");
+            let cc = ClientCertConfig::with_ed25519(alloc::vec![der], key);
+            let mut ccfg = client_config12(roots).with_client_cert(cc);
+            if let Some(s) = session {
+                ccfg = ccfg.with_session(s);
+            }
+            let mut crng = HmacDrbg::<Sha256>::new(tag, b"c", &[]);
+            let client = ClientConnection12::new_with_offer(
+                ccfg,
+                "loopback.example",
+                &mut crng,
+                &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
+                &[NamedGroup::X25519],
+            );
+            let server = ServerConnection12::new(cfg, HmacDrbg::<Sha256>::new(tag, b"s", &[]));
+            (client, server)
+        };
+
+        // Full handshake, record by record.
+        let (mut client, mut server) = pair(b"unproven-12-1", None);
+        server.read_tls(&client.write_tls());
+        server.process_new_packets().unwrap();
+        // ServerHello, Certificate, ServerKeyExchange, CertificateRequest,
+        // ServerHelloDone.
+        let flight = records(&server.write_tls());
+        assert_eq!(flight.len(), 5);
+        for (i, record) in flight.iter().enumerate() {
+            client.read_tls(record);
+            client.process_new_packets().unwrap();
+            assert_eq!(client.peer_certificates().len(), usize::from(i >= 2));
+        }
+        // Certificate, ClientKeyExchange, CertificateVerify, CCS, Finished.
+        let flight = records(&client.write_tls());
+        assert_eq!(flight.len(), 5);
+        for (i, record) in flight.iter().enumerate() {
+            server.read_tls(record);
+            server.process_new_packets().unwrap();
+            assert_eq!(server.peer_certificates().len(), usize::from(i >= 2));
+        }
+        assert!(server.is_handshake_complete());
+        assert_eq!(server.peer_certificates(), &[client_cert_der.clone()][..]);
+        client.read_tls(&server.write_tls());
+        client.process_new_packets().unwrap();
+        assert_eq!(client.peer_certificates(), &[server_der][..]);
+        let session = client.take_session().expect("ticket issued");
+
+        // The chain alone, followed by anything but the proof of possession;
+        // and a Finished that does not verify. The client never sees the
+        // server's Finished either.
+        for (good, bad) in [(1, 4), (4, 4)] {
+            let (mut client, mut server) = pair(b"unproven-12-2", None);
+            server.read_tls(&client.write_tls());
+            server.process_new_packets().unwrap();
+            client.read_tls(&server.write_tls());
+            client.process_new_packets().unwrap();
+            let mut flight = records(&client.write_tls());
+            *flight[bad].last_mut().unwrap() ^= 1;
+            for record in &flight[..good] {
+                server.read_tls(record);
+                server.process_new_packets().unwrap();
+            }
+            server.read_tls(&flight[bad]);
+            assert!(server.process_new_packets().is_err());
+            assert!(server.peer_certificates().is_empty());
+            client.read_tls(&server.write_tls());
+            assert!(client.process_new_packets().is_err());
+            assert!(client.peer_certificates().is_empty());
+        }
+
+        // A replayed resuming ClientHello: the server has answered with its
+        // own Finished, and still knows nothing about the sender.
+        let (mut client, mut server) = pair(b"unproven-12-3", Some(session));
+        server.read_tls(&client.write_tls());
+        server.process_new_packets().unwrap();
+        assert!(server.master_secret().is_some(), "the ticket was accepted");
+        assert!(!server.did_resume());
+        assert!(server.peer_certificates().is_empty());
+        let mut out = [0u8; 32];
+        assert_eq!(
+            server.tls_exporter(b"EXPORTER-test", None, &mut out),
+            Err(Error::InappropriateState)
+        );
+        // CCS, then a Finished made up without the master secret.
+        server.read_tls(&[20, 3, 3, 0, 1, 1]);
+        let mut forged = alloc::vec![22u8, 3, 3, 0, 40];
+        forged.extend_from_slice(&[0u8; 40]);
+        server.read_tls(&forged);
+        assert!(server.process_new_packets().is_err());
+        assert!(!server.did_resume());
+        assert!(server.peer_certificates().is_empty());
+    }
+
     /// LOW 9 — after the client's `Finished`, 1-RTT application data must
     /// land in the regular receive buffer. Leaving the 0-RTT routing armed
     /// diverted fully-authenticated bytes into the replayable early-data

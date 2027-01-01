@@ -878,6 +878,9 @@ pub struct ClientConnection12 {
     cert_chain: Vec<Vec<u8>>,
     /// Peer leaf public key, extracted from the leaf cert (verified or raw).
     leaf_key: Option<AnyPublicKey>,
+    /// The server's `ServerKeyExchange` signature has verified under
+    /// `leaf_key`, i.e. it holds the key of the chain it presented.
+    server_cert_verified: bool,
     /// On a resumed handshake, the stored session's
     /// [`server_leaf_sha256`](StoredSession12::server_leaf_sha256): the
     /// identity pin of a connection that saw no `Certificate` message.
@@ -1156,6 +1159,7 @@ impl ClientConnection12 {
             legacy_rng,
             cert_chain: Vec::new(),
             leaf_key: None,
+            server_cert_verified: false,
             resumed_leaf_pin: None,
             peer_signature_scheme: None,
             offered_sig_schemes,
@@ -1331,6 +1335,7 @@ impl ClientConnection12 {
             legacy_rng,
             cert_chain: Vec::new(),
             leaf_key: None,
+            server_cert_verified: false,
             resumed_leaf_pin: None,
             peer_signature_scheme: None,
             offered_sig_schemes,
@@ -1540,7 +1545,12 @@ impl ClientConnection12 {
         self.visible_suite().map(|_| self.negotiated_version)
     }
 
-    /// The peer's certificate chain in wire order (DER), leaf first.
+    /// The peer's certificate chain in wire order (DER), leaf first. Empty
+    /// after a handshake that failed, and until the server has proven that
+    /// it holds the leaf's key — a chain that merely validates is public
+    /// data. That is when the signature of its `ServerKeyExchange` has
+    /// verified; the legacy static-RSA suites have none, and prove it with
+    /// the server's `Finished`.
     ///
     /// During a renegotiation this — like every other accessor describing
     /// the session — keeps reporting the handshake being replaced until the
@@ -1548,7 +1558,8 @@ impl ClientConnection12 {
     pub fn peer_certificates(&self) -> &[Vec<u8>] {
         match &self.replaced {
             Some(prev) => &prev.cert_chain,
-            None => &self.cert_chain,
+            None if self.server_cert_verified || self.handshake_completed => &self.cert_chain,
+            None => &[],
         }
     }
 
@@ -1886,6 +1897,9 @@ impl ClientConnection12 {
     /// cleared with it, so a closed engine never looks like one that is
     /// still renegotiating (and still reading application data): what the
     /// caller queued for after the renegotiation is dropped unsent.
+    ///
+    /// An initial handshake that dies here leaves no session to describe:
+    /// the server identity it was establishing is dropped.
     fn close(&mut self) {
         self.state = State::Closed;
         self.reneg.active = false;
@@ -1894,6 +1908,11 @@ impl ClientConnection12 {
         self.reneg.pending_app_out = Vec::new();
         self.reneg.close_pending = false;
         self.restore_replaced_session();
+        if !self.handshake_completed {
+            self.cert_chain = Vec::new();
+            self.leaf_key = None;
+            self.resumed = false;
+        }
     }
 
     /// Drops the in-flight renegotiation's session state (wiping its master
@@ -2476,6 +2495,7 @@ impl ClientConnection12 {
         self.ccs_window_open = true;
         self.ccs_received = false;
         self.pending_server_crypter = None;
+        self.server_cert_verified = false;
         self.cert_request_received = false;
         self.client_cert_scheme = None;
         self.nst_received = false;
@@ -3096,6 +3116,7 @@ impl ClientConnection12 {
                 .map_err(|_| Error::DecryptError)?,
             _ => return Err(Error::HandshakeFailure),
         }
+        self.server_cert_verified = true;
         self.peer_share = Some((ske.group, ske.point.clone()));
         self.transcript.update(raw);
         self.state = State::WaitServerHelloDone;
@@ -3449,6 +3470,7 @@ impl ClientConnection12 {
         )?;
         self.peer_signature_scheme = Some(ske.scheme);
 
+        self.server_cert_verified = true;
         self.peer_share = Some((ske.group, ske.point.clone()));
         self.transcript.update(raw);
         self.state = State::WaitServerHelloDone;
