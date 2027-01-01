@@ -16,8 +16,9 @@
 //! TLS only: an async byte stream maps onto TLS, not DTLS datagrams. Drive DTLS
 //! connections manually with [`Connection::drive`](super::Connection::drive).
 
+use alloc::sync::Arc;
 use core::pin::Pin;
-use core::task::{Context, Poll, ready};
+use core::task::{Context, Poll, Waker, ready};
 use std::io;
 
 use ::tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -48,6 +49,37 @@ async fn yield_once() {
     YieldOnce(false).await;
 }
 
+/// Which side of a [`TlsStream`] a poll came from. After
+/// `::tokio::io::split` they are different tasks.
+#[derive(Clone, Copy)]
+enum Half {
+    Read,
+    Write,
+}
+
+impl Half {
+    fn other(self) -> Self {
+        match self {
+            Half::Read => Half::Write,
+            Half::Write => Half::Read,
+        }
+    }
+}
+
+/// A waker for the two tasks sharing a split stream.
+struct WakeBoth(Waker, Waker);
+
+impl std::task::Wake for WakeBoth {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.wake_by_ref();
+        self.1.wake_by_ref();
+    }
+}
+
 /// An async TLS stream: a [`Connection`] bridged onto a tokio
 /// [`AsyncRead`] + [`AsyncWrite`] transport. Construct via
 /// [`handshake`](Self::handshake).
@@ -59,6 +91,10 @@ pub struct TlsStream<S> {
     rpos: usize,
     wpos: usize,
     write_error: Option<io::Error>,
+    // The task of each `Half` whose last flush is still pending. Both wait
+    // for the same transport readiness, and a transport keeps only the last
+    // waker it was polled with.
+    flushing: [Option<Waker>; 2],
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
@@ -82,6 +118,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
                 rpos: 0,
                 write_error: None,
                 wpos: 0,
+                flushing: [None, None],
             }),
             Err(e) => {
                 // A protocol failure leaves the fatal alert describing it
@@ -211,9 +248,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
         (self.conn, self.sock)
     }
 
-    /// Drain any output. An error after accepting plaintext belongs to the
-    /// next explicit write, flush or shutdown, even if a read intervenes.
-    fn flush_wbuf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    /// Drain any output on behalf of `half`. If the other half is waiting for
+    /// the same thing it stays registered, and is woken once the wait is over.
+    fn flush_wbuf(&mut self, cx: &mut Context<'_>, half: Half) -> Poll<io::Result<()>> {
+        let other = self.flushing[half.other() as usize].take();
+        let res = match &other {
+            Some(w) if !w.will_wake(cx.waker()) => {
+                let both = Arc::new(WakeBoth(cx.waker().clone(), w.clone())).into();
+                self.write_out(&mut Context::from_waker(&both))
+            }
+            _ => self.write_out(cx),
+        };
+        if res.is_pending() {
+            self.flushing[half.other() as usize] = other;
+            self.flushing[half as usize] = Some(cx.waker().clone());
+        } else {
+            self.flushing[half as usize] = None;
+            if let Some(w) = other {
+                w.wake();
+            }
+        }
+        res
+    }
+
+    /// Write out the engine's output. An error after accepting plaintext
+    /// belongs to the next explicit write, flush or shutdown, even if a read
+    /// intervenes.
+    fn write_out(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if let Some(e) = self.write_error.take() {
             return Poll::Ready(Err(e));
         }
@@ -235,9 +296,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
         Poll::Ready(Ok(()))
     }
 
-    fn try_flush(&mut self, cx: &mut Context<'_>) {
+    fn try_flush(&mut self, cx: &mut Context<'_>, half: Half) {
         if self.write_error.is_none()
-            && let Poll::Ready(Err(e)) = self.flush_wbuf(cx)
+            && let Poll::Ready(Err(e)) = self.flush_wbuf(cx, half)
         {
             self.write_error = Some(e);
         }
@@ -254,7 +315,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
             }
             // A read-only application must still retry pending replies
             // (e.g. a KeyUpdate) when the socket becomes writable.
-            self.try_flush(cx);
+            self.try_flush(cx, Half::Read);
             // The peer may keep the transport open after closing its TLS
             // write side. Once all preceding plaintext is drained, the
             // close_notify itself is EOF (RFC 8446 §6.1).
@@ -287,7 +348,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
                     }
                     // Try to deliver replies and fatal alerts even on error.
                     // Never delay or replace the primary protocol error.
-                    self.try_flush(cx);
+                    self.try_flush(cx, Half::Read);
                     if let Some(e) = feed_err {
                         return Poll::Ready(Err(ioerr(e)));
                     }
@@ -351,30 +412,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        ready!(this.flush_wbuf(cx))?;
+        ready!(this.flush_wbuf(cx, Half::Write))?;
         // Bound queued application data even for very large write_all calls.
         let n = buf.len().min(64 * 1024);
         if n != 0 {
             this.conn.send(&buf[..n]).map_err(ioerr)?;
             // Once accepted, reporting a transport error here would cause
             // the caller to submit the same plaintext a second time.
-            this.try_flush(cx);
+            this.try_flush(cx, Half::Write);
         }
         Poll::Ready(Ok(n))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.flush_wbuf(cx))?;
+        ready!(this.flush_wbuf(cx, Half::Write))?;
         Pin::new(&mut this.sock).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.flush_wbuf(cx))?;
+        ready!(this.flush_wbuf(cx, Half::Write))?;
         // Emit close_notify, then flush it before shutting the transport.
         this.conn.close().map_err(ioerr)?;
-        ready!(this.flush_wbuf(cx))?;
+        ready!(this.flush_wbuf(cx, Half::Write))?;
         Pin::new(&mut this.sock).poll_shutdown(cx)
     }
 }
@@ -388,8 +449,8 @@ mod tests {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
     use core::pin::Pin;
-    use core::sync::atomic::{AtomicUsize, Ordering};
-    use core::task::{Context, Poll};
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use core::task::{Context, Poll, Waker};
     use core::time::Duration;
     use std::io;
 
@@ -510,23 +571,28 @@ mod tests {
             client.read_tls(&buf[..n]);
             client.process_new_packets().unwrap();
         }
-        // Non-blocking drain: the server's `handshake` future has already
-        // completed by the time this matters, so everything it wrote is
-        // sitting in the duplex buffer.
+        // The server's `handshake` future has already completed by the time
+        // this matters, so everything it wrote is sitting in the duplex
+        // buffer.
+        client.read_tls(&available(pipe));
+        client.process_new_packets().unwrap();
+    }
+
+    /// Everything `pipe` holds, without waiting for more.
+    fn available(pipe: &mut DuplexStream) -> Vec<u8> {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut out = Vec::new();
+        let mut buf = [0u8; 16 * 1024];
         loop {
             let mut rb = ReadBuf::new(&mut buf);
-            let got =
-                core::future::poll_fn(|cx| match Pin::new(&mut *pipe).poll_read(cx, &mut rb) {
-                    Poll::Ready(Ok(())) => Poll::Ready(rb.filled().len()),
-                    Poll::Ready(Err(e)) => panic!("pipe read: {e}"),
-                    Poll::Pending => Poll::Ready(0),
-                })
-                .await;
-            if got == 0 {
-                break;
+            match Pin::new(&mut *pipe).poll_read(&mut cx, &mut rb) {
+                Poll::Ready(r) => r.unwrap(),
+                Poll::Pending => return out,
             }
-            client.read_tls(&buf[..got]);
-            client.process_new_packets().unwrap();
+            if rb.filled().is_empty() {
+                return out;
+            }
+            out.extend_from_slice(rb.filled());
         }
     }
 
@@ -553,6 +619,54 @@ mod tests {
             pump_raw_client(&mut client, &mut b)
         );
         (tls.unwrap(), stalls, client, b)
+    }
+
+    /// Stands in for a task: records whether it was woken.
+    #[derive(Default)]
+    struct Task(AtomicBool);
+
+    impl std::task::Wake for Task {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Task {
+        fn take_woken(&self) -> bool {
+            self.0.swap(false, Ordering::SeqCst)
+        }
+    }
+
+    /// Writes application data until the transport is full.
+    fn fill_transport(tls: &mut TlsStream<StallWrites<DuplexStream>>, cx: &mut Context<'_>) {
+        while let Poll::Ready(r) = Pin::new(&mut *tls).poll_write(cx, &[0x42; 16 * 1024]) {
+            r.unwrap();
+        }
+    }
+
+    /// The halves of a split stream wait on the same transport readiness,
+    /// and the transport remembers one waker. A reader that retries pending
+    /// output must not take the registration from a blocked writer: once the
+    /// peer drained the transport, the writer slept forever.
+    #[::tokio::test]
+    async fn blocked_writer_is_woken_after_the_reader_polls() {
+        // No cooperative budget: its forced yields would wake the tasks too.
+        ::tokio::task::unconstrained(async {
+            let (mut tls, _, _client, mut pipe) = handshaken_pair().await;
+            let (writer, reader) = (Arc::new(Task::default()), Arc::new(Task::default()));
+            let (ww, rw) = (writer.clone().into(), reader.clone().into());
+            fill_transport(&mut tls, &mut Context::from_waker(&ww));
+            let mut buf = [0u8; 16];
+            let read = Pin::new(&mut tls)
+                .poll_read(&mut Context::from_waker(&rw), &mut ReadBuf::new(&mut buf));
+            assert!(read.is_pending());
+            assert!(!writer.take_woken() && !reader.take_woken());
+
+            assert!(!available(&mut pipe).is_empty());
+            assert!(reader.take_woken());
+            assert!(writer.take_woken(), "the blocked writer was forgotten");
+        })
+        .await;
     }
 
     #[::tokio::test]
