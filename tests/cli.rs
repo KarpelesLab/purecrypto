@@ -576,6 +576,105 @@ fn x509_converts_exact_der_and_reports_certificate_fields() {
 }
 
 #[test]
+fn codecs_stream_files_and_refuse_partial_conversions() {
+    use purecrypto::der::Base64;
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("pc_codec_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let (src, encoded, decoded) = (file("data"), file("encoded"), file("decoded"));
+    let bytes: Vec<_> = (0..196_609).map(|n| n as u8).collect();
+    fs::write(&src, &bytes).unwrap();
+    let expected = Base64::Standard.encode(&bytes);
+    let wrapped: Vec<_> = expected
+        .as_bytes()
+        .chunks(64)
+        .flat_map(|chunk| chunk.iter().copied().chain(std::iter::once(b'\n')))
+        .collect();
+    for (cmd, extra, expected) in [
+        ("base64", &[][..], wrapped),
+        ("base64", &["-A"][..], expected.into_bytes()),
+        (
+            "base64",
+            &["-url"][..],
+            Base64::UrlSafe.encode(&bytes).into_bytes(),
+        ),
+        (
+            "hex",
+            &["-upper", "-A"][..],
+            bytes
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<String>()
+                .into_bytes(),
+        ),
+    ] {
+        let mut args = vec![cmd, "-in", &src, "-out", &encoded];
+        args.extend(extra);
+        let (out, err, ok) = run_capture(&args, b"");
+        assert!(ok && out.is_empty(), "{args:?}: {err}");
+        assert_eq!(fs::read(&encoded).unwrap(), expected);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&encoded).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+        let mut args = vec![cmd, "-d", &encoded, "-out", &decoded];
+        if extra.contains(&"-url") {
+            args.push("-url");
+        }
+        let (out, err, ok) = run_capture(&args, b"");
+        assert!(ok && out.is_empty(), "{args:?}: {err}");
+        assert_eq!(fs::read(&decoded).unwrap(), bytes);
+        fs::remove_file(&encoded).unwrap();
+        fs::remove_file(&decoded).unwrap();
+    }
+    assert!(!run(&["base64", &src, "-out", &src], b"").1);
+    assert_eq!(fs::read(&src).unwrap(), bytes);
+    for cmd in ["base64", "hex"] {
+        let mut invalid = vec![b'A'; 192 * 1024];
+        invalid.push(b'!');
+        fs::write(&encoded, &invalid).unwrap();
+        let (_, err, ok) = run_capture(&[cmd, "-d", &encoded, "-out", &decoded], b"");
+        assert!(!ok && !std::path::Path::new(&decoded).exists(), "{err}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn codecs_handle_streams_and_validate_options() {
+    assert_eq!(run(&["base64"], b""), (String::new(), true));
+    assert_eq!(run(&["hex"], b""), ("\n".into(), true));
+    assert_eq!(run(&["hex"], &[0, 0xab, 0xff]), ("00abff\n".into(), true));
+    assert_eq!(run(&["hex", "-d", "-"], b"61 62\n63"), ("abc".into(), true));
+    assert_eq!(run(&["base64", "-e"], b"ab"), ("YWI=\n".into(), true));
+    assert_eq!(
+        run(&["base64", "-d", "-in", "-"], b"Y W\r\nI ="),
+        ("ab".into(), true)
+    );
+    assert_eq!(run(&["base64", "-url"], &[251, 255]), ("-_8".into(), true));
+    assert_eq!(run(&["base64", "-url", "-d"], b"YWI"), ("ab".into(), true));
+    for args in [
+        &["base64", "-e", "-d"][..],
+        &["base64", "-in", "-", "-"],
+        &["base64", "-url", "-d"],
+        &["hex", "-d", "-upper"],
+        &["hex", "-d", "-out", "-", "-out", "-"],
+    ] {
+        assert!(!run(args, b"YWI=").1, "{args:?}");
+    }
+    for bad in ["YWI", "AB==", "YQ= =A", "Zg==AAAA", "Zg== A", "-_8="] {
+        assert!(!run(&["base64", "-d"], bad.as_bytes()).1, "{bad}");
+    }
+    for bad in ["xy", "f", "0x00", "ab:cd"] {
+        assert!(!run(&["hex", "-d"], bad.as_bytes()).1, "{bad}");
+    }
+}
+
+#[test]
 fn hash_sha256_stdin() {
     let (out, ok) = run(&["hash", "sha256"], b"abc");
     assert!(ok);
@@ -7309,6 +7408,8 @@ fn cli_rejects_unknown_options_and_reports_help_before_io() {
         );
     }
     for command in [
+        "base64",
+        "hex",
         "hash",
         "dgst",
         "sum",
@@ -7355,6 +7456,7 @@ fn cli_subcommand_table_help() {
     // Every CLI subcommand should print a recognizable usage hint and exit
     // non-zero when invoked with no arguments — locking the public CLI
     // surface so a rename or accidental removal is caught here.
+    // base64 and hex accept empty stdin without options.
     for sub in [
         "hash",
         "sum",

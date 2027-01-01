@@ -54,6 +54,7 @@ filename that starts with a dash, as in `purecrypto hash sha256 -- -report`.
 
 ## Contents
 
+- [`base64` and `hex`](#base64-and-hex)
 - [`hash` / `dgst`](#hash--dgst)
 - [`sum`](#sum)
 - [`mac`](#mac)
@@ -76,6 +77,34 @@ filename that starts with a dash, as in `purecrypto hash sha256 -- -report`.
 - [DTLS: `s_dtls_client` / `s_dtls_server`](#dtls-s_dtls_client--s_dtls_server)
 - [QUIC: `q_client` / `q_server`](#quic-q_client--q_server)
 - [Cookbook](#cookbook)
+
+## `base64` and `hex`
+
+```sh
+purecrypto base64 -in archive.bin -out archive.b64
+purecrypto base64 -d archive.b64 -out restored.bin
+printf abc | purecrypto base64 -url
+purecrypto hash sha256 archive.bin -binary | purecrypto base64 -A
+purecrypto hex -upper archive.bin -out archive.hex
+printf '61 62 63' | purecrypto hex -d
+```
+
+Both commands encode by default (`-e`) and decode with `-d`. They stream
+one file or stdin in bounded memory. Omit the input path or use `-` for
+stdin. `-out FILE` creates a new file (mode 0600 on Unix) and refuses to
+overwrite an existing destination. A read, conversion or write error
+returns a nonzero status and the command tries to remove the partial file.
+A pipeline can receive an output prefix before a late error, so check
+the exit status before using the result.
+
+- `base64` uses the standard padded alphabet and wraps at 64 columns like
+  OpenSSL. `-A` emits a single line without a final newline. `-url` uses
+  unpadded Base64url and implies `-A`.
+- `hex` emits lowercase hex followed by a newline. `-upper` selects
+  uppercase and `-A` omits the newline.
+- Decoding ignores ASCII whitespace. Hex needs an even number of digits.
+  Base64 checks the alphabet, padding and unused trailing bits. Use
+  `-url -d` for unpadded Base64url.
 
 ## `hash` / `dgst`
 

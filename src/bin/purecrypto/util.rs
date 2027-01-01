@@ -773,11 +773,7 @@ pub(crate) fn write_generated(
             if binary {
                 w.write_all(part)?;
             } else {
-                const DIGITS: &[u8] = b"0123456789abcdef";
-                for (&b, pair) in part.iter().zip(hex.as_chunks_mut::<2>().0) {
-                    pair[0] = DIGITS[(b >> 4) as usize];
-                    pair[1] = DIGITS[(b & 15) as usize];
-                }
+                encode_hex(part, &mut hex[..2 * n], false);
                 w.write_all(&hex[..2 * n])?;
             }
             left -= n;
@@ -824,7 +820,7 @@ fn with_output(
 }
 
 /// Opens `path` with `create_new` and Unix mode 0o600.
-fn create_private_file(path: &str) -> std::fs::File {
+pub(crate) fn create_private_file(path: &str) -> std::fs::File {
     use std::fs::OpenOptions;
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
@@ -836,7 +832,7 @@ fn create_private_file(path: &str) -> std::fs::File {
     opts.open(path).unwrap_or_else(|e| {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
             die(format!(
-                "refusing to overwrite existing file {path} (delete it first to issue a new private key)"
+                "refusing to overwrite existing file {path} (choose a new output path)"
             ));
         }
         die(format!("cannot create {path}: {e}"));
@@ -1061,6 +1057,25 @@ pub(crate) fn atomic_overwrite(path: &std::path::Path, data: &[u8], mode: u32) {
     }
 }
 
+pub(crate) fn encode_hex(bytes: &[u8], out: &mut [u8], upper: bool) {
+    let digits = if upper {
+        b"0123456789ABCDEF"
+    } else {
+        b"0123456789abcdef"
+    };
+    debug_assert_eq!(bytes.len() * 2, out.len());
+    for (&b, pair) in bytes.iter().zip(out.as_chunks_mut::<2>().0) {
+        pair[0] = digits[(b >> 4) as usize];
+        pair[1] = digits[(b & 15) as usize];
+    }
+}
+
+pub(crate) fn hex_pair(a: u8, b: u8) -> Option<u8> {
+    let hi = (a as char).to_digit(16)?;
+    let lo = (b as char).to_digit(16)?;
+    Some(((hi << 4) | lo) as u8)
+}
+
 /// Lowercase hex encoding.
 pub(crate) fn to_hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -1082,17 +1097,10 @@ pub(crate) fn to_hex_line(bytes: &[u8]) -> String {
 /// Decodes a hex string (any case, ASCII whitespace ignored). Returns `None`
 /// on a non-hex character or odd length.
 pub(crate) fn from_hex(s: &str) -> Option<Vec<u8>> {
-    let cleaned: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if !cleaned.len().is_multiple_of(2) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(cleaned.len() / 2);
-    let mut i = 0;
-    while i < cleaned.len() {
-        let hi = (cleaned[i] as char).to_digit(16)?;
-        let lo = (cleaned[i + 1] as char).to_digit(16)?;
-        out.push(((hi << 4) | lo) as u8);
-        i += 2;
+    let mut digits = s.bytes().filter(|b| !b.is_ascii_whitespace());
+    let mut out = Vec::with_capacity(s.len() / 2);
+    while let Some(a) = digits.next() {
+        out.push(hex_pair(a, digits.next()?)?);
     }
     Some(out)
 }

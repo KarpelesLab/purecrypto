@@ -81,3 +81,15 @@ pin=$(openssl dgst -sha256 -binary expected.spki | openssl base64 -A)
 test "$("$pc" x509 -in ca.crt -pin)" = "sha256//$pin"
 "$pc" x509 -in ca.crt -checkhost leaf.example -checkhost ::1 -checkend 60
 echo 'Certificate DER, SPKI, fingerprint and pin match'
+
+# Include both line wrapping and padding across several input chunks.
+"$pc" rand 150013 -binary -out bytes
+for flag in '' -A; do
+    openssl base64 ${flag:+"$flag"} -in bytes > openssl.b64
+    "$pc" base64 ${flag:+"$flag"} bytes > pure.b64
+    cmp pure.b64 openssl.b64
+    "$pc" base64 -d openssl.b64 | cmp bytes -
+done
+"$pc" hex -upper bytes | "$pc" hex -d | cmp bytes -
+"$pc" base64 -url bytes | "$pc" base64 -url -d | cmp bytes -
+echo 'OpenSSL Base64, Base64url and hex round trips passed'

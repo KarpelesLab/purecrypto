@@ -293,6 +293,8 @@ rules for updating stateful keys.
 | Subcommand | Purpose | Example |
 | --- | --- | --- |
 | `hash` / `dgst` | Streaming digests and extendable output (XOFs) | `purecrypto hash sha3-256 file` |
+| `base64` | Encode or decode Base64 and Base64url | `purecrypto base64 -A file.bin` |
+| `hex` | Encode or decode hexadecimal | `purecrypto hex -d file.hex -out data.bin` |
 | `sum` | Create or verify GNU-style checksum files | `purecrypto sum sha256 -check SHA256SUMS` |
 | `mac` | Compute or verify HMAC, CMAC, GMAC, KMAC and keyed BLAKE2 | `purecrypto mac -alg hmac-sha256 -keyfile k -in msg` |
 | `kdf` | HKDF, PBKDF2, scrypt, Argon2, KBKDF | `purecrypto kdf argon2 -variant 2id -password-file - -salt HEX -t-cost 3 -m-cost 65536 -len 32` |

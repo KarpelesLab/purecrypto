@@ -3,6 +3,7 @@
 //! library.
 
 mod ca;
+mod codec;
 mod crl;
 mod dtls_io;
 mod ech;
@@ -45,6 +46,8 @@ USAGE:
     purecrypto <command> [options]
 
 COMMANDS:
+    base64               Stream Base64 or Base64url, encode or decode
+    hex                  Stream hexadecimal, encode or decode
     hash <alg> [file]    Stream a digest or XOF over a file or stdin (-list)
     sum <alg> [files]    Create or check a checksum file (-check)
     mac                  Compute or verify a MAC (HMAC, CMAC, GMAC, KMAC, …)
@@ -97,6 +100,7 @@ fn main() {
     };
 
     match cmd {
+        Some(name @ ("base64" | "hex")) => codec::run(rest, name),
         Some("hash") | Some("dgst") => hash::run(rest),
         Some("sum") => sum::run(rest),
         Some("mac") => mac::run(rest),
