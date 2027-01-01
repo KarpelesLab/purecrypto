@@ -9502,84 +9502,71 @@ mod tests {
         assert_eq!(s.read(sid, &mut buf).expect("read").0, 5);
     }
 
-    /// Test 13 — drop every third datagram in each direction. The PTO
-    /// probes re-send the lost CRYPTO; the handshake still completes
-    /// within a defensive bound of 50 PTO events.
+    // Both loss simulations timestamp sends, receives and timer events on
+    // the same clock. next_timeout() is an absolute time since construction,
+    // so adding it to now would eventually jump past the idle deadline.
+    fn advance_to_next_timeout(
+        now: Duration,
+        c: &mut QuicConnection,
+        s: &mut QuicConnection,
+    ) -> Duration {
+        let deadline = c
+            .next_timeout()
+            .into_iter()
+            .chain(s.next_timeout())
+            .min()
+            .expect("no progress and no timer");
+        let now = now.max(deadline);
+        c.on_timeout(now);
+        s.on_timeout(now);
+        now
+    }
+
+    /// Drop every third datagram across both directions. PTO probes must
+    /// recover the lost CRYPTO within 50 timer events.
     #[test]
     fn drop_every_third_packet() {
-        let (mut c, mut s) = loopback_pair();
-        let mut now = Duration::from_millis(0);
-        // Counter increments per *attempted* datagram (regardless of
-        // direction). Every 3rd attempt is dropped.
-        let mut attempt = 0u32;
-        let mut pto_events = 0u32;
-        let max_pto = 50u32;
-        let mut idle_rounds = 0u32;
+        // A nonzero start also exercises the distinction between a deadline
+        // and a delay from the very first timeout.
+        for start in [Duration::ZERO, Duration::from_millis(10)] {
+            handshake_with_periodic_loss(start);
+        }
+    }
 
+    fn handshake_with_periodic_loss(mut now: Duration) {
+        let (mut c, mut s) = loopback_pair();
+        let mut attempt = 0u32;
+        let mut timer_events = 0;
         for _ in 0..500 {
-            // Drain client → server.
-            let mut any_progress = false;
-            loop {
-                let dg = c.pop_datagram();
+            let before = attempt;
+            let mut transfer = |from: &mut QuicConnection, to: &mut QuicConnection| loop {
+                let dg = from.pop_datagram_at(now);
                 if dg.is_empty() {
                     break;
                 }
                 attempt += 1;
-                any_progress = true;
                 if !attempt.is_multiple_of(3) {
-                    s.feed_datagram(&dg).expect("server feed");
+                    to.feed_datagram_at(now, &dg).expect("feed");
                 }
-            }
-            // Drain server → client.
-            loop {
-                let dg = s.pop_datagram();
-                if dg.is_empty() {
-                    break;
-                }
-                attempt += 1;
-                any_progress = true;
-                if !attempt.is_multiple_of(3) {
-                    c.feed_datagram(&dg).expect("client feed");
-                }
-            }
+            };
+            transfer(&mut c, &mut s);
+            transfer(&mut s, &mut c);
             if c.is_handshake_complete() && s.is_handshake_complete() {
+                assert!(
+                    attempt >= 3 && timer_events > 0,
+                    "expected loss and recovery"
+                );
                 return;
             }
-            if !any_progress {
-                // No new packets emitted this round — advance time to
-                // the smaller of the two next PTOs and tick both sides.
-                let cnt = c.next_timeout();
-                let snt = s.next_timeout();
-                let step = match (cnt, snt) {
-                    (Some(a), Some(b)) => a.min(b),
-                    (Some(a), None) => a,
-                    (None, Some(b)) => b,
-                    (None, None) => {
-                        idle_rounds += 1;
-                        if idle_rounds > 10 {
-                            panic!(
-                                "no progress and no timer: client_done={} server_done={}",
-                                c.is_handshake_complete(),
-                                s.is_handshake_complete()
-                            );
-                        }
-                        continue;
-                    }
-                };
-                idle_rounds = 0;
-                now = now.saturating_add(step + Duration::from_millis(1));
-                c.on_timeout(now);
-                s.on_timeout(now);
-                pto_events += 1;
-                if pto_events > max_pto {
-                    panic!("exceeded {max_pto} PTO events");
-                }
-            } else {
-                idle_rounds = 0;
+            if attempt == before {
+                timer_events += 1;
+                assert!(timer_events <= 50, "exceeded 50 timer events at {now:?}");
+                now = advance_to_next_timeout(now, &mut c, &mut s);
+                assert!(!c.is_closed() && !s.is_closed(), "closed at {now:?}");
             }
         }
         panic!(
-            "handshake never completed: client_done={} server_done={} after {pto_events} PTOs",
+            "handshake never completed: client_done={} server_done={} after {timer_events} timers",
             c.is_handshake_complete(),
             s.is_handshake_complete()
         );
@@ -12982,7 +12969,8 @@ mod tests {
         let mut written = 0usize;
         let mut received: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         let mut drops = 0u32;
-        let mut now = core::time::Duration::from_millis(0);
+        // Take over the clock after the real-time handshake and seed write.
+        let mut now = c.now_since_start().max(s.now_since_start());
 
         for iter in 0..5_000u32 {
             let _ = iter;
@@ -12996,17 +12984,17 @@ mod tests {
             }
             // Pump with selective drops on server → client.
             loop {
-                let dg = c.pop_datagram();
+                let dg = c.pop_datagram_at(now);
                 if dg.is_empty() {
                     break;
                 }
-                s.feed_datagram(&dg).expect("server feed");
+                s.feed_datagram_at(now, &dg).expect("server feed");
             }
             // Server → client, dropping every 5th datagram.
             let mut sent_count = 0u32;
             let mut bytes_sent = 0usize;
             loop {
-                let dg = s.pop_datagram();
+                let dg = s.pop_datagram_at(now);
                 if dg.is_empty() {
                     break;
                 }
@@ -13014,7 +13002,7 @@ mod tests {
                 drops += 1;
                 bytes_sent += dg.len();
                 if !drops.is_multiple_of(5) {
-                    c.feed_datagram(&dg).expect("client feed");
+                    c.feed_datagram_at(now, &dg).expect("client feed");
                 }
             }
             let _ = sent_count;
@@ -13032,21 +13020,7 @@ mod tests {
                 }
             }) && bytes_sent < 1000;
             if stalled {
-                let cnt = c.next_timeout();
-                let snt = s.next_timeout();
-                let step = match (cnt, snt) {
-                    (Some(a), Some(b)) => a.min(b),
-                    (Some(a), None) => a,
-                    (None, Some(b)) => b,
-                    (None, None) => core::time::Duration::from_millis(50),
-                };
-                // `next_timeout()` reports an absolute deadline; over many
-                // drop-heavy rounds `now` can climb until a saturated deadline
-                // would make `step + 1ms` overflow `Duration`. Add saturating so
-                // the virtual clock pins at the max instead of panicking.
-                now = now.saturating_add(step.saturating_add(core::time::Duration::from_millis(1)));
-                c.on_timeout(now);
-                s.on_timeout(now);
+                now = advance_to_next_timeout(now, &mut c, &mut s);
             }
             // Read on the client side.
             let mut buf = [0u8; 16 * 1024];
