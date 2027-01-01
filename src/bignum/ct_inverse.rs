@@ -27,6 +27,8 @@ use super::BoxedUint;
 #[cfg(feature = "alloc")]
 use super::boxed::{adc_limbs, sbb_limbs, select_limbs};
 #[cfg(feature = "alloc")]
+use crate::zeroize::Zeroizing;
+#[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
 /// `x / 2 mod m` for `x < m`, `m` odd: `x >> 1` when `x` is even, else
@@ -146,7 +148,9 @@ pub fn inv_mod_ct<const LIMBS: usize>(e: &Uint<LIMBS>, phi: &Uint<LIMBS>) -> CtO
 #[cfg(feature = "alloc")]
 fn sub_mod_limbs(a: &[u64], b: &[u64], m: &[u64]) -> Vec<u64> {
     let (diff, borrow) = sbb_limbs(a, b, 0);
+    let diff = Zeroizing::new(diff);
     let (fixed, _) = adc_limbs(&diff, m, 0);
+    let fixed = Zeroizing::new(fixed);
     select_limbs(&fixed, &diff, Choice::from(borrow as u8))
 }
 
@@ -290,7 +294,7 @@ pub fn inv_mod_ct_boxed(e: &BoxedUint, phi: &BoxedUint) -> CtOption<BoxedUint> {
     let t = phi.reduce(e);
     let e_w = e.limbs_resized(e.limbs());
     let zero = alloc::vec![0u64; e.limbs()];
-    let neg_t = sub_mod_limbs(&zero, &t.limbs_resized(e.limbs()), &e_w);
+    let neg_t = sub_mod_limbs(&zero, &t.limbs_at(e.limbs()), &e_w);
     // When there is no inverse `y` is garbage, but the result is flagged
     // `none` and the arithmetic below runs on it regardless (same work).
     let (y, ok) = xgcd_boxed(&BoxedUint::from_limbs(neg_t), e);
@@ -309,7 +313,9 @@ pub fn inv_mod_ct_boxed(e: &BoxedUint, phi: &BoxedUint) -> CtOption<BoxedUint> {
             .limbs_resized(w);
         correct_bits *= 2;
     }
-    let num = phi.mul(&y).limbs_resized(w);
+    // `φ·y = e·d − 1 (mod 2^(64·w))`: with the public `e` it yields `d`, so
+    // it must not go back to the allocator intact.
+    let num = Zeroizing::new(phi.mul(&y).limbs_resized(w));
     let (num, _) = adc_limbs(&num, &BoxedUint::from_u64(1).limbs_resized(w), 0);
     let d = BoxedUint::from_limbs(num)
         .mul(&BoxedUint::from_limbs(inv))
