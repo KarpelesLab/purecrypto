@@ -15,6 +15,19 @@ Deployed to GitHub Pages by [`.github/workflows/pages.yml`](../.github/workflows
   bridge: it wires `purecrypto.random_get` to `crypto.getRandomValues`, marshals
   bytes through the allocator, and wraps the `pc_*` calls in an ergonomic API.
 
+## Hash a file
+
+Choose a single digest, SHA-256 and BLAKE3 together, or the full available
+set. Each selection streams the file once and reuses a 64 KiB WebAssembly
+input buffer. Choosing another algorithm reads the current file again.
+Dropping a replacement file, pressing Cancel or leaving the tab stops the
+active job.
+
+Paste an expected hexadecimal digest to compare it with the selected results
+without rereading the file. **Save JSON** exports the filename, size in bytes
+and a list of algorithms, digest lengths in bits and lowercase hex values.
+Processing and export happen locally in the browser.
+
 ## Develop locally
 
 ```sh

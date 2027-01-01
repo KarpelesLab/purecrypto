@@ -1,10 +1,33 @@
 <script setup>
-import { ref, computed, onBeforeUnmount } from 'vue';
+import { ref, computed, shallowRef, onBeforeUnmount, watch } from 'vue';
 import { state, pc } from '../../store.js';
 
 const dragging = ref(false);
 const busy = ref(false);
-const file = ref(null); // { name, size }
+const file = shallowRef(null);
+const mode = ref('all');
+const algorithms = computed(() => state.status === 'ready' ? pc.supportedHashes() : []);
+const selected = computed(() => algorithms.value.filter(({ id }) =>
+  mode.value === 'all' || (mode.value === 'pair' && [pc.HASH.SHA256, pc.HASH.BLAKE3].includes(id))
+  || mode.value === String(id)));
+const expected = ref('');
+const comparison = computed(() => {
+  const hex = expected.value.trim().toLowerCase();
+  if (!hex) return null;
+  if (!/^[0-9a-f]+$/.test(hex) || hex.length % 2) {
+    return { message: 'Enter a hexadecimal digest with two digits per byte.' };
+  }
+  if (!results.value.length) return null;
+  const match = results.value.find((row) => row.hex === hex);
+  return match ? { match, message: `Matches ${match.name}` }
+    : { message: 'No match among the selected digests.' };
+});
+const download = computed(() => {
+  if (!file.value || !results.value.length) return '';
+  const { name, size } = file.value;
+  const json = JSON.stringify({ name, size, digests: results.value }, null, 2);
+  return 'data:application/json;charset=utf-8,' + encodeURIComponent(json + '\n');
+});
 const progress = ref(0); // 0..1
 const results = ref([]); // [{ name, hex, bits }]
 const stats = ref(null); // { ms, mbps }
@@ -27,7 +50,14 @@ function cancel() {
   job.hash?.dispose();
   job.reader?.cancel().catch(() => {});
 }
-onBeforeUnmount(cancel);
+watch(mode, () => {
+  if (file.value) hashFile(file.value);
+});
+let copyTimer;
+onBeforeUnmount(() => {
+  clearTimeout(copyTimer);
+  cancel();
+});
 
 async function hashFile(f) {
   if (state.status !== 'ready' || !f) return;
@@ -38,13 +68,13 @@ async function hashFile(f) {
   error.value = '';
   results.value = [];
   stats.value = null;
-  file.value = { name: f.name, size: f.size };
+  file.value = f;
   busy.value = true;
   progress.value = 0;
 
   // One pass: stream chunks, update every hasher from each chunk exactly once.
   try {
-    job.hash = pc.multiHash(pc.supportedHashes());
+    job.hash = pc.multiHash(selected.value);
     job.reader = f.stream().getReader();
     const t0 = performance.now();
     let bytes = 0;
@@ -56,6 +86,7 @@ async function hashFile(f) {
       bytes += value.length;
       progress.value = f.size ? bytes / f.size : 1;
     }
+    if (bytes !== f.size) throw new Error(`Incomplete file read. Expected ${f.size} bytes, received ${bytes}.`);
     results.value = job.hash.finish();
     const ms = performance.now() - t0;
     stats.value = { ms, mbps: ms > 0 ? f.size / 1048576 / (ms / 1000) : 0 };
@@ -87,18 +118,38 @@ function onPick(e) {
 }
 
 const copiedRow = ref(-1);
-function copy(row, i) {
-  navigator.clipboard?.writeText(row.hex).then(() => {
+async function copy(row, i) {
+  try {
+    await navigator.clipboard.writeText(row.hex);
     if (results.value[i] !== row) return;
+    clearTimeout(copyTimer);
+    error.value = '';
     copiedRow.value = i;
-    setTimeout(() => (copiedRow.value = -1), 1200);
-  });
+    copyTimer = setTimeout(() => (copiedRow.value = -1), 1200);
+  } catch {
+    if (results.value[i] === row) error.value = 'Clipboard unavailable. Select the digest to copy it manually.';
+  }
 }
 const pct = computed(() => Math.round(progress.value * 100));
 </script>
 
 <template>
   <div class="tool">
+    <div class="controls">
+      <div>
+        <label for="file-algorithms">Algorithms</label>
+        <select id="file-algorithms" v-model="mode" :disabled="!algorithms.length">
+          <option value="all">All available ({{ algorithms.length }})</option>
+          <option value="pair">SHA-256 + BLAKE3</option>
+          <option v-for="alg in algorithms" :key="alg.id" :value="String(alg.id)">{{ alg.name }}</option>
+        </select>
+      </div>
+      <div>
+        <label for="file-expected">Expected digest (optional)</label>
+        <input id="file-expected" v-model="expected" type="text" autocomplete="off" spellcheck="false"
+          placeholder="Paste hexadecimal to compare" aria-describedby="file-comparison" />
+      </div>
+    </div>
     <label
       class="drop"
       :class="{ over: dragging }"
@@ -106,11 +157,11 @@ const pct = computed(() => Math.round(progress.value * 100));
       @dragleave.prevent="dragging = false"
       @drop.prevent="onDrop"
     >
-      <input type="file" @change="onPick" hidden />
+      <input class="picker" type="file" @change="onPick" :disabled="!algorithms.length" />
       <div class="drop-inner">
         <span class="di">⇪</span>
         <span class="dt">Drop a file here, or click to choose</span>
-        <span class="ds mono">read once · hashed under all {{ state.status === 'ready' ? pc.supportedHashes().length : 24 }} algorithms · never uploaded</span>
+        <span class="ds mono">one pass · {{ selected.length }} {{ selected.length === 1 ? 'algorithm' : 'algorithms' }} · never uploaded</span>
       </div>
     </label>
 
@@ -126,13 +177,17 @@ const pct = computed(() => Math.round(progress.value * 100));
       <span class="bar-lbl mono">{{ pct }}%</span>
     </div>
 
-    <p v-if="error" class="err mono">{{ error }}</p>
+    <p v-if="error" role="alert" class="err mono">{{ error }}</p>
+    <div v-show="comparison || download" class="summary">
+      <span id="file-comparison" role="status" :class="{ err: comparison && !comparison.match }">{{ comparison?.message }}</span>
+      <a v-if="download" class="mini export" :href="download" :download="file.name + '.hashes.json'">Save JSON</a>
+    </div>
 
     <div v-if="results.length" class="rows">
-      <div v-for="(r, i) in results" :key="r.name" class="row">
+      <div v-for="(r, i) in results" :key="r.name" class="row" :class="{ matched: comparison?.match === r }">
         <span class="alg mono">{{ r.name }}</span>
         <code class="hex public">{{ r.hex }}</code>
-        <button class="mini" @click="copy(r, i)">{{ copiedRow === i ? '✓' : 'copy' }}</button>
+        <button class="mini" :aria-label="'Copy ' + r.name" @click="copy(r, i)">{{ copiedRow === i ? '✓' : 'copy' }}</button>
       </div>
     </div>
   </div>
@@ -143,6 +198,31 @@ const pct = computed(() => Math.round(progress.value * 100));
   display: flex;
   flex-direction: column;
   gap: 16px;
+}
+.controls {
+  display: grid;
+  grid-template-columns: minmax(150px, 1fr) minmax(0, 2fr);
+  gap: 14px;
+}
+.summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--teal-2);
+  font-size: 0.88rem;
+}
+.picker {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.drop:focus-within {
+  outline: 2px solid var(--teal);
+  outline-offset: 3px;
 }
 .drop {
   display: block;
@@ -240,6 +320,12 @@ const pct = computed(() => Math.round(progress.value * 100));
   border-bottom: 1px solid var(--line-soft);
   background: var(--ink-1);
 }
+.row.matched {
+  box-shadow: inset 3px 0 var(--teal);
+}
+.row.matched .alg {
+  color: var(--teal-2);
+}
 .row:last-child {
   border-bottom: none;
 }
@@ -273,8 +359,19 @@ const pct = computed(() => Math.round(progress.value * 100));
   margin: 0;
 }
 @media (max-width: 620px) {
+  .controls {
+    grid-template-columns: 1fr;
+  }
+  .filebar {
+    flex-wrap: wrap;
+  }
   .row {
-    grid-template-columns: 92px 1fr auto;
+    grid-template-columns: 1fr auto;
+  }
+  .row .hex {
+    grid-row: 2;
+    grid-column: 1 / -1;
+    overflow-wrap: anywhere;
   }
 }
 </style>

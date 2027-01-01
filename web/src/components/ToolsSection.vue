@@ -9,7 +9,7 @@ import ToolCert from './tools/ToolCert.vue';
 
 const tabs = [
   { id: 'hash', label: 'Hash', desc: 'Digest any input under any algorithm.', comp: ToolHash },
-  { id: 'file', label: 'Hash a file', desc: 'One read, every algorithm at once.', comp: ToolHashFile },
+  { id: 'file', label: 'Hash a file', desc: 'Compute and compare digests in one pass.', comp: ToolHashFile },
   { id: 'keygen', label: 'Key generator', desc: 'Generate a private key in any scheme.', comp: ToolKeygen },
   { id: 'csr', label: 'CSR', desc: 'Build a PKCS#10 certificate request.', comp: ToolCsr },
   { id: 'cert', label: 'X.509 analyzer', desc: 'Inspect any certificate in detail.', comp: ToolCert },

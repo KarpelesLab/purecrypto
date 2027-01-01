@@ -119,6 +119,55 @@ check('superseded readers cancelled and unlocked', first.cancelled && second.can
   && first.released && second.released && third.released);
 check('latest file owns the displayed digest', $('#tools .fn')?.textContent === 'three'
   && $('#tools .row .hex')?.textContent === createHash('sha256').update('abc').digest('hex'));
+const mode = $('#file-algorithms');
+const expected = $('#file-expected');
+async function chooseMode(value) {
+  mode.value = value;
+  mode.dispatchEvent(new window.Event('change', { bubbles: true }));
+  await sleep(0);
+}
+async function compareDigest(value) {
+  expected.value = value;
+  expected.dispatchEvent(new window.Event('input', { bubbles: true }));
+  await sleep(0);
+  return $('#file-comparison').textContent;
+}
+const sample = new TextEncoder().encode('abc');
+let reads = 0;
+const repeatable = {
+  async read() { return ++reads % 2 ? { value: sample } : { done: true }; },
+  releaseLock() {},
+};
+dropFile('sample.dat', repeatable);
+await sleep(0);
+await chooseMode('pair');
+check('pair preset recomputes the selected file', reads === 4
+  && [...doc.querySelectorAll('#tools .row .alg')].map((el) => el.textContent).join(',') === 'SHA-256,BLAKE3');
+const sha = createHash('sha256').update('abc').digest('hex');
+check('comparison accepts uppercase hex and highlights the matching row',
+  await compareDigest('  ' + sha.toUpperCase() + ' ') === 'Matches SHA-256'
+  && $('#tools .matched .alg')?.textContent === 'SHA-256');
+check('mismatches and malformed digests are distinct',
+  (await compareDigest('00'.repeat(32))).includes('No match')
+  && (await compareDigest('oops')).includes('hexadecimal') && !$('#tools .matched'));
+await compareDigest(sha);
+check('typing a digest never re-reads the file', reads === 4);
+const save = $('#tools .export');
+const report = JSON.parse(decodeURIComponent(save.href.split(',')[1]));
+check('file digest download contains the file identity and selected digests',
+  save.download === 'sample.dat.hashes.json' && report.name === 'sample.dat' && report.size === 3
+  && report.digests.length === 2 && report.digests[0].hex === sha);
+await chooseMode('15');
+check('single algorithm selection removes stale matches', doc.querySelectorAll('#tools .row').length === 1
+  && $('#tools .row .alg').textContent === 'BLAKE3' && !$('#tools .matched')
+  && $('#file-comparison').textContent.includes('No match'));
+await compareDigest('');
+const short = pendingReader();
+dropFile('incomplete', short);
+short.resolve({ done: true });
+await sleep(0);
+check('short reads do not publish a partial digest or download', short.released
+  && !$('#tools .row') && !$('#tools .export') && $('#tools .err')?.textContent.includes('Incomplete'));
 const failed = pendingReader();
 dropFile('failed', failed);
 failed.reject(new Error('read failed'));
