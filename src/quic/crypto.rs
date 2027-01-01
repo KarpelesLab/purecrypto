@@ -522,6 +522,14 @@ impl LevelKeys {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// Test-only: how often this thread ran [`derive_initial_secrets`], so
+    /// tests can pin down what an unauthenticated datagram costs.
+    pub(crate) static INITIAL_DERIVATIONS: core::cell::Cell<u32> =
+        const { core::cell::Cell::new(0) };
+}
+
 /// RFC 9001 §5.2 — derive `(client_initial_secret, server_initial_secret)`
 /// from the client's chosen Destination Connection ID:
 ///
@@ -540,6 +548,8 @@ pub(crate) fn derive_initial_secrets(
     version: QuicVersion,
     client_dcid: &[u8],
 ) -> ([u8; 32], [u8; 32]) {
+    #[cfg(test)]
+    INITIAL_DERIVATIONS.with(|n| n.set(n.get() + 1));
     let initial_secret = hkdf_extract::<Sha256>(version.initial_salt(), client_dcid);
     let mut cs = [0u8; 32];
     let mut ss = [0u8; 32];

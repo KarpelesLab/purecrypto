@@ -534,8 +534,11 @@ fn first_packet_is_initial(datagram: &[u8]) -> bool {
 ///   unknown version consumes the rest of the datagram;
 /// * an Initial / 0-RTT / Handshake packet is `payload_off + Length` bytes
 ///   long; a Length that overruns the datagram is a decode error that
-///   discards the remainder.
+///   discards the remainder;
+/// * a packet addressed to another connection ID than the first one is
+///   ignored ([`foreign_dcid_packet_len`]).
 fn first_initial_in_datagram(datagram: &[u8]) -> Option<LongHeader<'_>> {
+    let mut first_dcid = None;
     let mut off = 0usize;
     while off < datagram.len() {
         let rest = &datagram[off..];
@@ -552,12 +555,43 @@ fn first_initial_in_datagram(datagram: &[u8]) -> Option<LongHeader<'_>> {
         if rest.len() < pkt_total_len || pkt_total_len == 0 {
             return None;
         }
-        if hdr.typ == LongType::Initial {
+        let same_dcid = *first_dcid.get_or_insert(hdr.dcid) == hdr.dcid;
+        if hdr.typ == LongType::Initial && same_dcid {
             return Some(hdr);
         }
         off += pkt_total_len;
     }
     None
+}
+
+/// RFC 9000 §12.2 — "Receivers SHOULD ignore any subsequent packets with a
+/// different Destination Connection ID than the first packet in the
+/// datagram." Returns how many bytes of `rest` to skip if the packet at its
+/// start is such a packet, `None` if it is to be processed. `first` is the
+/// Destination Connection ID of the datagram's first packet, recorded here
+/// when that packet is looked at.
+///
+/// A header that does not parse is left to the packet parser, which decides
+/// what happens to the rest of the datagram.
+fn foreign_dcid_packet_len<'a>(first: &mut Option<&'a [u8]>, rest: &'a [u8]) -> Option<usize> {
+    if rest[0] & 0x80 == 0 {
+        // A short header does not say how long its connection ID is, and its
+        // packet is always the last one.
+        let dcid = (*first)?;
+        return (!rest[1..].starts_with(dcid)).then_some(rest.len());
+    }
+    let hdr = LongHeader::parse(rest).ok()?;
+    if *first.get_or_insert(hdr.dcid) == hdr.dcid {
+        return None;
+    }
+    // Only a version we speak has a Length field we can read, and Retry has
+    // none: anything else takes the rest of the datagram with it.
+    let has_length = QuicVersion::from_wire(hdr.version).is_some() && hdr.typ != LongType::Retry;
+    usize::try_from(hdr.length)
+        .ok()
+        .and_then(|len| hdr.payload_off.checked_add(len))
+        .filter(|&len| has_length && len <= rest.len())
+        .or(Some(rest.len()))
 }
 
 /// What a packet may currently carry when [`QuicConnection::assemble_payload`]
@@ -1892,7 +1926,12 @@ impl QuicConnection {
         // the full datagram length, NOT the per-packet length, and stays
         // constant as we walk coalesced packets within it.
         let udp_datagram_len = datagram.len();
+        let mut first_dcid = None;
         while !rest.is_empty() {
+            if let Some(len) = foreign_dcid_packet_len(&mut first_dcid, rest) {
+                rest = &rest[len..];
+                continue;
+            }
             self.rx_packet_authenticated = false;
             self.pending_error_code = None;
             let consumed = match self.feed_one_packet(rest, udp_datagram_len) {
@@ -6183,15 +6222,6 @@ impl QuicConnection {
                 .ok_or(Error::Decode)?;
             return Ok(pkt_total_len.min(datagram.len()));
         }
-        let tentative_rx_keys = if tentative_first_initial {
-            // Reject a malformed SCID now, before spending an AEAD open on it.
-            ConnectionId::from_slice(hdr.scid).ok_or(Error::Decode)?;
-            // RFC 9369 §5.2 — the first Initial's version keys it. `pkt_version`
-            // is one of the versions we accept (checked above).
-            Some(initial_rx_keys(pkt_version, hdr.dcid))
-        } else {
-            None
-        };
 
         // Compute the *total* packet length on the wire. For Initial /
         // Handshake / 0-RTT this is `payload_off + length` because
@@ -6235,6 +6265,18 @@ impl QuicConnection {
         if sample_end > pkt.len() {
             return Err(Error::Decode);
         }
+        // Derived only now: whoever sent this has proven nothing yet, and
+        // the derivation costs far more than every check above it. At most
+        // one per datagram — see the AEAD failure below.
+        let tentative_rx_keys = if tentative_first_initial {
+            // Reject a malformed SCID now, before spending an AEAD open on it.
+            ConnectionId::from_slice(hdr.scid).ok_or(Error::Decode)?;
+            // RFC 9369 §5.2 — the first Initial's version keys it. `pkt_version`
+            // is one of the versions we accept (checked above).
+            Some(initial_rx_keys(pkt_version, hdr.dcid))
+        } else {
+            None
+        };
         // Borrow the rx keys for this level — the not-yet-installed ones
         // derived from this Initial's DCID when this is a server's first
         // Initial (see `tentative_rx_keys`).
@@ -6313,6 +6355,15 @@ impl QuicConnection {
             // integrity limit is reached; we don't need its return value
             // since both outcomes consume `pkt_total_len` and continue.
             let _ = self.bump_rx_aead_failure(level)?;
+            // Keys derived just to try this packet are work done for a sender
+            // who has proven nothing, and a 1200-byte datagram holds some
+            // forty Initials: it gets one attempt. Nothing genuine follows a
+            // forged first Initial — a server waiting for that Initial holds
+            // no other keys at all, and a server switching versions sends
+            // the whole datagram in the new one.
+            if tentative_rx_keys.is_some() || client_switch_rx.is_some() {
+                return Ok(datagram.len());
+            }
             return Ok(pkt_total_len);
         }
         // From here on the packet is authentic: any error is the peer's and
@@ -9314,6 +9365,92 @@ mod tests {
             b"behind-the-junk",
             "the 1-RTT packet behind the unreadable 0-RTT packet must be processed"
         );
+    }
+
+    /// An Initial with a well-formed header and a body no key opens.
+    fn garbage_initial(version: QuicVersion, dcid: &[u8], body: usize) -> Vec<u8> {
+        let mut pkt = alloc::vec![0xc0 | (version.long_type_bits(LongType::Initial) << 4)];
+        pkt.extend_from_slice(&version.wire().to_be_bytes());
+        pkt.push(dcid.len() as u8);
+        pkt.extend_from_slice(dcid);
+        pkt.extend_from_slice(&[0, 0]); // no SCID, no token
+        crate::quic::varint::encode(body as u64, &mut pkt);
+        pkt.extend(core::iter::repeat_n(0x5Au8, body));
+        pkt
+    }
+
+    /// Until its first authentic Initial arrives, a server has to derive
+    /// keys from a packet's own Destination Connection ID to find out
+    /// whether the packet is genuine. That is work for a sender who has
+    /// proven nothing, so a datagram gets it once: a 1200-byte one holds
+    /// some forty Initials, each of which used to cost a derivation before
+    /// its length was even checked.
+    #[test]
+    fn unauthenticated_datagram_derives_initial_keys_once() {
+        use crate::quic::crypto::INITIAL_DERIVATIONS;
+        let derivations = |to: &mut QuicConnection, dg: &[u8]| {
+            assert!(dg.len() >= MIN_INITIAL_DATAGRAM);
+            let before = INITIAL_DERIVATIONS.get();
+            to.feed_datagram(dg).expect("a silent drop");
+            INITIAL_DERIVATIONS.get() - before
+        };
+        let forty = |version, same_dcid: bool, body| -> Vec<u8> {
+            (0..40u8)
+                .flat_map(|i| garbage_initial(version, &[if same_dcid { 7 } else { i }; 8], body))
+                .collect()
+        };
+        let (mut c, mut s) = loopback_pair_versions(
+            alloc::vec![QuicVersion::V1, QuicVersion::V2],
+            Some(QuicVersion::V1),
+            alloc::vec![QuicVersion::V1],
+        );
+        // 20 bytes hold the header-protection sample and no more; a packet
+        // too short for it is not worth any derivation.
+        assert_eq!(derivations(&mut s, &forty(QuicVersion::V1, true, 20)), 1);
+        assert_eq!(derivations(&mut s, &forty(QuicVersion::V1, false, 20)), 1);
+        assert_eq!(derivations(&mut s, &forty(QuicVersion::V1, true, 19)), 0);
+        assert!(!s.initial_keys_installed);
+        // A client tries the other versions it offers the same way, until
+        // the server has settled on one.
+        assert_eq!(derivations(&mut c, &forty(QuicVersion::V2, true, 20)), 1);
+        // None of it gets in the way of the genuine handshake.
+        drive_until_complete(&mut c, &mut s, 8);
+    }
+
+    /// RFC 9000 §12.2 — a packet addressed to another connection ID than the
+    /// first one of its datagram is ignored, whatever its header form, and
+    /// only that packet is: those behind it that do match are processed.
+    #[test]
+    fn coalesced_packet_for_another_dcid_is_ignored() {
+        let (mut c, mut s) = loopback_pair();
+        let initial = c.pop_datagram();
+        let dcid = LongHeader::parse(&initial).expect("Initial").dcid;
+        let mut dg = junk_handshake_prefix(&[0xaa; 4]);
+        dg.extend_from_slice(&initial);
+        s.feed_datagram(&dg).expect("a silent drop");
+        assert!(!s.initial_keys_installed, "behind a foreign packet");
+        let mut dg = junk_handshake_prefix(dcid);
+        dg.extend_from_slice(&junk_handshake_prefix(&[0xaa; 4]));
+        dg.extend_from_slice(&initial);
+        s.feed_datagram(&dg).expect("server feed");
+        assert!(s.initial_keys_installed, "around a foreign packet");
+
+        // A short-header packet behind a foreign long-header one.
+        drive_until_complete(&mut c, &mut s, 8);
+        for _ in 0..4 {
+            let _ = pump(&mut c, &mut s);
+        }
+        let sid = c.open_bidi().expect("open");
+        c.write(sid, b"1-RTT").expect("write");
+        let onertt = c.pop_datagram();
+        assert!(onertt[0] & 0x80 == 0, "a 1-RTT packet");
+        let mut dg = junk_handshake_prefix(&[0xaa; 4]);
+        dg.extend_from_slice(&onertt);
+        s.feed_datagram(&dg).expect("a silent drop");
+        assert!(s.readable_streams().next().is_none());
+        s.feed_datagram(&onertt).expect("server feed");
+        let mut buf = [0u8; 8];
+        assert_eq!(s.read(sid, &mut buf).expect("read").0, 5);
     }
 
     /// Test 13 — drop every third datagram in each direction. The PTO
@@ -12994,12 +13131,14 @@ mod tests {
     /// Builds a junk Handshake-shaped long-header packet with a small Length
     /// field, the kind an attacker coalesces in front of an Initial: the
     /// packet loop drops it for lack of Handshake keys and moves on to the
-    /// packet behind it.
-    fn junk_handshake_prefix() -> Vec<u8> {
+    /// packet behind it. `dcid` is the Initial's own Destination Connection
+    /// ID: behind any other one the Initial is ignored (RFC 9000 §12.2).
+    fn junk_handshake_prefix(dcid: &[u8]) -> Vec<u8> {
         use crate::quic::pkt::QUIC_V1;
         let mut junk = alloc::vec![0xe0u8]; // long header, fixed bit, type 2 (Handshake)
         junk.extend_from_slice(&QUIC_V1.to_be_bytes());
-        junk.extend_from_slice(&[4, 0xaa, 0xaa, 0xaa, 0xaa]); // DCID
+        junk.push(dcid.len() as u8);
+        junk.extend_from_slice(dcid);
         junk.extend_from_slice(&[4, 0xbb, 0xbb, 0xbb, 0xbb]); // SCID
         // Length = 24: enough for the header-protection sample so the loop
         // reaches the "no keys" drop rather than a decode error.
@@ -13024,12 +13163,20 @@ mod tests {
         c.set_peer_addr(peer);
         let initial = c.pop_datagram();
         assert!(initial.len() >= MIN_INITIAL_DATAGRAM);
-        let mut dg = junk_handshake_prefix();
+        let initial_dcid = LongHeader::parse(&initial).expect("Initial").dcid;
+        let mut dg = junk_handshake_prefix(initial_dcid);
         dg.extend_from_slice(&initial);
         assert!(
             !super::first_packet_is_initial(&dg),
             "the prefix must hide the Initial from a first-packet-only check"
         );
+        // Behind a packet for another connection ID the loop never reaches
+        // the Initial, so no Retry answers it either.
+        let mut foreign = junk_handshake_prefix(&[0xaa; 4]);
+        foreign.extend_from_slice(&initial);
+        s.feed_datagram(&foreign).expect("server feed");
+        assert!(!s.retry_sent && !s.initial_keys_installed);
+        assert!(s.pop_datagram().is_empty());
 
         s.feed_datagram(&dg).expect("server feed");
         assert!(
@@ -13055,8 +13202,10 @@ mod tests {
         // the Initial the loop reaches, and the handshake proceeds.
         c.feed_datagram(&retry).expect("client feed");
         assert!(c.retry_processed);
-        let mut retried = junk_handshake_prefix();
-        retried.extend_from_slice(&c.pop_datagram());
+        let initial = c.pop_datagram();
+        let initial_dcid = LongHeader::parse(&initial).expect("Initial").dcid;
+        let mut retried = junk_handshake_prefix(initial_dcid);
+        retried.extend_from_slice(&initial);
         s.feed_datagram(&retried).expect("server feed");
         assert!(s.active_path.validated, "the token validates the address");
         assert!(s.initial_keys_installed, "the retried Initial is processed");
