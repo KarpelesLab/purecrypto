@@ -6,8 +6,8 @@
 //! but emit a warning to stderr, since they leak to `/proc/<pid>/cmdline`.
 
 use crate::util::{
-    Args, die, parse_hex_flag, read_input, read_secret_file, reject_extra_positionals,
-    write_output_with_mode, zero_buf,
+    Args, die, parse_hex_flag, protect_key_file, read_input, read_secret_file,
+    reject_extra_positionals, write_output_with_mode, zero_buf,
 };
 use purecrypto::ascon::AsconAead128;
 use purecrypto::cipher::{
@@ -485,6 +485,16 @@ pub(crate) fn run(args: Args) {
         .unwrap_or_else(|| die("missing -alg (e.g. AES-256-GCM, CHACHA20-POLY1305, AES-256-KW)"));
     let alg = parse_alg(alg_name).unwrap_or_else(|| die(format!("unknown -alg: {alg_name}")));
 
+    // The ciphertext must not land on the only copy of the key (or of the
+    // AAD) that opens it again.
+    let dest = args.value("-out").or_else(|| args.value("--out"));
+    for path in [args.value("-keyfile"), args.value("-aadfile")]
+        .into_iter()
+        .flatten()
+    {
+        protect_key_file(path.as_ref(), dest);
+    }
+
     // Key: prefer `-keyfile FILE` (raw bytes), fall back to `-key HEX` with a
     // deprecation warning since argv is world-readable via /proc/<pid>/cmdline.
     let mut key = if let Some(hex) = args.value("-key").or_else(|| args.value("--key")) {
@@ -509,7 +519,6 @@ pub(crate) fn run(args: Args) {
 
     let in_path = args.value("-in").or_else(|| args.value("--in"));
     let input = read_input(in_path);
-    let dest = args.value("-out").or_else(|| args.value("--out"));
     let decrypt = args.flag("-d") || args.flag("--decrypt");
     // AAD: same convention as the key — `-aadfile FILE` is preferred over the
     // argv `-aad HEX` form. Associated data is authenticated, not secret, so

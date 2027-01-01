@@ -5894,6 +5894,79 @@ fn enc_keyfile_and_aadfile_roundtrip() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `enc` without `-d` truncates `-out`, so naming the key (or AAD) file
+/// there replaced the only copy of the key with the ciphertext it had just
+/// made, and exited 0. Every alias of the file is refused; a fresh output
+/// next to a key read from a pipe still works.
+#[test]
+fn enc_never_overwrites_its_key_or_aad_file() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("pc_enc_collision_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    let p = |n: &str| dir.join(n).to_str().unwrap().to_string();
+    let (key, aad) = (p("k.bin"), p("aad.bin"));
+    fs::write(&key, [7u8; 32]).unwrap();
+    fs::write(&aad, b"header").unwrap();
+    let mut aliases = vec![key.clone(), p("sub/../k.bin"), aad.clone()];
+    #[cfg(any(unix, windows))]
+    {
+        fs::hard_link(&key, dir.join("hard")).unwrap();
+        aliases.push(p("hard"));
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&key, dir.join("link")).unwrap();
+        aliases.push(p("link"));
+    }
+    let gcm = [
+        "enc",
+        "-alg",
+        "AES-256-GCM",
+        "-nonce",
+        "010203040506070809101112",
+        "-keyfile",
+        &key,
+        "-aadfile",
+        &aad,
+    ];
+    let wrap = ["enc", "-alg", "AES-256-KW", "-keyfile", &key];
+    for out in &aliases {
+        for base in [&gcm[..], &wrap] {
+            if base == wrap && *out == aad {
+                continue; // not one of its inputs
+            }
+            for direction in [&[][..], &["-d"]] {
+                let args = [base, direction, &["-out", out]].concat();
+                let (_o, err, ok) = run_capture(&args, &[0x42; 16]);
+                assert!(!ok && err.contains("same file"), "{args:?}: {err}");
+            }
+        }
+        assert_eq!(fs::read(&key).unwrap(), [7u8; 32], "-out {out}");
+        assert_eq!(fs::read(&aad).unwrap(), b"header", "-out {out}");
+    }
+
+    // A distinct output is written, and rewritten, as before.
+    let ct = p("ct.bin");
+    for _ in 0..2 {
+        let (_o, err, ok) = run_capture(&[&gcm[..], &["-out", &ct]].concat(), b"message");
+        assert!(ok, "{err}");
+    }
+    #[cfg(unix)]
+    {
+        // The key from a pipe, which has no path to compare.
+        fs::write(p("msg"), b"message").unwrap();
+        let (msg, out) = (p("msg"), p("ct2.bin"));
+        let mut args = gcm;
+        args[6] = "/dev/stdin";
+        let args = [&args[..], &["-in", &msg, "-out", &out]].concat();
+        let (_o, err, ok) = run_capture(&args, &[7u8; 32]);
+        assert!(ok, "{err}");
+        assert_eq!(fs::read(&out).unwrap(), fs::read(&ct).unwrap());
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// A secret that is not clean hex — one bad character, an odd digit, a
 /// Base64 key passed by mistake — used to be printed back on stderr in
 /// full, which is how it ends up in a CI log.
@@ -10096,6 +10169,38 @@ fn s_client_s_server_ech_accept_and_reject() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The `retry_configs` a server sends are written wherever
+/// `-ech-retry-configs-out` points: not over the client's own key or
+/// certificate. Refused up front, not once the server has answered.
+#[test]
+fn s_client_ech_retry_configs_never_overwrite_the_identity() {
+    let dir = std::env::temp_dir().join(format!("pc_ech_collision_{}", std::process::id()));
+    let (cert, key) = write_dtls_identity(&dir);
+    for target in [&key, &cert] {
+        let before = std::fs::read(target).unwrap();
+        let (_out, err, ok) = run_capture(
+            &[
+                "s_client",
+                "-connect",
+                "[::1]:1",
+                "-insecure",
+                "-cert",
+                &cert,
+                "-key",
+                &key,
+                "-ech-config-list",
+                "no.list",
+                "-ech-retry-configs-out",
+                target,
+            ],
+            b"",
+        );
+        assert!(!ok && err.contains("same file"), "{target}: {err}");
+        assert_eq!(std::fs::read(target).unwrap(), before);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Without the `ech` feature the ECH flags are refused — never ignored,

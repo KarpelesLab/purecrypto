@@ -275,6 +275,9 @@ Decrypted output (`-d`) is treated as a secret, like an unwrapped key: an
 `-out` file is created with mode `0600` and never overwrites an existing
 file, and raw plaintext is refused on a terminal (redirect stdout or use `-out`).
 
+`-out` may not name the `-keyfile` or the `-aadfile`, directly or through a
+link: the command is refused before it reads anything.
+
 `-aad` / `-aadfile` are authenticated by every AEAD above. AES key wrap
 (`-KW` / `-KWP`) has no associated-data input, so the flags are refused
 there rather than ignored.

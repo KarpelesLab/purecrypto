@@ -668,9 +668,18 @@ fn same_destination(a: &Path, b: &Path) -> std::io::Result<bool> {
         return Ok(true);
     }
     #[cfg(unix)]
-    if let (Ok(left), Ok(right)) = (fs::metadata(a), fs::metadata(b)) {
-        use std::os::unix::fs::MetadataExt;
-        return Ok(left.dev() == right.dev() && left.ino() == right.ino());
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(left), Ok(right)) => {
+            use std::os::unix::fs::MetadataExt;
+            return Ok(left.dev() == right.dev() && left.ino() == right.ino());
+        }
+        // On Linux a pipe (`/dev/stdin`, a shell's `<(…)`) has no path that
+        // `resolve` could follow. It is not the file `b` is yet to become.
+        (Ok(left), Err(_)) if !left.is_file() => {
+            resolve(b)?;
+            return Ok(false);
+        }
+        _ => {}
     }
     fn resolve(path: &Path) -> std::io::Result<PathBuf> {
         match fs::canonicalize(path) {

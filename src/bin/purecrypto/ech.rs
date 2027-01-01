@@ -67,6 +67,22 @@ pub(crate) fn apply_client(args: &Args, builder: ConfigBuilder) -> (ConfigBuilde
     if retry_out.is_some() && list.is_none() {
         die("-ech-retry-configs-out needs -ech-config-list");
     }
+    // The server chooses what is written there: it must not replace a file
+    // this command was given. (`-ech-config-list` itself may be named, to
+    // refresh a stale list in place.)
+    for flag in [
+        "-key",
+        "-cert",
+        "-CAfile",
+        "-rpk_peer_key",
+        "-psk_file",
+        "-early_data",
+        "-keylogfile",
+    ] {
+        if let Some(path) = args.value(flag) {
+            crate::util::protect_key_file(path.as_ref(), retry_out.as_deref());
+        }
+    }
     let state = ClientEch {
         real: list.is_some(),
         grease,
