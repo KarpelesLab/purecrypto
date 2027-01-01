@@ -23,13 +23,22 @@
 //!   run under such a sandbox can opt out of the feature (e.g.
 //!   `--no-default-features` plus the features they need) to get the
 //!   `/dev/urandom` path back.
-//! * **Linux without that feature**: `/dev/urandom` (per-thread cached fd).
+//! * **Linux without that feature**: `/dev/urandom`.
 //! * **Other Unix** (FreeBSD, OpenBSD, NetBSD, etc.): `/dev/urandom`.
+//!
+//! The `/dev/urandom` handle is opened once per process and checked with
+//! `fstat(2)` before every read: a host application that closes descriptors
+//! it does not own, and so lets the number be reused, gets a fresh handle
+//! rather than whatever the number now refers to.
 #![cfg_attr(not(feature = "std"), doc = "", doc = "[`OsRng`]: crate#no_std")]
 
 mod hmac_drbg;
 #[cfg(all(feature = "linux-getrandom", target_os = "linux"))]
 mod linux_getrandom;
+// Not used on Apple targets (`arc4random_buf`), but compiled for their tests:
+// the logic is the same on every Unix.
+#[cfg(all(feature = "std", unix, any(not(target_vendor = "apple"), test)))]
+mod urandom;
 // NIST PQCgenKAT AES-256 CTR_DRBG, for reproducing official PQC `.rsp` KATs.
 #[cfg(all(test, feature = "cipher"))]
 pub(crate) mod nist_kat;
@@ -211,21 +220,10 @@ impl RngCore for OsRng {
 #[cfg(all(feature = "std", target_os = "fullrust"))]
 impl CryptoRng for OsRng {}
 
-// Per-thread cached `/dev/urandom` file handle. Keep one open file per
-// thread to avoid the open/close overhead that dominates the cost of a
-// small entropy draw. `/dev/urandom` survives indefinitely under POSIX,
-// so a cached handle stays valid for the thread's lifetime. RefCell is
-// fine here: the borrow is uncontended (one thread); a panic between
-// `borrow_mut` and unborrow would poison the cell, but the only
-// operation inside the borrow is `read_exact`, whose panic path would
-// terminate the thread anyway via the `expect` below.
-//
-// Skipped on Apple targets: arc4random_buf is always used there.
+// The process-wide `/dev/urandom` reader. Skipped on Apple targets:
+// arc4random_buf is always used there.
 #[cfg(all(feature = "std", unix, not(target_vendor = "apple")))]
-std::thread_local! {
-    static URANDOM: core::cell::RefCell<Option<std::fs::File>> =
-        const { core::cell::RefCell::new(None) };
-}
+static URANDOM: urandom::Urandom = urandom::Urandom::new("/dev/urandom");
 
 // Apple platforms (macOS, iOS, tvOS, watchOS, visionOS) expose
 // `arc4random_buf(3)` from libSystem, which is always linked. The
@@ -282,65 +280,11 @@ impl RngCore for OsRng {
                 }
             }
 
-            urandom_fill(dest);
+            URANDOM
+                .fill(dest)
+                .expect("failed to read entropy from /dev/urandom");
         }
     }
-}
-
-#[cfg(all(feature = "std", unix, not(target_vendor = "apple")))]
-fn urandom_fill(dest: &mut [u8]) {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    // O_CLOEXEC ensures the fd is not inherited across `execve(2)`, so a
-    // child process forked-then-exec'd by the host application cannot end
-    // up holding a stray fd to /dev/urandom. Stdlib's `File::open` adds
-    // O_CLOEXEC on modern Rust/Linux, but pinning it here makes the
-    // property local to this file rather than implicit in the toolchain
-    // version. The numeric value differs across Unix variants:
-    //   Linux        — O_CLOEXEC = 0o2_000_000
-    //   FreeBSD      — O_CLOEXEC = 0x0010_0000
-    //   OpenBSD      — O_CLOEXEC = 0x0001_0000
-    //   NetBSD       — O_CLOEXEC = 0x0040_0000
-    //   illumos/Sol. — O_CLOEXEC = 0x80_0000
-    // On other Unix targets we leave `custom_flags` at zero and rely on
-    // the stdlib default (no regression from the previous behaviour).
-    #[cfg(target_os = "linux")]
-    const O_CLOEXEC: i32 = 0o2_000_000;
-    #[cfg(target_os = "freebsd")]
-    const O_CLOEXEC: i32 = 0x0010_0000;
-    #[cfg(target_os = "openbsd")]
-    const O_CLOEXEC: i32 = 0x0001_0000;
-    #[cfg(target_os = "netbsd")]
-    const O_CLOEXEC: i32 = 0x0040_0000;
-    #[cfg(any(target_os = "illumos", target_os = "solaris"))]
-    const O_CLOEXEC: i32 = 0x80_0000;
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "illumos",
-        target_os = "solaris",
-    )))]
-    const O_CLOEXEC: i32 = 0;
-
-    URANDOM.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(
-                std::fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(O_CLOEXEC)
-                    .open("/dev/urandom")
-                    .expect("failed to open /dev/urandom"),
-            );
-        }
-        slot.as_mut()
-            .unwrap()
-            .read_exact(dest)
-            .expect("failed to read entropy from /dev/urandom");
-    });
 }
 
 #[cfg(all(feature = "std", unix))]
@@ -401,79 +345,5 @@ mod tests {
         // Astronomically unlikely to be all-zero or identical.
         assert_ne!(a, [0u8; 32]);
         assert_ne!(a, b);
-    }
-
-    // Regression: F1 (audit 04-rng.md) — the cached `/dev/urandom` fd MUST
-    // carry FD_CLOEXEC so it is not inherited across `execve(2)`. The
-    // `O_CLOEXEC` open flag sets that fd flag at creation time; this test
-    // primes the per-thread cache by drawing some bytes, then re-opens
-    // `/dev/urandom` the same way and confirms the flag is present on the
-    // freshly opened fd (the cached fd lives behind a `thread_local!` so we
-    // can't borrow it without restructuring; opening a second time
-    // exercises the same code path).
-    #[cfg(all(unix, not(target_vendor = "apple")))]
-    #[test]
-    fn urandom_fd_is_cloexec() {
-        use std::os::unix::fs::OpenOptionsExt;
-        use std::os::unix::io::AsRawFd;
-
-        // Prime the per-thread cache so the open path runs at least once.
-        let mut rng = OsRng;
-        let mut buf = [0u8; 16];
-        rng.fill_bytes(&mut buf);
-
-        // Re-open with the same flags and verify FD_CLOEXEC. Mirrors the
-        // O_CLOEXEC value used by `urandom_fill`.
-        #[cfg(target_os = "linux")]
-        const O_CLOEXEC: i32 = 0o2_000_000;
-        #[cfg(target_os = "freebsd")]
-        const O_CLOEXEC: i32 = 0x0010_0000;
-        #[cfg(target_os = "openbsd")]
-        const O_CLOEXEC: i32 = 0x0001_0000;
-        #[cfg(target_os = "netbsd")]
-        const O_CLOEXEC: i32 = 0x0040_0000;
-        #[cfg(any(target_os = "illumos", target_os = "solaris"))]
-        const O_CLOEXEC: i32 = 0x80_0000;
-        #[cfg(not(any(
-            target_os = "linux",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd",
-            target_os = "illumos",
-            target_os = "solaris",
-        )))]
-        const O_CLOEXEC: i32 = 0;
-
-        // On targets where we don't set the flag (no known O_CLOEXEC
-        // constant), the test is informational: the stdlib usually sets
-        // it anyway on modern Rust, but we don't guarantee it here.
-        if O_CLOEXEC == 0 {
-            return;
-        }
-
-        let f = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(O_CLOEXEC)
-            .open("/dev/urandom")
-            .expect("open /dev/urandom");
-
-        // F_GETFD = 1, FD_CLOEXEC = 1 (both fixed across Unix). Use raw
-        // libc-style probe via a tiny extern; we deliberately don't pull
-        // a libc dep, so spell it inline.
-        #[allow(unsafe_code)]
-        mod probe {
-            unsafe extern "C" {
-                pub(super) fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-            }
-        }
-        const F_GETFD: i32 = 1;
-        const FD_CLOEXEC: i32 = 1;
-        #[allow(unsafe_code)]
-        let flags = unsafe { probe::fcntl(f.as_raw_fd(), F_GETFD) };
-        assert!(flags >= 0, "fcntl(F_GETFD) failed");
-        assert!(
-            flags & FD_CLOEXEC != 0,
-            "/dev/urandom fd missing FD_CLOEXEC (got flags = {flags:#x})"
-        );
     }
 }
