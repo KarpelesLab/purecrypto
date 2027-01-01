@@ -784,16 +784,14 @@ impl<const LIMBS: usize> RsaPrivateKey<LIMBS> {
     /// `x509::AnyPrivateKey` for certificate issuance —
     /// directly, without a PKCS#1 DER round-trip. The prime factors are carried
     /// over, so base-blinding stays enabled (a naive `n,e,d`-only copy would
-    /// silently disable it). The component limbs are copied via their
-    /// big-endian byte form; no ASN.1 encoding/parsing is involved.
+    /// silently disable it). The component limbs are copied directly; no
+    /// ASN.1 encoding/parsing is involved.
     #[cfg(feature = "alloc")]
     pub fn to_boxed(&self) -> super::BoxedRsaPrivateKey {
         use crate::bignum::BoxedUint;
-        let conv = |u: &Uint<LIMBS>| {
-            let mut bytes = alloc::vec![0u8; LIMBS * 8];
-            u.write_be_bytes(&mut bytes);
-            BoxedUint::from_be_bytes(&bytes)
-        };
+        // `d`, `p` and `q` go through here: the limbs land straight in the
+        // buffer the self-wiping `BoxedUint` owns, with no intermediate copy.
+        let conv = |u: &Uint<LIMBS>| BoxedUint::from_limbs(u.as_limbs().to_vec());
         super::BoxedRsaPrivateKey::from_components_with_primes(
             conv(&self.n),
             conv(&self.e),
