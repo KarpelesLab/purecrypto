@@ -11,7 +11,7 @@ use purecrypto::hash::HashAlgorithm;
 use purecrypto::key::{
     self, Algorithm as KeyAlg, Hash as KeyHash, PrivateKey as KeyPriv, SigEncoding, SignParams,
 };
-use purecrypto::lms::{HssPrivateKey, LmsPrivateKey};
+use purecrypto::lms::{Error as LmsError, HssPrivateKey, LmsPrivateKey};
 use purecrypto::rng::OsRng;
 use purecrypto::rsa::BoxedRsaPrivateKey;
 use purecrypto::x509::AnyPublicKey;
@@ -253,12 +253,33 @@ enum StatefulKey {
 /// Attempts to parse `raw` as one of the stateful private-key serializations.
 /// The four `from_bytes` parsers are mutually exclusive (distinct magic /
 /// length / typecode framing), so order is immaterial.
+///
+/// `None` means some other kind of key, for the caller to try its own parsers
+/// on. A legacy LMS/HSS file that would take too long to load is not that:
+/// calling it unrecognized would read as a damaged file to the owner of a
+/// good key, so this dies with the actual reason.
 fn parse_stateful(raw: &[u8]) -> Option<StatefulKey> {
-    if let Ok(k) = LmsPrivateKey::from_bytes(raw) {
-        return Some(StatefulKey::Lms(k));
+    let lms_err = match LmsPrivateKey::from_bytes(raw) {
+        Ok(k) => return Some(StatefulKey::Lms(k)),
+        Err(e) => e,
+    };
+    let hss_err = match HssPrivateKey::from_bytes(raw) {
+        Ok(k) => return Some(StatefulKey::Hss(k)),
+        Err(e) => e,
+    };
+    if hss_err == LmsError::LegacyKeyTooTall {
+        die(
+            "this HSS private key is in a legacy file format, and its trees are too tall to \
+             re-derive on every load. Convert it once with the purecrypto library \
+             (HssPrivateKey::from_bytes_migrate_legacy, then to_bytes), use the converted \
+             file, and never sign with the old one again",
+        );
     }
-    if let Ok(k) = HssPrivateKey::from_bytes(raw) {
-        return Some(StatefulKey::Hss(k));
+    if lms_err == LmsError::LegacyKeyTooTall {
+        die(
+            "this LMS private key is in the legacy file format that does not store the tree \
+             root, and its tree is too tall (over H15) to re-derive on load",
+        );
     }
     if let Ok(k) = XmssPrivateKey::from_bytes(raw) {
         return Some(StatefulKey::Xmss(k));

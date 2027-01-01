@@ -9292,6 +9292,50 @@ fn stateful_key_refuses_symlink_and_hard_link() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A legacy LMS/HSS key file whose trees are too tall to re-derive on load is
+/// a good key, not an unrecognized one: `sign` and `verify` must say what it
+/// is and how to convert it, not "unrecognized private key".
+#[test]
+fn pkeyutl_explains_a_too_tall_legacy_lms_key() {
+    let dir = std::env::temp_dir().join(format!("pc_lms_tall_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = |n: &str| dir.join(n).to_str().unwrap().to_string();
+    std::fs::write(dir.join("msg.bin"), b"tall legacy key").unwrap();
+    std::fs::write(dir.join("sig.bin"), b"not a signature").unwrap();
+
+    // typecode(LMS, H20) || typecode(LM-OTS, W8) || I || seed || q = 0, the
+    // form written before the tree root was stored.
+    let mut lms = 8u32.to_be_bytes().to_vec();
+    lms.extend_from_slice(&4u32.to_be_bytes());
+    lms.extend_from_slice(&[0x11; 16 + 32]);
+    lms.extend_from_slice(&0u32.to_be_bytes());
+    // The HSS file of the same age: u32(L) || the LMS blocks.
+    let hss = [&1u32.to_be_bytes()[..], &lms].concat();
+
+    for (name, key, want) in [
+        ("hss.key", &hss, "HssPrivateKey::from_bytes_migrate_legacy"),
+        (
+            "lms.key",
+            &lms,
+            "LMS private key is in the legacy file format",
+        ),
+    ] {
+        std::fs::write(dir.join(name), key).unwrap();
+        let (key_path, msg, out, sig) = (p(name), p("msg.bin"), p("out.bin"), p("sig.bin"));
+        for args in [["sign", "-out", &out], ["verify", "-sigfile", &sig]] {
+            let args = [&["pkeyutl"], &args[..], &["-inkey", &key_path, "-in", &msg]].concat();
+            let (_o, err, ok) = run_capture(&args, b"");
+            assert!(!ok, "{args:?}");
+            assert!(err.contains(want), "{args:?}: {err}");
+            assert!(!err.contains("unrecognized"), "{args:?}: {err}");
+        }
+        assert!(!dir.join("out.bin").exists());
+        assert_eq!(&std::fs::read(dir.join(name)).unwrap(), key);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A stateful signature consumes a one-time index irreversibly, so every
 /// argument it needs must be validated first: a missing `-out` used to burn
 /// an index and then exit with "missing -out FILE", leaving nothing behind.
