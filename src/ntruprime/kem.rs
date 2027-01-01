@@ -130,6 +130,8 @@ fn rounded_encode<const P: usize, const Q: i32>(s: &mut [u8], r: &[i16; P]) {
         *o = (((v as i32 + q12) * 10923) >> 15) as u32;
     }
     encode(s, &mut rr, (Q as u32).div_ceil(3));
+    // Re-encryption during decapsulation runs this on a secret ciphertext.
+    rr.zeroize();
 }
 
 fn rounded_decode<const P: usize, const Q: i32>(r: &mut [i16; P], s: &[u8]) {
@@ -225,9 +227,13 @@ fn sntrup_hide<const P: usize, const Q: i32>(
     let n = c.len() - HASH_BYTES;
     rounded_encode::<P, Q>(&mut c[..n], &cpoly);
     *h3 = hash_prefix(3, &[r_enc]);
-    let confirm = hash_prefix(2, &[h3, cache]);
+    let mut confirm = hash_prefix(2, &[h3, cache]);
     c[n..].copy_from_slice(&confirm);
+    // `c` is public for an encapsulation but not for the re-encryption of a
+    // decapsulation, so its parts are wiped as well as `h*r`.
     hr.zeroize();
+    cpoly.zeroize();
+    confirm.zeroize();
 }
 
 /// `Encap` for `sntrupP`.
@@ -429,13 +435,16 @@ fn lpr_hide<const P: usize, const Q: i32, const W: usize, const TAU0: i32, const
     for i in 0..TOP_BYTES {
         c[rb + i] = (t[2 * i] + (t[2 * i + 1] << 4)) as u8;
     }
-    let confirm = hash_prefix(2, &[r_enc, cache]);
+    let mut confirm = hash_prefix(2, &[r_enc, cache]);
     c[rb + TOP_BYTES..].copy_from_slice(&confirm);
 
+    // As in `sntrup_hide`, `c` may be a secret re-encryption.
     b.zeroize();
     bg.zeroize();
+    big_b.zeroize();
     ba.zeroize();
     t.zeroize();
+    confirm.zeroize();
 }
 
 /// `Encap` for `ntrulprP`.
