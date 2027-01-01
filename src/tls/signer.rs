@@ -245,11 +245,32 @@ mod sys {
 
     use core::ffi::c_int;
 
-    // `nfds_t` is `unsigned long` on Linux/glibc but `unsigned int` on the
-    // BSDs and Apple; match each so the C ABI is correct.
-    #[cfg(target_os = "linux")]
+    // `nfds_t` is `unsigned long` on the targets listed here and `unsigned
+    // int` on the others (Android, the BSDs, Apple, AIX, Cygwin, QNX); match
+    // each so the C ABI is correct. Every target was checked against the
+    // `libc` crate. Emscripten stays with `c_uint`: its definition moved from
+    // `unsigned long` to `unsigned int`, and on wasm32 they are the same.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "l4re",
+        target_os = "solaris",
+        target_os = "illumos",
+        target_os = "haiku",
+        target_os = "hurd",
+        target_os = "fuchsia",
+        target_os = "redox",
+    ))]
     pub(super) type NfdsT = core::ffi::c_ulong;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "l4re",
+        target_os = "solaris",
+        target_os = "illumos",
+        target_os = "haiku",
+        target_os = "hurd",
+        target_os = "fuchsia",
+        target_os = "redox",
+    )))]
     pub(super) type NfdsT = core::ffi::c_uint;
 
     pub(super) const POLLIN: core::ffi::c_short = 0x0001;
