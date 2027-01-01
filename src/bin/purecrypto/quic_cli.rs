@@ -627,6 +627,42 @@ pub(crate) const SERVER_VALUE_FLAGS: [&str; 13] = [
     "-reset-key-file",
 ];
 
+/// One local rotation per connection. The engine accepts the request
+/// only after handshake confirmation and while the path is stable.
+#[derive(Default)]
+enum LocalRotation {
+    #[default]
+    Waiting,
+    Retiring,
+    Complete,
+}
+
+impl LocalRotation {
+    fn drive(&mut self, conn: &mut QuicConnection, quiet: bool) {
+        match self {
+            Self::Waiting if conn.rotate_local_cids().is_ok() => {
+                *self = Self::Retiring;
+                if !quiet {
+                    eprintln!(
+                        "local CID rotation requested: {} old IDs",
+                        conn.retiring_local_cids().count()
+                    );
+                }
+            }
+            Self::Retiring if conn.retiring_local_cids().next().is_none() => {
+                *self = Self::Complete;
+                if !quiet {
+                    eprintln!(
+                        "local CID rotation complete: {} live IDs",
+                        conn.local_cids().count()
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Runs the QUIC client. `args` arrives already declared by `s_client::run`.
 pub(crate) fn run_client(args: Args) {
     let connect = args
@@ -636,7 +672,7 @@ pub(crate) fn run_client(args: Args) {
             die(
                 "usage: purecrypto q_client -connect host:port -alpn proto [-insecure] \
                  [-servername name] [-CAfile bundle.pem] [-keylogfile keys.log] [-quiet] \
-                 [-uni | -datagram] [-exchanges N] [-pause ms] [-migrate] [-switch-cid] \
+                 [-uni | -datagram] [-exchanges N] [-pause ms] [-migrate] [-switch-cid] [-rotate-cids] \
                  [-reconnect [-early-data]] [-key-update] [-ciphersuites list] \
                  [-groups list] [-key-shares groups] [-close-code N] [-close-reason text] \
                  [-idle-timeout ms] [-linger ms] [-timeout secs]",
@@ -663,6 +699,7 @@ pub(crate) fn run_client(args: Args) {
     let pause = Duration::from_millis(parse_num(&args, "-pause").unwrap_or(0));
     let migrate = args.flag("-migrate");
     let switch_cid = args.flag("-switch-cid");
+    let rotate_cids = args.flag("-rotate-cids");
     let reconnect = args.flag("-reconnect");
     let early_data = args.flag("-early-data");
     if early_data && !reconnect {
@@ -780,6 +817,7 @@ pub(crate) fn run_client(args: Args) {
         let mut key_update_started = false;
         let mut key_update_reported = false;
         let mut cid_switched = false;
+        let mut rotation = LocalRotation::default();
         let mut failure: Option<String> = None;
 
         'runs: for i in 1..=exchanges {
@@ -859,6 +897,9 @@ pub(crate) fn run_client(args: Args) {
                     if !quiet {
                         eprintln!("switched to a new destination connection id");
                     }
+                }
+                if rotate_cids {
+                    rotation.drive(&mut qc, quiet);
                 }
                 match ex.step(&mut qc) {
                     Ok(true) => break,
@@ -971,7 +1012,7 @@ pub(crate) fn run_server(args: Args) {
     let cert_path = args.value("-cert").unwrap_or_else(|| {
         die(
             "usage: purecrypto q_server -cert cert.pem -key key.pem -accept host:port -alpn proto \
-             [-www] [-retry] [-early-data] [-key-update] [-switch-cid] [-ciphersuites list] \
+             [-www] [-retry] [-early-data] [-key-update] [-switch-cid] [-rotate-cids] [-ciphersuites list] \
              [-groups list] [-idle-timeout ms] [-reset-key hex32 | -reset-key-file FILE] [-naccept N] [-timeout secs] \
              [-keylogfile keys.log] [-quiet]",
         )
@@ -1006,6 +1047,7 @@ pub(crate) fn run_server(args: Args) {
         quiet,
         key_update: args.flag("-key-update"),
         switch_cid: args.flag("-switch-cid"),
+        rotate_cids: args.flag("-rotate-cids"),
         naccept: parse_num(&args, "-naccept").unwrap_or(1) as usize,
         deadline: Duration::from_secs(parse_num(&args, "-timeout").unwrap_or(30)),
     };
@@ -1138,6 +1180,8 @@ struct ServerOpts {
     key_update: bool,
     /// Switch to a fresh peer-issued connection ID once available.
     switch_cid: bool,
+    /// Ask the peer to retire the old locally issued connection IDs.
+    rotate_cids: bool,
     /// Exit after this many connections have ended (0 = keep serving until
     /// the deadline).
     naccept: usize,
@@ -1171,6 +1215,7 @@ struct ServerConnState {
     key_update_started: bool,
     key_update_reported: bool,
     cid_switched: bool,
+    rotation: LocalRotation,
     last_addr: Option<SocketAddr>,
     ended: bool,
 }
@@ -1393,6 +1438,10 @@ fn serve_connection(
         if !quiet {
             eprintln!("switched to a new destination connection id");
         }
+    }
+
+    if opts.rotate_cids {
+        st.rotation.drive(conn, quiet);
     }
 
     // Inbound streams. Bidi: echo (bounded backlog so a peer that stops

@@ -490,6 +490,17 @@ case_go_pc_to_go_switchcid() {
     expect_qlog_received "$d/qlog-server" retire_connection_id
 }
 
+case_go_pc_to_go_rotatecids() {
+    local d=$1
+    start_go_server "$d"
+    pc_client "$d" "$WORK/small.txt" -exchanges 2 -pause 200 -rotate-cids
+    stop_server
+    rc_is 0
+    expect "$d/client.err" "local CID rotation complete:"
+    expect "$d/client.err" "exchange 2: bidi 34 bytes sent"
+    expect_qlog_received "$d/qlog-server" new_connection_id
+}
+
 # Stateless reset: the quic-go server is killed after the first exchange and
 # restarted on the same port with the same stateless-reset key; the client's
 # next packet draws a reset (RFC 9000 §10.3) that it must recognise.
@@ -689,6 +700,17 @@ case_go_go_to_pc_switchcid() {
     expect "$d/server.err" "switched to a new destination connection id"
     expect "$d/client.err" "connection 1 exchange 2: bidi 34 bytes sent"
     expect_qlog_received "$d/qlog-client" retire_connection_id
+}
+
+case_go_go_to_pc_rotatecids() {
+    local d=$1
+    start_pc_server "$d" -rotate-cids
+    go_client "$d" "$WORK/small.txt" -exchanges 2 -pause 200ms
+    stop_server
+    rc_is 0
+    expect "$d/server.err" "local CID rotation complete:"
+    expect "$d/client.err" "connection 1 exchange 2: bidi 34 bytes sent"
+    expect_qlog_received "$d/qlog-client" new_connection_id
 }
 
 # Incompatible version negotiation (RFC 9000 §6 / RFC 9368 §2.1): the quic-go
@@ -1121,14 +1143,14 @@ FAILED=""
 CASES="
 go_pc_to_go_bidi go_pc_to_go_uni go_pc_to_go_large go_pc_to_go_loss go_pc_to_go_retry
 go_pc_to_go_resume go_pc_to_go_0rtt go_pc_to_go_keyupdate go_pc_to_go_chacha20 go_pc_to_go_aes256
-go_pc_to_go_close go_pc_to_go_idle go_pc_to_go_datagram go_pc_to_go_migrate go_pc_to_go_switchcid
+go_pc_to_go_close go_pc_to_go_idle go_pc_to_go_datagram go_pc_to_go_migrate go_pc_to_go_switchcid go_pc_to_go_rotatecids
 go_pc_to_go_reset go_pc_to_go_ecn go_pc_to_go_mlkem
 go_pc_to_go_p521 go_pc_to_go_secp256r1mlkem768 go_pc_to_go_secp384r1mlkem1024
 go_pc_to_go_v2 go_pc_to_go_vn go_pc_to_go_v2_retry go_pc_to_go_v2_keyupdate
 go_pc_to_go_v2_resume go_pc_to_go_v2_0rtt
 go_go_to_pc_bidi go_go_to_pc_uni go_go_to_pc_large go_go_to_pc_loss go_go_to_pc_retry
 go_go_to_pc_resume go_go_to_pc_0rtt go_go_to_pc_keyupdate go_go_to_pc_chacha20 go_go_to_pc_aes256
-go_go_to_pc_close go_go_to_pc_idle go_go_to_pc_datagram go_go_to_pc_migrate go_go_to_pc_switchcid
+go_go_to_pc_close go_go_to_pc_idle go_go_to_pc_datagram go_go_to_pc_migrate go_go_to_pc_switchcid go_go_to_pc_rotatecids
 go_go_to_pc_vn go_go_to_pc_v2 go_go_to_pc_reset go_go_to_pc_ecn go_go_to_pc_mlkem
 go_go_to_pc_p521 go_go_to_pc_secp256r1mlkem768 go_go_to_pc_secp384r1mlkem1024
 go_go_hrr_to_pc_p521 go_go_hrr_to_pc_secp256r1mlkem768 go_go_hrr_to_pc_secp384r1mlkem1024

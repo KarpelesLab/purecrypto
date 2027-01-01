@@ -1028,12 +1028,12 @@ exceeded`).
 
 ```text
 purecrypto q_client -connect host:port -alpn proto [-insecure] [-servername name] [-CAfile bundle.pem]
-                    [-uni | -datagram] [-exchanges N] [-pause ms] [-migrate] [-switch-cid]
+                    [-uni | -datagram] [-exchanges N] [-pause ms] [-migrate] [-switch-cid] [-rotate-cids]
                     [-reconnect [-early-data]] [-key-update] [-ciphersuites list] [-groups list]
                     [-key-shares groups] [-close-code N] [-close-reason text] [-idle-timeout ms]
                     [-linger ms] [-quic_versions v1,v2] [-timeout secs] [-keylogfile keys.log] [-quiet]
 purecrypto q_server -cert cert.pem -key key.pem -accept host:port -alpn proto [-www] [-retry]
-                    [-early-data] [-key-update] [-switch-cid] [-ciphersuites list] [-groups list]
+                    [-early-data] [-key-update] [-switch-cid] [-rotate-cids] [-ciphersuites list] [-groups list]
                     [-idle-timeout ms] [-quic_versions v1,v2] [-reset-key hex32 | -reset-key-file FILE] [-naccept N] [-timeout secs]
                     [-keylogfile keys.log] [-quiet]
 ```
@@ -1059,6 +1059,11 @@ Client options:
   migration, RFC 9000 §9, probed with a PATH_CHALLENGE); `-switch-cid`
   moves to a spare server-issued connection ID and retires the old one
   (§5.1.2).
+- `-rotate-cids` issues a fresh set of local IDs and asks the peer to
+  retire the previous set. Watch stderr for the request and completion.
+  Use multiple exchanges so the peer has time to reply, for example
+  `-rotate-cids -exchanges 3 -pause 200`. A short exchange may finish
+  before the peer has sent all retirements.
 - `-reconnect` connects a second time with the first connection's session
   ticket; with `-early-data` the second connection's data goes out as 0-RTT
   when the ticket permits it. The log reports `resumed=yes` and
@@ -1092,7 +1097,8 @@ Server options:
   (a fresh ticket key per process).
 - `-key-update` initiates a key update on every connection once the client
   has acknowledged HANDSHAKE_DONE; `-switch-cid` switches to a spare
-  client-issued connection ID.
+  client-issued connection ID. `-rotate-cids` asks the client to switch
+  to fresh server-issued IDs once per connection after confirmation.
 - `-quic_versions v1,v2` sets the QUIC versions the server accepts and lists
   in Version Negotiation packets, in preference order (RFC 9368 §5). The
   server picks the negotiated version from the client's offer using this

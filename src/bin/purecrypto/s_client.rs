@@ -153,6 +153,7 @@ pub(crate) fn run(args: Args) {
         "-key-update",
         "-migrate",
         "-switch-cid",
+        "-rotate-cids",
         "-uni",
     ]);
     let args = args.declare(&value_flags, &switches, "usage: purecrypto s_client -connect HOST:PORT [-servername NAME] [-CAfile FILE]\n       purecrypto q_client -connect HOST:PORT -alpn ALPN");

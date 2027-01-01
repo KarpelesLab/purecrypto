@@ -90,6 +90,7 @@ pub(crate) fn run(args: Args) {
         "-key-update",
         "-retry",
         "-switch-cid",
+        "-rotate-cids",
     ]);
     let args = args.declare(&value_flags, &switches, "usage: purecrypto s_server -accept [HOST:]PORT -cert FILE -key FILE [-www]\n       purecrypto q_server -accept [HOST:]PORT -cert FILE -key FILE -alpn ALPN");
     let Some(version) = net::tls_version(&args) else {
