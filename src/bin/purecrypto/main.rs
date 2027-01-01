@@ -33,6 +33,7 @@ mod template;
 mod tlsinfo;
 mod toml;
 mod util;
+mod verify;
 mod x509;
 
 use util::{Args, die};
@@ -58,6 +59,7 @@ COMMANDS:
     pkcs12               Build or unpack a PKCS#12 (.p12) key + certificate archive
     req                  Create or inspect a PKCS#10 certificate request
     x509                 Inspect, self-sign, or CA-sign a certificate
+    verify               Verify a TLS server or client certificate chain offline
     ca                   Manage a development CA and its certificate templates
     crl                  Inspect or verify a CRL (-text, -CAfile -verify, -is-revoked)
     generate-ech         Generate an ECH key and ECHConfig (ech feature)
@@ -110,6 +112,7 @@ fn main() {
         Some("pkcs12") => pkcs12::run(rest),
         Some("req") => req::run(rest),
         Some("x509") => x509::run(rest),
+        Some("verify") => verify::run(rest),
         Some("ca") => ca::run(rest),
         Some("generate-ech") => ech::run_generate(rest),
         Some("s_client") => s_client::run(rest),

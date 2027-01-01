@@ -225,6 +225,177 @@ fn spawn_server_wait_listening(args: &[&str]) -> ServerProc {
 }
 
 #[test]
+fn verify_checks_ordered_chains_names_dates_and_purposes() {
+    use purecrypto::ec::{BoxedEcdsaPrivateKey, CurveId};
+    use purecrypto::rng::OsRng;
+    use purecrypto::x509::extension::{GeneralName, extended_key_usage, subject_alt_name};
+    use purecrypto::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity, oid};
+    let dir = std::env::temp_dir().join(format!("pc_verify_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = |s: &str| dir.join(s).to_str().unwrap().to_string();
+    let make_key = || BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut OsRng);
+    let (root, issuer, leaf) = (make_key(), make_key(), make_key());
+    let root = CertSigner::Ecdsa(&root);
+    let issuer = CertSigner::Ecdsa(&issuer);
+    let leaf = CertSigner::Ecdsa(&leaf).public_key();
+    let root_dn = DistinguishedName::common_name("Root");
+    let issuer_dn = DistinguishedName::common_name("Issuer");
+    let valid = Validity::new(
+        Time::from_unix(1_600_000_000),
+        Time::from_unix(1_800_000_000),
+    );
+    let ca = Certificate::self_signed_general(&root, &root_dn, &valid, 1, true, &[]).unwrap();
+    let intermediate = Certificate::issue_general(
+        &root,
+        &root_dn,
+        &issuer_dn,
+        &issuer.public_key(),
+        &valid,
+        2,
+        true,
+        &[],
+    )
+    .unwrap();
+    let issue = |serial, eku| {
+        Certificate::issue_with_extensions(
+            &issuer,
+            &issuer_dn,
+            &DistinguishedName::common_name("Leaf"),
+            &leaf,
+            &valid,
+            serial,
+            &[
+                extended_key_usage(&[eku]),
+                subject_alt_name(&[
+                    GeneralName::Dns("leaf.example".into()),
+                    GeneralName::IpV4([192, 0, 2, 1]),
+                ]),
+            ],
+        )
+        .unwrap()
+    };
+    let server = issue(3, oid::ID_KP_SERVER_AUTH);
+    let client = issue(4, oid::ID_KP_CLIENT_AUTH);
+    let (ca_path, int_path, server_path, client_path) =
+        (p("ca.pem"), p("int.pem"), p("server.der"), p("client.pem"));
+    std::fs::write(&ca_path, ca.to_pem()).unwrap();
+    std::fs::write(&int_path, intermediate.to_pem()).unwrap();
+    std::fs::write(&server_path, server.to_der()).unwrap();
+    std::fs::write(&client_path, client.to_pem()).unwrap();
+
+    let check = |path: &str, at: &str, flags: &[&str], code| {
+        let mut args = vec![
+            "verify",
+            "-CAfile",
+            &ca_path,
+            "-attime",
+            at,
+            "-untrusted",
+            &int_path,
+            path,
+        ];
+        args.extend_from_slice(flags);
+        let (out, err, status) = run_status(&args);
+        assert_eq!(status, Some(code), "{args:?}: {out} {err}");
+        assert_eq!(out.ends_with(": OK\n"), code == 0);
+        if code == 1 {
+            assert!(err.contains("verification failed"), "{err}");
+        }
+    };
+    let when = "1700000000";
+    let name = &["-verify_hostname", "leaf.example"];
+    let mtls = &["-purpose", "sslclient"];
+    check(&server_path, when, name, 0);
+    check(&server_path, when, &["-verify_ip", "192.0.2.1"], 0);
+    check(
+        &server_path,
+        when,
+        &["-verify_hostname", "wrong.example"],
+        1,
+    );
+    check(&server_path, when, &["-verify_ip", "192.0.2.2"], 1);
+    check(&server_path, "0", name, 1);
+    check(&server_path, "1800000001", name, 1);
+    check(&server_path, when, mtls, 1);
+    check(&client_path, when, mtls, 0);
+    check(&client_path, when, name, 1);
+    check(&server_path, "18446744073709551615", name, 2);
+    check(&server_path, when, &[], 2);
+    check(&server_path, when, &["-verify_ip", "leaf.example"], 2);
+    check(
+        &server_path,
+        when,
+        &["-verify_hostname", "leaf.example", "-purpose", "sslclient"],
+        2,
+    );
+
+    let from_stdin = |roots: &str, pem: &str| {
+        run_capture(
+            &[
+                "verify",
+                "-CAfile",
+                roots,
+                "-attime",
+                when,
+                "-verify_hostname",
+                "leaf.example",
+                "-",
+            ],
+            pem.as_bytes(),
+        )
+    };
+    let full = server.to_pem() + &intermediate.to_pem();
+    assert!(from_stdin(&ca_path, &full).2);
+    let reversed = intermediate.to_pem() + &server.to_pem();
+    assert!(!from_stdin(&ca_path, &reversed).2);
+    assert!(!from_stdin(&ca_path, &server.to_pem()).2);
+    assert!(!from_stdin(&client_path, &full).2);
+    assert!(!from_stdin("-", &full).2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn verify_requires_explicit_inputs_and_trust_source() {
+    for args in [
+        &["verify", "-verify_hostname", "example.com", "-"][..],
+        &[
+            "verify",
+            "-embedded-roots",
+            "-CAfile",
+            "-",
+            "-verify_ip",
+            "::1",
+            "-",
+        ],
+        &["verify", "-CAfile", "ca.pem", "-purpose", "other", "-"],
+        &[
+            "verify",
+            "-embedded-roots",
+            "-verify_hostname",
+            "host",
+            "-verify_ip",
+            "::1",
+            "-",
+        ],
+        &[
+            "verify",
+            "-embedded-roots",
+            "-purpose",
+            "sslclient",
+            "-attime",
+            "0",
+            "-attime",
+            "1",
+            "-",
+        ],
+    ] {
+        let (out, err, code) = run_status(args);
+        assert_eq!(code, Some(2), "{args:?}: {out} {err}");
+        assert!(out.is_empty() && !err.contains("cannot read"), "{err}");
+    }
+}
+
+#[test]
 fn x509_converts_exact_der_and_reports_certificate_fields() {
     use purecrypto::hash::{Digest, Sha256};
     use purecrypto::x509::Certificate;
@@ -7052,6 +7223,7 @@ fn cli_rejects_unknown_options_and_reports_help_before_io() {
         "pkcs12",
         "req",
         "x509",
+        "verify",
         "ca",
         "generate-ech",
         "s_client",
@@ -7096,6 +7268,7 @@ fn cli_subcommand_table_help() {
         "pkey",
         "req",
         "x509",
+        "verify",
         "ca",
         "s_client",
         "s_server",

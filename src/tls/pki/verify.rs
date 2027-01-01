@@ -437,6 +437,68 @@ fn system_now() -> Option<Time> {
     None
 }
 
+impl RootCertStore {
+    /// Checks an ordered, leaf-first TLS server chain and its DNS name
+    /// or IP address at `now`, returning the validated leaf public key.
+    ///
+    /// Uses the TLS engine's default modern signature policy, validity,
+    /// constraints and server key usage checks, followed by [`verify_hostname`].
+    /// Supply each intermediate after the certificate it issued. The path
+    /// ends at the first matching trust anchor in this store. There is no
+    /// network access, revocation check or proof of private key possession.
+    ///
+    /// ```no_run
+    /// # use purecrypto::{tls::RootCertStore, x509::{Certificate, Time}};
+    /// # fn check(roots: &RootCertStore, pem: &str, now: &Time) -> Result<(), Box<dyn std::error::Error>> {
+    /// let chain = Certificate::pem_iter(pem).collect::<Result<Vec<_>, _>>()?;
+    /// let key = roots.verify_server_chain(&chain, "www.example.org", now)?;
+    /// # let _ = key;
+    /// # Ok(()) }
+    /// ```
+    pub fn verify_server_chain(
+        &self,
+        chain: &[Certificate],
+        host: &str,
+        now: &Time,
+    ) -> Result<AnyPublicKey, Error> {
+        let leaf = chain.first().ok_or(Error::BadCertificate)?;
+        let key = self.verify_offline(chain, now, ChainPurpose::Server)?;
+        verify_hostname(leaf, host)?;
+        Ok(key)
+    }
+
+    /// Checks an ordered, leaf-first TLS client chain at `now`, returning
+    /// the validated leaf public key. Applies the same path rules as
+    /// [`Self::verify_server_chain`] with the client authentication purpose
+    /// and no hostname check. The application must still authorize the client
+    /// identity and verify possession of the corresponding private key.
+    pub fn verify_client_chain(
+        &self,
+        chain: &[Certificate],
+        now: &Time,
+    ) -> Result<AnyPublicKey, Error> {
+        self.verify_offline(chain, now, ChainPurpose::Client)
+    }
+
+    fn verify_offline(
+        &self,
+        chain: &[Certificate],
+        now: &Time,
+        purpose: ChainPurpose,
+    ) -> Result<AnyPublicKey, Error> {
+        verify_parsed_chain(
+            self,
+            &CrlStore::new(),
+            chain,
+            Some(now),
+            &SignaturePolicy::modern(),
+            purpose,
+            &super::PolicyOptions::none(),
+        )
+        .map(|verified| verified.leaf_key)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_chain_inner(
     store: &RootCertStore,
@@ -447,19 +509,31 @@ fn verify_chain_inner(
     purpose: ChainPurpose,
     policy_opts: &super::policy::PolicyOptions,
 ) -> Result<VerifiedChain, Error> {
-    if chain.is_empty() {
-        return Err(Error::BadCertificate);
-    }
-    // Cap the chain length to bound verification cost (DoS protection).
+    // Bound work before allocating copies of peer-supplied DER.
     if chain.len() > MAX_CHAIN_LEN {
         return Err(Error::BadCertificate);
     }
-
     let certs: Vec<Certificate> = chain
         .iter()
         .map(|der| Certificate::from_der(der.clone()))
         .collect::<Result<_, _>>()
         .map_err(|_| Error::BadCertificate)?;
+
+    verify_parsed_chain(store, crls, &certs, now, policy, purpose, policy_opts)
+}
+
+fn verify_parsed_chain(
+    store: &RootCertStore,
+    crls: &CrlStore,
+    certs: &[Certificate],
+    now: Option<&Time>,
+    policy: &SignaturePolicy,
+    purpose: ChainPurpose,
+    policy_opts: &super::policy::PolicyOptions,
+) -> Result<VerifiedChain, Error> {
+    if certs.is_empty() || certs.len() > MAX_CHAIN_LEN {
+        return Err(Error::BadCertificate);
+    }
 
     // Build and verify the trust path. Walk the supplied chain from the leaf
     // (index 0) upward: each certificate must either be issued by a trusted
@@ -1914,6 +1988,30 @@ mod tests {
         let policy = policy();
         // Chain with the leaf alone (root supplied by the store).
         verify_chain(&store, &[leaf.to_der().to_vec()], Some(&now), &policy).unwrap();
+        let chain = core::slice::from_ref(&leaf);
+        let key = store
+            .verify_server_chain(chain, "leaf.example", &now)
+            .unwrap();
+        assert_eq!(key.to_spki_der(), leaf.spki_der().unwrap());
+        store.verify_client_chain(chain, &now).unwrap();
+        assert!(
+            store
+                .verify_server_chain(chain, "wrong.example", &now)
+                .is_err()
+        );
+        assert!(store.verify_client_chain(&[], &now).is_err());
+        assert!(
+            store
+                .verify_server_chain(&[], "leaf.example", &now)
+                .is_err()
+        );
+        let expired = Time::utc(2035, 1, 1, 0, 0, 0);
+        assert!(matches!(
+            store.verify_client_chain(chain, &expired),
+            Err(Error::CertificateExpired)
+        ));
+        let too_long = alloc::vec![leaf.clone(); MAX_CHAIN_LEN + 1];
+        assert!(store.verify_client_chain(&too_long, &now).is_err());
         // Chain that also carries the root certificate.
         verify_chain(
             &store,

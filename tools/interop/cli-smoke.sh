@@ -34,6 +34,9 @@ for cert in ca.crt x509.crt; do
     openssl verify -CAfile ca/root.crt -verify_hostname leaf.example "$cert"
     openssl verify -CAfile ca/root.crt -verify_ip 127.0.0.1 "$cert"
     openssl verify -CAfile ca/root.crt -verify_ip ::1 "$cert"
+    "$pc" verify -CAfile ca/root.crt -verify_hostname leaf.example "$cert"
+    "$pc" verify -CAfile ca/root.crt -verify_ip 127.0.0.1 "$cert"
+    "$pc" verify -CAfile ca/root.crt -verify_ip ::1 "$cert"
 done
 
 # GNU untagged format, including names that need escaping and the binary flag.

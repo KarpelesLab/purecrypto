@@ -68,6 +68,7 @@ filename that starts with a dash, as in `purecrypto hash sha256 -- -report`.
 - [`kex`](#kex)
 - [`req`](#req)
 - [`x509`](#x509)
+- [`verify`](#verify)
 - [`ca`](#ca)
 - [`crl`](#crl)
 - [`s_client` / `s_server`](#s_client--s_server)
@@ -515,7 +516,8 @@ the certificate in the chosen encoding and also works with `-new` and
   invalid interval exits 2. All requested checks must pass for exit 0.
 
 The name and expiration checks do **not** verify the signature, trust
-chain, revocation status, key usage or start of validity.
+chain, revocation status, key usage or start of validity. To verify a
+TLS chain, use [`verify`](#verify).
 
 `-CA` must be a CA certificate (basicConstraints CA:TRUE and, when keyUsage
 is present, keyCertSign) and `-CAkey` must be its key; a mismatched key is
@@ -557,6 +559,43 @@ trailing dot) or is an IP literal. A **single** label such as `vault`,
 `intranet` or `wpad` counts: the commonName fallback matches dotless
 intranet names too. Names with spaces or punctuation (`John Smith`,
 `Example Corp Root CA`) are not affected.
+
+## `verify`
+
+Verify a TLS certificate chain locally, without opening a connection.
+Specify exactly one trust source. `-CAfile` trusts only the certificates
+in that file. `-embedded-roots` uses the compiled root bundle and its
+blocklist.
+
+```sh
+purecrypto verify -CAfile ca.crt -verify_hostname leaf.example leaf.crt
+purecrypto verify -CAfile ca.crt -untrusted intermediate.pem -verify_ip ::1 leaf.der
+purecrypto verify -embedded-roots -verify_hostname www.example.org chain.pem
+purecrypto verify -CAfile ca.crt -purpose sslclient client.pem
+```
+
+Supply the leaf first, followed by its issuing intermediates in order.
+Each input accepts one DER certificate or a PEM bundle. Each
+`-untrusted FILE` appends intermediates to the chain in command-line
+order without trusting them as roots. Use `-` for one stdin input.
+Verification stops at the first matching anchor. There is no network
+lookup, path reordering or revocation check.
+
+The default `-purpose sslserver` requires a reference name or address.
+Use `-verify_hostname NAME` for a DNS name and `-verify_ip ADDRESS` for
+an IP literal. For mutual TLS, `-purpose sslclient` checks client key
+usage without a hostname. Applications must separately authorize the
+client identity and check possession of its private key.
+
+The verifier applies the TLS engine's modern signature policy and checks
+the path at the current time. Use `-attime UNIX_SECONDS` for a specific
+time. This accepts nonnegative seconds through the end of year 9999.
+Exit 0 prints `FILE: OK`. Exit 1 indicates verification failed. Exit 2
+indicates invalid arguments or an input or output error.
+
+The Rust equivalents are `tls::RootCertStore::verify_server_chain` and
+`verify_client_chain`. They take a slice of parsed certificates and an
+explicit `x509::Time`, so both work on `no_std` targets with TLS support.
 
 ## `ca`
 

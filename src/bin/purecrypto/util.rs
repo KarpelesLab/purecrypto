@@ -519,7 +519,7 @@ pub(crate) fn warn_if_world_readable_key(path: &str) {
 
 /// Read a single DER certificate or a PEM bundle. Never silently drop a
 /// partial final certificate, even when earlier certificates parsed.
-fn visit_certs(path: &str, mut visit: impl FnMut(usize, purecrypto::x509::Certificate)) {
+pub(crate) fn visit_certs(path: &str, mut visit: impl FnMut(usize, purecrypto::x509::Certificate)) {
     use purecrypto::x509::Certificate;
 
     let data = read_input(Some(path));
