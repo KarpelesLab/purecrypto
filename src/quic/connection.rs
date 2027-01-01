@@ -14972,8 +14972,9 @@ mod tests {
                 .tx
                 .as_ref()
                 .expect("tx keys")
-                .secret,
-            tx_secret,
+                .secret
+                .as_slice(),
+            tx_secret.as_slice(),
             "old-phase packet must not rotate the tx keys"
         );
         assert!(
@@ -15248,8 +15249,9 @@ mod tests {
                 .tx
                 .as_ref()
                 .expect("tx keys")
-                .secret,
-            tx_secret,
+                .secret
+                .as_slice(),
+            tx_secret.as_slice(),
             "in-flight old-phase packet must not rotate the tx keys"
         );
         // The live rx replay window must have advanced (recorded the
@@ -16938,8 +16940,9 @@ mod tests {
                 .tx
                 .as_ref()
                 .expect("tx keys")
-                .secret,
-            secret_before,
+                .secret
+                .as_slice(),
+            secret_before.as_slice(),
             "a key update was initiated before the limit"
         );
         assert_eq!(s.key_phase(), c.key_phase(), "the peer followed");

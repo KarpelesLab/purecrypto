@@ -39,6 +39,7 @@ use crate::hash::Sha256;
 use crate::kdf::hkdf_extract;
 use crate::tls::Error;
 use crate::tls::crypto::{HashAlg, expand_label_dyn};
+use crate::zeroize::Zeroizing;
 
 use super::version::QuicVersion;
 
@@ -163,16 +164,16 @@ pub(crate) struct DirKeys {
     pub(crate) hp: HeaderProt,
     /// The traffic secret these keys were derived from. Kept so that
     /// [`derive_next_application_secret`] can compute the next-generation
-    /// secret without the caller threading state around.
-    pub(crate) secret: Vec<u8>,
+    /// secret without the caller threading state around. Wiped on drop, as
+    /// are the clones the key-update path takes.
+    pub(crate) secret: Zeroizing<Vec<u8>>,
 }
 
+// The AEAD and header-protection ciphers, and the traffic secret, wipe
+// themselves.
+#[cfg(any(test, feature = "__ct-check"))]
 impl Drop for DirKeys {
     fn drop(&mut self) {
-        // The AEAD and header-protection ciphers wipe themselves; the
-        // traffic secret is plain heap memory and is wiped here.
-        crate::kdf::wipe(&mut self.secret);
-        #[cfg(any(test, feature = "__ct-check"))]
         crate::kdf::wipe(&mut self.key);
     }
 }
@@ -413,9 +414,9 @@ pub(crate) struct LevelKeys {
     /// key updates. RFC 9001 §6: "The same header protection key is
     /// used for the duration of the connection." Empty until 1-RTT
     /// secrets land.
-    pub(crate) tx_hp_key_bytes: Vec<u8>,
+    pub(crate) tx_hp_key_bytes: Zeroizing<Vec<u8>>,
     /// Counterpart for the rx direction.
-    pub(crate) rx_hp_key_bytes: Vec<u8>,
+    pub(crate) rx_hp_key_bytes: Zeroizing<Vec<u8>>,
 
     // ---- RFC 9001 §6.6 — AEAD usage / integrity limits ----
     /// Number of packets successfully encrypted with the *current* tx key.
@@ -447,7 +448,7 @@ pub(crate) struct LevelKeys {
 
 impl LevelKeys {
     /// An empty pair (neither direction yet keyed).
-    pub(crate) const fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             tx: None,
             rx: None,
@@ -456,8 +457,8 @@ impl LevelKeys {
             prev_rx_keys: None,
             prev_rx_pn_window: PnReplayWindow::new(),
             tx_phase_pending_confirm: false,
-            tx_hp_key_bytes: Vec::new(),
-            rx_hp_key_bytes: Vec::new(),
+            tx_hp_key_bytes: Zeroizing::default(),
+            rx_hp_key_bytes: Zeroizing::default(),
             tx_packets: 0,
             rx_aead_failures: 0,
             usage_limit_override: None,
@@ -581,8 +582,8 @@ pub(crate) fn derive_next_application_secret(
     version: QuicVersion,
     alg: AeadAlg,
     current: &[u8],
-) -> Vec<u8> {
-    let mut next = alloc::vec![0u8; current.len()];
+) -> Zeroizing<Vec<u8>> {
+    let mut next = Zeroizing::new(alloc::vec![0u8; current.len()]);
     expand_label_dyn(alg.hash(), current, version.label_ku(), &[], &mut next);
     next
 }
@@ -640,16 +641,20 @@ pub(crate) fn derive_dir_keys_preserve_hp(
         key,
         iv,
         hp,
-        secret: secret.to_vec(),
+        secret: Zeroizing::new(secret.to_vec()),
     }
 }
 
 /// Compute the raw "quic hp" (v2: "quicv2 hp") key bytes for a secret. The
 /// output length equals [`AeadAlg::key_len`].
-pub(crate) fn derive_hp_key_bytes(version: QuicVersion, alg: AeadAlg, secret: &[u8]) -> Vec<u8> {
+pub(crate) fn derive_hp_key_bytes(
+    version: QuicVersion,
+    alg: AeadAlg,
+    secret: &[u8],
+) -> Zeroizing<Vec<u8>> {
     let hash = alg.hash();
     let kl = alg.key_len();
-    let mut hp_key = alloc::vec![0u8; kl];
+    let mut hp_key = Zeroizing::new(alloc::vec![0u8; kl]);
     expand_label_dyn(hash, secret, version.label_hp(), &[], &mut hp_key);
     hp_key
 }
@@ -1152,9 +1157,9 @@ mod tests {
         let s1 = derive_next_application_secret(QuicVersion::V1, AeadAlg::Aes128Gcm, &s0);
         let s2 = derive_next_application_secret(QuicVersion::V1, AeadAlg::Aes128Gcm, &s1);
 
-        assert_ne!(s0, s1, "S0 vs S1 must differ");
-        assert_ne!(s1, s2, "S1 vs S2 must differ");
-        assert_ne!(s0, s2, "S0 vs S2 must differ");
+        assert_ne!(s0, *s1, "S0 vs S1 must differ");
+        assert_ne!(*s1, *s2, "S1 vs S2 must differ");
+        assert_ne!(s0, *s2, "S0 vs S2 must differ");
         assert_eq!(s0.len(), s1.len());
         assert_eq!(s1.len(), s2.len());
 
@@ -1196,8 +1201,8 @@ mod tests {
             prev_rx_keys: None,
             prev_rx_pn_window: PnReplayWindow::new(),
             tx_phase_pending_confirm: false,
-            tx_hp_key_bytes: Vec::new(),
-            rx_hp_key_bytes: Vec::new(),
+            tx_hp_key_bytes: Zeroizing::default(),
+            rx_hp_key_bytes: Zeroizing::default(),
             tx_packets: 0,
             rx_aead_failures: 0,
             usage_limit_override: None,

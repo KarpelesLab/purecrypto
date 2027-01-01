@@ -53,6 +53,7 @@ use std::sync::Mutex;
 use crate::quic::transport_params::{TransportParameters, VersionInformation};
 use crate::quic::version::{QuicVersion, select_server_version};
 use crate::tls::quic_hooks::{Direction, Level, QuicHooks};
+use crate::zeroize::Zeroizing;
 
 /// Mutable state shared between [`QuicTlsHooks`] (engine side) and
 /// [`QuicConnection`] (driver side). The driver drains the queues after
@@ -66,7 +67,7 @@ pub(crate) struct QuicHookState {
     /// Each event the engine reported: `(level, dir, secret bytes)`. The
     /// driver consumes this list in order, mapping each entry to a
     /// `DirKeys` and installing it in `CryptoState`.
-    pub(crate) secret_events: Vec<(Level, Direction, Vec<u8>)>,
+    pub(crate) secret_events: Vec<(Level, Direction, Zeroizing<Vec<u8>>)>,
     /// The peer's transport-params bytes, set at most once per handshake.
     pub(crate) peer_params: Option<Vec<u8>>,
     /// RFC 9369 §5 — what the server's session tickets are bound to: the
@@ -112,7 +113,8 @@ impl QuicHooks for QuicTlsHooks {
 
     fn on_traffic_secret(&mut self, level: Level, dir: Direction, secret: &[u8]) {
         let mut g = self.state.lock().expect("hooks mutex poisoned");
-        g.secret_events.push((level, dir, secret.to_vec()));
+        g.secret_events
+            .push((level, dir, Zeroizing::new(secret.to_vec())));
     }
 
     fn our_transport_params(&self) -> Vec<u8> {
@@ -204,7 +206,7 @@ impl HookHandle {
 
     /// Drains every traffic-secret event queued so far. Order is
     /// preserved: the first emitted event is the first one returned.
-    pub(crate) fn drain_secret_events(&self) -> Vec<(Level, Direction, Vec<u8>)> {
+    pub(crate) fn drain_secret_events(&self) -> Vec<(Level, Direction, Zeroizing<Vec<u8>>)> {
         let mut g = self.state.lock().expect("hooks mutex poisoned");
         core::mem::take(&mut g.secret_events)
     }
@@ -300,7 +302,7 @@ mod tests {
         assert_eq!(events.len(), 3);
         assert_eq!(events[0].0, Level::Handshake);
         assert_eq!(events[0].1, Direction::Tx);
-        assert_eq!(events[0].2, b"shts");
+        assert_eq!(*events[0].2, b"shts");
         assert_eq!(events[1].1, Direction::Rx);
         assert_eq!(events[2].0, Level::OneRtt);
         // Drain is destructive.

@@ -1055,8 +1055,8 @@ impl QuicConnection {
         }
         let tx_secret = Zeroizing::new(r.bytes()?.to_vec());
         let rx_secret = Zeroizing::new(r.bytes()?.to_vec());
-        let tx_hp = r.bytes()?.to_vec();
-        let rx_hp = r.bytes()?.to_vec();
+        let tx_hp = Zeroizing::new(r.bytes()?.to_vec());
+        let rx_hp = Zeroizing::new(r.bytes()?.to_vec());
         if tx_secret.len() != secret_len(alg)
             || rx_secret.len() != secret_len(alg)
             || tx_hp.len() != alg.key_len()
@@ -1317,8 +1317,8 @@ impl QuicConnection {
         {
             let lk = endpoint.crypto.at_mut(Level::OneRtt);
             let p = phase as usize;
-            let tx_next = Zeroizing::new(derive_next_application_secret(version, alg, &tx_secret));
-            let rx_next = Zeroizing::new(derive_next_application_secret(version, alg, &rx_secret));
+            let tx_next = derive_next_application_secret(version, alg, &tx_secret);
+            let rx_next = derive_next_application_secret(version, alg, &rx_secret);
             lk.tx = Some(derive_dir_keys_preserve_hp(
                 version, alg, &tx_secret, &tx_hp,
             ));

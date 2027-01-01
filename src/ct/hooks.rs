@@ -570,7 +570,7 @@ pub mod quic {
         let hp = derive_hp_key_bytes(version, a, secret);
         let next = derive_next_application_secret(version, a, secret);
         let keys = derive_dir_keys_preserve_hp(version, a, &next, &hp);
-        let mut out = next;
+        let mut out = next.to_vec();
         out.extend_from_slice(&keys.key);
         out.extend_from_slice(&keys.iv);
         out
