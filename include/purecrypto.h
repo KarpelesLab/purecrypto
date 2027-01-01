@@ -1050,6 +1050,13 @@ pc_status pc_tls_negotiated_cipher_suite_name(const PcTls *tls,
 pc_status pc_tls_negotiated_group(const PcTls *tls, uint16_t *out);
 pc_status pc_tls_negotiated_group_name(const PcTls *tls, uint8_t *out, size_t *out_len);
 pc_status pc_tls_alpn_selected(const PcTls *tls, uint8_t *out, size_t *out_len);
+/* Server: the host name the client sent in its SNI extension; *out_len = 0
+ * with PC_OK when there is none (or on a client). The client is not
+ * authenticated and can send any bytes, so only a name made of letters,
+ * digits, '-' and '_' in non-empty dot-separated labels is returned. Anything
+ * else (NUL, CR/LF, '/', "..", an IPv6 literal, non-ASCII) is PC_BAD_ENCODING
+ * with *out_len = 0. The result is a claim: look it up in the list of names
+ * you serve. */
 pc_status pc_tls_peer_server_name(const PcTls *tls, uint8_t *out, size_t *out_len);
 pc_status pc_tls_peer_certificate(const PcTls *tls, uint8_t *out, size_t *out_len);
 
@@ -1233,7 +1240,10 @@ pc_status pc_quic_initiate_key_update(PcQuic *q);
  * 3 stateless reset, *is_app_out is 1 for an application close (frame
  * 0x1d) and 0 for a transport close (0x1c). It returns PC_WANT_READ while
  * the connection is still live, and PC_BUFFER_TOO_SMALL (non-destructively,
- * with *reason_len set to the required length) if the reason does not fit. */
+ * with *reason_len set to the required length) if the reason does not fit.
+ * When the peer closed, `reason` is its text, unfiltered: it can hold NUL,
+ * newlines, terminal escapes or markup. It is not NUL-terminated. Escape it
+ * before logging or displaying it. */
 pc_status pc_quic_close(PcQuic *q, uint64_t error_code,
                         const uint8_t *reason, size_t reason_len);
 pc_status pc_quic_is_closed(const PcQuic *q, int32_t *out);

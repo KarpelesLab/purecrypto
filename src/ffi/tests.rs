@@ -2604,9 +2604,14 @@ fn dtls13_cookie_loopback_completes_with_peer_addr() {
     dtls_cookie_loopback(0xFEFC_u32 as i32, &v6);
 }
 
-/// Builds a handshaken TLS 1.3 loopback pair `(client, server)`; the client
-/// skips certificate verification. Caller frees both.
+/// [`tls13_loopback_pair_with_sni`] with the name [`loopback_identity`] holds.
 fn tls13_loopback_pair() -> (*mut tls::PcTls, *mut tls::PcTls) {
+    tls13_loopback_pair_with_sni(c"loopback.example")
+}
+
+/// Builds a handshaken TLS 1.3 loopback pair `(client, server)`; the client
+/// sends `sni` and skips certificate verification. Caller frees both.
+fn tls13_loopback_pair_with_sni(sni: &core::ffi::CStr) -> (*mut tls::PcTls, *mut tls::PcTls) {
     let (chain_pem, key_pem) = loopback_identity();
     let scfg = tls::pc_tls_cfg_new(1, 0x0304);
     assert!(!scfg.is_null());
@@ -2633,9 +2638,8 @@ fn tls13_loopback_pair() -> (*mut tls::PcTls, *mut tls::PcTls) {
             tls::pc_tls_cfg_set_verify_certificates(ccfg, 0),
             PcStatus::Ok
         );
-        let sni = b"loopback.example\0";
         assert_eq!(
-            tls::pc_tls_cfg_set_server_name(ccfg, sni.as_ptr() as *const core::ffi::c_char),
+            tls::pc_tls_cfg_set_server_name(ccfg, sni.as_ptr()),
             PcStatus::Ok
         );
     }
@@ -2659,6 +2663,59 @@ fn tls13_loopback_pair() -> (*mut tls::PcTls, *mut tls::PcTls) {
     assert_eq!(unsafe { tls::pc_tls_is_handshake_complete(client) }, 1);
     assert_eq!(unsafe { tls::pc_tls_is_handshake_complete(server) }, 1);
     (client, server)
+}
+
+/// The SNI is whatever an unauthenticated client sent. It used to reach the C
+/// caller raw; now only something shaped like a host name does.
+#[test]
+fn tls_peer_server_name_is_a_host_name_or_an_error() {
+    for (sni, want) in [
+        (c"loopback.example", Some("loopback.example")),
+        (c"_srv.A-1.example.", Some("_srv.A-1.example.")),
+        (c"../../etc/passwd", None),
+        (c"..", None),
+        (c"a.example\r\nX-Injected: 1", None),
+        (c"b\xc3\xbccher.example", None),
+    ] {
+        let (client, server) = tls13_loopback_pair_with_sni(sni);
+        let mut out = [0u8; 64];
+        let mut len = out.len();
+        let st = unsafe { tls::pc_tls_peer_server_name(server, out.as_mut_ptr(), &mut len) };
+        match want {
+            Some(name) => {
+                assert_eq!(st, PcStatus::Ok, "{sni:?}");
+                assert_eq!(&out[..len], name.as_bytes());
+            }
+            None => {
+                assert_eq!((st, len), (PcStatus::BadEncoding, 0), "{sni:?}");
+                assert_eq!(out, [0u8; 64], "{sni:?} reached the caller");
+            }
+        }
+        // A client has no peer name to report.
+        len = out.len();
+        let st = unsafe { tls::pc_tls_peer_server_name(client, out.as_mut_ptr(), &mut len) };
+        assert_eq!((st, len), (PcStatus::Ok, 0));
+        unsafe {
+            tls::pc_tls_free(client);
+            tls::pc_tls_free(server);
+        }
+    }
+
+    // What a C string cannot carry through the client setter.
+    for bad in [
+        "",
+        ".",
+        "a.internal\0.public.example",
+        "a b",
+        "::1",
+        ".a",
+        "a..",
+    ] {
+        assert!(!tls::is_host_name(bad), "{bad:?}");
+    }
+    let longest = "a.".repeat(126) + "a";
+    assert!(tls::is_host_name(&longest) && tls::is_host_name(&(longest.clone() + ".")));
+    assert!(!tls::is_host_name(&(longest + "a")));
 }
 
 /// `pc_tls_cfg_set_groups` restricts the offer and the accept-set, and the

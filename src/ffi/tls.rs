@@ -1414,11 +1414,30 @@ pub unsafe extern "C" fn pc_tls_negotiated_group_name(
     unsafe { settle_out_len(out_len, st) }
 }
 
+/// Whether `name` has the shape of a DNS host name: non-empty labels of ASCII
+/// letters, digits, `-` and `_` (common in practice, if not strictly legal),
+/// at most 253 bytes, with an optional trailing dot.
+pub(super) fn is_host_name(name: &str) -> bool {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+}
+
 /// Server-side: writes the SNI host_name the client offered in its
-/// ClientHello to `out` as raw UTF-8 bytes (no trailing NUL — `*out_len`
+/// ClientHello to `out` as ASCII bytes (no trailing NUL — `*out_len`
 /// is the exact byte count). If the client omitted the extension, or this
 /// is a client engine, or no ClientHello has been processed yet,
 /// `*out_len = 0` and `Ok` is returned.
+///
+/// The name comes from an unauthenticated peer. One that is not shaped like a
+/// host name — control bytes, NUL, `/`, an empty label as in `..`, non-ASCII
+/// text — is never handed out: the result is [`PcStatus::BadEncoding`] with
+/// `*out_len = 0`. The handshake is not affected.
 ///
 /// # Safety
 /// All pointers valid for their declared lengths.
@@ -1432,12 +1451,14 @@ pub unsafe extern "C" fn pc_tls_peer_server_name(
         if tls.is_null() {
             return PcStatus::NullPointer;
         }
-        let name: &[u8] = unsafe { &*tls }
-            .inner
-            .peer_server_name()
-            .map(str::as_bytes)
-            .unwrap_or(&[]);
-        unsafe { out_write(name, out, out_len) }
+        let Some(name) = unsafe { &*tls }.inner.peer_server_name() else {
+            return unsafe { out_write(&[], out, out_len) };
+        };
+        // The engine checks the extension for UTF-8 only.
+        if !is_host_name(name) {
+            return PcStatus::BadEncoding;
+        }
+        unsafe { out_write(name.as_bytes(), out, out_len) }
     });
     unsafe { settle_out_len(out_len, st) }
 }
