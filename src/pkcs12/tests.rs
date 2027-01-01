@@ -108,6 +108,39 @@ fn build_then_parse_roundtrip() {
     assert_eq!(Pfx::parse(&p12, "wrong").unwrap_err(), Error::MacMismatch);
 }
 
+/// The file MAC verifies a password guess on its own, without the key bag, so
+/// its KDF must not be cheaper than the PBKDF2 protecting the key. `build` used
+/// 2 048 MAC iterations (and an 8-byte salt) next to 100 000 for the bag.
+#[test]
+fn build_mac_kdf_is_not_cheaper_than_the_key_bag() {
+    let mut r = rng(b"build-mac-cost");
+    let p12 = Pfx::build(KEY_PK8, &[CERT_DER], PASSWORD, None, &mut r);
+
+    let mut reader = Reader::new(&p12);
+    let mut pfx = reader.read_sequence().unwrap();
+    pfx.read_integer_bytes().unwrap(); // version
+    pfx.read_element().unwrap(); // authSafe
+    let mut md = pfx.read_sequence().unwrap();
+    md.read_sequence().unwrap(); // DigestInfo
+    let salt_len = md.read_octet_string().unwrap().len();
+    let mac_iterations = u64::from(read_iterations(&mut md).unwrap());
+
+    // The parser charges the MAC and the one bag, one output block each: what
+    // the MAC did not account for is the bag's count.
+    let mut budget = Budget::new();
+    let pw_bmp = password_to_bmp(PASSWORD);
+    let parsed = Pfx::parse_budgeted(&p12, PASSWORD, &pw_bmp, &mut budget)
+        .expect("default limits open our own archives");
+    assert_eq!(parsed.keys, [KEY_PK8.to_vec()]);
+    let bag_iterations = MAX_TOTAL_ITERATIONS - budget.remaining - mac_iterations;
+    assert!(bag_iterations >= 100_000, "{bag_iterations}");
+    assert!(
+        mac_iterations >= bag_iterations,
+        "MAC {mac_iterations} < bag {bag_iterations}"
+    );
+    assert_eq!(salt_len, 16);
+}
+
 #[test]
 fn build_multi_cert_chain() {
     // Two certs in the chain (leaf + a second cert reusing the same DER).

@@ -145,6 +145,15 @@ const MAX_PBMAC1_KEY_LEN: usize = 64;
 /// length, as RFC 9579 §5 requires (OpenSSL 3.4 enforces the same floor).
 const PBMAC1_MIN_KEY_LEN: usize = 32;
 
+/// Iteration count [`Pfx::build`] uses for every password-based derivation in
+/// the archive: the PBKDF2 inside the key bag's PBES2 envelope and the file
+/// MAC's RFC 7292 §B KDF.
+///
+/// One constant, because the two protect the same password: verifying the MAC
+/// confirms a guess without touching the key bag, so a cheaper MAC KDF would
+/// undercut whatever the bag's PBKDF2 costs.
+const BUILD_ITERATIONS: u32 = 100_000;
+
 /// Cumulative KDF iteration budget for one [`Pfx::parse`] call.
 ///
 /// [`MAX_ITERATIONS`] bounds each *individual* KDF run, but nothing bounded the
@@ -484,7 +493,9 @@ impl Pfx {
     /// * `friendly_name` — optional human label attached to the key + leaf
     ///   cert bags (`friendlyName` attribute).
     ///
-    /// The output is MAC-protected with the RFC 7292 §B SHA-256 HMAC.
+    /// The output is MAC-protected with the RFC 7292 §B SHA-256 HMAC. Both the
+    /// key envelope and the MAC derive their keys with 100 000 iterations and
+    /// a fresh 16-byte salt.
     pub fn build(
         pkcs8_key_der: &[u8],
         cert_chain_der: &[&[u8]],
@@ -493,7 +504,6 @@ impl Pfx {
         rng: &mut impl RngCore,
     ) -> Vec<u8> {
         let pw_bmp = password_to_bmp(password);
-        let iterations = 2048u32;
 
         // localKeyId ties the key bag to its leaf cert. OpenSSL uses the SHA-1
         // of the cert; any stable 20-byte value works — use a random one.
@@ -506,7 +516,7 @@ impl Pfx {
             password.as_bytes(),
             &pbes2::Pbes2Params {
                 kdf: pbes2::KdfChoice::Pbkdf2HmacSha256 {
-                    iterations: 100_000,
+                    iterations: BUILD_ITERATIONS,
                 },
                 cipher: pbes2::CipherChoice::Aes256Cbc,
                 salt_len: 16,
@@ -552,9 +562,9 @@ impl Pfx {
         let auth_safe_ci = encode_data_content_info(&auth_safe);
 
         // ---- MacData over the AuthenticatedSafe content (SHA-256 SHA-based). ----
-        let mut mac_salt = [0u8; 8];
+        let mut mac_salt = [0u8; 16];
         rng.fill_bytes(&mut mac_salt);
-        let mac_data = build_mac_data(&auth_safe, &pw_bmp, &mac_salt, iterations);
+        let mac_data = build_mac_data(&auth_safe, &pw_bmp, &mac_salt, BUILD_ITERATIONS);
 
         // ---- PFX ::= SEQUENCE { version INTEGER 3, authSafe, macData }. ----
         let version = encode_integer(&[0x03]);
