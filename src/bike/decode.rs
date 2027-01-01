@@ -145,6 +145,9 @@ fn subtract(p: &Params, upc: &mut [Poly; MAX_SLICES], t: u32) {
             borrow[i] = (!a & tb) | (!(a ^ tb) & br);
         }
     }
+    // The final borrow says which counters are below `t`, i.e. which bits of
+    // the error estimate are left alone.
+    crate::zeroize::Zeroize::zeroize(&mut borrow);
 }
 
 /// `(a < b)` as an all-ones mask, for `a, b < 2^127`.

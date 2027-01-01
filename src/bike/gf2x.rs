@@ -234,16 +234,18 @@ pub(crate) fn inv(p: &Params, a: &Poly) -> Poly {
     for bit in (0..top).rev() {
         // β_{2c} = β_c^(2^c) · β_c
         let mut t = sqr_k(p, &beta, c);
-        let nb = mul(p, &t, &beta);
+        let mut nb = mul(p, &t, &beta);
         crate::zeroize::Zeroize::zeroize(&mut t);
         beta = nb;
+        crate::zeroize::Zeroize::zeroize(&mut nb);
         c *= 2;
         if (e >> bit) & 1 == 1 {
             // β_{c+1} = β_c² · a
             let mut t = sqr_k(p, &beta, 1);
-            let nb = mul(p, &t, a);
+            let mut nb = mul(p, &t, a);
             crate::zeroize::Zeroize::zeroize(&mut t);
             beta = nb;
+            crate::zeroize::Zeroize::zeroize(&mut nb);
             c += 1;
         }
     }
