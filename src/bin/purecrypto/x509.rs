@@ -3,10 +3,10 @@
 use std::fmt::Write;
 
 use crate::pki::{
-    Form, Profile, default_extensions, describe_key, display_dn, form, input_form, load_csr,
-    load_key, parse_sans, parse_subject, random_serial, reject_inapplicable, require_ca_issuer,
-    require_key_matches_cert, screen_requester_subject, validity_days, verify_and_screen_csr,
-    write_der_or_pem,
+    Form, Profile, default_extensions, describe_key, display_dn, display_list_item, form,
+    input_form, load_csr, load_key, parse_sans, parse_subject, random_serial, reject_inapplicable,
+    require_ca_issuer, require_key_matches_cert, screen_requester_subject, validity_days,
+    verify_and_screen_csr, write_der_or_pem,
 };
 use crate::util::{Args, die, read_input, terminal_safe, write_output};
 use purecrypto::x509::extension::{Extension, GeneralName};
@@ -216,9 +216,9 @@ fn decode_known_extension(e: &Extension) -> Option<String> {
             match t {
                 // IA5String bodies straight out of the certificate: never
                 // printed raw (an ESC here would drive the terminal).
-                0x82 => parts.push(format!("DNS:{}", lossy_terminal_safe(v))),
-                0x81 => parts.push(format!("email:{}", lossy_terminal_safe(v))),
-                0x86 => parts.push(format!("URI:{}", lossy_terminal_safe(v))),
+                0x82 => parts.push(format!("DNS:{}", lossy_list_item(v))),
+                0x81 => parts.push(format!("email:{}", lossy_list_item(v))),
+                0x86 => parts.push(format!("URI:{}", lossy_list_item(v))),
                 0x87 => parts.push(format!("IP:{}", hex(v))),
                 _ => parts.push(format!("tag-{t:#x}")),
             }
@@ -243,10 +243,10 @@ fn decode_known_extension(e: &Extension) -> Option<String> {
     None
 }
 
-/// Attacker-controlled string bytes, decoded lossily and made
-/// [`terminal_safe`].
-fn lossy_terminal_safe(bytes: &[u8]) -> String {
-    terminal_safe(&String::from_utf8_lossy(bytes))
+/// Attacker-controlled string bytes, decoded lossily and made safe to print
+/// as one entry of a list.
+fn lossy_list_item(bytes: &[u8]) -> String {
+    display_list_item(&String::from_utf8_lossy(bytes))
 }
 
 fn hex(bytes: &[u8]) -> String {

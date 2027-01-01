@@ -43,7 +43,10 @@ filename that starts with a dash, as in `purecrypto hash sha256 -- -report`.
   template or the peer are printed terminal-safe**: control characters, bidirectional overrides
   and other non-printables appear as escapes (`\u{1b}`, `\r`) and a backslash
   as `\\`, so inspecting a hostile file cannot drive the terminal or forge
-  output lines.
+  output lines. Inside a name, the characters that separate attributes
+  (`, + " < > ; =`) carry a backslash, as in RFC 4514: `CN=a\, O\=b` is one
+  commonName, and `CN=a, O=b` is two attributes. The `subject` field of
+  `issued.jsonl` uses the same form.
 - **A flag's value is only ever a value.** The token after a value-taking
   flag is taken verbatim, even when it looks like a flag, and is never also
   read as one: `ca issue ... -cn -ca` issues a leaf whose commonName is the

@@ -294,11 +294,12 @@ pub(crate) fn try_parse_subject(subj: &str) -> Result<DistinguishedName, String>
 }
 
 /// Escapes `s` for safe embedding inside a JSON string literal (used by the
-/// `issued.jsonl` / `revoked.jsonl` ledgers). Handles the six control-character
-/// escapes called out in RFC 8259 §7 plus the generic `\u{XXXX}` form for the
-/// remaining `0x00..0x1F` range; non-control bytes pass through verbatim
-/// (we already rejected `\` paths in [`parse_subject`], but explicit `\\` and
-/// `\"` escapes are emitted for defense in depth).
+/// `issued.jsonl` / `revoked.jsonl` ledgers). Handles the short escapes called
+/// out in RFC 8259 §7, plus the generic `\uXXXX` form for the remaining control
+/// characters and for everything else [`terminal_safe`](crate::util::terminal_safe)
+/// would not print as it is: a ledger gets read with `cat`, where a
+/// bidirectional override out of a CSR would reorder the row. Other text
+/// passes through verbatim, and a JSON parser sees the same string either way.
 pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -310,9 +311,11 @@ pub(crate) fn json_escape(s: &str) -> String {
             '\t' => out.push_str("\\t"),
             '\u{0008}' => out.push_str("\\b"),
             '\u{000C}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
+            c if c != '\'' && c.escape_debug().len() > 1 => {
                 use core::fmt::Write;
-                let _ = write!(out, "\\u{:04x}", c as u32);
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    let _ = write!(out, "\\u{unit:04x}");
+                }
             }
             c => out.push(c),
         }
@@ -320,32 +323,54 @@ pub(crate) fn json_escape(s: &str) -> String {
     out
 }
 
-/// Renders a distinguished name like `CN=example.com, O=Acme`.
+/// Renders a distinguished name like `CN=example.com, O=Acme`, with the
+/// characters that delimit attributes backslash-escaped inside values (RFC
+/// 4514 §2.4). Without that, `CN=a, O=b` may be two attributes or a commonName
+/// somebody chose to look like two.
+///
+/// For the CA ledger, which has its own JSON escaping; see [`display_dn`] for
+/// the terminal.
 pub(crate) fn format_dn(dn: &DistinguishedName) -> String {
-    let mut parts = Vec::new();
-    if let Some(c) = &dn.country {
-        parts.push(format!("C={c}"));
-    }
-    if let Some(o) = &dn.organization {
-        parts.push(format!("O={o}"));
-    }
-    if let Some(ou) = &dn.organizational_unit {
-        parts.push(format!("OU={ou}"));
-    }
-    if let Some(cn) = &dn.common_name {
-        parts.push(format!("CN={cn}"));
-    }
-    if let Some(email) = &dn.email_address {
-        parts.push(format!("emailAddress={email}"));
-    }
-    parts.join(", ")
+    render_dn(dn, |value| value.replace('\\', "\\\\"))
 }
 
 /// [`format_dn`] for the terminal: the name comes out of a certificate, CSR
-/// or CRL, so it goes through [`terminal_safe`](crate::util::terminal_safe).
-/// (The raw form stays for the CA ledger, which has its own JSON escaping.)
+/// or CRL, so its values go through [`terminal_safe`](crate::util::terminal_safe).
 pub(crate) fn display_dn(dn: &DistinguishedName) -> String {
-    crate::util::terminal_safe(&format_dn(dn))
+    render_dn(dn, crate::util::terminal_safe)
+}
+
+/// The rendering behind [`format_dn`] and [`display_dn`]. `escape` must double
+/// the backslashes of a value, so that those added here stand out.
+fn render_dn(dn: &DistinguishedName, escape: impl Fn(&str) -> String) -> String {
+    let attributes = [
+        ("C", &dn.country),
+        ("O", &dn.organization),
+        ("OU", &dn.organizational_unit),
+        ("CN", &dn.common_name),
+        ("emailAddress", &dn.email_address),
+    ];
+    let mut out = String::new();
+    for (name, value) in attributes {
+        let Some(value) = value else { continue };
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(name);
+        out.push('=');
+        let value = escape(value);
+        for (i, c) in value.char_indices() {
+            let edge_space = c == ' ' && (i == 0 || i + 1 == value.len());
+            if matches!(c, ',' | '+' | '"' | '<' | '>' | ';' | '=')
+                || edge_space
+                || (c == '#' && i == 0)
+            {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// A human label for a public key's algorithm and size/curve.
@@ -572,21 +597,26 @@ pub(crate) fn default_extensions(profile: Profile, sans: &[GeneralName]) -> Vec<
     out
 }
 
-/// Display the names in wire order, escaping the entire result for the terminal.
+/// Display the names in wire order, escaping each for the terminal.
 pub(crate) fn display_sans(names: &[GeneralName]) -> String {
-    let list = names
+    names
         .iter()
         .map(|name| match name {
-            GeneralName::Dns(s) => s.clone(),
+            GeneralName::Dns(s) => display_list_item(s),
             GeneralName::IpV4(ip) => format!("IP:{}", std::net::Ipv4Addr::from(*ip)),
             GeneralName::IpV6(ip) => format!("IP:{}", std::net::Ipv6Addr::from(*ip)),
-            GeneralName::Email(s) => format!("email:{s}"),
-            GeneralName::Uri(s) => format!("URI:{s}"),
-            GeneralName::DirectoryName(dn) => format!("dirName:{}", format_dn(dn)),
+            GeneralName::Email(s) => format!("email:{}", display_list_item(s)),
+            GeneralName::Uri(s) => format!("URI:{}", display_list_item(s)),
+            GeneralName::DirectoryName(dn) => format!("dirName:{}", display_dn(dn)),
         })
         .collect::<Vec<_>>()
-        .join(", ");
-    crate::util::terminal_safe(&list)
+        .join(", ")
+}
+
+/// One name of a comma-separated list: [`terminal_safe`](crate::util::terminal_safe)
+/// with its own commas escaped, so that it cannot pass for several names.
+pub(crate) fn display_list_item(s: &str) -> String {
+    crate::util::terminal_safe(s).replace(',', "\\,")
 }
 
 /// Operator-provided names always win. The requester cannot authorize
@@ -845,6 +875,40 @@ mod tests {
             format_dn(&dn),
             "CN=Alice Smith, emailAddress=alice@example.com"
         );
+    }
+
+    /// A value must not read as several attributes, on the terminal or in
+    /// the ledger, whose JSON also escapes what a terminal would act on.
+    #[test]
+    fn dn_values_cannot_forge_attributes() {
+        for (cn, want) in [
+            ("build-bot, OU=release", "CN=build-bot\\, OU\\=release"),
+            (r"a\, O=b", r"CN=a\\\, O\=b"),
+            ("a+b<c>d;e\"f", r#"CN=a\+b\<c\>d\;e\"f"#),
+            (" #x ", r"CN=\ #x\ "),
+            ("#1 O'Hara", r"CN=\#1 O'Hara"),
+            (" ", r"CN=\ "),
+            ("Zoë 日本", "CN=Zoë 日本"),
+        ] {
+            let dn = DistinguishedName::common_name(cn);
+            assert_eq!(format_dn(&dn), want);
+            assert_eq!(display_dn(&dn), want);
+        }
+        let split = DistinguishedName::common_name("a").with_organization("b");
+        let joined = DistinguishedName::new().with_organization("b, CN=a");
+        assert_ne!(format_dn(&split), format_dn(&joined));
+
+        let dn = DistinguishedName::common_name("a\u{202e},\u{e0001}");
+        assert_eq!(display_dn(&dn), r"CN=a\u{202e}\,\u{e0001}");
+        let json = json_escape(&format_dn(&dn));
+        assert_eq!(json, r"CN=a\u202e\\,\udb40\udc01");
+        assert_eq!(
+            json_escape("\0\u{1b}\u{7f}\n\"'é"),
+            r#"\u0000\u001b\u007f\n\"'é"#
+        );
+
+        let sans = [GeneralName::Dns("a, IP:192.0.2.1".into())];
+        assert_eq!(display_sans(&sans), r"a\, IP:192.0.2.1");
     }
 
     /// The `validity_days` notAfter arithmetic (`now + days * 86_400`) must

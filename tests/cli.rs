@@ -11576,6 +11576,54 @@ fn ca_sign_csr_ca_flag_with_leaf_template_keeps_the_cn_guard() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Names out of a request were joined with `, ` unescaped, so one commonName
+/// could show up as several attributes, on screen and in `issued.jsonl`.
+#[test]
+fn req_and_ca_escape_separators_in_names() {
+    use purecrypto::ec::Ed25519PrivateKey;
+    use purecrypto::rng::OsRng;
+    use purecrypto::x509::extension::GeneralName;
+    use purecrypto::x509::{CertSigner, CertificationRequest, DistinguishedName};
+    let (dir, p) = ca_with_leaf_key("dnescape");
+    let key = Ed25519PrivateKey::generate(&mut OsRng);
+    let subject = DistinguishedName::common_name("build-bot, OU=release-signers\u{202e}");
+    let sans = [GeneralName::Uri("urn:x, DNS:b.example".into())];
+    let csr = CertificationRequest::create_with_sans(&CertSigner::Ed25519(&key), &subject, &sans);
+    let (path, out) = (p("evil.csr"), p("evil.crt"));
+    std::fs::write(&path, csr.unwrap().to_pem()).unwrap();
+
+    let name = r"CN=build-bot\, OU\=release-signers";
+    let uri = r"URI:urn:x\, DNS:b.example";
+    let (text, ok) = run(&["req", "-in", &path, "-text"], b"");
+    assert!(
+        ok && text.contains(&format!("Subject: {name}\\u{{202e}}\n")),
+        "{text}"
+    );
+    assert!(text.contains(uri), "{text}");
+
+    let d = dir.to_str().unwrap();
+    let sign = [
+        "ca",
+        "sign-csr",
+        "-dir",
+        d,
+        "-in",
+        &path,
+        "-copy-csr-san",
+        "-out",
+        &out,
+    ];
+    let (_o, err, ok) = run_capture(&sign, b"");
+    assert!(ok && err.contains(uri), "{err}");
+    let (text, ok) = run(&["x509", "-in", &out, "-subject", "-ext"], b"");
+    assert!(ok && text.contains(&format!("subject={name}")), "{text}");
+    assert_eq!(text.matches(uri).count(), 2, "{text}");
+    let row = std::fs::read_to_string(p("issued.jsonl")).unwrap();
+    let json = r#""subject":"CN=build-bot\\, OU\\=release-signers\u202e""#;
+    assert!(row.contains(json), "{row}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A CA made by another tool: its subject has attributes and string types
 /// the CLI's name model drops. Certificates and CRLs used to name that
 /// reduced issuer, so the certificates did not chain and the CRL applied to
