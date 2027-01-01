@@ -7,6 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.10](https://github.com/KarpelesLab/purecrypto/compare/v0.10.9...v0.10.10) - 2027-01-01
+
+### Added
+
+- *(cli)* exercise local CID rotation against quic-go in both roles ([#99](https://github.com/KarpelesLab/purecrypto/pull/99))
+- *(quic)* expose outstanding CID retirements across live handovers ([#99](https://github.com/KarpelesLab/purecrypto/pull/99))
+- *(tokio)* expose buffered TLS reads, negotiated ALPN and KeyUpdate
+- *(hash)* compute multiple digests in one pass and verify CLI digests and XOFs
+- *(cli)* create and check GNU-compatible checksum files with bounded reads
+- *(cli)* export and validate CA templates without a signing key
+- *(cli)* support X25519 and X448 PEM workflows and PKCS#8 ECDH
+- *(cli)* stream digest, MAC and random output and expose XOF and MAC verification
+- *(cli)* validate switches, add command help and version, honor early TLS closure
+- *(cli)* support IPv6 transports and honor the final protocol selector
+- *(quic)* rotate local connection IDs across process handovers ([#99](https://github.com/KarpelesLab/purecrypto/pull/99))
+
+### Fixed
+
+- *(cli)* report the negotiated QUIC version in both client banners
+- *(x509)* preserve typed subject alternative names during explicit CSR issuance
+- *(cli)* report failed payload writes, flushes and piped reads
+- *(web)* cancel stale file reads and release streaming hash handles
+- *(tls)* preserve queued bytes on Tokio handover and avoid duplicate writes
+- *(mio)* finish the TLS handshake before reading a trailing EOF
+- *(zkp)* compile Pedersen tests with std and no precomputed table
+- *(sqisign)* keep biscalar recoding widths public on AArch64
+- *(quic)* retransmit lost connection ID announcements and retirements
+- *(package)* retain test fixtures when building from a source archive
+- *(cli)* check Windows hard links and recheck paired outputs before writing
+- *(cli)* honor ECDSA digest overrides and reject incompatible key options
+- *(cli)* honor public key input and read stateless signing keys from stdin
+- *(package)* include compile-time test vectors and check the crate archive
+- *(cli)* protect the CA root key from certificate and CRL outputs
+- *(cli)* reject stray inputs and support stdin for PKCS#12 export
+- *(jose)* reject duplicate key operations in the JWK builder
+- *(tokio)* return EOF after draining plaintext on close_notify
+- *(cli)* record the final certificate SAN list in both CA issuance paths
+- *(cli)* reject colliding key and output paths before writing
+- *(cli)* read CA public keys, CSRs and certificate templates from stdin
+- *(no_std)* gate post-quantum DER codecs on alloc
+- *(key)* accept fixed and boxed P-256 peers in ECDH
+
+### Other
+
+- *(web)* reuse bounded WebAssembly buffers for streaming file digests
+- *(ffi)* recycle delivered TLS buffers and preserve queued retries
+- align CLI and C examples with supported formats and run guides as doctests
+- *(quic)* verify and document live route updates during CID rotation
+- *(cli)* handle a closed stdin pipe on early argument rejection
+- *(cli)* explain key input rules, signing parameters and cookbook byte counts
+- correct feature defaults, TLS usage and key decoding coverage
+- cover minimal feature combinations and fix test dependencies
+
 ## [0.10.9](https://github.com/KarpelesLab/purecrypto/compare/v0.10.8...v0.10.9) - 2026-12-08
 
 ### Added
