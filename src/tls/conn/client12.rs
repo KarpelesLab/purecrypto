@@ -659,9 +659,13 @@ pub(crate) fn lookup_suite_12(s: CipherSuite) -> Option<SuiteParams12> {
 /// `record_size_limit` when it advertised one (RFC 8449 §4 — for TLS 1.2 the
 /// limit is the plaintext fragment length itself; a value above the protocol
 /// maximum, which a peer may legally send, is simply capped).
+///
+/// Never 0, which the callers' `chunks()` would panic on. The extension
+/// parser refuses limits below 64, but not every limit comes from there: an
+/// imported connection (`tls::handover`) brings its own.
 pub(crate) fn record_fragment_cap(peer_limit: Option<u16>) -> usize {
     const PROTOCOL_MAX: usize = 1 << 14;
-    peer_limit.map_or(PROTOCOL_MAX, |l| usize::from(l).min(PROTOCOL_MAX))
+    peer_limit.map_or(PROTOCOL_MAX, |l| usize::from(l).clamp(1, PROTOCOL_MAX))
 }
 
 /// Whether the leaf's public key is compatible with `kind` (matches what the
@@ -4207,6 +4211,21 @@ mod tests {
                 "{name}"
             );
             assert_eq!(c.server_name, name);
+        }
+    }
+
+    /// The fragment size we send is the peer's `record_size_limit` capped at
+    /// the protocol's 2^14, and never the 0 that `chunks()` panics on.
+    #[test]
+    fn record_fragment_cap_bounds() {
+        for (limit, cap) in [
+            (None, 1 << 14),
+            (Some(0), 1),
+            (Some(64), 64),
+            (Some(1 << 14), 1 << 14),
+            (Some(u16::MAX), 1 << 14),
+        ] {
+            assert_eq!(record_fragment_cap(limit), cap, "{limit:?}");
         }
     }
 

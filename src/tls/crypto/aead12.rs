@@ -474,6 +474,15 @@ impl RecordCrypter12 {
         Ok((ContentType::from_u8(real_type), inner))
     }
 
+    /// The sequence number of the record after this one, or
+    /// `TooManyRecords` at the end of the 64-bit space: RFC 5246 §6.1
+    /// "sequence numbers … may not wrap", and for these suites a repeated
+    /// one is a repeated nonce. The per-key cap does not stand in for this
+    /// check, since a closing alert is let through it.
+    fn next_seq(&self) -> Result<u64, Error> {
+        self.seq.checked_add(1).ok_or(Error::TooManyRecords)
+    }
+
     /// Encrypts one record's payload, returning the on-wire fragment:
     ///
     /// ```text
@@ -507,10 +516,11 @@ impl RecordCrypter12 {
         if self.seq >= self.max_records && !closing_alert {
             return Err(Error::TooManyRecords);
         }
+        let next_seq = self.next_seq()?;
 
         let aad = Self::aad(self.seq, content_type, payload.len() as u16);
         let out = self.seal(self.seq, &aad, payload);
-        self.seq += 1;
+        self.seq = next_seq;
         Ok(out)
     }
 
@@ -534,6 +544,7 @@ impl RecordCrypter12 {
         if self.seq >= self.max_records && !closing_alert {
             return Err(Error::TooManyRecords);
         }
+        let next_seq = self.next_seq()?;
         let aad = Self::aad(self.seq, content_type, payload.len() as u16);
         let fragment_len = self.explicit_len() + payload.len() + TAG_LEN;
         out.reserve(5 + fragment_len);
@@ -542,7 +553,7 @@ impl RecordCrypter12 {
         // Fits: at most 2^14 + 8 + 16.
         out.extend_from_slice(&(fragment_len as u16).to_be_bytes());
         self.seal_into(self.seq, &aad, payload, out);
-        self.seq += 1;
+        self.seq = next_seq;
         Ok(())
     }
 
@@ -569,10 +580,11 @@ impl RecordCrypter12 {
         if self.seq >= self.max_records && !closing_alert {
             return Err(Error::TooManyRecords);
         }
+        let next_seq = self.next_seq()?;
 
         let seq = self.seq;
         let buf = self.open(seq, fragment, |len| Self::aad(seq, content_type, len))?;
-        self.seq += 1;
+        self.seq = next_seq;
         Ok((content_type, buf))
     }
 
@@ -589,9 +601,10 @@ impl RecordCrypter12 {
         if self.seq >= self.max_records && !closing_alert {
             return Err(Error::TooManyRecords);
         }
+        let next_seq = self.next_seq()?;
         let seq = self.seq;
         let r = self.open_in_place(seq, fragment, |len| Self::aad(seq, content_type, len))?;
-        self.seq += 1;
+        self.seq = next_seq;
         Ok((content_type, r))
     }
 }
@@ -1259,6 +1272,34 @@ mod tests {
                 .encrypt(ContentType::ApplicationData, &[0u8; 8])
                 .is_ok()
         );
+    }
+
+    /// The sequence number never wraps (RFC 5246 §6.1), closing alert or
+    /// not: at the end of the 64-bit space every operation is refused and
+    /// the counter stays put, rather than panicking or reusing sequence
+    /// number 0 and its nonce.
+    #[test]
+    fn sequence_number_never_wraps() {
+        let key = alloc::vec![0x11u8; 32];
+        for (alg, iv_len) in [(AeadAlg::ChaCha20Poly1305, 12), (AeadAlg::Aes256Gcm, 4)] {
+            let mut c = RecordCrypter12::new(alg, &key, &alloc::vec![0; iv_len]);
+            c.set_seq_for_test(u64::MAX - 1);
+            let alert = c.encrypt(ContentType::Alert, &[1u8, 0u8]).unwrap();
+            assert_eq!(c.seq(), u64::MAX);
+
+            let exhausted = |r: Result<(), Error>| {
+                assert!(matches!(r, Err(Error::TooManyRecords)), "{r:?}");
+            };
+            let v12 = ProtocolVersion::TLSv1_2;
+            let mut out = Vec::new();
+            exhausted(c.encrypt(ContentType::Alert, &[1u8, 0u8]).map(drop));
+            exhausted(c.encrypt_into(ContentType::Alert, v12, &[1u8, 0u8], &mut out));
+            assert!(out.is_empty(), "nothing half-written");
+            let hdr = header(ContentType::Alert, &alert);
+            exhausted(c.decrypt(&hdr, &alert).map(drop));
+            exhausted(c.decrypt_in_place(&hdr, &mut alert.clone()).map(drop));
+            assert_eq!(c.seq(), u64::MAX);
+        }
     }
 
     /// Decrypting a fragment shorter than `explicit_nonce + tag` returns
