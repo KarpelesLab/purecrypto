@@ -189,12 +189,22 @@ pub trait PublicKey {
 /// A stateful hash-based signer (XMSS/LMS/HSS).
 ///
 /// `sign` takes `&mut self`: each signature consumes a one-time key and advances
-/// internal state that **must** be persisted before the key is used again.
-/// Reusing a state index is catastrophic, which is why these keys are not
+/// internal state. That state **must** reach durable storage *before the
+/// signature is released*. Persisting it later, even if before the key is used
+/// again, is not enough: a crash in between restores a state that signs another
+/// message under the same index. Reusing a state index is catastrophic (it lets
+/// an attacker forge signatures), which is why these keys are not
 /// [`PrivateKey`]s (whose `sign` is `&self`).
+///
+/// The trait has no way to serialize the state; do that through the concrete
+/// key type (its `to_bytes`).
 pub trait StatefulSigner {
     /// Signs `msg`, advancing the one-time-key index. `rng` supplies the
     /// randomizer for schemes that need one (LMS/HSS).
+    ///
+    /// **Persist the key's serialized state to durable storage before the
+    /// returned signature leaves the process**, and never sign from an older
+    /// copy of it.
     fn sign(&mut self, msg: &[u8], rng: &mut dyn CryptoRngCore) -> Result<Vec<u8>, Error>;
 
     /// The number of signatures the key can still produce before it is
