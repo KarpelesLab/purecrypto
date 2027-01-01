@@ -185,18 +185,28 @@ pub(super) struct ImportedTls {
 // Wire helpers
 // ---------------------------------------------------------------------------
 
-/// Append-only encoder. The buffer is wiped on drop (it holds secrets).
+/// Append-only encoder. The buffer holds secrets: it is wiped on drop, and so
+/// is every smaller one it outgrows. All writes go through [`Self::raw`].
 struct Writer(Zeroizing<Vec<u8>>);
 
 impl Writer {
     fn new() -> Self {
-        Writer(Zeroizing::new(Vec::with_capacity(1024)))
+        // Enough for a connection with a handful of open streams.
+        Writer(Zeroizing::new(Vec::with_capacity(4096)))
     }
     fn raw(&mut self, b: &[u8]) {
+        let len = self.0.len() + b.len();
+        if len > self.0.capacity() {
+            // `Vec` would grow by freeing the old allocation as it is, with
+            // the traffic secrets in it. Replacing it drops, and so wipes, it.
+            let mut grown = Zeroizing::new(Vec::with_capacity(len.max(2 * self.0.capacity())));
+            grown.extend_from_slice(&self.0);
+            self.0 = grown;
+        }
         self.0.extend_from_slice(b);
     }
     fn u8(&mut self, v: u8) {
-        self.0.push(v);
+        self.raw(&[v]);
     }
     fn bool(&mut self, v: bool) {
         self.u8(v as u8);
@@ -1892,6 +1902,20 @@ mod tests {
             QuicConnection::import_established(&blob, &other, now).err(),
             Some(Error::IllegalParameter)
         );
+    }
+
+    #[test]
+    fn writer_keeps_its_contents_when_it_outgrows_the_buffer() {
+        let mut w = Writer::new();
+        let n = w.0.capacity() as u32;
+        for i in 0..n {
+            w.u32(i);
+        }
+        w.u8(0xA5);
+        assert_eq!(w.0.len(), 4 * n as usize + 1);
+        let words = w.0.chunks_exact(4).zip(0..n);
+        assert!(words.into_iter().all(|(b, i)| b == i.to_be_bytes()));
+        assert_eq!(w.0.last(), Some(&0xA5));
     }
 
     #[test]
