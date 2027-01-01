@@ -751,8 +751,8 @@ fn bad_mac_is_rejected_before_any_bag_kdf() {
     assert_eq!(Pfx::parse(&pfx, "").unwrap_err(), Error::MacMismatch);
     // With the right password the first bag *is* charged — and refused
     // before it runs, under the tiny budget and under the default one
-    // (10 M rounds x 2 derivations is the whole default pool, and the MAC
-    // already took one round of it).
+    // (10 M rounds x 3 KDF output blocks is more than the whole default
+    // pool).
     assert_eq!(
         Pfx::parse_with_limits(&pfx, PASSWORD, &tiny).unwrap_err(),
         Error::WorkBudgetExceeded
@@ -826,6 +826,30 @@ fn mac_kdf_is_charged_against_the_budget() {
         "bag refused"
     );
     assert_eq!(run(4048).expect("exact fit"), 1);
+}
+
+/// A legacy 3DES bag is charged for the work it causes: the RFC 7292 §B KDF
+/// iterates once per SHA-1 output block, so the 24-byte key is two runs and
+/// the IV a third. It used to be charged as two.
+#[test]
+fn legacy_3des_bag_is_charged_three_kdf_blocks() {
+    // MAC: 2048 rounds; one 3DES bag: 3 x 2048 (`pfx_under_bmp`).
+    let pw_bmp = password_to_bmp(PASSWORD);
+    let pfx = pfx_under_bmp(&pw_bmp);
+    let run = |remaining: u64| {
+        let mut budget = Budget {
+            remaining,
+            ..Budget::new()
+        };
+        Pfx::parse_budgeted(&pfx, PASSWORD, &pw_bmp, &mut budget)
+            .map(|p| (p.keys.len(), budget.remaining))
+    };
+    assert_eq!(
+        run(4 * 2048 - 1).unwrap_err(),
+        Error::WorkBudgetExceeded,
+        "bag refused"
+    );
+    assert_eq!(run(4 * 2048).expect("exact fit"), (1, 0));
 }
 
 /// Trailing bytes inside the MAC's `DigestInfo` or `MacData` SEQUENCE are

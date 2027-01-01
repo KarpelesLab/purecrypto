@@ -781,8 +781,10 @@ fn decrypt_pbe_blob(
         let salt = params.read_octet_string()?.to_vec();
         let iterations = read_iterations(&mut params)?;
         budget.check_iterations(iterations)?;
-        // Two RFC 7292 §B derivations run below (the 3DES key and the IV).
-        budget.charge(iterations, 2)?;
+        // Two RFC 7292 §B derivations run below. The KDF iterates once per
+        // 20-byte SHA-1 output block: two for the 24-byte 3DES key, one for
+        // the 8-byte IV.
+        budget.charge(iterations, 3)?;
         return pbe_sha1_3des_decrypt(pw_bmp, &salt, iterations, ciphertext);
     }
     #[cfg(feature = "legacy-ciphers")]
@@ -792,6 +794,7 @@ fn decrypt_pbe_blob(
         let salt = params.read_octet_string()?.to_vec();
         let iterations = read_iterations(&mut params)?;
         budget.check_iterations(iterations)?;
+        // One SHA-1 output block each for the key (at most 16 bytes) and IV.
         budget.charge(iterations, 2)?;
         let key_len = if oid == OID_PBE_SHA1_RC2_128 { 16 } else { 5 };
         return pbe_sha1_rc2_decrypt(pw_bmp, &salt, iterations, key_len, ciphertext);
