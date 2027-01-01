@@ -446,6 +446,11 @@ pub unsafe extern "C" fn pc_quic_cfg_set_max_datagram_frame_size(
 /// secret is generated internally on [`pc_quic_new`] when this is set.
 /// Ignored on the client side.
 ///
+/// Every token is bound to the client's address, which the engine learns only
+/// from [`pc_quic_set_peer_addr`]: call it on each connection before the
+/// first [`pc_quic_feed_datagram`], which otherwise returns
+/// [`PcStatus::BadConfig`].
+///
 /// Retry tokens are time-bounded (30-second lifetime). The C API sources
 /// the required clock internally from system time — it is set on
 /// [`pc_quic_new`] and refreshed before each [`pc_quic_feed_datagram`].
@@ -663,7 +668,11 @@ pub unsafe extern "C" fn pc_quic_free(q: *mut PcQuic) {
 ///
 /// Malformed or unauthenticated datagrams are silently discarded and return
 /// [`PcStatus::Ok`] (RFC 9000 §5.2 / §12.2): anyone can forge them. A
-/// non-`Ok` status means the datagram ended the connection.
+/// non-`Ok` status means the datagram ended the connection, except for
+/// [`PcStatus::BadConfig`]: the server requires Retry
+/// ([`pc_quic_cfg_set_require_retry`]) but has no peer address to bind the
+/// token to. The datagram is then not processed; call
+/// [`pc_quic_set_peer_addr`] and feed it again.
 ///
 /// # Safety
 /// All pointers valid for their declared lengths.
@@ -683,6 +692,11 @@ pub unsafe extern "C" fn pc_quic_feed_datagram(
         let handle = unsafe { &mut *q };
         let conn = &mut handle.inner;
         if handle.retry_clock {
+            // Without an address the engine can neither mint nor check a
+            // token, and would take the Initial as if Retry were off.
+            if conn.peer_address().is_none() {
+                return PcStatus::BadConfig;
+            }
             // Refresh the retry-token clock so token expiry tracks real
             // elapsed time (RFC 9000 §8.1.2).
             conn.set_now_secs(unix_now_secs());

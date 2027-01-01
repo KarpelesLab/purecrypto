@@ -1085,6 +1085,7 @@ pc_status pc_dtls_use_spare_connection_id(PcTls *tls);
  *      configure (roots, cert, server_name, ALPN, transport params, ...);
  *   2. PcQuic *q = pc_quic_new(cfg);
  *      pc_quic_set_peer_addr(q, peer_ipv6_16, 16, peer_port);  // server: from recvfrom
+ *                                                 // (mandatory with Retry)
  *   3. loop:
  *        pc_quic_handshake(q);
  *        // drain outbound:
@@ -1128,7 +1129,11 @@ pc_status pc_quic_cfg_set_max_idle_timeout_ms(PcQuicCfg *cfg, uint64_t ms);
 pc_status pc_quic_cfg_set_initial_max_data(PcQuicCfg *cfg, uint64_t bytes);
 pc_status pc_quic_cfg_set_initial_max_streams_bidi(PcQuicCfg *cfg, uint64_t streams);
 pc_status pc_quic_cfg_set_max_datagram_frame_size(PcQuicCfg *cfg, uint64_t bytes);
-pc_status pc_quic_cfg_set_require_retry(PcQuicCfg *cfg, int32_t require);   /* server-only */
+/* Server only: validate the client's address with a Retry packet (RFC 9000
+ * §8.1.2) before doing any work for it. The token is bound to that address, so
+ * pc_quic_set_peer_addr is MANDATORY on every connection, before its first
+ * datagram: pc_quic_feed_datagram returns PC_BAD_CONFIG without it. */
+pc_status pc_quic_cfg_set_require_retry(PcQuicCfg *cfg, int32_t require);
 /* QUIC versions in preference order (RFC 9368/9369); each PC_QUIC_V1 or
  * PC_QUIC_V2, the first the client's first-flight version. Empty/unknown/
  * duplicate -> PC_UNSUPPORTED. Default {PC_QUIC_V1, PC_QUIC_V2}. */
@@ -1137,6 +1142,10 @@ pc_status pc_quic_cfg_set_versions(PcQuicCfg *cfg, const int32_t *versions, size
 PcQuic *pc_quic_new(const PcQuicCfg *cfg);
 void    pc_quic_free(PcQuic *q);
 
+/* Forged or malformed datagrams are dropped with PC_OK. PC_BAD_CONFIG: Retry
+ * is required but pc_quic_set_peer_addr was not called; the datagram was not
+ * processed and can be fed again once it was. Any other error means the
+ * connection ended. */
 pc_status pc_quic_feed_datagram(PcQuic *q, const uint8_t *dg, size_t len);
 /* pc_quic_pop_datagram / pc_quic_recv_datagram: a PC_BUFFER_TOO_SMALL return
  * (including the size-query call with *out_len == 0) is non-destructive —
@@ -1205,7 +1214,9 @@ pc_status pc_quic_close_info(const PcQuic *q,
                              int32_t *is_app_out,
                              uint8_t *reason, size_t *reason_len);
 
-/* `ipv6_bytes_len` MUST be 16 (an IPv6 representation; IPv4-mapped
+/* The peer's UDP address, `port` in host byte order. Mandatory before the
+ * first pc_quic_feed_datagram on a server with pc_quic_cfg_set_require_retry.
+ * `ipv6_bytes_len` MUST be 16 (an IPv6 representation; IPv4-mapped
  * `::ffff:a.b.c.d` is fine). Any other length is rejected with
  * PC_UNSUPPORTED. The explicit-length form replaces the earlier 16-byte
  * fixed signature for the same reason as pc_dtls_cfg_set_cookie_secret. */

@@ -92,6 +92,9 @@ int main(void) {
   static const int32_t v2_only[1] = { PC_QUIC_V2 };
   if (pc_quic_cfg_set_versions(scfg, v2_only, 1) != PC_OK)
     return fail("pc_quic_cfg_set_versions server");
+  /* Validate the client's address with a Retry first. */
+  if (pc_quic_cfg_set_require_retry(scfg, 1) != PC_OK)
+    return fail("pc_quic_cfg_set_require_retry");
 
   /* 3. Client config: trust the server cert as a root + SNI + ALPN. */
   PcQuicCfg *ccfg = pc_quic_cfg_new(PC_TLS_CLIENT);
@@ -114,8 +117,8 @@ int main(void) {
   PcQuic *client = pc_quic_new(ccfg);
   if (!server || !client) return fail("pc_quic_new");
 
-  /* 5. Bind loopback addresses on both sides. Not strictly needed for
-   *    a non-retry handshake, but exercises the ABI. The 16-byte buffer
+  /* 5. Bind loopback addresses on both sides. The server needs the
+   *    client's: it is bound into the Retry token. The 16-byte buffer
    *    is the IPv4-mapped form of 127.0.0.1 (::ffff:7f00:0001). */
   static const uint8_t v4mapped_loopback[16] = {
       0,0,0,0, 0,0,0,0, 0,0,0xff,0xff, 127,0,0,1

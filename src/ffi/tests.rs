@@ -3006,14 +3006,13 @@ unsafe fn pump_quic(from: *mut quic::PcQuic, to: *mut quic::PcQuic) -> usize {
     total
 }
 
-/// Builds a handshaken QUIC loopback pair `(client, server)` from the given
-/// server identity, driven exactly as `tests/ffi_quic_smoke.c` drives it:
-/// the client trusts the leaf as a root, both sides pump datagrams until
-/// `pc_quic_is_handshake_complete` reports 1 on each, ticking the PTO timer
-/// whenever nothing moves. Caller frees both.
-fn quic_loopback_pair_with(
+/// Builds a QUIC `(client, server)` pair from the given server identity,
+/// without a peer address on either side; the client trusts the leaf as a
+/// root. Caller frees both.
+fn quic_unconnected_pair(
     chain_pem: &str,
     key_pem: &str,
+    require_retry: bool,
 ) -> (*mut quic::PcQuic, *mut quic::PcQuic) {
     let scfg = quic::pc_quic_cfg_new(1 /* server */);
     assert!(!scfg.is_null());
@@ -3026,6 +3025,10 @@ fn quic_loopback_pair_with(
                 key_pem.as_ptr(),
                 key_pem.len()
             ),
+            PcStatus::Ok
+        );
+        assert_eq!(
+            quic::pc_quic_cfg_set_require_retry(scfg, i32::from(require_retry)),
             PcStatus::Ok
         );
     }
@@ -3051,6 +3054,19 @@ fn quic_loopback_pair_with(
     let client = unsafe { quic::pc_quic_new(ccfg) };
     unsafe { quic::pc_quic_cfg_free(ccfg) };
     assert!(!client.is_null());
+    (client, server)
+}
+
+/// Builds a handshaken QUIC loopback pair `(client, server)` from the given
+/// server identity, driven exactly as `tests/ffi_quic_smoke.c` drives it:
+/// the client trusts the leaf as a root, both sides pump datagrams until
+/// `pc_quic_is_handshake_complete` reports 1 on each, ticking the PTO timer
+/// whenever nothing moves. Caller frees both.
+fn quic_loopback_pair_with(
+    chain_pem: &str,
+    key_pem: &str,
+) -> (*mut quic::PcQuic, *mut quic::PcQuic) {
+    let (client, server) = quic_unconnected_pair(chain_pem, key_pem, false);
 
     // ::ffff:127.0.0.1
     let v4mapped = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1];
@@ -3106,6 +3122,39 @@ fn quic_loopback_pair_with(
 fn quic_loopback_pair() -> (*mut quic::PcQuic, *mut quic::PcQuic) {
     let (chain_pem, key_pem) = loopback_identity();
     quic_loopback_pair_with(&chain_pem, &key_pem)
+}
+
+/// A Retry token is bound to the client's address. A server that requires
+/// Retry but was never told the address used to take the Initial without one,
+/// with every call returning `PC_OK`; it now refuses the datagram by name.
+#[test]
+fn quic_require_retry_needs_the_peer_address() {
+    let (chain_pem, key_pem) = loopback_identity();
+    let (client, server) = quic_unconnected_pair(&chain_pem, &key_pem, true);
+    let initial = read_out(|p, l| unsafe { quic::pc_quic_pop_datagram(client, p, l) });
+    assert!(!initial.is_empty());
+    let feed = || unsafe { quic::pc_quic_feed_datagram(server, initial.as_ptr(), initial.len()) };
+    let pop = || read_out(|p, l| unsafe { quic::pc_quic_pop_datagram(server, p, l) });
+
+    assert_eq!(feed(), PcStatus::BadConfig);
+    assert!(pop().is_empty(), "the Initial was processed without Retry");
+
+    // ::ffff:192.0.2.1
+    let addr = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 0, 2, 1];
+    assert_eq!(
+        unsafe { quic::pc_quic_set_peer_addr(server, addr.as_ptr(), 16, 4433) },
+        PcStatus::Ok
+    );
+    assert_eq!(feed(), PcStatus::Ok);
+    let reply = pop();
+    // RFC 9000 §17.2.5: long header, fixed bit, packet type 3 (Retry).
+    assert_eq!(reply[0] & 0xf0, 0xf0, "expected a Retry packet");
+    assert!(pop().is_empty(), "nothing but the Retry may be sent");
+
+    unsafe {
+        quic::pc_quic_free(client);
+        quic::pc_quic_free(server);
+    }
 }
 
 /// After a local `pc_quic_close` every send-side entry point reports
