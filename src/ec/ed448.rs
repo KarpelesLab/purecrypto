@@ -222,11 +222,12 @@ fn wipe(buf: &mut [u8]) {
 
 /// Renders a scalar `< L` as the 57-byte little-endian buffer the point
 /// `scalar_mult` consumes (the top byte is always 0 since `L < 2⁴⁴⁶`).
+///
+/// `x` is the signing nonce: it is written straight into the result, which
+/// the caller wipes, so that no other copy is left behind.
 fn fe_to_scalar_bytes(x: &ScalarInt) -> [u8; 57] {
     let mut out = [0u8; 57];
-    let mut b = [0u8; 56];
-    x.write_le_bytes(&mut b);
-    out[..56].copy_from_slice(&b);
+    x.write_le_bytes(&mut out[..56]);
     out
 }
 

@@ -119,6 +119,10 @@ pub(crate) fn scalar_muladd(r: &ScalarInt, k: &ScalarInt, a: &ScalarInt) -> Scal
 }
 
 /// Computes `(a · b) mod L` for `a, b < L`.
+///
+/// Either operand may be secret, and the unreduced product gives it away to
+/// whoever knows the other: the product and its halves are wiped (as is
+/// everything inside [`reduce512`]).
 // The order-`L` field arithmetic below (mul/add/sub/negate/invert) is exercised
 // only by the optional `edwards25519::hazmat` group API (which also backs
 // `ristretto255`); the RFC 8032 Ed25519 path uses `scalar_reduce_wide` /
@@ -127,8 +131,13 @@ pub(crate) fn scalar_muladd(r: &ScalarInt, k: &ScalarInt, a: &ScalarInt) -> Scal
 // shares the same gate, so the internal call vanishes together with the export.
 #[cfg(any(feature = "hazmat-edwards25519", feature = "ristretto255"))]
 pub(crate) fn scalar_mul(a: &ScalarInt, b: &ScalarInt) -> ScalarInt {
-    let (lo, hi) = a.mul_wide(b);
-    reduce512(&join(&lo, &hi))
+    let (mut lo, mut hi) = a.mul_wide(b);
+    let mut prod = join(&lo, &hi);
+    let out = reduce512(&prod);
+    lo.zeroize();
+    hi.zeroize();
+    prod.zeroize();
+    out
 }
 
 /// Computes `(a + b) mod L` for `a, b < L`.
