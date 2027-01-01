@@ -55,9 +55,6 @@ const ENCRYPT_OPS: [&str; 4] = ["encrypt", "wrapKey", "deriveKey", "deriveBits"]
 pub struct JweRecipient {
     header: Option<Object>,
     encrypted_key: Vec<u8>,
-    /// The complete header (protected ∪ shared unprotected ∪ `header`),
-    /// built and validated once at parse time by `check_headers`.
-    merged: Object,
 }
 
 impl JweRecipient {
@@ -86,24 +83,52 @@ pub struct Jwe {
     tag: Vec<u8>,
 }
 
-/// The union of the protected, shared unprotected and per-recipient
-/// headers, which must be disjoint.
-fn merge_headers(
-    protected: &Object,
-    unprotected: Option<&Object>,
-    header: Option<&Object>,
-) -> Result<Object, Error> {
-    let members: Vec<(String, Value)> = [Some(protected), unprotected, header]
-        .into_iter()
-        .flatten()
-        .flat_map(|o| {
-            o.iter()
-                .map(|(name, value)| (String::from(name), value.clone()))
-        })
-        .collect();
-    // Overlap between the three is a duplicate name, which
-    // `from_members` rejects in one pass over the union.
-    Object::from_members(members)
+/// A recipient's complete header: the union of the protected, the shared
+/// unprotected and the per-recipient header, looked up in place.
+///
+/// This only borrows. The message controls the size of the shared headers
+/// and lists up to [`MAX_RECIPIENTS`] recipients, so an owned union per
+/// recipient would multiply the memory a parsed message holds.
+///
+/// `Jwe::check_headers` makes sure the three are disjoint, so the order in
+/// which they are consulted does not matter.
+#[derive(Clone, Copy)]
+struct HeaderView<'a>([Option<&'a Object>; 3]);
+
+impl<'a> HeaderView<'a> {
+    fn objects(self) -> impl Iterator<Item = &'a Object> {
+        self.0.into_iter().flatten()
+    }
+
+    fn get(self, name: &str) -> Option<&'a Value> {
+        self.objects().find_map(|o| o.get(name))
+    }
+
+    /// Like [`Object::get_str`].
+    fn get_str(self, name: &str) -> Result<Option<&'a str>, Error> {
+        self.objects()
+            .find_map(|o| o.get_str(name).transpose())
+            .transpose()
+    }
+
+    /// Like [`Object::require_str`].
+    fn require_str(self, name: &str) -> Result<&'a str, Error> {
+        self.get_str(name)?.ok_or(Error::Malformed)
+    }
+
+    /// Like [`Object::get_object`].
+    fn get_object(self, name: &str) -> Result<Option<&'a Object>, Error> {
+        self.objects()
+            .find_map(|o| o.get_object(name).transpose())
+            .transpose()
+    }
+
+    /// Like [`Object::get_array`].
+    fn get_array(self, name: &str) -> Result<Option<&'a [Value]>, Error> {
+        self.objects()
+            .find_map(|o| o.get_array(name).transpose())
+            .transpose()
+    }
 }
 
 impl Jwe {
@@ -120,19 +145,27 @@ impl Jwe {
     /// Parses the compact serialization
     /// `header.encrypted_key.iv.ciphertext.tag`.
     pub fn parse_compact(text: &str) -> Result<Self, Error> {
-        let parts: Vec<&str> = text.split('.').collect();
-        let [h, ek, iv, ct, tag] = parts[..] else {
+        // Matched on the iterator: collecting first would allocate 16 bytes
+        // per `.` of a hostile text before the count is looked at.
+        let mut parts = text.split('.');
+        let (Some(h), Some(ek), Some(iv), Some(ct), Some(tag), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
             return Err(Error::Malformed);
         };
         let protected = json::parse_object_bytes(&base64url::decode(h)?)?;
-        let mut jwe = Jwe {
+        let jwe = Jwe {
             protected_b64: String::from(h),
             protected,
             unprotected: None,
             recipients: alloc::vec![JweRecipient {
                 header: None,
                 encrypted_key: base64url::decode(ek)?,
-                merged: Object::new(),
             }],
             aad_b64: None,
             iv: base64url::decode(iv)?,
@@ -159,7 +192,6 @@ impl Jwe {
                     Some(s) => base64url::decode(s)?,
                     None => Vec::new(),
                 },
-                merged: Object::new(),
             })
         };
         let recipients = match obj.get_array("recipients")? {
@@ -182,7 +214,7 @@ impl Jwe {
         if let Some(aad) = &aad_b64 {
             base64url::decode(aad)?;
         }
-        let mut jwe = Jwe {
+        let jwe = Jwe {
             protected_b64: String::from(protected_b64),
             protected,
             unprotected,
@@ -199,11 +231,7 @@ impl Jwe {
     /// Structural header validation for every recipient: disjoint header
     /// locations, `enc` protected, well-formed `crit` (and, as no
     /// extension is understood, absent), `zip` protected and known.
-    ///
-    /// Also stores each recipient's merged header, so `alg`, `kid` and the
-    /// decryption paths read it instead of re-merging (a deep clone and
-    /// sort of every header member) on each call.
-    fn check_headers(&mut self) -> Result<(), Error> {
+    fn check_headers(&self) -> Result<(), Error> {
         self.protected.require_str("enc")?;
         if let Some(u) = &self.unprotected
             && (u.contains("enc") || u.contains("zip"))
@@ -215,27 +243,29 @@ impl Jwe {
         {
             return Err(Error::UnsupportedAlgorithm);
         }
-        for r in &mut self.recipients {
+        // The shared names are sorted once; each recipient then only looks
+        // its own names up in them.
+        let mut shared: Vec<&str> = self.protected.names().collect();
+        shared.extend(self.unprotected.iter().flat_map(Object::names));
+        json::sort_unique(&mut shared)?;
+        for r in &self.recipients {
             if let Some(h) = &r.header
-                && (h.contains("enc") || h.contains("zip"))
+                && (h.contains("enc")
+                    || h.contains("zip")
+                    || h.names().any(|name| shared.binary_search(&name).is_ok()))
             {
                 return Err(Error::Malformed);
             }
-            r.merged = merge_headers(
-                &self.protected,
-                self.unprotected.as_ref(),
-                r.header.as_ref(),
-            )?;
-            let merged = &r.merged;
-            merged.require_str("alg")?;
-            merged.get_str("kid")?;
-            if let Some(crit) = merged.get_array("crit")? {
+            let header = self.header(r);
+            header.require_str("alg")?;
+            header.get_str("kid")?;
+            if let Some(crit) = header.get_array("crit")? {
                 if crit.is_empty() {
                     return Err(Error::Malformed);
                 }
                 for item in crit {
                     let name = item.as_str().ok_or(Error::Malformed)?;
-                    if REGISTERED_HEADERS.contains(&name) || !merged.contains(name) {
+                    if REGISTERED_HEADERS.contains(&name) || header.get(name).is_none() {
                         return Err(Error::Malformed);
                     }
                 }
@@ -243,6 +273,15 @@ impl Jwe {
             }
         }
         Ok(())
+    }
+
+    /// The complete header of recipient `r`.
+    fn header<'a>(&'a self, r: &'a JweRecipient) -> HeaderView<'a> {
+        HeaderView([
+            Some(&self.protected),
+            self.unprotected.as_ref(),
+            r.header.as_ref(),
+        ])
     }
 
     /// The protected header.
@@ -268,14 +307,14 @@ impl Jwe {
     /// The `alg` of recipient `index` (from its complete header).
     pub fn alg(&self, index: usize) -> Result<KeyAlg, Error> {
         let r = self.recipients.get(index).ok_or(Error::Malformed)?;
-        let h = &r.merged;
+        let h = self.header(r);
         KeyAlg::from_name(h.require_str("alg")?).ok_or(Error::UnsupportedAlgorithm)
     }
 
     /// The `kid` of recipient `index` (from its complete header).
     pub fn kid(&self, index: usize) -> Option<String> {
         let r = self.recipients.get(index)?;
-        let h = &r.merged;
+        let h = self.header(r);
         h.get_str("kid").ok().flatten().map(String::from)
     }
 
@@ -303,7 +342,7 @@ impl Jwe {
         let mut pbes2_budget = MAX_PBES2_ITERATIONS;
         for r in &self.recipients {
             let attempt = (|| {
-                let header = &r.merged;
+                let header = self.header(r);
                 let enc = self.enc()?;
                 let alg = KeyAlg::from_name(header.require_str("alg")?)
                     .ok_or(Error::UnsupportedAlgorithm)?;
@@ -328,7 +367,7 @@ impl Jwe {
         key: &Jwk,
         pbes2_budget: &mut u64,
     ) -> Result<Vec<u8>, Error> {
-        let header = &r.merged;
+        let header = self.header(r);
         let enc = self.enc()?;
         let alg =
             KeyAlg::from_name(header.require_str("alg")?).ok_or(Error::UnsupportedAlgorithm)?;
@@ -461,7 +500,7 @@ fn aes_gcm(
     }
 }
 
-fn header_b64(header: &Object, name: &str) -> Result<Vec<u8>, Error> {
+fn header_b64(header: HeaderView<'_>, name: &str) -> Result<Vec<u8>, Error> {
     base64url::decode(header.require_str(name)?)
 }
 
@@ -544,7 +583,7 @@ fn ecdh_es_derive(
     alg: KeyAlg,
     enc: Enc,
     z: &[u8],
-    header: &Object,
+    header: HeaderView<'_>,
 ) -> Result<Zeroizing<Vec<u8>>, Error> {
     let (alg_id, klen) = match alg {
         KeyAlg::EcdhEs => (enc.name(), enc.key_len()),
@@ -587,7 +626,7 @@ fn ecdh_es_derive(
 /// ([`Error::Malformed`]). An `RSA` or `oct` `epk` could never be used for
 /// ECDH-ES anyway, and parsing one (an RSA private key's consistency
 /// checks in particular) is work an attacker should not get for free.
-fn header_epk(header: &Object) -> Result<Jwk, Error> {
+fn header_epk(header: HeaderView<'_>) -> Result<Jwk, Error> {
     let epk = header.get_object("epk")?.ok_or(Error::Malformed)?;
     match epk.get_str("kty")? {
         Some("EC" | "OKP") => {}
@@ -617,7 +656,7 @@ fn unwrap_cek(
     alg: KeyAlg,
     enc: Enc,
     key: &Jwk,
-    header: &Object,
+    header: HeaderView<'_>,
     encrypted_key: &[u8],
     pbes2_budget: &mut u64,
 ) -> Result<Zeroizing<Vec<u8>>, Error> {
@@ -871,7 +910,8 @@ pub(crate) fn encrypt_inner<R: RngCore + CryptoRng>(
             let recipient_public = key.to_public().ok_or(Error::KeyMismatch)?;
             let z = ecdh_z(&eph_private, &recipient_public)?;
             header.insert("epk", Value::Object(eph_public.to_object()))?;
-            let derived = ecdh_es_derive(alg, enc, &z, &header)?;
+            let complete = HeaderView([Some(&header), None, None]);
+            let derived = ecdh_es_derive(alg, enc, &z, complete)?;
             if alg == KeyAlg::EcdhEs {
                 cek.copy_from_slice(&derived);
                 Vec::new()
@@ -1494,6 +1534,74 @@ mod tests {
             Jwe::parse(&text).unwrap().decrypt(&key).unwrap_err(),
             Error::Malformed
         );
+    }
+
+    /// The shared headers are held once, however many recipients the
+    /// message lists: a parsed JWE used to store a deep copy of them for
+    /// each of its up to 32 recipients, so that a 1 MiB header pinned half a
+    /// gigabyte before any key was involved.
+    #[test]
+    fn recipients_share_headers_without_copies() {
+        let items = alloc::vec!["0"; 4096].join(",");
+        let text = alloc::format!(
+            r#"{{"protected":"{}","unprotected":{{"x-shared":["shared-marker",{items}]}},"recipients":[{}],"iv":"","ciphertext":"","tag":""}}"#,
+            base64url::encode(br#"{"alg":"dir","enc":"A128GCM","kid":"protected-marker"}"#),
+            alloc::vec!["{}"; MAX_RECIPIENTS].join(",")
+        );
+        let jwe = Jwe::parse(&text).unwrap();
+        assert_eq!(jwe.recipients().len(), MAX_RECIPIENTS);
+        // `Debug` shows everything a parsed JWE retains.
+        let held = alloc::format!("{jwe:?}");
+        for marker in ["shared-marker", "protected-marker"] {
+            assert_eq!(held.matches(marker).count(), 1, "{marker}");
+        }
+        // Every recipient's view reads the one shared value in place, and
+        // the destructuring fails to compile if a recipient grows a field
+        // that this test does not know about.
+        let shared = jwe.unprotected().unwrap().get("x-shared").unwrap();
+        for (i, r) in jwe.recipients().iter().enumerate() {
+            let JweRecipient {
+                header,
+                encrypted_key,
+            } = r;
+            assert!(header.is_none() && encrypted_key.is_empty());
+            assert!(core::ptr::eq(
+                jwe.header(r).get("x-shared").unwrap(),
+                shared
+            ));
+            assert_eq!(jwe.alg(i).unwrap(), KeyAlg::Dir);
+            assert_eq!(jwe.kid(i).as_deref(), Some("protected-marker"));
+        }
+        assert_eq!(
+            jwe.decrypt(&Jwk::oct(&[7; 16])).unwrap_err(),
+            Error::Decryption
+        );
+    }
+
+    /// The protected, shared unprotected and per-recipient headers are
+    /// pairwise disjoint, for every recipient and not only the first.
+    #[test]
+    fn header_overlap_rejected_for_every_recipient() {
+        let parse = |unprotected: &str, last: &str| {
+            Jwe::parse(&alloc::format!(
+                r#"{{"protected":"{}","unprotected":{unprotected},"recipients":[{{"header":{{"x":1}}}},{{"header":{{"x":2}}}},{{"header":{last}}}],"iv":"","ciphertext":"","tag":""}}"#,
+                base64url::encode(br#"{"alg":"dir","enc":"A128GCM","p":1}"#),
+            ))
+        };
+        assert!(parse(r#"{"u":1}"#, r#"{"x":3,"y":4}"#).is_ok());
+        for (unprotected, last) in [
+            (r#"{"u":1,"p":1}"#, r#"{"y":1}"#),
+            (r#"{"u":1}"#, r#"{"y":1,"p":1}"#),
+            (r#"{"u":1}"#, r#"{"y":1,"u":1}"#),
+            (r#"{"u":1}"#, r#"{"y":1,"alg":"dir"}"#),
+            (r#"{"u":1}"#, r#"{"y":1,"zip":"DEF"}"#),
+        ] {
+            assert_eq!(
+                parse(unprotected, last).unwrap_err(),
+                Error::Malformed,
+                "{unprotected} {last}"
+            );
+        }
     }
 
     #[test]

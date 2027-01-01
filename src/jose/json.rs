@@ -32,7 +32,7 @@ pub const MAX_DEPTH: usize = 32;
 
 /// Maximum number of members the parser accepts in one object. JOSE
 /// headers and JWKs have a few dozen at most; the bound keeps the
-/// duplicate-name check and header merging cheap on hostile input.
+/// duplicate-name check and header lookups cheap on hostile input.
 pub const MAX_MEMBERS: usize = 4096;
 
 /// A JSON number, kept as its validated source text.
@@ -128,24 +128,14 @@ impl Object {
         Ok(())
     }
 
-    /// Builds an object from `members` in the given order, returning
-    /// `Err(Malformed)` when a name repeats (the members are wiped in that
-    /// case). The check sorts a list of the names, so it is `O(n log n)`
-    /// rather than the `O(n²)` of repeated [`insert`](Self::insert).
-    pub(crate) fn from_members(members: Vec<(String, Value)>) -> Result<Self, Error> {
-        let mut obj = Zeroizing::new(Object(members));
-        obj.check_unique()?;
-        Ok(core::mem::take(&mut *obj))
-    }
-
     /// `Err(Malformed)` when a member name repeats.
     fn check_unique(&self) -> Result<(), Error> {
-        let mut names: Vec<&str> = self.0.iter().map(|(k, _)| k.as_str()).collect();
-        names.sort_unstable();
-        if names.windows(2).any(|w| w[0] == w[1]) {
-            return Err(Error::Malformed);
-        }
-        Ok(())
+        sort_unique(&mut self.names().collect::<Vec<_>>())
+    }
+
+    /// The member names, in order.
+    pub(super) fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|(k, _)| k.as_str())
     }
 
     /// Appends a string member (see [`insert`](Self::insert)).
@@ -174,6 +164,17 @@ impl Object {
         write_object(self, &mut out);
         out
     }
+}
+
+/// Sorts `names`, returning `Err(Malformed)` when one repeats. This is
+/// `O(n log n)`, where comparing every pair would let hostile input buy
+/// `O(n²)` work.
+pub(super) fn sort_unique(names: &mut [&str]) -> Result<(), Error> {
+    names.sort_unstable();
+    if names.windows(2).any(|w| w[0] == w[1]) {
+        return Err(Error::Malformed);
+    }
+    Ok(())
 }
 
 /// A JSON value.
@@ -687,15 +688,15 @@ mod tests {
     }
 
     #[test]
-    fn from_members_rejects_duplicates() {
-        let member = |k: &str| (String::from(k), Value::Null);
-        let o = Object::from_members(alloc::vec![member("a"), member("b")]).unwrap();
-        assert_eq!(o.len(), 2);
+    fn sort_unique_rejects_duplicates() {
+        let mut names = ["b", "a"];
+        sort_unique(&mut names).unwrap();
+        assert_eq!(names, ["a", "b"]);
         assert_eq!(
-            Object::from_members(alloc::vec![member("a"), member("b"), member("a")]).unwrap_err(),
+            sort_unique(&mut ["a", "b", "a"]).unwrap_err(),
             Error::Malformed
         );
-        assert!(Object::from_members(Vec::new()).unwrap().is_empty());
+        sort_unique(&mut []).unwrap();
     }
 
     #[test]
