@@ -787,8 +787,9 @@ certificate being issued is not a CA: `-ca` is shorthand for
 `-template ca-intermediate`, an explicit `-template` wins over it, and
 `-ca -template tls-server` is therefore a leaf and vetted like one.
 
-If the CSR uses RSA, the key must be at least 2048 bits. SHA-1 and MD5
-signatures are rejected.
+An RSA key (RSASSA-PSS included) must be at least 2048 bits, whether it
+comes from a CSR or from `ca issue -pubkey`. CSRs signed with SHA-1 or MD5
+are rejected.
 
 ## `crl`
 

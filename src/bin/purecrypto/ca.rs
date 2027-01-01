@@ -30,8 +30,8 @@ use std::path::{Path, PathBuf};
 use crate::pki::{
     MAX_X509_UNIX_TIME, Profile, default_extensions, describe_key, display_dn, format_dn,
     issuer_ski_bytes, json_escape, parse_sans, parse_subject, random_serial, require_ca_issuer,
-    require_key_matches_cert, screen_requester_subject, spki_bit_string_contents, validity_days,
-    verify_and_screen_csr,
+    require_key_matches_cert, screen_requester_subject, screen_subject_key,
+    spki_bit_string_contents, validity_days, verify_and_screen_csr,
 };
 use crate::template::{CertTemplate, TemplateError, builtin_names, builtin_source};
 use crate::util::{
@@ -590,6 +590,7 @@ fn run_issue(args: Args) {
     let pem = core::str::from_utf8(&raw).unwrap_or_else(|_| die("pubkey is not PEM"));
     let subject_key =
         AnyPublicKey::from_spki_pem(pem).unwrap_or_else(|e| die(format!("bad pubkey: {e}")));
+    screen_subject_key(&subject_key);
 
     // CN can be either a plain string or an OpenSSL-style /CN=foo/O=bar subject.
     let subject = if cn.starts_with('/') {
@@ -1201,9 +1202,9 @@ NOTES:
     request's subject is dropped unless an email SAN is issued or `-subj` is
     given.
 
-    Submitted CSRs must carry a >= 2048-bit RSA key and a signature that is
-    not SHA-1/MD5-based; `ca revoke` refuses a serial that is absent from
-    DIR/issued.jsonl unless `-force` is given.
+    RSA subject keys must have >= 2048 bits (`ca issue` included), and a CSR's
+    signature must not be SHA-1/MD5-based; `ca revoke` refuses a serial that is
+    absent from DIR/issued.jsonl unless `-force` is given.
 
     `ca issue` / `ca sign-csr` refuse to sign unless DIR/root.crt is a CA
     certificate (basicConstraints CA:TRUE, keyUsage keyCertSign) — `-force`

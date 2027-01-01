@@ -2918,6 +2918,8 @@ fn ca_serials_are_random_not_sequential() {
 /// key-size or digest-strength policy, so the CLI has to.
 #[test]
 fn ca_sign_csr_rejects_undersized_rsa_key() {
+    use purecrypto::rsa::BoxedRsaPrivateKey;
+    use purecrypto::x509::{CertSigner, CertificationRequest, DistinguishedName, PssHash};
     let dir = std::env::temp_dir().join(format!("pc_cli_weakrsa_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let p = |name: &str| dir.join(name).to_str().unwrap().to_string();
@@ -3011,6 +3013,31 @@ fn ca_sign_csr_rejects_undersized_rsa_key() {
     );
     assert!(!ok, "x509 -req must apply the same key-size policy");
     assert!(err.contains("1024-bit RSA"), "{err}");
+
+    // An `id-RSASSA-PSS` SPKI is no way around it, and neither is
+    // `ca issue -pubkey` with either kind of RSA key.
+    let key = BoxedRsaPrivateKey::from_pkcs1_pem(&std::fs::read_to_string(p("weak.key")).unwrap())
+        .unwrap();
+    let pss = CertSigner::RsaPss(&key, PssHash::Sha256);
+    let csr = CertificationRequest::create(&pss, &DistinguishedName::common_name("Weak"), &[]);
+    let (pss_csr, pss_pub, rsa_pub) = (p("pss.csr"), p("pss.pub"), p("rsa.pub"));
+    std::fs::write(&pss_csr, csr.unwrap().to_pem()).unwrap();
+    std::fs::write(&pss_pub, pss.public_key().to_spki_pem()).unwrap();
+    let rsa = CertSigner::Rsa(&key).public_key();
+    std::fs::write(&rsa_pub, rsa.to_spki_pem()).unwrap();
+    let (d, root, root_key) = (dir.to_str().unwrap(), p("root.crt"), p("root.key"));
+    for argv in [
+        vec!["ca", "sign-csr", "-dir", d, "-in", &pss_csr],
+        vec![
+            "x509", "-req", "-in", &pss_csr, "-CA", &root, "-CAkey", &root_key,
+        ],
+        vec!["ca", "issue", "-dir", d, "-cn", "Weak", "-pubkey", &pss_pub],
+        vec!["ca", "issue", "-dir", d, "-cn", "Weak", "-pubkey", &rsa_pub],
+    ] {
+        let (out, err, ok) = run_capture(&argv, b"");
+        assert!(!ok && out.is_empty(), "{argv:?} certified a 1024-bit key");
+        assert!(err.contains("1024-bit RSA"), "{argv:?}: {err}");
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -418,7 +418,7 @@ pub(crate) fn random_serial() -> u64 {
     }
 }
 
-/// Minimum RSA modulus size accepted on a submitted CSR. NIST SP 800-57 and
+/// Minimum RSA modulus size accepted for a subject key. NIST SP 800-57 and
 /// the CA/B Forum Baseline Requirements both put 1024-bit RSA below the
 /// acceptable floor.
 pub(crate) const MIN_RSA_BITS: usize = 2048;
@@ -452,7 +452,7 @@ fn csr_signature_algorithm(csr: &CertificationRequest) -> Option<Vec<u64>> {
 ///   * the signature algorithm must not use a broken digest (SHA-1 / MD*) —
 ///     `verify_self_signed` deliberately applies no strength policy of its
 ///     own, so this is the only place that check happens;
-///   * an RSA subject key must be at least [`MIN_RSA_BITS`] bits.
+///   * the subject key must pass [`screen_subject_key`].
 ///
 /// Dies with a clear diagnostic on any failure.
 pub(crate) fn verify_and_screen_csr(csr: &CertificationRequest) {
@@ -474,17 +474,23 @@ pub(crate) fn verify_and_screen_csr(csr: &CertificationRequest) {
         }
     }
 
-    match csr.public_key() {
-        Err(e) => die(format!("bad CSR key: {e}")),
-        Ok(AnyPublicKey::Rsa(k)) => {
-            let bits = k.modulus().bit_len();
-            if bits < MIN_RSA_BITS {
-                die(format!(
-                    "refusing to certify a {bits}-bit RSA key: the minimum is {MIN_RSA_BITS} bits"
-                ));
-            }
+    let key = csr
+        .public_key()
+        .unwrap_or_else(|e| die(format!("bad CSR key: {e}")));
+    screen_subject_key(&key);
+}
+
+/// Refuses to certify an undersized key, whichever issuance path it came in
+/// by: an RSA modulus must have at least [`MIN_RSA_BITS`] bits, under either
+/// of its SPKI algorithms (`rsaEncryption` or `id-RSASSA-PSS`).
+pub(crate) fn screen_subject_key(key: &AnyPublicKey) {
+    if let AnyPublicKey::Rsa(k) | AnyPublicKey::RsaPss(k, _) = key {
+        let bits = k.modulus().bit_len();
+        if bits < MIN_RSA_BITS {
+            die(format!(
+                "refusing to certify a {bits}-bit RSA key: the minimum is {MIN_RSA_BITS} bits"
+            ));
         }
-        Ok(_) => {}
     }
 }
 
