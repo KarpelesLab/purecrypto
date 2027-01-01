@@ -18,22 +18,24 @@
 //! the aarch64 SHA extensions for SHA-1, SHA-256 and SHA-512); the results
 //! are identical either way.
 
+use super::zeroize::Schedule;
+
 /// One MD4 (RFC 1320) compression.
 #[inline]
 pub fn md4(state: &mut [u32; 4], block: &[u8; 64]) {
-    super::md4::compress(state, block);
+    super::md4::compress(state, block, &mut Schedule::new());
 }
 
 /// One MD5 (RFC 1321) compression.
 #[inline]
 pub fn md5(state: &mut [u32; 4], block: &[u8; 64]) {
-    super::md5::compress(state, block);
+    super::md5::compress(state, block, &mut Schedule::new());
 }
 
 /// One SHA-1 (FIPS 180-4) compression.
 #[inline]
 pub fn sha1(state: &mut [u32; 5], block: &[u8; 64]) {
-    super::sha1::compress(state, block);
+    super::sha1::compress(state, block, &mut Schedule::new());
 }
 
 /// One SHA-256 compression (FIPS 180-4); also SHA-224's, which differs only
@@ -53,13 +55,13 @@ pub fn sha512(state: &mut [u64; 8], block: &[u8; 128]) {
 /// One RIPEMD-160 compression.
 #[inline]
 pub fn ripemd160(state: &mut [u32; 5], block: &[u8; 64]) {
-    super::ripemd160::compress(state, block);
+    super::ripemd160::compress(state, block, &mut Schedule::new());
 }
 
 /// One SM3 (GB/T 32905-2016) compression.
 #[inline]
 pub fn sm3(state: &mut [u32; 8], block: &[u8; 64]) {
-    super::sm3::compress(state, block);
+    super::sm3::compress(state, block, &mut Schedule::new());
 }
 
 /// One Whirlpool (ISO/IEC 10118-3) Miyaguchi–Preneel compression; the state

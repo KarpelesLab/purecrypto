@@ -8,6 +8,7 @@
 //! `crypto_generichash_blake2b_salt_personal`). Every type here implements
 //! [`ExportableState`](super::ExportableState).
 
+use super::zeroize::Schedule;
 use super::{Digest, Mac};
 use crate::ct::{Choice, ConstantTimeEq};
 
@@ -80,8 +81,17 @@ const IV_B: [u64; 8] = [
     0x5be0_cd19_137e_2179,
 ];
 
-fn compress_b(h: &mut [u64; 8], block: &[u8; 128], t0: u64, t1: u64, last: bool) {
-    let mut m = [0u64; 16];
+/// BLAKE2b compression. The message words go to the caller's `w` and are left
+/// there for it to wipe (see [`Schedule`]); `compress_s` likewise.
+fn compress_b(
+    h: &mut [u64; 8],
+    block: &[u8; 128],
+    t0: u64,
+    t1: u64,
+    last: bool,
+    w: &mut Schedule<u64, 16>,
+) {
+    let m = w.get();
     for (word, chunk) in m.iter_mut().zip(block.chunks_exact(8)) {
         *word = u64::from_le_bytes(chunk.try_into().unwrap());
     }
@@ -282,19 +292,20 @@ impl Blake2bState {
     }
 
     fn update(&mut self, mut data: &[u8]) {
+        let mut w = Schedule::new();
         let fill = 128 - self.buf_len;
         // Only compress a full buffer when more data is known to follow, so the
         // final block is processed with the last-block flag in `finalize`.
         if data.len() > fill {
             self.buf[self.buf_len..].copy_from_slice(&data[..fill]);
             self.inc(128);
-            compress_b(&mut self.h, &self.buf, self.t0, self.t1, false);
+            compress_b(&mut self.h, &self.buf, self.t0, self.t1, false, &mut w);
             self.buf_len = 0;
             data = &data[fill..];
             while data.len() > 128 {
                 let block: &[u8; 128] = data[..128].try_into().unwrap();
                 self.inc(128);
-                compress_b(&mut self.h, block, self.t0, self.t1, false);
+                compress_b(&mut self.h, block, self.t0, self.t1, false, &mut w);
                 data = &data[128..];
             }
         }
@@ -307,7 +318,8 @@ impl Blake2bState {
         for b in self.buf[self.buf_len..].iter_mut() {
             *b = 0;
         }
-        compress_b(&mut self.h, &self.buf, self.t0, self.t1, true);
+        let mut w = Schedule::new();
+        compress_b(&mut self.h, &self.buf, self.t0, self.t1, true, &mut w);
 
         let mut bytes = [0u8; 64];
         for (chunk, word) in bytes.chunks_exact_mut(8).zip(self.h.iter()) {
@@ -338,8 +350,15 @@ const IV_S: [u32; 8] = [
     0x5be0_cd19,
 ];
 
-fn compress_s(h: &mut [u32; 8], block: &[u8; 64], t0: u32, t1: u32, last: bool) {
-    let mut m = [0u32; 16];
+fn compress_s(
+    h: &mut [u32; 8],
+    block: &[u8; 64],
+    t0: u32,
+    t1: u32,
+    last: bool,
+    w: &mut Schedule<u32, 16>,
+) {
+    let m = w.get();
     for (word, chunk) in m.iter_mut().zip(block.chunks_exact(4)) {
         *word = u32::from_le_bytes(chunk.try_into().unwrap());
     }
@@ -531,17 +550,18 @@ impl Blake2sState {
     }
 
     fn update(&mut self, mut data: &[u8]) {
+        let mut w = Schedule::new();
         let fill = 64 - self.buf_len;
         if data.len() > fill {
             self.buf[self.buf_len..].copy_from_slice(&data[..fill]);
             self.inc(64);
-            compress_s(&mut self.h, &self.buf, self.t0, self.t1, false);
+            compress_s(&mut self.h, &self.buf, self.t0, self.t1, false, &mut w);
             self.buf_len = 0;
             data = &data[fill..];
             while data.len() > 64 {
                 let block: &[u8; 64] = data[..64].try_into().unwrap();
                 self.inc(64);
-                compress_s(&mut self.h, block, self.t0, self.t1, false);
+                compress_s(&mut self.h, block, self.t0, self.t1, false, &mut w);
                 data = &data[64..];
             }
         }
@@ -554,7 +574,8 @@ impl Blake2sState {
         for b in self.buf[self.buf_len..].iter_mut() {
             *b = 0;
         }
-        compress_s(&mut self.h, &self.buf, self.t0, self.t1, true);
+        let mut w = Schedule::new();
+        compress_s(&mut self.h, &self.buf, self.t0, self.t1, true, &mut w);
 
         let mut bytes = [0u8; 32];
         for (chunk, word) in bytes.chunks_exact_mut(4).zip(self.h.iter()) {

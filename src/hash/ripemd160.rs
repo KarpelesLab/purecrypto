@@ -4,7 +4,8 @@
 //! addresses (`HASH160 = RIPEMD160(SHA-256(x))`).
 
 use super::Digest;
-use super::block::{MdState, block_words_le, words_to_bytes_le};
+use super::block::{MdState, load_words_le, words_to_bytes_le};
+use super::zeroize::{Schedule, settle};
 
 const IV: [u32; 5] = [
     0x6745_2301,
@@ -80,8 +81,9 @@ fn boolfn(round: usize, x: u32, y: u32, z: u32) -> u32 {
     }
 }
 
-pub(super) fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
-    let x = block_words_le(block);
+pub(super) fn compress(state: &mut [u32; 5], block: &[u8; 64], w: &mut Schedule<u32, 16>) {
+    let x = w.get();
+    load_words_le(block, x);
     let (mut al, mut bl, mut cl, mut dl, mut el) =
         (state[0], state[1], state[2], state[3], state[4]);
     let (mut ar, mut br, mut cr, mut dr, mut er) =
@@ -125,20 +127,28 @@ pub(super) fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
             step!(bl, cl, dl, el, al, br, cr, dr, er, ar, $j + 4);
         };
     }
+    settle(x);
     step5!(0);
     step5!(5);
+    settle(x);
     step5!(10);
     step5!(15);
+    settle(x);
     step5!(20);
     step5!(25);
+    settle(x);
     step5!(30);
     step5!(35);
+    settle(x);
     step5!(40);
     step5!(45);
+    settle(x);
     step5!(50);
     step5!(55);
+    settle(x);
     step5!(60);
     step5!(65);
+    settle(x);
     step5!(70);
     step5!(75);
 
@@ -153,7 +163,7 @@ pub(super) fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
 /// The RIPEMD-160 hash function.
 #[derive(Clone)]
 pub struct Ripemd160 {
-    state: MdState<5>,
+    state: MdState<5, 16>,
 }
 
 impl Digest for Ripemd160 {

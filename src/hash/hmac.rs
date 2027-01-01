@@ -208,7 +208,7 @@ pub(super) fn hmac_iterate_with<H, const B: usize>(
     u: &mut [u8],
     acc: &mut [u8],
     rounds: u32,
-    compress: impl Fn(&mut H, &[u8; B]),
+    mut compress: impl FnMut(&mut H, &[u8; B]),
     out: impl Fn(&H, &mut [u8]),
 ) where
     H: Copy + crate::zeroize::Zeroize,
@@ -254,7 +254,7 @@ pub(super) fn hmac_short_with<H, const B: usize, const N: usize>(
     buffered: &[u8],
     parts: &[&[u8]],
     max_msg: usize,
-    compress: impl Fn(&mut H, &[u8; B]),
+    mut compress: impl FnMut(&mut H, &[u8; B]),
     out: impl Fn(&H, &mut [u8]),
     put_len: impl Fn(u64, &mut [u8; B]),
 ) -> Option<[u8; N]>

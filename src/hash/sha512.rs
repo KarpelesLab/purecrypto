@@ -2,6 +2,10 @@
 //! shared 64-bit SHA-2 core.
 
 use super::Digest;
+use super::zeroize::settle;
+
+/// The 16-word message-schedule ring of [`compress512_soft_blocks`].
+type Schedule = super::zeroize::Schedule<u64, 16>;
 
 /// SHA-512 initial hash value.
 pub(crate) const H512: [u64; 8] = [
@@ -161,6 +165,7 @@ impl State512 {
 
     fn update(&mut self, mut data: &[u8]) {
         self.msg_len = self.msg_len.wrapping_add(data.len() as u128);
+        let mut w = Schedule::new();
 
         if self.block_len > 0 {
             let take = (128 - self.block_len).min(data.len());
@@ -168,7 +173,7 @@ impl State512 {
             self.block_len += take;
             data = &data[take..];
             if self.block_len == 128 {
-                compress512(&mut self.h, &self.block);
+                compress512_blocks(&mut self.h, &self.block, &mut w);
                 self.block_len = 0;
             }
         }
@@ -176,7 +181,7 @@ impl State512 {
         // Whole blocks straight from the input, in one call.
         let bulk = data.len() & !127;
         if bulk > 0 {
-            compress512_blocks(&mut self.h, &data[..bulk]);
+            compress512_blocks(&mut self.h, &data[..bulk], &mut w);
             data = &data[bulk..];
         }
 
@@ -237,13 +242,14 @@ impl State512 {
             return false;
         }
         let len = ((128 + N as u128) * 8).to_be_bytes();
+        let mut w = Schedule::new();
         super::hmac::hmac_iterate_with(
             (&self.h, &outer.h),
             &len,
             u,
             acc,
             rounds,
-            compress512,
+            |h, block: &[u8; 128]| compress512_blocks(h, block, &mut w),
             |h, out| {
                 // Truncated variants keep a partial last word (SHA-512/224).
                 for (o, w) in out.chunks_mut(8).zip(h.iter()) {
@@ -264,12 +270,13 @@ impl State512 {
         {
             return None;
         }
+        let mut w = Schedule::new();
         super::hmac::hmac_short_with::<_, 128, N>(
             (&self.h, &outer.h),
             &self.block[..self.block_len],
             parts,
             111,
-            compress512,
+            |h, block: &[u8; 128]| compress512_blocks(h, block, &mut w),
             |h, out| {
                 // Truncated variants keep a partial last word (SHA-512/224).
                 for (o, w) in out.chunks_mut(8).zip(h.iter()) {
@@ -285,6 +292,7 @@ impl State512 {
     fn finalize(mut self) -> [u64; 8] {
         // 128-bit big-endian bit length occupies the last 16 bytes.
         let bit_len = self.msg_len.wrapping_mul(8);
+        let mut w = Schedule::new();
 
         let mut i = self.block_len;
         self.block[i] = 0x80;
@@ -295,7 +303,7 @@ impl State512 {
                 self.block[i] = 0;
                 i += 1;
             }
-            compress512(&mut self.h, &self.block);
+            compress512_blocks(&mut self.h, &self.block, &mut w);
             i = 0;
         }
         while i < 112 {
@@ -303,7 +311,7 @@ impl State512 {
             i += 1;
         }
         self.block[112..128].copy_from_slice(&bit_len.to_be_bytes());
-        compress512(&mut self.h, &self.block);
+        compress512_blocks(&mut self.h, &self.block, &mut w);
 
         // `self` is consumed here and has no `Drop`; the partial block still
         // holds the tail of the message (possibly key material when used
@@ -389,10 +397,11 @@ macro_rules! rounds8 {
 /// SHA-512 compression function: folds a 128-byte block into the state.
 ///
 /// Dispatches like [`compress512_blocks`]; every backend produces identical
-/// state and is constant-time.
+/// state and is constant-time. For callers without a schedule buffer of their
+/// own; the one it uses is wiped before it returns.
 #[inline]
 pub(crate) fn compress512(h: &mut [u64; 8], block: &[u8; 128]) {
-    compress512_blocks(h, block);
+    compress512_blocks(h, block, &mut Schedule::new());
 }
 
 /// SHA-512 compression of `data`, a whole number of 128-byte blocks.
@@ -403,6 +412,9 @@ pub(crate) fn compress512(h: &mut [u64; 8], block: &[u8; 128]) {
 /// portable software path. Taking all blocks at once keeps the state in
 /// registers across blocks and lets the x86_64 kernels schedule two blocks
 /// per pass.
+///
+/// `w` is the portable path's message schedule, which the caller owns, reuses
+/// from call to call and wipes at the end (see [`super::zeroize::Schedule`]).
 #[inline]
 #[cfg_attr(
     any(
@@ -411,7 +423,7 @@ pub(crate) fn compress512(h: &mut [u64; 8], block: &[u8; 128]) {
     ),
     allow(unsafe_code)
 )]
-pub(crate) fn compress512_blocks(h: &mut [u64; 8], data: &[u8]) {
+fn compress512_blocks(h: &mut [u64; 8], data: &[u8], w: &mut Schedule) {
     debug_assert!(data.len().is_multiple_of(128));
     #[cfg(all(target_arch = "aarch64", any(feature = "std", target_feature = "sha2")))]
     if super::sha_hw::sha512_supported() {
@@ -429,7 +441,7 @@ pub(crate) fn compress512_blocks(h: &mut [u64; 8], data: &[u8]) {
         X86Backend::Avx2 => return unsafe { x86::compress_blocks_avx2(h, data) },
         X86Backend::Portable => {}
     }
-    compress512_soft_blocks(h, data);
+    compress512_soft_blocks(h, data, w.get());
 }
 
 /// The x86_64 SHA-512 backends, best first.
@@ -457,21 +469,39 @@ fn x86_backend() -> X86Backend {
 }
 
 /// Portable software SHA-512 compression of one block (the constant-time
-/// fallback).
+/// fallback), with a schedule buffer of its own, wiped before it returns.
 #[inline]
 // Used by the multi-buffer kernels (SLH-DSA) and the tests.
 #[allow(dead_code)]
 pub(crate) fn compress512_soft(h: &mut [u64; 8], block: &[u8; 128]) {
-    compress512_soft_blocks(h, block);
+    compress512_soft_blocks(h, block, Schedule::new().get());
+}
+
+/// Replaces `w[j]` (= `W[t + j - 16]`) with `W[t + j]` and returns
+/// `K[t + j] + W[t + j]`.
+#[inline(always)]
+fn next_kw(w: &mut [u64; 16], t: usize, j: usize) -> u64 {
+    let w15 = w[(j + 1) % 16];
+    let w2 = w[(j + 14) % 16];
+    let s0 = rotr(w15, 1) ^ rotr(w15, 8) ^ (w15 >> 7);
+    let s1 = rotr(w2, 19) ^ rotr(w2, 61) ^ (w2 >> 6);
+    w[j] = w[j]
+        .wrapping_add(s0)
+        .wrapping_add(w[(j + 9) % 16])
+        .wrapping_add(s1);
+    K512[t + j].wrapping_add(w[j])
 }
 
 /// Portable software SHA-512 compression of whole 128-byte blocks: fully
 /// unrolled rounds on rotating variable names, with the message schedule kept
 /// in a 16-word ring computed just ahead of its use.
-pub(crate) fn compress512_soft_blocks(state: &mut [u64; 8], data: &[u8]) {
+///
+/// The ring is the caller's `w`: each block overwrites all of it — first with
+/// the message block itself — and the last one's is left for the caller to
+/// wipe.
+fn compress512_soft_blocks(state: &mut [u64; 8], data: &[u8], w: &mut [u64; 16]) {
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
     for block in data.chunks_exact(128) {
-        let mut w = [0u64; 16];
         for (word, chunk) in w.iter_mut().zip(block.chunks_exact(8)) {
             *word = u64::from_be_bytes(chunk.try_into().unwrap());
         }
@@ -481,21 +511,20 @@ pub(crate) fn compress512_soft_blocks(state: &mut [u64; 8], data: &[u8]) {
         rounds8!(round_portable, [a, b, c, d, e, f, g, h], kw, 0);
         rounds8!(round_portable, [a, b, c, d, e, f, g, h], kw, 8);
         for t in (16..80).step_by(16) {
-            // Replaces `w[j]` (= W[t + j - 16]) with W[t + j] and returns
-            // K[t + j] + W[t + j].
-            let mut next = |j: usize| {
-                let w15 = w[(j + 1) % 16];
-                let w2 = w[(j + 14) % 16];
-                let s0 = rotr(w15, 1) ^ rotr(w15, 8) ^ (w15 >> 7);
-                let s1 = rotr(w2, 19) ^ rotr(w2, 61) ^ (w2 >> 6);
-                w[j] = w[j]
-                    .wrapping_add(s0)
-                    .wrapping_add(w[(j + 9) % 16])
-                    .wrapping_add(s1);
-                K512[t + j].wrapping_add(w[j])
-            };
-            rounds8!(round_portable, [a, b, c, d, e, f, g, h], next, 0);
-            rounds8!(round_portable, [a, b, c, d, e, f, g, h], next, 8);
+            settle(w);
+            rounds8!(
+                round_portable,
+                [a, b, c, d, e, f, g, h],
+                |j| next_kw(w, t, j),
+                0
+            );
+            settle(w);
+            rounds8!(
+                round_portable,
+                [a, b, c, d, e, f, g, h],
+                |j| next_kw(w, t, j),
+                8
+            );
         }
 
         a = a.wrapping_add(a0);
@@ -724,7 +753,8 @@ mod x86 {
                 *state = [a, b, c, d, e, f, g, h];
                 // The buffer holds message-derived words (key material under
                 // HMAC): wipe it, a vector at a time (a word-wise volatile
-                // wipe costs a fifth of a one-block hash).
+                // wipe costs a fifth of a one-block hash). `x` lives in vector
+                // registers; a wipe would only force it into memory.
                 for i in 0..40 {
                     // SAFETY: vector `i < 40` of the buffer, which `Wk`
                     // aligns to 32 bytes.
@@ -903,6 +933,9 @@ mod tests {
     #[cfg(feature = "alloc")]
     fn software_digest(iv: [u64; 8], data: &[u8], out_len: usize) -> alloc::vec::Vec<u8> {
         let mut h = iv;
+        // The schedule ring starts out dirty and is reused, as in `update`: no
+        // block may depend on what it holds.
+        let mut w = [0xa5a5_5a5a_a5a5_5a5au64; 16];
         let mut buf = data.to_vec();
         let bitlen = (buf.len() as u128) * 8;
         buf.push(0x80);
@@ -911,7 +944,7 @@ mod tests {
         }
         buf.extend_from_slice(&bitlen.to_be_bytes());
         for chunk in buf.chunks_exact(128) {
-            compress512_soft_blocks(&mut h, chunk);
+            compress512_soft_blocks(&mut h, chunk, &mut w);
         }
         let mut out = alloc::vec::Vec::new();
         for w in h {
@@ -1039,7 +1072,7 @@ mod tests {
                 data.iter_mut().for_each(|b| *b = next() as u8);
                 let blocks = 1 + round % 7;
                 let mut want = iv;
-                compress512_soft_blocks(&mut want, &data[..blocks * 128]);
+                compress512_soft_blocks(&mut want, &data[..blocks * 128], &mut [0; 16]);
                 let mut got = iv;
                 // SAFETY: the features were checked above.
                 unsafe { kernel(&mut got, &data[..blocks * 128]) };

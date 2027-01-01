@@ -4,7 +4,8 @@
 //! interoperability with legacy protocols. Do not use for security.
 
 use super::Digest;
-use super::block::{MdState, block_words_le, words_to_bytes_le};
+use super::block::{MdState, load_words_le, words_to_bytes_le};
+use super::zeroize::{Schedule, settle};
 
 const IV: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
 
@@ -21,8 +22,9 @@ fn h(x: u32, y: u32, z: u32) -> u32 {
     x ^ y ^ z
 }
 
-pub(super) fn compress(state: &mut [u32; 4], block: &[u8; 64]) {
-    let x = block_words_le(block);
+pub(super) fn compress(state: &mut [u32; 4], block: &[u8; 64], w: &mut Schedule<u32, 16>) {
+    let x = w.get();
+    load_words_le(block, x);
     let [mut a, mut b, mut c, mut d] = *state;
 
     macro_rules! ff {
@@ -53,6 +55,7 @@ pub(super) fn compress(state: &mut [u32; 4], block: &[u8; 64]) {
     }
 
     // Round 1.
+    settle(x);
     ff!(a, b, c, d, 0, 3);
     ff!(d, a, b, c, 1, 7);
     ff!(c, d, a, b, 2, 11);
@@ -71,6 +74,7 @@ pub(super) fn compress(state: &mut [u32; 4], block: &[u8; 64]) {
     ff!(b, c, d, a, 15, 19);
 
     // Round 2.
+    settle(x);
     gg!(a, b, c, d, 0, 3);
     gg!(d, a, b, c, 4, 5);
     gg!(c, d, a, b, 8, 9);
@@ -89,6 +93,7 @@ pub(super) fn compress(state: &mut [u32; 4], block: &[u8; 64]) {
     gg!(b, c, d, a, 15, 13);
 
     // Round 3.
+    settle(x);
     hh!(a, b, c, d, 0, 3);
     hh!(d, a, b, c, 8, 9);
     hh!(c, d, a, b, 4, 11);
@@ -115,7 +120,7 @@ pub(super) fn compress(state: &mut [u32; 4], block: &[u8; 64]) {
 /// The MD4 hash function.
 #[derive(Clone)]
 pub struct Md4 {
-    state: MdState<4>,
+    state: MdState<4, 16>,
 }
 
 impl Digest for Md4 {

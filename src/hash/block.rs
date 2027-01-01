@@ -7,28 +7,35 @@
 //! little-endian for the MD/RIPEMD hashes). [`MdState`] captures the common
 //! part; each algorithm supplies its `compress` function.
 
+use super::zeroize::Schedule;
+
+/// Single-block compression: folds one 64-byte block into the `W` state words,
+/// expanding it in the caller's `S`-word schedule buffer.
+type Compress<const W: usize, const S: usize> = fn(&mut [u32; W], &[u8; 64], &mut Schedule<u32, S>);
+
 /// Multi-block compression: folds a whole number of 64-byte blocks into the `W`
 /// state words in a single call (see [`MdState::new_bulk`]).
-type CompressBlocks<const W: usize> = fn(&mut [u32; W], &[u8]);
+type CompressBlocks<const W: usize, const S: usize> =
+    fn(&mut [u32; W], &[u8], &mut Schedule<u32, S>);
 
 /// Streaming state for a 64-byte-block Merkle–Damgård hash over `W` 32-bit
-/// state words.
+/// state words, whose compression function works in an `S`-word [`Schedule`].
 #[derive(Clone)]
-pub(super) struct MdState<const W: usize> {
+pub(super) struct MdState<const W: usize, const S: usize> {
     h: [u32; W],
     block: [u8; 64],
     block_len: usize,
     msg_len: u64,
     /// Whether the trailing length field is big-endian (SHA-1) vs little-endian.
     len_be: bool,
-    compress: fn(&mut [u32; W], &[u8; 64]),
+    compress: Compress<W, S>,
     /// Optional multi-block compression for the bulk path (see [`Self::new_bulk`]).
-    compress_blocks: Option<CompressBlocks<W>>,
+    compress_blocks: Option<CompressBlocks<W, S>>,
 }
 
-impl<const W: usize> MdState<W> {
+impl<const W: usize, const S: usize> MdState<W, S> {
     #[inline]
-    pub(super) fn new(iv: [u32; W], len_be: bool, compress: fn(&mut [u32; W], &[u8; 64])) -> Self {
+    pub(super) fn new(iv: [u32; W], len_be: bool, compress: Compress<W, S>) -> Self {
         MdState {
             h: iv,
             block: [0u8; 64],
@@ -49,8 +56,8 @@ impl<const W: usize> MdState<W> {
     pub(super) fn new_bulk(
         iv: [u32; W],
         len_be: bool,
-        compress: fn(&mut [u32; W], &[u8; 64]),
-        compress_blocks: CompressBlocks<W>,
+        compress: Compress<W, S>,
+        compress_blocks: CompressBlocks<W, S>,
     ) -> Self {
         MdState {
             compress_blocks: Some(compress_blocks),
@@ -60,6 +67,7 @@ impl<const W: usize> MdState<W> {
 
     pub(super) fn update(&mut self, mut data: &[u8]) {
         self.msg_len = self.msg_len.wrapping_add(data.len() as u64);
+        let mut w = Schedule::new();
 
         if self.block_len > 0 {
             let take = (64 - self.block_len).min(data.len());
@@ -67,7 +75,7 @@ impl<const W: usize> MdState<W> {
             self.block_len += take;
             data = &data[take..];
             if self.block_len == 64 {
-                (self.compress)(&mut self.h, &self.block);
+                (self.compress)(&mut self.h, &self.block, &mut w);
                 self.block_len = 0;
             }
         }
@@ -78,10 +86,10 @@ impl<const W: usize> MdState<W> {
         let full = data.len() & !63;
         if full > 0 {
             if let Some(compress_blocks) = self.compress_blocks {
-                compress_blocks(&mut self.h, &data[..full]);
+                compress_blocks(&mut self.h, &data[..full], &mut w);
             } else {
                 for block in data[..full].chunks_exact(64) {
-                    (self.compress)(&mut self.h, block.try_into().unwrap());
+                    (self.compress)(&mut self.h, block.try_into().unwrap(), &mut w);
                 }
             }
             data = &data[full..];
@@ -155,13 +163,14 @@ impl<const W: usize> MdState<W> {
             bits.to_le_bytes()
         };
         let compress = self.compress;
+        let mut w = Schedule::new();
         super::hmac::hmac_iterate_with(
             (&self.h, &outer.h),
             &len,
             u,
             acc,
             rounds,
-            compress,
+            |h, block| compress(h, block, &mut w),
             |h, out| {
                 for (o, w) in out.chunks_mut(4).zip(h.iter()) {
                     let b = if be { w.to_be_bytes() } else { w.to_le_bytes() };
@@ -187,12 +196,13 @@ impl<const W: usize> MdState<W> {
         }
         let be = self.len_be;
         let compress = self.compress;
+        let mut w = Schedule::new();
         super::hmac::hmac_short_with::<_, 64, N>(
             (&self.h, &outer.h),
             &self.block[..self.block_len],
             parts,
             55,
-            compress,
+            |h, block| compress(h, block, &mut w),
             |h, out| {
                 for (o, w) in out.chunks_mut(4).zip(h.iter()) {
                     let b = if be { w.to_be_bytes() } else { w.to_le_bytes() };
@@ -219,6 +229,7 @@ impl<const W: usize> MdState<W> {
             bit_len.to_le_bytes()
         };
 
+        let mut w = Schedule::new();
         let mut i = self.block_len;
         self.block[i] = 0x80;
         i += 1;
@@ -228,7 +239,7 @@ impl<const W: usize> MdState<W> {
                 self.block[i] = 0;
                 i += 1;
             }
-            (self.compress)(&mut self.h, &self.block);
+            (self.compress)(&mut self.h, &self.block, &mut w);
             i = 0;
         }
         while i < 56 {
@@ -236,7 +247,7 @@ impl<const W: usize> MdState<W> {
             i += 1;
         }
         self.block[56..64].copy_from_slice(&len_bytes);
-        (self.compress)(&mut self.h, &self.block);
+        (self.compress)(&mut self.h, &self.block, &mut w);
 
         // `self` is consumed here and has no `Drop`. The partial block still
         // holds the message tail, and under HMAC the outer hasher finalized
@@ -268,12 +279,11 @@ pub(super) fn words_to_bytes_be<const W: usize, const N: usize>(h: &[u32; W]) ->
     out
 }
 
-/// Loads the 16 little-endian message words of a block (MD4/MD5/RIPEMD-160).
+/// Loads the 16 little-endian message words of a block (MD4/MD5/RIPEMD) into
+/// the front of the caller's schedule buffer `w`.
 #[inline]
-pub(super) fn block_words_le(block: &[u8; 64]) -> [u32; 16] {
-    let mut m = [0u32; 16];
-    for (word, chunk) in m.iter_mut().zip(block.chunks_exact(4)) {
+pub(super) fn load_words_le(block: &[u8; 64], w: &mut [u32; 16]) {
+    for (word, chunk) in w.iter_mut().zip(block.chunks_exact(4)) {
         *word = u32::from_le_bytes(chunk.try_into().unwrap());
     }
-    m
 }

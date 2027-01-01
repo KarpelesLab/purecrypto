@@ -4,7 +4,8 @@
 //! interoperability with legacy protocols. Do not use for security.
 
 use super::Digest;
-use super::block::{MdState, block_words_le, words_to_bytes_le};
+use super::block::{MdState, words_to_bytes_le};
+use super::zeroize::Schedule;
 
 const IV: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
 
@@ -119,23 +120,23 @@ const G: [usize; 64] = [
     8, 15, 6, 13, 4, 11, 2, 9,
 ];
 
-/// `m[G[i]] + K[i]` for every step, computed ahead of the rounds.
+/// `m[G[i]] + K[i]` for the 16 steps from step `t` on, computed ahead of their
+/// round (`m` is the block as little-endian words).
 ///
 /// Kept out of line on purpose: inlined, LLVM re-associates each step's
 /// `a + K + m + f` sum so that the constant `K` is added *after* the round
 /// function — back onto the serial dependency chain (see `compress`).
 #[inline(never)]
-fn schedule(block: &[u8; 64]) -> [u32; 64] {
-    let m = block_words_le(block);
-    let mut mk = [0u32; 64];
-    for i in 0..64 {
-        mk[i] = m[G[i]].wrapping_add(K[i]);
+fn schedule(block: &[u8; 64], t: usize, mk: &mut [u32; 16]) {
+    let (m, _) = block.as_chunks::<4>();
+    for ((mk, g), k) in mk.iter_mut().zip(&G[t..t + 16]).zip(&K[t..t + 16]) {
+        *mk = u32::from_le_bytes(m[*g % 16]).wrapping_add(*k);
     }
-    mk
 }
 
-pub(super) fn compress(state: &mut [u32; 4], block: &[u8; 64]) {
-    let mk = schedule(block);
+pub(super) fn compress(state: &mut [u32; 4], block: &[u8; 64], w: &mut Schedule<u32, 16>) {
+    // `m[G[i]] + K[i]` for the current round's 16 steps.
+    let mk = w.get();
     let [mut a, mut b, mut c, mut d] = *state;
 
     // Step `i`: `a = b + rotl(a + f(b, c, d) + K[i] + m[g], S[i])`. Instead of
@@ -153,7 +154,7 @@ pub(super) fn compress(state: &mut [u32; 4], block: &[u8; 64]) {
     // Together with the additive `G` this measured ~810 -> ~995 MB/s.
     macro_rules! step {
         ($a:ident, $b:ident, $c:ident, $d:ident, $f:ident, $i:expr) => {
-            let early = $a.wrapping_add(mk[$i]);
+            let early = $a.wrapping_add(mk[$i % 16]);
             $a = $b.wrapping_add(early.wrapping_add($f!($b, $c, $d)).rotate_left(S[$i]));
         };
     }
@@ -166,21 +167,25 @@ pub(super) fn compress(state: &mut [u32; 4], block: &[u8; 64]) {
         };
     }
     // Round 1.
+    schedule(block, 0, mk);
     r4!(f1, 0);
     r4!(f1, 4);
     r4!(f1, 8);
     r4!(f1, 12);
     // Round 2.
+    schedule(block, 16, mk);
     r4!(f2, 16);
     r4!(f2, 20);
     r4!(f2, 24);
     r4!(f2, 28);
     // Round 3.
+    schedule(block, 32, mk);
     r4!(f3, 32);
     r4!(f3, 36);
     r4!(f3, 40);
     r4!(f3, 44);
     // Round 4.
+    schedule(block, 48, mk);
     r4!(f4, 48);
     r4!(f4, 52);
     r4!(f4, 56);
@@ -195,7 +200,7 @@ pub(super) fn compress(state: &mut [u32; 4], block: &[u8; 64]) {
 /// The MD5 hash function.
 #[derive(Clone)]
 pub struct Md5 {
-    state: MdState<4>,
+    state: MdState<4, 16>,
 }
 
 impl Digest for Md5 {

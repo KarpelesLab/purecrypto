@@ -2,6 +2,9 @@
 
 use super::Digest;
 
+/// The expanded message schedule `W[0..64]` of [`compress256_soft_with`].
+type Schedule = super::zeroize::Schedule<u32, 64>;
+
 /// SHA-256 initial hash value.
 pub(crate) const H256: [u32; 8] = [
     0x6a09_e667,
@@ -120,6 +123,7 @@ impl State256 {
 
     fn update(&mut self, mut data: &[u8]) {
         self.msg_len = self.msg_len.wrapping_add(data.len() as u64);
+        let mut w = Schedule::new();
 
         // Top up a partially filled block first.
         if self.block_len > 0 {
@@ -128,7 +132,7 @@ impl State256 {
             self.block_len += take;
             data = &data[take..];
             if self.block_len == 64 {
-                compress256(&mut self.h, &self.block);
+                compress256_with(&mut self.h, &self.block, &mut w);
                 self.block_len = 0;
             }
         }
@@ -137,7 +141,7 @@ impl State256 {
         // hardware backend keeps the state register-resident across them.
         let full = data.len() & !63;
         if full > 0 {
-            compress256_blocks(&mut self.h, &data[..full]);
+            compress256_blocks(&mut self.h, &data[..full], &mut w);
             data = &data[full..];
         }
 
@@ -196,13 +200,14 @@ impl State256 {
             return false;
         }
         let len = ((64 + N as u64) * 8).to_be_bytes();
+        let mut w = Schedule::new();
         super::hmac::hmac_iterate_with(
             (&self.h, &outer.h),
             &len,
             u,
             acc,
             rounds,
-            compress256,
+            |h, block| compress256_with(h, block, &mut w),
             |h, out| {
                 for (o, w) in out.chunks_mut(4).zip(h.iter()) {
                     o.copy_from_slice(&w.to_be_bytes()[..o.len()]);
@@ -220,12 +225,13 @@ impl State256 {
         {
             return None;
         }
+        let mut w = Schedule::new();
         super::hmac::hmac_short_with::<_, 64, N>(
             (&self.h, &outer.h),
             &self.block[..self.block_len],
             parts,
             55,
-            compress256,
+            |h, block| compress256_with(h, block, &mut w),
             |h, out| {
                 for (o, w) in out.chunks_mut(4).zip(h.iter()) {
                     o.copy_from_slice(&w.to_be_bytes()[..o.len()]);
@@ -238,6 +244,7 @@ impl State256 {
     /// Applies SHA-2 padding and returns the final state words.
     fn finalize(mut self) -> [u32; 8] {
         let bit_len = self.msg_len.wrapping_mul(8);
+        let mut w = Schedule::new();
 
         let mut i = self.block_len;
         self.block[i] = 0x80;
@@ -250,7 +257,7 @@ impl State256 {
                 self.block[i] = 0;
                 i += 1;
             }
-            compress256(&mut self.h, &self.block);
+            compress256_with(&mut self.h, &self.block, &mut w);
             i = 0;
         }
         while i < 56 {
@@ -258,7 +265,7 @@ impl State256 {
             i += 1;
         }
         self.block[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        compress256(&mut self.h, &self.block);
+        compress256_with(&mut self.h, &self.block, &mut w);
 
         // `self` is consumed here and has no `Drop`; the partial block still
         // holds the tail of the message (possibly key material when used
@@ -287,6 +294,16 @@ const fn rotr(x: u32, n: u32) -> u32 {
 /// Dispatches to the hardware SHA-256 extension (SHA-NI on x86_64, `sha2` on
 /// aarch64) when the CPU supports it, falling back to the portable software path
 /// otherwise. Both produce identical state and are constant-time.
+///
+/// Standalone form of [`compress256_with`] for callers without a schedule
+/// buffer of their own; the one it uses is wiped before it returns.
+#[inline]
+pub(crate) fn compress256(h: &mut [u32; 8], block: &[u8; 64]) {
+    compress256_with(h, block, &mut Schedule::new());
+}
+
+/// [`compress256`] on a schedule buffer `w` that the caller owns, reuses from
+/// block to block and wipes at the end (see [`super::zeroize::Schedule`]).
 #[inline]
 #[cfg_attr(
     any(
@@ -295,7 +312,7 @@ const fn rotr(x: u32, n: u32) -> u32 {
     ),
     allow(unsafe_code)
 )]
-pub(crate) fn compress256(h: &mut [u32; 8], block: &[u8; 64]) {
+fn compress256_with(h: &mut [u32; 8], block: &[u8; 64], w: &mut Schedule) {
     #[cfg(any(
         all(target_arch = "x86_64", target_feature = "sse2"),
         all(target_arch = "aarch64", any(feature = "std", target_feature = "sha2"))
@@ -305,7 +322,7 @@ pub(crate) fn compress256(h: &mut [u32; 8], block: &[u8; 64]) {
         unsafe { super::sha_hw::compress256(h, block) };
         return;
     }
-    compress256_soft(h, block);
+    compress256_soft_with(h, block, w.get());
 }
 
 /// Compresses `data` (a whole number of 64-byte blocks) into the state.
@@ -313,7 +330,7 @@ pub(crate) fn compress256(h: &mut [u32; 8], block: &[u8; 64]) {
 /// Dispatches the entire run to the hardware backend in a single call when
 /// available — the backend keeps the state in registers across all blocks,
 /// avoiding the per-block spill/reload of repeated [`compress256`] calls — and
-/// otherwise loops the software compression.
+/// otherwise loops the software compression over the caller's schedule buffer.
 #[inline]
 #[cfg_attr(
     any(
@@ -322,7 +339,7 @@ pub(crate) fn compress256(h: &mut [u32; 8], block: &[u8; 64]) {
     ),
     allow(unsafe_code)
 )]
-fn compress256_blocks(h: &mut [u32; 8], data: &[u8]) {
+fn compress256_blocks(h: &mut [u32; 8], data: &[u8], w: &mut Schedule) {
     debug_assert!(data.len().is_multiple_of(64));
     #[cfg(any(
         all(target_arch = "x86_64", target_feature = "sse2"),
@@ -333,15 +350,27 @@ fn compress256_blocks(h: &mut [u32; 8], data: &[u8]) {
         unsafe { super::sha_hw::compress256_blocks(h, data) };
         return;
     }
+    let w = w.get();
     for block in data.chunks_exact(64) {
-        compress256_soft(h, block.try_into().unwrap());
+        compress256_soft_with(h, block.try_into().unwrap(), w);
     }
 }
 
-/// Portable software SHA-256 compression (the constant-time fallback).
+/// Portable software SHA-256 compression (the constant-time fallback), with a
+/// schedule buffer of its own, wiped before it returns.
 #[inline]
+// Used by the hash-based signatures (LMS, XMSS, SLH-DSA) and the tests.
+#[allow(dead_code)]
 pub(crate) fn compress256_soft(h: &mut [u32; 8], block: &[u8; 64]) {
-    let mut w = [0u32; 64];
+    let mut w = Schedule::new();
+    compress256_soft_with(h, block, w.get());
+}
+
+/// [`compress256_soft`] on the caller's schedule buffer. All of `w` is
+/// overwritten — its first 16 words with the message block itself — and left
+/// for the caller to wipe.
+#[inline]
+fn compress256_soft_with(h: &mut [u32; 8], block: &[u8; 64], w: &mut [u32; 64]) {
     for (word, chunk) in w.iter_mut().zip(block.chunks_exact(4)) {
         *word = u32::from_be_bytes(chunk.try_into().unwrap());
     }
@@ -601,6 +630,9 @@ mod tests {
         // run of N blocks must equal looping `compress256_soft` block-by-block,
         // from an arbitrary (non-IV) start state. Directly pins the cross-block
         // Davies-Meyer feed-forward in the multi-block path.
+        // The schedule buffer starts out dirty and is reused, as in `update`: no
+        // block may depend on what it holds.
+        let mut w = [0xa5a5_5a5au32; 64];
         for nblocks in [1usize, 2, 5, 16] {
             let mut start = H256;
             for v in start.iter_mut() {
@@ -615,7 +647,7 @@ mod tests {
             unsafe { super::super::sha_hw::compress256_blocks(&mut h_hw, &blocks) };
             let mut h_sw = start;
             for chunk in blocks.chunks_exact(64) {
-                compress256_soft(&mut h_sw, chunk.try_into().unwrap());
+                compress256_soft_with(&mut h_sw, chunk.try_into().unwrap(), &mut w);
             }
             assert_eq!(h_hw, h_sw, "multi-block HW/soft mismatch (n={nblocks})");
         }

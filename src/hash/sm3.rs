@@ -5,6 +5,7 @@
 
 use super::Digest;
 use super::block::{MdState, words_to_bytes_be};
+use super::zeroize::Schedule;
 
 const IV: [u32; 8] = [
     0x7380_166f,
@@ -48,9 +49,9 @@ macro_rules! gg1 {
 const T0: u32 = 0x79cc_4519;
 const T1: u32 = 0x7a87_9d8a;
 
-pub(super) fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+pub(super) fn compress(state: &mut [u32; 8], block: &[u8; 64], w: &mut Schedule<u32, 68>) {
     // Message expansion: W[0..68], W'[j] = W[j] ^ W[j+4].
-    let mut w = [0u32; 68];
+    let w = w.get();
     for (word, chunk) in w.iter_mut().take(16).zip(block.chunks_exact(4)) {
         *word = u32::from_be_bytes(chunk.try_into().unwrap());
     }
@@ -132,7 +133,7 @@ pub(super) fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
 /// The SM3 hash function.
 #[derive(Clone)]
 pub struct Sm3 {
-    state: MdState<8>,
+    state: MdState<8, 68>,
 }
 
 impl Digest for Sm3 {

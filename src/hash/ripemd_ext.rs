@@ -13,7 +13,8 @@
 //! table lookups.
 
 use super::Digest;
-use super::block::{MdState, block_words_le, words_to_bytes_le};
+use super::block::{MdState, load_words_le, words_to_bytes_le};
+use super::zeroize::Schedule;
 
 const IV_L: [u32; 5] = [
     0x6745_2301,
@@ -152,11 +153,12 @@ fn lines5(l: &mut [u32; 5], r: &mut [u32; 5], x: &[u32; 16], swap: bool) {
     }
 }
 
-fn compress128(state: &mut [u32; 4], block: &[u8; 64]) {
-    let x = block_words_le(block);
+fn compress128(state: &mut [u32; 4], block: &[u8; 64], w: &mut Schedule<u32, 16>) {
+    let x = w.get();
+    load_words_le(block, x);
     let mut l = *state;
     let mut r = *state;
-    lines4(&mut l, &mut r, &x, false);
+    lines4(&mut l, &mut r, x, false);
     let t = state[1].wrapping_add(l[2]).wrapping_add(r[3]);
     state[1] = state[2].wrapping_add(l[3]).wrapping_add(r[0]);
     state[2] = state[3].wrapping_add(l[0]).wrapping_add(r[1]);
@@ -164,22 +166,24 @@ fn compress128(state: &mut [u32; 4], block: &[u8; 64]) {
     state[0] = t;
 }
 
-fn compress256(state: &mut [u32; 8], block: &[u8; 64]) {
-    let x = block_words_le(block);
+fn compress256(state: &mut [u32; 8], block: &[u8; 64], w: &mut Schedule<u32, 16>) {
+    let x = w.get();
+    load_words_le(block, x);
     let mut l: [u32; 4] = state[..4].try_into().unwrap();
     let mut r: [u32; 4] = state[4..].try_into().unwrap();
-    lines4(&mut l, &mut r, &x, true);
+    lines4(&mut l, &mut r, x, true);
     for i in 0..4 {
         state[i] = state[i].wrapping_add(l[i]);
         state[i + 4] = state[i + 4].wrapping_add(r[i]);
     }
 }
 
-fn compress320(state: &mut [u32; 10], block: &[u8; 64]) {
-    let x = block_words_le(block);
+fn compress320(state: &mut [u32; 10], block: &[u8; 64], w: &mut Schedule<u32, 16>) {
+    let x = w.get();
+    load_words_le(block, x);
     let mut l: [u32; 5] = state[..5].try_into().unwrap();
     let mut r: [u32; 5] = state[5..].try_into().unwrap();
-    lines5(&mut l, &mut r, &x, true);
+    lines5(&mut l, &mut r, x, true);
     for i in 0..5 {
         state[i] = state[i].wrapping_add(l[i]);
         state[i + 5] = state[i + 5].wrapping_add(r[i]);
@@ -191,7 +195,7 @@ macro_rules! ripemd {
         $(#[$doc])*
         #[derive(Clone)]
         pub struct $name {
-            state: MdState<$words>,
+            state: MdState<$words, 16>,
         }
 
         impl Digest for $name {

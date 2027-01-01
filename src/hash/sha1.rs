@@ -6,6 +6,10 @@
 
 use super::Digest;
 use super::block::{MdState, words_to_bytes_be};
+use super::zeroize::settle;
+
+/// The 16-word message-schedule ring of [`compress_soft`].
+type Schedule = super::zeroize::Schedule<u32, 16>;
 
 const IV: [u32; 5] = [
     0x6745_2301,
@@ -24,6 +28,9 @@ pub(crate) const K1: [u32; 4] = [0x5a82_7999, 0x6ed9_eba1, 0x8f1b_bcdc, 0xca62_c
 /// Dispatches to the hardware SHA-1 instructions (SHA-NI on x86_64, `sha2` on
 /// aarch64) when the CPU supports them, falling back to the portable software
 /// path otherwise. Both produce identical state and are constant-time.
+///
+/// `w` is the software path's message schedule, which the caller owns, reuses
+/// from block to block and wipes at the end (see [`super::zeroize::Schedule`]).
 #[inline]
 #[cfg_attr(
     any(
@@ -32,7 +39,7 @@ pub(crate) const K1: [u32; 4] = [0x5a82_7999, 0x6ed9_eba1, 0x8f1b_bcdc, 0xca62_c
     ),
     allow(unsafe_code)
 )]
-pub(super) fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
+pub(super) fn compress(state: &mut [u32; 5], block: &[u8; 64], w: &mut Schedule) {
     #[cfg(any(
         all(target_arch = "x86_64", target_feature = "sse2"),
         all(target_arch = "aarch64", any(feature = "std", target_feature = "sha2"))
@@ -42,7 +49,7 @@ pub(super) fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
         unsafe { super::sha_hw::compress_sha1(state, block) };
         return;
     }
-    compress_soft(state, block);
+    compress_soft(state, block, w.get());
 }
 
 /// Compresses `data` (a whole number of 64-byte blocks) into the state.
@@ -59,7 +66,7 @@ pub(super) fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
     ),
     allow(unsafe_code)
 )]
-fn compress_blocks(state: &mut [u32; 5], data: &[u8]) {
+fn compress_blocks(state: &mut [u32; 5], data: &[u8], w: &mut Schedule) {
     debug_assert!(data.len().is_multiple_of(64));
     #[cfg(any(
         all(target_arch = "x86_64", target_feature = "sse2"),
@@ -70,24 +77,36 @@ fn compress_blocks(state: &mut [u32; 5], data: &[u8]) {
         unsafe { super::sha_hw::compress_sha1_blocks(state, data) };
         return;
     }
+    let w = w.get();
     for block in data.chunks_exact(64) {
-        compress_soft(state, block.try_into().unwrap());
+        compress_soft(state, block.try_into().unwrap(), w);
     }
 }
 
-/// Portable software SHA-1 compression (the constant-time fallback).
-fn compress_soft(state: &mut [u32; 5], block: &[u8; 64]) {
-    let mut w = [0u32; 80];
-    for (word, chunk) in w.iter_mut().take(16).zip(block.chunks_exact(4)) {
-        *word = u32::from_be_bytes(chunk.try_into().unwrap());
+/// The schedule word `W[i]` of round `i`, computed just ahead of its use: for
+/// `i >= 16` it first replaces `W[i - 16]` in the ring. Only ever called with
+/// a constant `i`, in order.
+#[inline(always)]
+fn word(w: &mut [u32; 16], i: usize) -> u32 {
+    if i >= 16 {
+        w[i % 16] =
+            (w[(i + 13) % 16] ^ w[(i + 8) % 16] ^ w[(i + 2) % 16] ^ w[i % 16]).rotate_left(1);
     }
-    for i in 16..80 {
-        w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+    w[i % 16]
+}
+
+/// Portable software SHA-1 compression (the constant-time fallback).
+///
+/// The schedule ring is the caller's `w`: all of it is overwritten, first with
+/// the message block itself, and left for the caller to wipe.
+fn compress_soft(state: &mut [u32; 5], block: &[u8; 64], w: &mut [u32; 16]) {
+    for (word, chunk) in w.iter_mut().zip(block.chunks_exact(4)) {
+        *word = u32::from_be_bytes(chunk.try_into().unwrap());
     }
 
     let [mut a, mut b, mut c, mut d, mut e] = *state;
 
-    // Round `i`: `t = rotl(a, 5) + f(b, c, d) + e + k + w[i]`, then
+    // Round `i`: `t = rotl(a, 5) + f(b, c, d) + e + k + W[i]`, then
     // `(a, b, c, d, e) = (t, a, rotl(b, 30), c, d)`. The new `a` is written
     // over the old `e`, `b` is rotated in place, and the next round is called
     // with the names rotated `(a, b, c, d, e) -> (e, a, b, c, d)`; five rounds
@@ -101,7 +120,7 @@ fn compress_soft(state: &mut [u32; 5], block: &[u8; 64]) {
                 .wrapping_add($f!($b, $c, $d))
                 .wrapping_add($e)
                 .wrapping_add($k)
-                .wrapping_add(w[$i]);
+                .wrapping_add(word(w, $i));
             $b = $b.rotate_left(30);
         };
     }
@@ -116,8 +135,10 @@ fn compress_soft(state: &mut [u32; 5], block: &[u8; 64]) {
     }
     macro_rules! stage {
         ($f:ident, $k:expr, $i:expr) => {
+            settle(w);
             round5!($f, $k, $i);
             round5!($f, $k, $i + 5);
+            settle(w);
             round5!($f, $k, $i + 10);
             round5!($f, $k, $i + 15);
         };
@@ -153,7 +174,7 @@ fn compress_soft(state: &mut [u32; 5], block: &[u8; 64]) {
 /// The SHA-1 hash function.
 #[derive(Clone)]
 pub struct Sha1 {
-    state: MdState<5>,
+    state: MdState<5, 16>,
 }
 
 impl Digest for Sha1 {
@@ -254,6 +275,9 @@ mod tests {
             s ^= s << 17;
             s
         };
+        // The schedule ring starts out dirty and is reused, as in `update`: no
+        // block may depend on what it holds.
+        let mut w = [0xa5a5_5a5au32; 16];
         for _ in 0..2000 {
             let mut h_sw = IV;
             for (j, v) in h_sw.iter_mut().enumerate() {
@@ -269,7 +293,7 @@ mod tests {
             }
             let mut a = h_sw;
             let mut b = h_hw;
-            compress_soft(&mut a, &block);
+            compress_soft(&mut a, &block, &mut w);
             // SAFETY: the `sha1_supported()` check above returned early.
             unsafe { super::super::sha_hw::compress_sha1(&mut b, &block) };
             assert_eq!(a, b, "HW/soft mismatch");
@@ -293,7 +317,7 @@ mod tests {
             unsafe { super::super::sha_hw::compress_sha1_blocks(&mut h_hw, &blocks) };
             let mut h_sw = start;
             for chunk in blocks.chunks_exact(64) {
-                compress_soft(&mut h_sw, chunk.try_into().unwrap());
+                compress_soft(&mut h_sw, chunk.try_into().unwrap(), &mut w);
             }
             assert_eq!(h_hw, h_sw, "multi-block HW/soft mismatch (n={nblocks})");
         }
@@ -312,7 +336,7 @@ mod tests {
         }
         buf.extend_from_slice(&bitlen.to_be_bytes());
         for chunk in buf.chunks_exact(64) {
-            compress_soft(&mut h, chunk.try_into().unwrap());
+            compress_soft(&mut h, chunk.try_into().unwrap(), &mut w);
         }
         let mut soft = [0u8; 20];
         for (o, w) in soft.chunks_exact_mut(4).zip(h.iter()) {
