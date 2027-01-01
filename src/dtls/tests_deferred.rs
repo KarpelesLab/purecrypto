@@ -571,6 +571,39 @@ fn old_epoch_records_rejected_after_grace_window_13() {
     app_data_round_trip(&mut client, &mut server);
 }
 
+/// The key schedule (the master secret) and the handshake traffic secrets
+/// are only kept until the last derivation that needs them, in both roles:
+/// with them, a memory image of a long-lived connection would open all of
+/// its recorded traffic, key updates notwithstanding. What remains is
+/// enough for the exporter, tickets and key updates.
+#[test]
+fn handshake_secrets_do_not_outlive_the_handshake_13() {
+    let (server_cfg, cert) = server13_cfg();
+    let mut client = client13(small_client13_cfg(&cert), b"hs-secrets-client");
+    let server_cfg = server_cfg
+        .with_no_cookie()
+        .with_ticket_key([0x5a; 32])
+        .with_verification_time(crate::x509::Time::utc(2026, 6, 1, 0, 0, 0));
+    let mut server = server13(server_cfg, b"hs-secrets-server");
+    for dg in &client.pop_outbound_datagrams() {
+        server.feed_datagram(dg).unwrap();
+    }
+    assert!(server.holds_handshake_secrets_for_test());
+    assert!(pump13(&mut client, &mut server));
+    assert!(!server.holds_handshake_secrets_for_test());
+    assert!(!client.holds_handshake_secrets_for_test());
+
+    assert!(client.take_session().is_some(), "the ticket was issued");
+    let (mut ours, mut theirs) = ([0u8; 32], [0u8; 32]);
+    client.tls_exporter(b"label", b"", &mut ours).unwrap();
+    server.tls_exporter(b"label", b"", &mut theirs).unwrap();
+    assert_eq!(ours, theirs);
+    client.request_key_update(true).unwrap();
+    assert!(pump13(&mut client, &mut server));
+    assert_eq!((client.write_epoch(), server.write_epoch()), (4, 4));
+    app_data_round_trip(&mut client, &mut server);
+}
+
 /// A NewSessionTicket from the server is accepted (no resumption store:
 /// discarded) and acknowledged, so the server's retransmit timer clears.
 #[test]

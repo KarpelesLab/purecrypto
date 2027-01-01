@@ -468,9 +468,12 @@ pub struct DtlsClientConnection13 {
 
     /// Transcript hash carried through the handshake.
     transcript: Transcript,
-    /// `KeySchedule` carried through Early → Handshake → Master.
+    /// `KeySchedule` carried through Early → Handshake → Master, and the
+    /// handshake traffic secrets: dropped, and so wiped, once our Finished
+    /// is out. The application traffic secrets follow from the master
+    /// secret, so keeping it would undo what a KeyUpdate is for — that a
+    /// later memory compromise does not reach earlier epochs.
     ks: Option<KeySchedule>,
-    /// Cached secrets for record-layer keying.
     client_hs_secret: Option<Secret>,
     server_hs_secret: Option<Secret>,
     client_app_secret: Option<Secret>,
@@ -2799,11 +2802,15 @@ impl DtlsClientConnection13 {
         // `resumption_master_secret` over Hash(CH..client Finished) (RFC
         // 8446 §7.1): the PSK of every ticket the server sends later is
         // expanded from it. That is the last transcript hash needed; seal
-        // the transcript so post-handshake messages cannot grow it.
+        // the transcript so post-handshake messages cannot grow it. It is
+        // also the last derivation from the key schedule and the handshake
+        // traffic secrets (see `Self::ks`).
         let th_rms = self.transcript.current_hash();
-        if let Some(ks) = self.ks.as_ref() {
+        if let Some(ks) = self.ks.take() {
             self.rms = Some(ks.resumption_master_secret(th_rms.as_slice()));
         }
+        self.client_hs_secret = None;
+        self.server_hs_secret = None;
         self.transcript.seal();
 
         // Swap in application keys. The handshake write context is
@@ -2875,6 +2882,13 @@ impl DtlsClientConnection13 {
             || !self.ffdhe.is_empty()
             || self.mlkem_seeds.d != [0; 32]
             || self.ffdhe_seed.iter().any(|&b| b != 0)
+    }
+
+    /// Test-only: whether the key schedule or a handshake traffic secret is
+    /// still held.
+    #[cfg(test)]
+    pub(crate) fn holds_handshake_secrets_for_test(&self) -> bool {
+        self.ks.is_some() || self.client_hs_secret.is_some() || self.server_hs_secret.is_some()
     }
 
     /// The ML-KEM-768 decapsulation key, expanded from its seeds on first

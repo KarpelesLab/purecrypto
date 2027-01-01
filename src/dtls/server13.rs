@@ -454,17 +454,15 @@ pub struct DtlsServerConnection13<R: RngCore> {
     /// clock.
     key_update_window_start: Duration,
 
-    /// Ephemeral X25519 key (kept across the handshake for keylog
-    /// correlation; the shared secret is derived inline). Unused once we
-    /// pick a non-X25519 group, but retained for symmetry with the wider
-    /// connection state.
-    #[allow(dead_code)]
-    x25519: Option<X25519PrivateKey>,
-
     client_random: Option<Random>,
     server_random: Option<Random>,
 
     transcript: Transcript,
+    /// The key schedule (at the master secret once our flight is out) and
+    /// the handshake traffic secrets: dropped, and so wiped, at the client's
+    /// Finished. The application traffic secrets follow from the master
+    /// secret, so keeping it would undo what a KeyUpdate is for — that a
+    /// later memory compromise does not reach earlier epochs.
     ks: Option<KeySchedule>,
     client_hs_secret: Option<crate::tls::crypto::Secret>,
     server_hs_secret: Option<crate::tls::crypto::Secret>,
@@ -584,9 +582,6 @@ pub struct DtlsServerConnection13<R: RngCore> {
     /// Accepted early data, quarantined from the 1-RTT plaintext (it is
     /// replayable, RFC 8446 §8) — see [`Self::take_early_data`].
     early_in: Vec<u8>,
-    /// `resumption_master_secret` (RFC 8446 §7.1), from the client's
-    /// Finished; seeds every ticket this connection issues.
-    rms: Option<Secret>,
     /// The client identity a resumed ticket carried, with when it was
     /// verified (`TicketPlaintext::client_auth_secs`): re-embedded in the
     /// ticket this connection issues so a chain of resumptions keeps
@@ -640,7 +635,6 @@ impl<R: RngCore> DtlsServerConnection13<R> {
             key_update_pending: false,
             key_updates_received: 0,
             key_update_window_start: Duration::from_secs(0),
-            x25519: None,
             client_random: None,
             server_random: None,
             transcript: t,
@@ -690,7 +684,6 @@ impl<R: RngCore> DtlsServerConnection13<R> {
             early_read: None,
             early_data_remaining: 0,
             early_in: Vec::new(),
-            rms: None,
             resumed_client_leaf: None,
             resumed_client_auth_secs: None,
         }
@@ -3100,12 +3093,20 @@ impl<R: RngCore> DtlsServerConnection13<R> {
         self.transcript.update(raw);
 
         // `resumption_master_secret` over Hash(CH..client Finished) (RFC
-        // 8446 §7.1): seeds the PSK of every ticket this connection issues.
-        // Taken before the transcript is sealed below.
-        if let Some(ks) = self.ks.as_ref() {
+        // 8446 §7.1): seeds the PSK of the one ticket this connection
+        // issues, below; not kept beyond that.
+        let rms = if self.tickets_available() {
+            let ks = self.ks.as_ref().ok_or(Error::InappropriateState)?;
             let th_rms = self.transcript.current_hash();
-            self.rms = Some(ks.resumption_master_secret(th_rms.as_slice()));
-        }
+            Some(ks.resumption_master_secret(th_rms.as_slice()))
+        } else {
+            None
+        };
+        // That was the last derivation from the key schedule and the
+        // handshake traffic secrets (see `Self::ks`).
+        self.ks = None;
+        self.client_hs_secret = None;
+        self.server_hs_secret = None;
         // The 0-RTT window is over: no more epoch-1 records (RFC 9147 §5.6).
         self.early_read = None;
 
@@ -3137,27 +3138,27 @@ impl<R: RngCore> DtlsServerConnection13<R> {
         // the application keys — tracked by the retransmit machine so it is
         // resent until the client ACKs it (§7). It rides out in the same
         // drain as our ACK of the client's Finished.
-        if self.tickets_available() {
-            self.emit_session_ticket()?;
+        if let Some(rms) = rms {
+            self.emit_session_ticket(&rms)?;
         }
         Ok(())
     }
 
     /// Emits one NewSessionTicket (RFC 8446 §4.6.1) under the application
-    /// keys: `nonce ‖ AES-256-GCM(seal_key, nonce, plaintext)`, the
+    /// keys, from the connection's `resumption_master_secret` `rms`:
+    /// `nonce ‖ AES-256-GCM(seal_key, nonce, plaintext)`, the
     /// plaintext carrying the resumption PSK, the negotiated suite, the
     /// issuing ALPN, this connection's transport address (so the resumed
     /// handshake may skip the cookie, RFC 9147 §5.1) and — once the DTLS
     /// servers authenticate clients — the client identity. Sealed under the
     /// DTLS 1.3 associated data, so a TLS listener sharing the key cannot
     /// open it, and the PSK is expanded under the `"dtls13"` prefix.
-    fn emit_session_ticket(&mut self) -> Result<(), Error> {
+    fn emit_session_ticket(&mut self, rms: &Secret) -> Result<(), Error> {
         let key = self.ticket_seal_key().ok_or(Error::InappropriateState)?;
         let Some(creation) = self.ticket_now() else {
             return Ok(());
         };
         let suite = self.suite.ok_or(Error::InappropriateState)?;
-        let rms = self.rms.clone().ok_or(Error::InappropriateState)?;
 
         let mut ticket_nonce = [0u8; 4];
         self.rng.fill_bytes(&mut ticket_nonce);
@@ -3166,7 +3167,7 @@ impl<R: RngCore> DtlsServerConnection13<R> {
         psk_from_resumption_with(
             LabelPrefix::Dtls13,
             suite.hash,
-            &rms,
+            rms,
             &ticket_nonce,
             &mut psk,
         );
@@ -3455,6 +3456,13 @@ impl<R: RngCore> DtlsServerConnection13<R> {
         }
     }
 
+    /// Test-only: whether the key schedule or a handshake traffic secret is
+    /// still held.
+    #[cfg(test)]
+    pub(crate) fn holds_handshake_secrets_for_test(&self) -> bool {
+        self.ks.is_some() || self.client_hs_secret.is_some() || self.server_hs_secret.is_some()
+    }
+
     /// Test-only: the bytes held by the post-cookie reassembler.
     #[cfg(test)]
     pub(crate) fn reassembler_buffered_bytes_for_test(&self) -> usize {
@@ -3556,7 +3564,6 @@ impl<R: RngCore> DtlsServerConnection13<R> {
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::IllegalParameter)?;
                 let pk = sk.public_key().to_vec();
-                self.x25519 = Some(sk);
                 let out = ss.to_vec();
                 crate::tls::conn::wipe(&mut ss);
                 Ok((pk, out))
