@@ -130,6 +130,7 @@ where
     S: ::mio::event::Source + Read + Write,
 {
     let _ = (sock_token, signer_token);
+    let mut buf = [0u8; 16 * 1024];
     loop {
         match conn.drive().map_err(ioerr)? {
             Step::Complete => return Ok(()),
@@ -149,37 +150,26 @@ where
                 }
             }
             Step::WantRead => {
-                // Drain the socket to EWOULDBLOCK before blocking: mio is
-                // edge-triggered, so the readiness edge is only re-armed once a
-                // read returns WouldBlock. Reading just once and then polling
-                // would lose the next edge and hang.
-                let mut buf = [0u8; 16 * 1024];
-                let mut progressed = false;
-                loop {
-                    match sock.read(&mut buf) {
-                        Ok(0) => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "peer closed during handshake",
-                            ));
-                        }
-                        Ok(n) => {
-                            let mut fed = 0;
-                            while fed < n {
-                                fed += conn.feed(&buf[fed..n]).map_err(ioerr)?;
-                            }
-                            progressed = true;
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                        Err(e) => return Err(e),
+                // Drive again after every successful read. The final flight
+                // can already include application data and close_notify,
+                // with a transport EOF immediately behind it. Only block
+                // after WouldBlock so the edge-triggered poll stays armed.
+                match sock.read(&mut buf) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "peer closed during handshake",
+                        ));
                     }
-                }
-                // Nothing was available: the edge is now armed, so block until
-                // the peer sends more, then re-drive. If we did read, fall
-                // straight back to drive() to consume it.
-                if !progressed {
-                    poll.poll(events, None)?;
+                    Ok(n) => {
+                        let mut fed = 0;
+                        while fed < n {
+                            fed += conn.feed(&buf[fed..n]).map_err(ioerr)?;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => poll.poll(events, None)?,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
                 }
             }
             Step::WantSigner(readiness) => {

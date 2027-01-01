@@ -51,6 +51,39 @@ fn client_config(leaf: Vec<u8>, sni: &str) -> Config {
         .build()
 }
 
+/// The final TLS flight, application data and a clean shutdown can all be
+/// waiting in the socket when the reactor first reports readability.
+#[cfg(unix)]
+#[test]
+fn final_flight_followed_by_eof() {
+    let (key, leaf) = server_identity(b"mio-final", "mio.example");
+    let cfg = Config::builder()
+        .tls_only()
+        .rng(Arc::new(OsRng))
+        .identity(vec![leaf.clone()], SigningKey::Ecdsa(key))
+        .build();
+    let mut client = Connection::client(&client_config(leaf, "mio.example")).unwrap();
+    let mut server = Connection::server(&cfg).unwrap();
+    server.feed(&client.pop().unwrap()).unwrap();
+    client.feed(&server.pop().unwrap()).unwrap();
+    assert!(!server.is_handshake_complete());
+    client.send(b"last message").unwrap();
+    client.close().unwrap();
+
+    let (mut sender, mut sock) = mio::net::UnixStream::pair().unwrap();
+    sender.write_all(&client.pop().unwrap()).unwrap();
+    sender.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut poll = Poll::new().unwrap();
+    drive_handshake(&mut server, &mut sock, &mut poll, SOCK, SIGNER).unwrap();
+    assert!(server.is_handshake_complete());
+    assert_eq!(server.recv().unwrap(), b"last message");
+    assert!(server.received_close_notify());
+
+    let mut fresh = Connection::server(&cfg).unwrap();
+    let err = drive_handshake(&mut fresh, &mut sock, &mut poll, SOCK, SIGNER).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+}
+
 /// Encrypt+send one application message over a non-blocking mio socket.
 fn pump_write<S: Source + Write>(
     conn: &mut Connection,
