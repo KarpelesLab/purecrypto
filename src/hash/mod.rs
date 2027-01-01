@@ -96,6 +96,8 @@ mod haval;
 mod hmac;
 mod k12;
 pub(crate) mod keccak;
+#[cfg(feature = "alloc")]
+mod multi;
 // Batched Keccak for the matrix / tree expansion of ML-KEM, ML-DSA and
 // SLH-DSA-SHAKE (x86_64), and for the KangarooTwelve / MarsupilamiFourteen
 // leaf pairs (aarch64, where it is always compiled with `std`).
@@ -168,6 +170,8 @@ pub(crate) use algorithm::impl_dyn_digest;
 pub use algorithm::{
     DynDigest, HashAlgorithm, HashOutput, Hasher, InvalidOutputLen, UnknownHashAlgorithm,
 };
+#[cfg(feature = "alloc")]
+pub use multi::MultiHasher;
 // `#[macro_export]` puts it at the crate root; re-export it here so it is
 // documented and importable alongside the enum it dispatches on.
 pub use crate::dispatch_digest;

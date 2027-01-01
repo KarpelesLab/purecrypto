@@ -321,7 +321,7 @@ selection is available where it helps:
 ```rust
 use purecrypto::hash::HashAlgorithm;
 
-// `HashAlgorithm` names every digest in the crate; `Hasher` holds the state
+// `HashAlgorithm` selects a fixed-size digest. `Hasher` holds the state
 // inline (no allocation) and implements `hash::DynDigest`.
 let alg: HashAlgorithm = "sha256".parse().unwrap();
 let mut h = alg.hasher();                 // also an io::Write / fmt::Write sink
@@ -329,6 +329,10 @@ h.update(b"a");
 h.update(b"bc");
 assert_eq!(format!("{}", h.finalize()).len(), 64);   // hex via Display
 ```
+
+With `alloc`, `hash::MultiHasher` accepts a slice of algorithms and computes
+all selected digests in one pass. It preserves their order and supports
+`std::io::copy` when `std` is enabled.
 
 ### Replacing `subtle` and `zeroize`
 

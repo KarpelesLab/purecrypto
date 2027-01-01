@@ -77,6 +77,8 @@ filename that starts with a dash, as in `purecrypto hash sha256 -- -report`.
 purecrypto hash -list                         # names and digest sizes for this build
 purecrypto hash sha256 file.txt
 printf abc | purecrypto hash sha3-256
+purecrypto hash sha256,sha3-512,blake3 file.txt
+purecrypto hash sha256 file.txt -verify "$expected"
 purecrypto hash shake256 file.txt -len 64 -binary -out digest.bin
 purecrypto hash k12 file.txt -custom 617070 -len 32
 ```
@@ -85,6 +87,17 @@ purecrypto hash k12 file.txt -custom 617070 -len 32
 The default output is one line of lowercase hexadecimal. Use `-binary`
 for raw bytes and `-out PATH` to write to a file. Input, XOF output and
 `rand` output use bounded buffers regardless of message or output size.
+
+Pass a comma-separated list of fixed-size algorithms from `HashAlgorithm`
+to read the input once and print one line per digest, in the requested order.
+Each line has the canonical name, two spaces and the hex digest. Duplicate
+algorithms, including alternate spellings of the same digest, are errors.
+Multi-digest output supports `-out` and uses the default 32 bytes for BLAKE3.
+
+For a single digest, `-verify HEX` checks the entire result, prints `OK`
+on success and exits nonzero on mismatch. For an XOF, use the same length
+and customization as the original. Verification requires a nonempty result
+and is exclusive with `-binary` and `-out`.
 
 `hash -list` includes the fixed-size digests in this build's
 [`HashAlgorithm` registry](../src/hash/algorithm.rs), plus Ascon-Hash256

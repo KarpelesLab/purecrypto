@@ -350,6 +350,52 @@ fn sum_handles_escaped_paths_and_unterminated_lines() {
 }
 
 #[test]
+fn hash_multiple_digests_once_and_verify() {
+    use purecrypto::hash::HashAlgorithm;
+    let input = vec![33; 150_000];
+    let (out, err, ok) = run_capture(&["dgst", "SHA-256,blake3,sha3-512", "-"], &input);
+    assert!(ok, "{err}");
+    let mut lines = out.lines();
+    for name in ["sha256", "blake3", "sha3-512"] {
+        let digest = HashAlgorithm::from_name(name).unwrap().digest(&input);
+        assert_eq!(lines.next().unwrap(), format!("{name}  {digest}"));
+        assert_eq!(
+            run(
+                &["hash", name, "-verify", &digest.to_string().to_uppercase()],
+                &input
+            ),
+            ("OK\n".into(), true)
+        );
+    }
+    assert_eq!(lines.next(), None);
+    for args in [
+        &["hash", "sha256,sha-256"][..],
+        &["hash", "sha256,", "-"],
+        &["hash", "sha256,shake128"],
+        &["hash", "sha256,blake3", "-binary"],
+        &["hash", "sha256,blake3", "-len", "32"],
+        &["hash", "sha256,blake3", "-verify", "00"],
+        &["hash", "sha256", "-verify", "00", "-binary"],
+        &["hash", "sha256", "-verify", "00", "-out", "-"],
+        &["hash", "sha256", "-verify", "00", "-verify", "00"],
+        &["hash", "sha256", "-verify", "00"],
+        &["hash", "sha256", "-verify", "invalid"],
+        &["hash", "shake256", "-len", "0", "-verify", ""],
+        &["hash", "shake256", "-len", "1073741824", "-verify", "00"],
+    ] {
+        let (out, err, ok) = run_capture(args, b"");
+        assert!(!ok && out.is_empty() && !err.is_empty(), "{args:?}");
+    }
+    for name in ["shake128", "k12", "blake3", "ascon-xof128"] {
+        let (digest, ok) = run(&["hash", name, "-len", "85"], b"abc");
+        assert!(ok);
+        let args = ["hash", name, "-len", "85", "-verify", digest.trim()];
+        assert_eq!(run(&args, b"abc"), ("OK\n".into(), true));
+        assert!(!run(&args, b"abd").1);
+    }
+}
+
+#[test]
 fn hash_streams_across_input_and_output_boundaries() {
     use purecrypto::hash::{self, ExtendableOutput};
     let dir = std::env::temp_dir().join(format!("pc_stream_{}", std::process::id()));
