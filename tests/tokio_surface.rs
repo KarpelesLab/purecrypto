@@ -151,6 +151,63 @@ async fn tls_stream_buffered_lines_alpn_and_key_updates() {
     }
 }
 
+/// TLSAPI-10: 0-RTT data the server accepted is kept apart from the ordinary
+/// stream, and reachable through it.
+#[tokio::test]
+async fn tls_stream_early_data() {
+    let (key, leaf) = server_identity(b"tokio-0rtt", "tokio.example");
+    let server_cfg = Config::builder()
+        .tls_only()
+        .rng(Arc::new(OsRng))
+        .identity(vec![leaf.clone()], SigningKey::Ecdsa(key))
+        .ticket_key([7; 32])
+        .max_early_data(4096)
+        .build();
+    let client_cfg = |session| {
+        let mut roots = RootCertStore::new();
+        roots.add_der(leaf.clone()).unwrap();
+        let b = Config::builder()
+            .tls_only()
+            .rng(Arc::new(OsRng))
+            .roots(roots)
+            .server_name("tokio.example");
+        match session {
+            Some(s) => b.resumption_session(s),
+            None => b,
+        }
+        .build()
+    };
+
+    // A first connection, for the session ticket.
+    let mut client = Connection::client(&client_cfg(None)).unwrap();
+    let mut server = Connection::server(&server_cfg).unwrap();
+    server.feed(&client.pop().unwrap()).unwrap();
+    client.feed(&server.pop().unwrap()).unwrap();
+    server.feed(&client.pop().unwrap()).unwrap();
+    client.feed(&server.pop().unwrap()).unwrap();
+    let session = client.take_session().expect("the server issued a ticket");
+
+    let mut client = Connection::client(&client_cfg(Some(session))).unwrap();
+    client.write_early_data(b"early").unwrap();
+    let server = Connection::server(&server_cfg).unwrap();
+    let (a, b) = tokio::io::duplex(16 * 1024);
+    let (client, server) = tokio::join!(
+        TlsStream::handshake(client, a),
+        TlsStream::handshake(server, b)
+    );
+    let (mut client, mut server) = (client.unwrap(), server.unwrap());
+    assert!(server.connection().early_data_accepted());
+    assert_eq!(server.take_early_data().unwrap(), b"early");
+    assert!(server.take_early_data().unwrap().is_empty());
+    assert!(client.take_early_data().unwrap().is_empty());
+
+    client.write_all(b"late").await.unwrap();
+    client.flush().await.unwrap();
+    let mut buf = [0u8; 16];
+    let n = server.read(&mut buf).await.unwrap();
+    assert_eq!(&buf[..n], b"late");
+}
+
 /// The device-signer path: the server identity is an external `PrivateKey`
 /// whose `SignOp` pends on a fd, so the async handshake must await it through
 /// `AsyncFd`. The "device" is a thread on the far end of a `UnixStream`.

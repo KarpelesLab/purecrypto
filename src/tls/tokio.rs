@@ -17,6 +17,7 @@
 //! connections manually with [`Connection::drive`](super::Connection::drive).
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker, ready};
 use std::io;
@@ -238,6 +239,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
     /// TLS 1.2 has no KeyUpdate and returns [`Error::InappropriateState`].
     pub fn request_key_update(&mut self) -> Result<(), Error> {
         self.conn.request_key_update()
+    }
+
+    /// Server: take the 0-RTT early data accepted during the handshake, all
+    /// of which has arrived by the time [`handshake`](Self::handshake)
+    /// returns. Empty when none was accepted, or once taken.
+    ///
+    /// Reads never return these bytes, because early data is **replayable by
+    /// an active attacker** (RFC 8446 §8): act on it only where doing so
+    /// twice is harmless. See [`Connection::take_early_data`]. A server that
+    /// enables [`max_early_data`](super::ConfigBuilder::max_early_data) must
+    /// call this, or a request its client sent as early data is lost.
+    pub fn take_early_data(&mut self) -> Result<Vec<u8>, Error> {
+        self.conn.take_early_data()
     }
 
     /// Borrow the transport, for example to inspect its peer address.
