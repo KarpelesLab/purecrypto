@@ -117,6 +117,12 @@ pub(crate) struct PathChallengeState {
     /// sending. `None` means the caller supplied no address information
     /// (the plain `feed_datagram` entrypoint), which matches any path.
     pending_response: Vec<([u8; 8], Option<SocketAddr>)>,
+    /// Peer-issued connection IDs that have been used toward an address
+    /// other than the path they are spares of — one whose probe we answered,
+    /// or one a migration to was given up: `(sequence number, address)`. RFC
+    /// 9000 §9.5 forbids sending with one connection ID to two addresses, so
+    /// each stays tied to the address recorded here.
+    cid_uses: Vec<(u64, SocketAddr)>,
 }
 
 /// Bound on either-direction in-flight challenges. Tiny by design — a
@@ -130,7 +136,25 @@ impl PathChallengeState {
             outstanding: Vec::new(),
             pending_challenge: Vec::new(),
             pending_response: Vec::new(),
+            cid_uses: Vec::new(),
         }
+    }
+
+    /// The address the peer-issued connection ID with sequence number `seq`
+    /// is tied to, if it has been used off the path in use (RFC 9000 §9.5).
+    pub(crate) fn cid_used_toward(&self, seq: u64) -> Option<SocketAddr> {
+        self.cid_uses
+            .iter()
+            .find(|(s, _)| *s == seq)
+            .map(|&(_, to)| to)
+    }
+
+    /// Ties the peer-issued connection ID with sequence number `seq` to
+    /// `to`. Records of sequence numbers `live` no longer knows are dropped
+    /// on the way, which bounds the list by the size of the peer's pool.
+    pub(crate) fn note_cid_use(&mut self, seq: u64, to: SocketAddr, live: impl Fn(u64) -> bool) {
+        self.cid_uses.retain(|(s, _)| *s != seq && live(*s));
+        self.cid_uses.push((seq, to));
     }
 
     /// Generates a fresh 8-byte challenge from `rng` and records it as
@@ -425,6 +449,24 @@ mod tests {
         p.retain_responses_for(Some(here));
         assert_eq!(p.pop_outbound_response(Some(here)), Some([0xe; 8]));
         assert!(!p.has_pending_response());
+    }
+
+    /// RFC 9000 §9.5 — a connection ID is tied to the address it was last
+    /// noted for, and records go away with the connection IDs they name.
+    #[test]
+    fn cid_uses_follow_the_pool() {
+        let to = |n: u8| SocketAddr::from(([192, 0, 2, n], 443));
+        let mut p = PathChallengeState::new();
+        assert_eq!(p.cid_used_toward(1), None);
+        p.note_cid_use(1, to(1), |_| true);
+        p.note_cid_use(2, to(2), |_| true);
+        p.note_cid_use(1, to(3), |_| true);
+        assert_eq!(p.cid_used_toward(1), Some(to(3)));
+        assert_eq!(p.cid_used_toward(2), Some(to(2)));
+        // Sequence 1 has been retired by the time 3 is used.
+        p.note_cid_use(3, to(4), |seq| seq != 1);
+        assert_eq!(p.cid_used_toward(1), None);
+        assert_eq!(p.cid_uses.len(), 2);
     }
 
     #[test]

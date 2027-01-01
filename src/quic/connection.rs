@@ -3684,22 +3684,87 @@ impl QuicConnection {
         Ok(target)
     }
 
+    /// The address the peer-issued connection ID `e`, not the one in use, has
+    /// been used toward, if any.
+    fn peer_cid_used_toward(&self, e: &CidEntry) -> Option<SocketAddr> {
+        match &self.migration {
+            Some(m) if m.prev_cid == e.cid => Some(m.prev_addr),
+            _ => self.path.cid_used_toward(e.sequence),
+        }
+    }
+
+    /// RFC 9000 §9.5: "an endpoint MUST NOT reuse a connection ID when
+    /// sending to more than one destination address." The spare peer-issued
+    /// connection ID `(sequence, CID)` to address `to` by: the one already
+    /// used toward `to`, else the first one never used at all. `None` when
+    /// every spare has been used toward some other address.
+    fn spare_peer_cid(&self, to: Option<SocketAddr>) -> Option<(u64, ConnectionId)> {
+        let pool = self.cid_remote.as_ref()?;
+        let in_use = self.endpoint.cids.peer;
+        let used_toward = |addr: Option<SocketAddr>| {
+            pool.entries
+                .values()
+                .find(|e| e.cid != in_use && self.peer_cid_used_toward(e) == addr)
+                .map(|e| (e.sequence, e.cid))
+        };
+        used_toward(to).or_else(|| used_toward(None))
+    }
+
+    /// Ties the peer-issued `cid` to `to`, where it has been used while
+    /// another path is the one in use (RFC 9000 §9.5).
+    fn note_peer_cid_use(&mut self, cid: ConnectionId, to: SocketAddr) {
+        if let Some(pool) = self.cid_remote.as_ref()
+            && let Some(e) = pool.entries.values().find(|e| e.cid == cid)
+        {
+            self.path
+                .note_cid_use(e.sequence, to, |seq| pool.entries.contains_key(&seq));
+        }
+    }
+
+    /// Retires one spare connection ID that is tied to an address the
+    /// connection is not using, as RFC 9000 §5.1.2 recommends, so that the
+    /// peer replaces it. Called when a new address needs a connection ID and
+    /// every spare is spent: nothing else would ever free one, and the peer
+    /// could then probe no further address for the rest of the connection.
+    fn retire_spent_peer_cid(&mut self) {
+        let in_use = self.endpoint.cids.peer;
+        // The fallback of a migration under way is still needed.
+        let fallback = self.migration.as_ref().map(|m| m.prev_cid);
+        let Some(pool) = self.cid_remote.as_mut() else {
+            return;
+        };
+        let spent = pool
+            .entries
+            .values()
+            .filter(|e| e.cid != in_use && Some(e.cid) != fallback)
+            .find(|e| self.path.cid_used_toward(e.sequence).is_some())
+            .map(|e| e.sequence);
+        if let Some(seq) = spent
+            && pool.queue_pending_retire(seq).is_ok()
+        {
+            pool.entries.remove(&seq);
+        }
+    }
+
     /// RFC 9000 §9.5 — move to an unused Destination Connection ID for the
     /// new path, retiring the one the old path used. No-op when the peer has
     /// not issued a spare, in which case §9.5 permits continuing with the
-    /// current CID.
+    /// current CID. When every spare has been used toward some other address
+    /// one of those is taken: unlike the current CID it has not been seen on
+    /// the old path.
     fn rotate_cid_for_new_path(&mut self) {
+        let unused = self.spare_peer_cid(self.peer_addr);
         let Some(pool) = self.cid_remote.as_mut() else {
             return;
         };
         let current = self.endpoint.cids.peer;
-        let Some((seq, next)) = pool
-            .entries
-            .iter()
-            .filter(|(_, e)| e.cid != current)
-            .map(|(&seq, e)| (seq, e.cid))
-            .min_by_key(|(seq, _)| *seq)
-        else {
+        let Some((seq, next)) = unused.or_else(|| {
+            pool.entries
+                .iter()
+                .filter(|(_, e)| e.cid != current)
+                .map(|(&seq, e)| (seq, e.cid))
+                .min_by_key(|(seq, _)| *seq)
+        }) else {
             return;
         };
         self.endpoint.cids.peer = next;
@@ -3751,6 +3816,13 @@ impl QuicConnection {
         let Some(m) = self.migration.take() else {
             return;
         };
+        // §9.5: the CID the failed path was addressed by has been seen
+        // there, so it stays tied to that address.
+        if let Some(failed) = self.peer_addr
+            && self.endpoint.cids.peer != m.prev_cid
+        {
+            self.note_peer_cid_use(self.endpoint.cids.peer, failed);
+        }
         self.peer_addr = Some(m.prev_addr);
         // Address the restored path by the CID it used, and move the pool's
         // active sequence back with it (F2) — unless the peer retired that
@@ -4097,40 +4169,53 @@ impl QuicConnection {
     ///
     /// The datagram is padded towards 1200 bytes (§8.2.2), but never beyond
     /// three times what the challenge's datagram carried (§8.1: the new
-    /// address is unvalidated), and is addressed by a spare peer-issued
-    /// connection ID when one is available (§9.5). It is not tracked for
-    /// loss recovery: a lost response is re-elicited by the peer's next
-    /// challenge.
+    /// address is unvalidated). It is not tracked for loss recovery: a lost
+    /// response is re-elicited by the peer's next challenge.
+    ///
+    /// Each address is answered with a peer-issued connection ID of its own,
+    /// never the one in use or one another address has seen, so that an
+    /// observer of two paths cannot link them (§9.5). When the peer has
+    /// issued no such connection ID the challenge goes unanswered, as §9.5
+    /// provides; a connection ID spent on an earlier probe is then retired,
+    /// which has the peer issue one for its next attempt. A peer that uses
+    /// zero-length connection IDs has none to keep apart and is always
+    /// answered.
     pub fn pop_offpath_datagram(&mut self) -> Option<(SocketAddr, Vec<u8>)> {
         if self.closed || self.draining || self.pending_close.is_some() {
             self.offpath_responses.clear();
             return None;
         }
-        let (to, data, rx_len) = self.offpath_responses.pop_front()?;
-        let mut payload = Vec::new();
-        Frame::PathResponse(data).encode(&mut payload);
-        // Answer every challenge owed on this path in the same datagram.
-        while let Some(pos) = self.offpath_responses.iter().position(|(a, _, _)| *a == to) {
-            if let Some((_, d, _)) = self.offpath_responses.remove(pos) {
-                Frame::PathResponse(d).encode(&mut payload);
-            }
-        }
         let in_use = self.endpoint.cids.peer;
-        let spare = self.cid_remote.as_ref().and_then(|pool| {
-            pool.entries
-                .values()
-                .filter(|e| e.cid != in_use)
-                .min_by_key(|e| e.sequence)
-                .map(|e| e.cid)
-        });
-        if let Some(cid) = spare {
+        while let Some((to, data, rx_len)) = self.offpath_responses.pop_front() {
+            let mut payload = Vec::new();
+            Frame::PathResponse(data).encode(&mut payload);
+            // Answer every challenge owed on this path in the same datagram.
+            while let Some(pos) = self.offpath_responses.iter().position(|(a, _, _)| *a == to) {
+                if let Some((_, d, _)) = self.offpath_responses.remove(pos) {
+                    Frame::PathResponse(d).encode(&mut payload);
+                }
+            }
+            // The peer may have migrated to `to` since it probed it.
+            let cid = if in_use.is_empty() || self.peer_addr == Some(to) {
+                in_use
+            } else if let Some((_, cid)) = self.spare_peer_cid(Some(to)) {
+                cid
+            } else {
+                self.retire_spent_peer_cid();
+                continue;
+            };
             self.endpoint.cids.peer = cid;
+            let target = MIN_INITIAL_DATAGRAM.min(rx_len.saturating_mul(3));
+            let mut pkt = Vec::new();
+            let built = self.seal_packet(Level::OneRtt, payload, Some((target, 0)), None, &mut pkt);
+            self.endpoint.cids.peer = in_use;
+            built?;
+            if cid != in_use {
+                self.note_peer_cid_use(cid, to);
+            }
+            return Some((to, pkt));
         }
-        let target = MIN_INITIAL_DATAGRAM.min(rx_len.saturating_mul(3));
-        let mut pkt = Vec::new();
-        let built = self.seal_packet(Level::OneRtt, payload, Some((target, 0)), None, &mut pkt);
-        self.endpoint.cids.peer = in_use;
-        built.map(|_| (to, pkt))
+        None
     }
 
     /// Queues an outbound PATH_CHALLENGE (RFC 9000 §8.2). The peer will
@@ -4169,7 +4254,9 @@ impl QuicConnection {
     /// validated (the old CID is that path's fallback), or when the peer has
     /// issued no spare connection ID — §5.1.2 lets an endpoint keep using
     /// its only one, and a peer that uses zero-length connection IDs never
-    /// issues any.
+    /// issues any. A spare already used toward another address (to answer a
+    /// probe from there) does not count: §9.5 ties it to that address. It is
+    /// retired instead, and the switch works once the peer has replaced it.
     pub fn switch_connection_id(&mut self) -> Result<(), Error> {
         if !self.handshake_complete || self.closed || self.draining || self.pending_close.is_some()
         {
@@ -4178,17 +4265,12 @@ impl QuicConnection {
         if self.migration.is_some() {
             return Err(Error::InappropriateState);
         }
-        let pool = self.cid_remote.as_mut().ok_or(Error::InappropriateState)?;
-        let current = self.endpoint.cids.peer;
-        let Some((next_seq, next)) = pool
-            .entries
-            .iter()
-            .filter(|(_, e)| e.cid != current)
-            .map(|(&seq, e)| (seq, e.cid))
-            .min_by_key(|(seq, _)| *seq)
-        else {
+        let Some((next_seq, next)) = self.spare_peer_cid(self.peer_addr) else {
+            self.retire_spent_peer_cid();
             return Err(Error::InappropriateState);
         };
+        let pool = self.cid_remote.as_mut().ok_or(Error::InappropriateState)?;
+        let current = self.endpoint.cids.peer;
         let old_seq = pool
             .entries
             .iter()
@@ -7062,9 +7144,22 @@ impl QuicConnection {
                         // while a migration was being validated it put
                         // the OLD path's CID back on the new path.
                         if pool.active_seq != active_before
-                            && let Some(cid) = pool.active().map(|e| e.cid)
+                            && let Some(active) = pool.active().cloned()
                         {
-                            self.endpoint.cids.peer = cid;
+                            self.endpoint.cids.peer = active.cid;
+                            // §9.5: the pool rotates to its lowest survivor;
+                            // if that one is tied to another address, move on
+                            // to one that is not.
+                            if self
+                                .peer_cid_used_toward(&active)
+                                .is_some_and(|a| Some(a) != self.peer_addr)
+                                && let Some((seq, cid)) = self.spare_peer_cid(self.peer_addr)
+                            {
+                                self.endpoint.cids.peer = cid;
+                                if let Some(pool) = self.cid_remote.as_mut() {
+                                    pool.active_seq = seq;
+                                }
+                            }
                         }
                     }
                 }
@@ -10257,6 +10352,179 @@ mod tests {
         );
         assert_eq!(s.peer_address(), Some(old_addr));
         quiesce(&mut c, &mut s, old_addr);
+        assert!(!c.is_closed() && !s.is_closed());
+    }
+
+    /// The client probes `from` (RFC 9000 §9.1) with a packet of nothing but
+    /// a PATH_CHALLENGE. Returns the Destination Connection ID of the
+    /// server's answer there, or `None` if it sends none.
+    fn probe_dcid(
+        c: &mut QuicConnection,
+        s: &mut QuicConnection,
+        from: SocketAddr,
+    ) -> Option<ConnectionId> {
+        let current = s.peer_address().expect("address");
+        quiesce(c, s, current);
+        // An ACK that is merely waiting for a packet to ride on would make
+        // this one non-probing (§9.1), i.e. a migration.
+        c.endpoint.pn.application.pending_ack.clear();
+        let challenge = c.send_path_challenge().expect("issue challenge");
+        let probe = c.pop_datagram();
+        s.feed_datagram_from(from, &probe).expect("server feed");
+        let (to, reply) = s.pop_offpath_datagram()?;
+        assert_eq!(to, from);
+        assert!(s.pop_offpath_datagram().is_none());
+        let dcid = ConnectionId::from_slice(&reply[1..1 + s.endpoint.cids.peer.len()]);
+        c.feed_datagram(&reply).expect("client feeds response");
+        assert!(
+            !c.path.on_response(challenge),
+            "the response has answered the challenge already"
+        );
+        dcid
+    }
+
+    /// RFC 9000 §9.5 — "an endpoint MUST NOT reuse a connection ID when
+    /// sending to more than one destination address". Every probed address
+    /// used to be answered with the same spare CID, and with the one in use
+    /// when there was no spare, so an observer of two paths could link them.
+    #[test]
+    fn probed_addresses_never_share_a_connection_id() {
+        let here = ip4(192, 0, 2, 1, 1111);
+        let (one, two) = (ip4(198, 51, 100, 9, 2222), ip4(203, 0, 113, 9, 3333));
+        let (mut c, mut s) = migration_pair(here);
+        quiesce(&mut c, &mut s, here);
+        let in_use = s.endpoint.cids.peer;
+        let spares = |s: &QuicConnection| s.cid_remote.as_ref().unwrap().entries.len() - 1;
+        assert_eq!(spares(&s), 1, "test premise: a single spare");
+
+        let first = probe_dcid(&mut c, &mut s, one).expect("answered");
+        assert_ne!(first, in_use);
+        assert_eq!(
+            probe_dcid(&mut c, &mut s, one),
+            Some(first),
+            "the same address keeps its connection ID"
+        );
+        // The only spare has been seen at `one`: nothing may go to `two`.
+        assert_eq!(probe_dcid(&mut c, &mut s, two), None);
+        assert!(
+            s.offpath_responses.is_empty(),
+            "the debt is dropped, not kept"
+        );
+
+        // It is retired, the client issues another (§5.1.1), and its next
+        // probe of `two` is answered with that one.
+        quiesce(&mut c, &mut s, here);
+        assert_eq!(spares(&s), 1, "replaced");
+        let second = probe_dcid(&mut c, &mut s, two).expect("answered");
+        assert!(second != first && second != in_use);
+        assert_eq!(s.endpoint.cids.peer, in_use, "the path in use is untouched");
+        assert_eq!(s.peer_address(), Some(here));
+        quiesce(&mut c, &mut s, here);
+        assert!(!c.is_closed() && !s.is_closed());
+    }
+
+    /// RFC 9000 §9.5 across a migration: the connection ID that answered a
+    /// probe is the one to use once the peer moves to that address, and is
+    /// not taken for any other path while an unused one is left.
+    #[test]
+    fn migration_respects_connection_ids_used_for_probes() {
+        let here = ip4(192, 0, 2, 1, 1111);
+        let (probed, other) = (ip4(198, 51, 100, 9, 2222), ip4(203, 0, 113, 9, 3333));
+        let unused = ConnectionId::from_slice(&[0xEE; 8]).unwrap();
+        for to in [probed, other] {
+            let (mut c, mut s) = migration_pair(here);
+            let answered = probe_dcid(&mut c, &mut s, probed).expect("answered");
+            quiesce(&mut c, &mut s, here);
+            // A further spare, with a higher sequence than the spent one.
+            let pool = s.cid_remote.as_mut().unwrap();
+            pool.set_limit(4);
+            pool.add(CidEntry {
+                cid: unused,
+                sequence: pool.issued_high + 1,
+                reset_token: None,
+            })
+            .unwrap();
+
+            let id = c.open_bidi().expect("open bidi");
+            c.write(id, b"moved").expect("write");
+            let dg = c.pop_datagram();
+            s.feed_datagram_from(to, &dg).expect("server feed");
+            assert_eq!(s.peer_address(), Some(to));
+            let expected = if to == probed { answered } else { unused };
+            assert_eq!(s.endpoint.cids.peer, expected);
+            let pool = s.cid_remote.as_ref().unwrap();
+            assert_eq!(pool.active().unwrap().cid, expected);
+        }
+    }
+
+    /// RFC 9000 §9.5 — neither the connection ID kept as the fallback of a
+    /// migration nor one a failed migration was tried with is used toward a
+    /// third address.
+    #[test]
+    fn probes_during_and_after_a_migration_get_no_spent_connection_id() {
+        let here = ip4(192, 0, 2, 1, 1111);
+        let (moved, third) = (ip4(198, 51, 100, 9, 2222), ip4(203, 0, 113, 9, 3333));
+        let (mut c, mut s) = migration_pair(here);
+        quiesce(&mut c, &mut s, here);
+        let original = s.endpoint.cids.peer;
+        let id = c.open_bidi().expect("open bidi");
+        c.write(id, b"maybe moved").expect("write");
+        let dg = c.pop_datagram();
+        s.feed_datagram_from(moved, &dg).expect("server feed");
+        assert!(s.is_migrating());
+        let tried = s.endpoint.cids.peer;
+        assert_ne!(tried, original);
+
+        // While it is being validated: the third address gets nothing, the
+        // old one is still answered with its own connection ID.
+        s.path.on_challenge([1; 8], Some(third));
+        s.path.on_challenge([2; 8], Some(here));
+        s.current_rx_len = MIN_INITIAL_DATAGRAM;
+        s.divert_offpath_responses();
+        let (to, reply) = s.pop_offpath_datagram().expect("the old address");
+        assert_eq!(to, here);
+        assert_eq!(&reply[1..1 + original.len()], original.as_slice());
+        assert!(s.pop_offpath_datagram().is_none());
+
+        // Given up: back to the original, and the one tried stays tied to
+        // the address that failed.
+        s.abandon_migration();
+        assert_eq!(s.endpoint.cids.peer, original);
+        assert_eq!(s.spare_peer_cid(Some(moved)).map(|(_, c)| c), Some(tried));
+        assert_eq!(s.spare_peer_cid(Some(third)), None);
+    }
+
+    /// RFC 9000 §9.5 — a connection ID spent on a probe is not switched to
+    /// either, whether the host asks ([`QuicConnection::switch_connection_id`])
+    /// or the peer retires the one in use.
+    #[test]
+    fn switching_connection_ids_skips_those_used_for_probes() {
+        let here = ip4(192, 0, 2, 1, 1111);
+        let probed = ip4(198, 51, 100, 9, 2222);
+        let (mut c, mut s) = migration_pair(here);
+        let spent = probe_dcid(&mut c, &mut s, probed).expect("answered");
+        let before = s.endpoint.cids.peer;
+        assert!(matches!(
+            s.switch_connection_id(),
+            Err(Error::InappropriateState)
+        ));
+        assert_eq!(s.endpoint.cids.peer, before);
+        quiesce(&mut c, &mut s, here);
+        s.switch_connection_id().expect("the peer replaced it");
+        assert!(![before, spent].contains(&s.endpoint.cids.peer));
+
+        // The client asks for the handshake CID back: with the spent one
+        // next in line, the replacement announced alongside is taken.
+        let (mut c, mut s) = migration_pair(here);
+        let spent = probe_dcid(&mut c, &mut s, probed).expect("answered");
+        quiesce(&mut c, &mut s, here);
+        c.cid_local.as_mut().unwrap().retire_prior_to = 1;
+        c.new_cids_issued = false;
+        quiesce(&mut c, &mut s, here);
+        let pool = s.cid_remote.as_ref().unwrap();
+        assert_eq!(pool.retire_prior_to, 1, "test premise: rotated");
+        assert_ne!(s.endpoint.cids.peer, spent);
+        assert_eq!(pool.active().unwrap().cid, s.endpoint.cids.peer);
         assert!(!c.is_closed() && !s.is_closed());
     }
 
