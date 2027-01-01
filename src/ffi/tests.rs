@@ -666,6 +666,143 @@ fn hmac_matches() {
     assert_eq!(got, want.as_ref());
 }
 
+/// The MAC verifiers accept exactly the tag their generator produces: not a
+/// flipped bit, a truncated or extended tag, an empty one, or another message.
+#[test]
+fn mac_verifiers_accept_only_the_exact_tag() {
+    let key = [0x0bu8; 32];
+    let nonce = [7u8; 12];
+    let msg = b"message";
+    type Tag<'a> = alloc::boxed::Box<dyn Fn(&[u8]) -> Vec<u8> + 'a>;
+    type Verify<'a> = alloc::boxed::Box<dyn Fn(&[u8], &[u8]) -> PcStatus + 'a>;
+    let mut macs: Vec<(alloc::string::String, Tag, Verify)> = Vec::new();
+    for alg in [hash::id::SHA256, hash::id::SHA512, hash::id::SHA3_256] {
+        macs.push((
+            alloc::format!("HMAC {alg}"),
+            alloc::boxed::Box::new(move |m| {
+                read_out(|o, l| unsafe {
+                    hash::pc_hmac(alg, key.as_ptr(), 32, m.as_ptr(), m.len(), o, l)
+                })
+            }),
+            alloc::boxed::Box::new(move |m, t| unsafe {
+                hash::pc_hmac_verify(
+                    alg,
+                    key.as_ptr(),
+                    32,
+                    m.as_ptr(),
+                    m.len(),
+                    t.as_ptr(),
+                    t.len(),
+                )
+            }),
+        ));
+    }
+    for klen in [16usize, 32] {
+        macs.push((
+            alloc::format!("CMAC {klen}"),
+            alloc::boxed::Box::new(move |m| {
+                read_out(|o, l| unsafe {
+                    cipher::pc_cmac(key.as_ptr(), klen, m.as_ptr(), m.len(), o, l)
+                })
+            }),
+            alloc::boxed::Box::new(move |m, t| unsafe {
+                cipher::pc_cmac_verify(key.as_ptr(), klen, m.as_ptr(), m.len(), t.as_ptr(), t.len())
+            }),
+        ));
+        macs.push((
+            alloc::format!("GMAC {klen}"),
+            alloc::boxed::Box::new(move |m| {
+                read_out(|o, l| unsafe {
+                    cipher::pc_gmac(
+                        key.as_ptr(),
+                        klen,
+                        nonce.as_ptr(),
+                        12,
+                        m.as_ptr(),
+                        m.len(),
+                        o,
+                        l,
+                    )
+                })
+            }),
+            alloc::boxed::Box::new(move |m, t| unsafe {
+                cipher::pc_gmac_verify(
+                    key.as_ptr(),
+                    klen,
+                    nonce.as_ptr(),
+                    12,
+                    m.as_ptr(),
+                    m.len(),
+                    t.as_ptr(),
+                    t.len(),
+                )
+            }),
+        ));
+    }
+    for (name, tag, verify) in &macs {
+        let good = tag(msg);
+        assert_eq!(verify(msg, &good), PcStatus::Ok, "{name}");
+        assert_eq!(verify(b"Message", &good), PcStatus::Verification, "{name}");
+        let mut extended = good.clone();
+        extended.push(0);
+        for bad in [&good[..good.len() - 1], &good[..1], &[], &extended] {
+            assert_eq!(
+                verify(msg, bad),
+                PcStatus::Verification,
+                "{name} accepted a {}-byte tag",
+                bad.len()
+            );
+        }
+        for i in 0..good.len() {
+            let mut bad = good.clone();
+            bad[i] ^= 0x80;
+            assert_eq!(verify(msg, &bad), PcStatus::Verification, "{name} byte {i}");
+        }
+    }
+
+    // Parameters the generators refuse are refused here the same way.
+    let p = key.as_ptr();
+    let null = core::ptr::null();
+    unsafe {
+        use cipher::{pc_cmac_verify, pc_gmac_verify};
+        use hash::pc_hmac_verify;
+        assert_eq!(
+            pc_hmac_verify(hash::id::BLAKE3, p, 32, p, 1, p, 32),
+            PcStatus::Unsupported
+        );
+        assert_eq!(pc_cmac_verify(p, 24, p, 1, p, 16), PcStatus::Unsupported);
+        assert_eq!(
+            pc_gmac_verify(p, 16, p, 11, p, 1, p, 16),
+            PcStatus::Unsupported
+        );
+        assert_eq!(
+            pc_hmac_verify(hash::id::SHA256, p, 32, p, 1, null, 32),
+            PcStatus::NullPointer
+        );
+        assert_eq!(pc_cmac_verify(p, 16, p, 1, null, 16), PcStatus::NullPointer);
+        assert_eq!(
+            pc_gmac_verify(p, 16, p, 12, p, 1, null, 16),
+            PcStatus::NullPointer
+        );
+    }
+}
+
+#[test]
+fn ct_eq_compares_bytes_and_lengths() {
+    let eq =
+        |a: &[u8], b: &[u8]| unsafe { hash::pc_ct_eq(a.as_ptr(), a.len(), b.as_ptr(), b.len()) };
+    assert_eq!(eq(b"token", b"token"), PcStatus::Ok);
+    assert_eq!(eq(b"", b""), PcStatus::Ok);
+    for other in [b"Token".as_slice(), b"tokeN", b"toke", b"tokens", b""] {
+        assert_eq!(eq(b"token", other), PcStatus::Verification);
+        assert_eq!(eq(other, b"token"), PcStatus::Verification);
+    }
+    assert_eq!(
+        unsafe { hash::pc_ct_eq(core::ptr::null(), 1, b"x".as_ptr(), 1) },
+        PcStatus::NullPointer
+    );
+}
+
 #[test]
 fn rand_fills() {
     let mut buf = [0u8; 32];

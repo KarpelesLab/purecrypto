@@ -179,6 +179,50 @@ int main(void) {
       return fail("cc20 round trip");
   }
 
+  /* 8b. MAC verification and constant-time comparison. */
+  {
+    const uint8_t key[16] = {0}, nonce[12] = {0}, data[] = "authenticate me";
+    uint8_t tag[32];
+    size_t tag_len = sizeof(tag);
+    if (pc_hmac(PC_SHA256, key, sizeof(key), data, sizeof(data),
+                tag, &tag_len) != PC_OK
+        || pc_hmac_verify(PC_SHA256, key, sizeof(key), data, sizeof(data),
+                          tag, tag_len) != PC_OK)
+      return fail("pc_hmac_verify");
+    if (pc_hmac_verify(PC_SHA256, key, sizeof(key), data, sizeof(data),
+                       tag, 16) != PC_VERIFICATION)
+      return fail("pc_hmac_verify accepted a truncated tag");
+    uint8_t other[32];
+    memcpy(other, tag, sizeof(other));
+    if (pc_ct_eq(tag, 32, other, 32) != PC_OK
+        || pc_ct_eq(tag, 32, other, 31) != PC_VERIFICATION)
+      return fail("pc_ct_eq");
+    other[31] ^= 1;
+    if (pc_ct_eq(tag, 32, other, 32) != PC_VERIFICATION)
+      return fail("pc_ct_eq accepted a difference");
+
+    tag_len = sizeof(tag);
+    if (pc_cmac(key, sizeof(key), data, sizeof(data), tag, &tag_len) != PC_OK
+        || pc_cmac_verify(key, sizeof(key), data, sizeof(data),
+                          tag, tag_len) != PC_OK)
+      return fail("pc_cmac_verify");
+    tag[0] ^= 1;
+    if (pc_cmac_verify(key, sizeof(key), data, sizeof(data),
+                       tag, tag_len) != PC_VERIFICATION)
+      return fail("pc_cmac_verify accepted a bad tag");
+
+    tag_len = sizeof(tag);
+    if (pc_gmac(key, sizeof(key), nonce, sizeof(nonce), data, sizeof(data),
+                tag, &tag_len) != PC_OK
+        || pc_gmac_verify(key, sizeof(key), nonce, sizeof(nonce),
+                          data, sizeof(data), tag, tag_len) != PC_OK)
+      return fail("pc_gmac_verify");
+    tag[15] ^= 1;
+    if (pc_gmac_verify(key, sizeof(key), nonce, sizeof(nonce),
+                       data, sizeof(data), tag, tag_len) != PC_VERIFICATION)
+      return fail("pc_gmac_verify accepted a bad tag");
+  }
+
   /* 9. HKDF-SHA256 RFC 5869 §A.1 vector. */
   {
     const uint8_t ikm[22] = {

@@ -11,6 +11,7 @@ use crate::cipher::{
     Aes256, Aes256Ccm, Aes256Ccm8, Aes256Gcm, Aes256Kw, Aes256Kwp, AesCmac128, AesCmac256,
     AesGcmSiv, AesGmac128, AesGmac256, AesSiv, ChaCha20Poly1305, XChaCha20Poly1305,
 };
+use crate::hash::Mac;
 
 /// Owns a stack copy of secret key bytes and scrubs them on drop. Each
 /// one-shot AEAD / key-wrap / MAC arm copies the caller's key slice into a
@@ -760,6 +761,53 @@ pub unsafe extern "C" fn pc_cmac(
     unsafe { settle_out_len(out_len, st) }
 }
 
+/// Recomputes the AES-CMAC of `msg` as [`pc_cmac`] does and compares it with
+/// the 16-byte `tag` in constant time. Returns [`PcStatus::Ok`] on a match and
+/// [`PcStatus::Verification`] otherwise, which includes a `tag` of any other
+/// length.
+///
+/// # Safety
+/// All pointers must be valid for their lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pc_cmac_verify(
+    key: *const u8,
+    key_len: usize,
+    msg: *const u8,
+    msg_len: usize,
+    tag: *const u8,
+    tag_len: usize,
+) -> PcStatus {
+    guard(|| {
+        let (Some(k), Some(m), Some(t)) = (
+            unsafe { slice(key, key_len) },
+            unsafe { slice(msg, msg_len) },
+            unsafe { slice(tag, tag_len) },
+        ) else {
+            return PcStatus::NullPointer;
+        };
+        let equal = match k.len() {
+            16 => {
+                let kk = KeyBuf::<16>(k.try_into().unwrap());
+                let mut c = AesCmac128::new(Aes128::new(kk.r()));
+                c.update(m);
+                c.verify(t)
+            }
+            32 => {
+                let kk = KeyBuf::<32>(k.try_into().unwrap());
+                let mut c = AesCmac256::new(Aes256::new(kk.r()));
+                c.update(m);
+                c.verify(t)
+            }
+            _ => return PcStatus::Unsupported,
+        };
+        if equal {
+            PcStatus::Ok
+        } else {
+            PcStatus::Verification
+        }
+    })
+}
+
 /// Computes the GMAC tag (NIST SP 800-38D) of `data` under `key` with the
 /// 12-byte `nonce`, writing the 16-byte tag to `out`. A 16-byte key selects
 /// AES-128-GMAC; a 32-byte key selects AES-256-GMAC. The `nonce` MUST be unique
@@ -808,4 +856,58 @@ pub unsafe extern "C" fn pc_gmac(
         unsafe { out_write(&tag, out, out_len) }
     });
     unsafe { settle_out_len(out_len, st) }
+}
+
+/// Recomputes the GMAC of `data` as [`pc_gmac`] does and compares it with the
+/// 16-byte `tag` in constant time. Returns [`PcStatus::Ok`] on a match and
+/// [`PcStatus::Verification`] otherwise, which includes a `tag` of any other
+/// length.
+///
+/// # Safety
+/// All pointers must be valid for their lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pc_gmac_verify(
+    key: *const u8,
+    key_len: usize,
+    nonce: *const u8,
+    nonce_len: usize,
+    data: *const u8,
+    data_len: usize,
+    tag: *const u8,
+    tag_len: usize,
+) -> PcStatus {
+    guard(|| {
+        let (Some(k), Some(n), Some(m), Some(t)) = (
+            unsafe { slice(key, key_len) },
+            unsafe { slice(nonce, nonce_len) },
+            unsafe { slice(data, data_len) },
+            unsafe { slice(tag, tag_len) },
+        ) else {
+            return PcStatus::NullPointer;
+        };
+        let nonce: [u8; 12] = match n.try_into() {
+            Ok(v) => v,
+            Err(_) => return PcStatus::Unsupported,
+        };
+        let equal = match k.len() {
+            16 => {
+                let kk = KeyBuf::<16>(k.try_into().unwrap());
+                let mut g = AesGmac128::new(Aes128::new(kk.r()), &nonce);
+                g.update(m);
+                g.verify(t)
+            }
+            32 => {
+                let kk = KeyBuf::<32>(k.try_into().unwrap());
+                let mut g = AesGmac256::new(Aes256::new(kk.r()), &nonce);
+                g.update(m);
+                g.verify(t)
+            }
+            _ => return PcStatus::Unsupported,
+        };
+        if bool::from(equal) {
+            PcStatus::Ok
+        } else {
+            PcStatus::Verification
+        }
+    })
 }

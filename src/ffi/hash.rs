@@ -4,9 +4,10 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use super::common::{
-    PcStatus, guard, out_overlaps_inputs, out_write, settle_out_len, slice, slice_mut,
+    PcStatus, guard, out_overlaps_inputs, out_write, settle_out_len, slice, slice_mut, wipe_vec,
 };
 use crate::ascon::{AsconCxof128, AsconHash256, AsconXof128};
+use crate::ct::ConstantTimeEq;
 use crate::hash::{
     Digest, ExtendableOutput, HashAlgorithm, Hasher, Hmac, HmacSha224, HmacSha256, HmacSha384,
     HmacSha512, HmacSha512_224, HmacSha512_256, Md2, Ripemd160, Sha1, Sha3_224, Sha3_256, Sha3_384,
@@ -194,6 +195,31 @@ pub unsafe extern "C" fn pc_hash_free(h: *mut PcHash) {
     }
 }
 
+/// The HMAC of `m` under `k` with the hash `alg` names, or `None` for an id
+/// HMAC does not support.
+fn hmac_tag(alg: i32, k: &[u8], m: &[u8]) -> Option<Vec<u8>> {
+    Some(match alg {
+        id::SHA1 => Hmac::<Sha1>::mac(k, m).as_ref().to_vec(),
+        id::SHA224 => HmacSha224::mac(k, m).as_ref().to_vec(),
+        id::SHA256 => HmacSha256::mac(k, m).as_ref().to_vec(),
+        id::SHA384 => HmacSha384::mac(k, m).as_ref().to_vec(),
+        id::SHA512 => HmacSha512::mac(k, m).as_ref().to_vec(),
+        id::SHA512_224 => HmacSha512_224::mac(k, m).as_ref().to_vec(),
+        id::SHA512_256 => HmacSha512_256::mac(k, m).as_ref().to_vec(),
+        id::SHA3_224 => Hmac::<Sha3_224>::mac(k, m).as_ref().to_vec(),
+        id::SHA3_256 => Hmac::<Sha3_256>::mac(k, m).as_ref().to_vec(),
+        id::SHA3_384 => Hmac::<Sha3_384>::mac(k, m).as_ref().to_vec(),
+        id::SHA3_512 => Hmac::<Sha3_512>::mac(k, m).as_ref().to_vec(),
+        id::SM3 => Hmac::<Sm3>::mac(k, m).as_ref().to_vec(),
+        id::RIPEMD160 => Hmac::<Ripemd160>::mac(k, m).as_ref().to_vec(),
+        id::MD2 => Hmac::<Md2>::mac(k, m).as_ref().to_vec(),
+        id::WHIRLPOOL => Hmac::<Whirlpool>::mac(k, m).as_ref().to_vec(),
+        id::STREEBOG256 => Hmac::<Streebog256>::mac(k, m).as_ref().to_vec(),
+        id::STREEBOG512 => Hmac::<Streebog512>::mac(k, m).as_ref().to_vec(),
+        _ => return None,
+    })
+}
+
 /// Computes HMAC of `msg` under `key`, with the hash selected by `alg`,
 /// writing the tag to `out`. Supports the fixed-output hashes from
 /// [`pc_digest`] (SHA-1, SHA-2 family, SHA-3 family, SM3, RIPEMD-160, MD2,
@@ -217,29 +243,76 @@ pub unsafe extern "C" fn pc_hmac(
         }) else {
             return PcStatus::NullPointer;
         };
-        let tag = match alg {
-            id::SHA1 => Hmac::<Sha1>::mac(k, m).as_ref().to_vec(),
-            id::SHA224 => HmacSha224::mac(k, m).as_ref().to_vec(),
-            id::SHA256 => HmacSha256::mac(k, m).as_ref().to_vec(),
-            id::SHA384 => HmacSha384::mac(k, m).as_ref().to_vec(),
-            id::SHA512 => HmacSha512::mac(k, m).as_ref().to_vec(),
-            id::SHA512_224 => HmacSha512_224::mac(k, m).as_ref().to_vec(),
-            id::SHA512_256 => HmacSha512_256::mac(k, m).as_ref().to_vec(),
-            id::SHA3_224 => Hmac::<Sha3_224>::mac(k, m).as_ref().to_vec(),
-            id::SHA3_256 => Hmac::<Sha3_256>::mac(k, m).as_ref().to_vec(),
-            id::SHA3_384 => Hmac::<Sha3_384>::mac(k, m).as_ref().to_vec(),
-            id::SHA3_512 => Hmac::<Sha3_512>::mac(k, m).as_ref().to_vec(),
-            id::SM3 => Hmac::<Sm3>::mac(k, m).as_ref().to_vec(),
-            id::RIPEMD160 => Hmac::<Ripemd160>::mac(k, m).as_ref().to_vec(),
-            id::MD2 => Hmac::<Md2>::mac(k, m).as_ref().to_vec(),
-            id::WHIRLPOOL => Hmac::<Whirlpool>::mac(k, m).as_ref().to_vec(),
-            id::STREEBOG256 => Hmac::<Streebog256>::mac(k, m).as_ref().to_vec(),
-            id::STREEBOG512 => Hmac::<Streebog512>::mac(k, m).as_ref().to_vec(),
-            _ => return PcStatus::Unsupported,
+        let Some(tag) = hmac_tag(alg, k, m) else {
+            return PcStatus::Unsupported;
         };
         unsafe { out_write(&tag, out, out_len) }
     });
     unsafe { settle_out_len(out_len, st) }
+}
+
+/// Recomputes the HMAC of `msg` as [`pc_hmac`] does and compares it with
+/// `tag` in constant time. Returns [`PcStatus::Ok`] on a match and
+/// [`PcStatus::Verification`] otherwise; `tag` must be the full-length tag, a
+/// truncated one never matches.
+///
+/// # Safety
+/// All pointers must be valid for their lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pc_hmac_verify(
+    alg: i32,
+    key: *const u8,
+    key_len: usize,
+    msg: *const u8,
+    msg_len: usize,
+    tag: *const u8,
+    tag_len: usize,
+) -> PcStatus {
+    guard(|| {
+        let (Some(k), Some(m), Some(t)) = (
+            unsafe { slice(key, key_len) },
+            unsafe { slice(msg, msg_len) },
+            unsafe { slice(tag, tag_len) },
+        ) else {
+            return PcStatus::NullPointer;
+        };
+        let Some(mut want) = hmac_tag(alg, k, m) else {
+            return PcStatus::Unsupported;
+        };
+        let equal = bool::from(want.as_slice().ct_eq(t));
+        // The recomputed tag is what a forger wants.
+        wipe_vec(&mut want);
+        if equal {
+            PcStatus::Ok
+        } else {
+            PcStatus::Verification
+        }
+    })
+}
+
+/// Compares two byte strings in time that depends only on their lengths.
+/// Returns [`PcStatus::Ok`] when they are equal and
+/// [`PcStatus::Verification`] when a byte or the length differs.
+///
+/// # Safety
+/// Both pointers must be valid for their lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pc_ct_eq(
+    a: *const u8,
+    a_len: usize,
+    b: *const u8,
+    b_len: usize,
+) -> PcStatus {
+    guard(|| {
+        let (Some(a), Some(b)) = (unsafe { slice(a, a_len) }, unsafe { slice(b, b_len) }) else {
+            return PcStatus::NullPointer;
+        };
+        if bool::from(a.ct_eq(b)) {
+            PcStatus::Ok
+        } else {
+            PcStatus::Verification
+        }
+    })
 }
 
 /// Ascon-XOF128 (NIST SP 800-232 §5.2): squeezes exactly `out_len` bytes of

@@ -7,12 +7,13 @@
  *
  * Functional areas exposed by this header:
  *   - Hashing      — SHA-2/3, BLAKE2/3, Keccak, SM3, SHA-1, MD5, RIPEMD-160
- *                    (pc_digest, pc_hash_*, pc_hmac)
+ *                    (pc_digest, pc_hash_*, pc_hmac, pc_hmac_verify)
+ *   - Comparison   — constant-time equality (pc_ct_eq)
  *   - KDFs         — HKDF, PBKDF2, scrypt, Argon2, SP 800-108 KBKDF
  *                    (pc_hkdf/pc_pbkdf2/pc_scrypt/pc_argon2/pc_kbkdf_*)
  *   - AEAD         — AES-GCM/CCM, ChaCha20-Poly1305, AEGIS-128L/256,
  *                    Ascon-AEAD128 (pc_aead_*)
- *   - MACs         — AES-CMAC (pc_cmac), GMAC (pc_gmac)
+ *   - MACs         — AES-CMAC (pc_cmac), GMAC (pc_gmac), with *_verify
  *   - AES key wrap — RFC 3394 / 5649 (pc_aes_kw_*, pc_aes_kwp_*)
  *   - Ascon XOFs   — Ascon-XOF128 / -CXOF128 (pc_ascon_xof / pc_ascon_cxof)
  *   - Randomness   — pc_rand_bytes
@@ -55,9 +56,9 @@
  *   touches the same handle (e.g. with pthread_mutex_t). Different
  *   handles are independent and may be used concurrently on separate
  *   threads. The one-shot entry points that take no handle at all
- *   (pc_digest, pc_hmac, pc_cmac, pc_gmac, the pc_aead_* / pc_aes_kw_* /
- *   pc_aes_kwp_* calls, the KDFs, pc_rand_bytes) keep no state between
- *   calls and are safe to call from any thread.
+ *   (pc_digest, pc_ct_eq, the MACs and their *_verify, the pc_aead_* /
+ *   pc_aes_kw_* / pc_aes_kwp_* calls, the KDFs, pc_rand_bytes) keep no state
+ *   between calls and are safe to call from any thread.
  */
 #ifndef PURECRYPTO_H
 #define PURECRYPTO_H
@@ -300,10 +301,27 @@ pc_status pc_hash_update(PcHash *h, const uint8_t *data, size_t len);
 pc_status pc_hash_finish(PcHash *h, uint8_t *out, size_t *out_len);
 void pc_hash_free(PcHash *h);
 
-/* ---- HMAC (SHA-1, SHA-2, SHA-3, SM3, RIPEMD-160) ---- */
+/* ---- Constant-time comparison ----
+ * PC_OK when the two byte strings are equal, PC_VERIFICATION when a byte or
+ * the length differs. The time taken depends only on the lengths. Use it
+ * wherever one side is secret: a truncated MAC tag, a password hash
+ * re-derived with pc_argon2 / pc_scrypt / pc_pbkdf2, a bearer token. memcmp
+ * stops at the first difference, which lets an attacker who can time it find
+ * the expected value byte by byte. */
+pc_status pc_ct_eq(const uint8_t *a, size_t a_len,
+                   const uint8_t *b, size_t b_len);
+
+/* ---- HMAC (SHA-1, SHA-2, SHA-3, SM3, RIPEMD-160) ----
+ * To check a received tag use pc_hmac_verify, not pc_hmac + memcmp. It
+ * returns PC_OK or PC_VERIFICATION and accepts the full-length tag only; for
+ * a protocol that truncates, compute the tag, cut it to the length the
+ * protocol fixes (never the length received) and call pc_ct_eq. */
 pc_status pc_hmac(int32_t alg, const uint8_t *key, size_t key_len,
                   const uint8_t *msg, size_t msg_len, uint8_t *out,
                   size_t *out_len);
+pc_status pc_hmac_verify(int32_t alg, const uint8_t *key, size_t key_len,
+                         const uint8_t *msg, size_t msg_len,
+                         const uint8_t *tag, size_t tag_len);
 
 /* ---- AEAD ciphers (AES-GCM/CCM, ChaCha20-Poly1305) ----
  *
@@ -356,14 +374,24 @@ pc_status pc_aes_kwp_unwrap(const uint8_t *kek, size_t kek_len,
  * pc_cmac: AES-CMAC (RFC 4493). key_len 16/32 selects AES-128/256; 16-byte tag.
  * pc_gmac: GMAC (NIST SP 800-38D). key_len 16/32 selects AES-128/256; the nonce
  *          MUST be 12 bytes and unique per (key, message); 16-byte tag.
+ * pc_cmac_verify / pc_gmac_verify recompute the tag and compare it in constant
+ * time: PC_OK, or PC_VERIFICATION on a mismatch or a tag_len other than 16.
+ * Use them on received tags rather than memcmp (see pc_ct_eq).
  */
 pc_status pc_cmac(const uint8_t *key, size_t key_len,
                   const uint8_t *msg, size_t msg_len,
                   uint8_t *out, size_t *out_len);
+pc_status pc_cmac_verify(const uint8_t *key, size_t key_len,
+                         const uint8_t *msg, size_t msg_len,
+                         const uint8_t *tag, size_t tag_len);
 pc_status pc_gmac(const uint8_t *key, size_t key_len,
                   const uint8_t *nonce, size_t nonce_len,
                   const uint8_t *data, size_t data_len,
                   uint8_t *out, size_t *out_len);
+pc_status pc_gmac_verify(const uint8_t *key, size_t key_len,
+                         const uint8_t *nonce, size_t nonce_len,
+                         const uint8_t *data, size_t data_len,
+                         const uint8_t *tag, size_t tag_len);
 
 /* ---- Ascon XOFs (NIST SP 800-232) ----
  * Squeeze exactly out_len bytes (out_len is the requested length, not an in/out
