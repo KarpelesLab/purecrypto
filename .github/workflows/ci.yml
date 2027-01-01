@@ -43,7 +43,9 @@ jobs:
 
       - name: Format
         if: runner.os == 'Linux' # formatting is platform-independent
-        run: cargo fmt --all --check
+        run: |
+          cargo fmt --all --check
+          rustfmt --edition 2024 --check tools/bare-metal/smoke.rs
 
       - name: Clippy (all features, warnings denied)
         run: cargo clippy --all-targets --all-features -- -D warnings
@@ -252,6 +254,14 @@ jobs:
       - name: cargo check target features
         if: matrix.target != 'i686-unknown-linux-gnu'
         run: cargo check --target ${{ matrix.target }} ${{ matrix.args }}
+
+      - name: Run allocator-free Arm binaries in QEMU
+        if: matrix.target == 'thumbv6m-none-eabi'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-arm
+          rustup target add thumbv7em-none-eabi aarch64-unknown-none aarch64-unknown-none-softfloat
+          bash tools/bare-metal/run.sh
 
       - name: Run QUIC, PSS, Poly1305, hash and codec tests with 32-bit pointers
         if: matrix.target == 'i686-unknown-linux-gnu'

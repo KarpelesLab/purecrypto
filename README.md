@@ -278,6 +278,18 @@ keys use single-owner state because the targets lack atomic read-modify-write.
 Those keys require external synchronization when shared. TLS needs an
 allocator and pointer-width atomics for `Arc` on all platforms.
 
+From a Git checkout, you can run an [allocator-free application](tools/bare-metal/smoke.rs)
+on emulated Cortex-M0, Cortex-M4 and Cortex-A53 boards. It checks SHA-256,
+AES-128, hex, Base64 and Base64url. The A53 runs twice, with SIMD enabled
+and with it disabled for the soft-float build. On Linux, install
+`qemu-system-aarch64` (the `qemu-system-arm` package on Ubuntu) and GNU
+`timeout`, then run the following commands.
+
+```sh
+rustup target add thumbv6m-none-eabi thumbv7em-none-eabi aarch64-unknown-none aarch64-unknown-none-softfloat
+bash tools/bare-metal/run.sh
+```
+
 For WebAssembly, build the `ffi` feature as a `cdylib` for
 `wasm32-unknown-unknown`; the module imports one host function,
 `purecrypto.random_get`, for entropy. [`web/`](web/) is a complete example.
