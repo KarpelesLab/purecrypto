@@ -537,6 +537,7 @@ fn run_decrypt(args: &Args, opts: &Opts<'_>) {
         // Fixed failure string (see the RSA paths below): the C3 tag check vs
         // malformed-C1 vs length causes must stay indistinguishable.
         let pt = sk.decrypt(&ct).unwrap_or_else(|_| die("decrypt failed"));
+        let pt = Zeroizing::new(pt);
         let out_path = args.value("-out").or_else(|| args.value("--out"));
         // Recovered plaintext is typically a wrapped key: write it like the
         // kem/kex secrets (0600, create_new, refuse a TTY) rather than a
@@ -575,6 +576,7 @@ fn run_decrypt(args: &Args, opts: &Opts<'_>) {
             .unwrap_or_else(|_| die("decrypt failed")),
         other => die(format!("unsupported rsa_padding_mode: {other}")),
     };
+    let pt = Zeroizing::new(pt);
     let out_path = args.value("-out").or_else(|| args.value("--out"));
     // Same as the SM2 path above: the recovered plaintext is key-grade.
     write_output_with_mode(out_path, &pt, /* private = */ true);

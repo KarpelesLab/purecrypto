@@ -69,9 +69,11 @@ pub(crate) fn run(args: Args) {
                     _ => die("-peer must be an X25519 public key"),
                 },
             };
-            sk.diffie_hellman(&peer)
-                .unwrap_or_else(|e| die(format!("X25519: {e}")))
-                .to_vec()
+            Zeroizing::new(
+                sk.diffie_hellman(&peer)
+                    .unwrap_or_else(|e| die(format!("X25519: {e}"))),
+            )
+            .to_vec()
         }
         "X448" => {
             let sk = if let Some(raw) = raw_key(&key_bytes) {
@@ -91,9 +93,11 @@ pub(crate) fn run(args: Args) {
                     _ => die("-peer must be an X448 public key"),
                 },
             };
-            sk.diffie_hellman(&peer)
-                .unwrap_or_else(|e| die(format!("X448: {e}")))
-                .to_vec()
+            Zeroizing::new(
+                sk.diffie_hellman(&peer)
+                    .unwrap_or_else(|e| die(format!("X448: {e}"))),
+            )
+            .to_vec()
         }
         a if a.starts_with("ECDH-") => {
             let want_curve = match a {

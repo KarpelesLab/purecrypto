@@ -10,6 +10,7 @@ use purecrypto::mlkem::{
     MlKem1024EncapsKey,
 };
 use purecrypto::rng::OsRng;
+use purecrypto::zeroize::Zeroizing;
 
 #[derive(Clone, Copy)]
 enum Set {
@@ -64,6 +65,7 @@ fn run_keygen(args: Args) {
             (sk.to_pkcs8_pem(), sk.encapsulation_key().to_spki_pem())
         }
     };
+    let sk_pem = Zeroizing::new(sk_pem);
     write_output_with_mode(Some(out_sec), sk_pem.as_bytes(), /* private = */ true);
     write_paired_output(&[out_sec], out_pub, ek_pem.as_bytes());
 }
@@ -120,21 +122,21 @@ fn run_encaps(args: Args) {
         Set::K512 => {
             let k = MlKem512EncapsKey::from_spki_pem(pem).unwrap();
             let (ct, ss) = k.encapsulate(&mut OsRng);
-            (ct.to_bytes().to_vec(), ss)
+            (ct.to_bytes().to_vec(), Zeroizing::new(ss))
         }
         Set::K768 => {
             let k = MlKem768EncapsKey::from_spki_pem(pem).unwrap();
             let (ct, ss) = k.encapsulate(&mut OsRng);
-            (ct.to_bytes().to_vec(), ss)
+            (ct.to_bytes().to_vec(), Zeroizing::new(ss))
         }
         Set::K1024 => {
             let k = MlKem1024EncapsKey::from_spki_pem(pem).unwrap();
             let (ct, ss) = k.encapsulate(&mut OsRng);
-            (ct.to_bytes().to_vec(), ss)
+            (ct.to_bytes().to_vec(), Zeroizing::new(ss))
         }
     };
     write_output(Some(out_ct), &ct);
-    write_output_with_mode(Some(out_ss), &ss, /* private = */ true);
+    write_output_with_mode(Some(out_ss), &*ss, /* private = */ true);
 }
 
 fn run_decaps(args: Args) {
@@ -149,11 +151,11 @@ fn run_decaps(args: Args) {
 
     // The decapsulation key is private-key material: warn if the file is
     // group/world-readable (same convention as the other `-key` readers).
-    let key_pem = purecrypto::zeroize::Zeroizing::new(read_secret_file(key_path));
+    let key_pem = Zeroizing::new(read_secret_file(key_path));
     let key_pem = core::str::from_utf8(&key_pem).unwrap_or_else(|_| die("key is not valid PEM"));
     let ct_bytes = read_input(Some(ct_path));
 
-    let ss = if let Ok(k) = MlKem768DecapsKey::from_pkcs8_pem(key_pem) {
+    let ss = Zeroizing::new(if let Ok(k) = MlKem768DecapsKey::from_pkcs8_pem(key_pem) {
         let ct: [u8; 1088] = ct_bytes
             .as_slice()
             .try_into()
@@ -173,8 +175,8 @@ fn run_decaps(args: Args) {
         k.decapsulate(&MlKem1024Ciphertext::from_bytes(ct))
     } else {
         die("not a recognized ML-KEM PKCS#8 PEM");
-    };
-    write_output_with_mode(Some(out_ss), &ss, /* private = */ true);
+    });
+    write_output_with_mode(Some(out_ss), &*ss, /* private = */ true);
 }
 
 pub(crate) fn run(args: Args) {
