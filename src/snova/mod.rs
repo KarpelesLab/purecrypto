@@ -283,14 +283,13 @@ impl PrivateKey {
         let mut sk = [0u8; SK_LEN];
         scheme::keygen(set.params(), seed, &mut pk, &mut sk);
         let pk = PublicKey { set, bytes: pk };
-        (
-            PrivateKey {
-                set,
-                bytes: sk,
-                pk: pk.clone(),
-            },
-            pk,
-        )
+        let key = PrivateKey {
+            set,
+            bytes: sk,
+            pk: pk.clone(),
+        };
+        crate::zeroize::Zeroize::zeroize(&mut sk);
+        (key, pk)
     }
 
     /// Parses an encoded private key. Its embedded public-key hash must

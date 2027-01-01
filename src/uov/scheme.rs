@@ -123,10 +123,11 @@ pub(super) fn keygen<F: Gf, const W: usize>(
             }
         }
         for (j, pl) in acc.iter_mut().enumerate() {
-            let r = pl.finish::<F>();
+            let mut r = pl.finish::<F>();
             for l in 0..W {
                 s[i * o + j][l] ^= r[l];
             }
+            r.zeroize();
             pl.zeroize();
         }
     }
@@ -187,10 +188,11 @@ pub(super) fn keygen<F: Gf, const W: usize>(
                     }
                 }
                 for (j, pl) in acc.iter_mut().enumerate() {
-                    let r = pl.finish::<F>();
+                    let mut r = pl.finish::<F>();
                     for l in 0..W {
                         s[i * o + j][l] ^= r[l];
                     }
+                    r.zeroize();
                     pl.zeroize();
                 }
             }
@@ -338,11 +340,12 @@ fn sign_core<F: Gf, const W: usize, const RW: usize>(
             let mut t = tp.finish::<F>();
             tp.zeroize();
             if key.implicit {
-                let col = up[i].finish::<F>();
+                let mut col = up[i].finish::<F>();
                 up[i].zeroize();
                 for l in 0..W {
                     u[i][l] = t[l] ^ col[l];
                 }
+                col.zeroize();
             }
             let d = entry::<W>(key.p1, tri_index(v, i, i), mb);
             madd_masked::<F, W>(&mut t, &d, &vm[i]);
@@ -447,9 +450,8 @@ fn solve<F: Gf, const RW: usize>(rows: &mut [[u64; RW]], dim: usize) -> u64 {
         // Make the pivot nonzero by adding every later row while it is zero.
         for j in i + 1..dim {
             let z = zero_mask(F::get_w(&rows[i], i));
-            let rj = rows[j];
             for l in 0..RW {
-                rows[i][l] ^= rj[l] & z;
+                rows[i][l] ^= rows[j][l] & z;
             }
         }
         let piv = F::get_w(&rows[i], i);

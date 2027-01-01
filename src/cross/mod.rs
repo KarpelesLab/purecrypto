@@ -263,14 +263,13 @@ impl PrivateKey {
         let mut s = [0u8; MAX_HASH];
         s[..seed.len()].copy_from_slice(seed);
         let pk = PublicKey { set, bytes: pk };
-        (
-            PrivateKey {
-                set,
-                seed: s,
-                pk: pk.clone(),
-            },
-            pk,
-        )
+        let key = PrivateKey {
+            set,
+            seed: s,
+            pk: pk.clone(),
+        };
+        crate::zeroize::Zeroize::zeroize(&mut s);
+        (key, pk)
     }
 
     /// Parses an encoded private key (the key-pair seed).

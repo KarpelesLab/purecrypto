@@ -494,6 +494,7 @@ fn eval_equation(p: &Params, abq: &Abq, st1: &[[u64; RL]], mi: usize, out: &mut 
         acc.zeroize();
         t2.zeroize();
         t2m.zeroize();
+        o.zeroize();
     }
     for i in 0..r {
         for c in 0..l {
@@ -802,6 +803,7 @@ fn build_system(
 fn solve(n: usize, g: &mut [[u64; GL]; OLR_MAX], sol: &mut [u8; OLR_MAX]) -> bool {
     let nl = (n + 1).div_ceil(16);
     let mut bad = 0u64;
+    let mut m = [[0u64; GL]; 4];
     for i in 0..n {
         let li = i / 16;
         let (top, rest) = g.split_at_mut(i + 1);
@@ -821,12 +823,13 @@ fn solve(n: usize, g: &mut [[u64; GL]; OLR_MAX], sol: &mut [u8; OLR_MAX]) -> boo
         for t in li..nl {
             gi[t] = mul_u64(gi[t], iv);
         }
-        let m = multiples(gi);
+        m = multiples(gi);
         for gj in rest.iter_mut() {
             let fct = nib(gj, i);
             madd(gj, &m, fct);
         }
     }
+    m.zeroize();
     if crate::ct::declassify_value(bad) != 0 {
         return false;
     }

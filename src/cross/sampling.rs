@@ -86,6 +86,9 @@ pub(crate) struct BitStream<'a> {
     remaining: usize,
     window: u64,
     bits: isize,
+    /// The last refill of the window. Kept here so that one wipe on drop
+    /// covers the whole sampler, instead of one per refill.
+    refill: [u8; 4],
 }
 
 impl<'a> BitStream<'a> {
@@ -94,11 +97,14 @@ impl<'a> BitStream<'a> {
         let total = total_bits.div_ceil(8);
         let mut first = [0u8; 8];
         xof.read(&mut first);
+        let window = u64::from_le_bytes(first);
+        crate::zeroize::Zeroize::zeroize(&mut first);
         BitStream {
             xof,
             remaining: total - 8,
-            window: u64::from_le_bytes(first),
+            window,
             bits: 64,
+            refill: [0; 4],
         }
     }
 
@@ -107,9 +113,9 @@ impl<'a> BitStream<'a> {
     pub(crate) fn next(&mut self, nbits: u32) -> u32 {
         if self.bits <= 32 && self.remaining > 0 {
             let amount = self.remaining.min(4);
-            let mut b = [0u8; 4];
-            self.xof.read(&mut b[..amount]);
-            self.window |= (u32::from_le_bytes(b) as u64) << self.bits;
+            self.refill = [0; 4];
+            self.xof.read(&mut self.refill[..amount]);
+            self.window |= (u32::from_le_bytes(self.refill) as u64) << self.bits;
             self.bits += 8 * amount as isize;
             self.remaining -= amount;
         }
@@ -136,6 +142,7 @@ impl<'a> BitStream<'a> {
 impl Drop for BitStream<'_> {
     fn drop(&mut self) {
         crate::zeroize::Zeroize::zeroize(&mut self.window);
+        crate::zeroize::Zeroize::zeroize(&mut self.refill);
     }
 }
 

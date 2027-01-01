@@ -40,12 +40,13 @@ pub(super) fn mul_acc<const L: usize>(acc: &mut [u32; ACC], a: &[u8], b: &[u8]) 
 }
 
 /// Reduces an accumulated product (lanes `< 2^32 / q`) modulo `q` and `f`
-/// into `out[..L]`.
+/// into `out[..L]`. Works in place, so that a caller with a secret product
+/// has only `acc` to wipe.
 #[inline(always)]
-pub(super) fn finish<const L: usize>(p: &Params, acc: &[u32; ACC], out: &mut [u8]) {
-    let mut c = [0u32; ACC];
-    for t in 0..2 * L - 1 {
-        c[t] = p.red(acc[t]);
+pub(super) fn finish<const L: usize>(p: &Params, acc: &mut [u32; ACC], out: &mut [u8]) {
+    let c = acc;
+    for lane in c[..2 * L - 1].iter_mut() {
+        *lane = p.red(*lane);
     }
     // x^L = fc0 + fc·x^fe; lanes stay below q·(1 + fc)^2.
     for t in (L..2 * L - 1).rev() {
@@ -62,7 +63,7 @@ pub(super) fn finish<const L: usize>(p: &Params, acc: &[u32; ACC], out: &mut [u8
 pub(super) fn mul<const L: usize>(p: &Params, a: &[u8], b: &[u8], out: &mut [u8]) {
     let mut acc = [0u32; ACC];
     mul_acc::<L>(&mut acc, a, b);
-    finish::<L>(p, &acc, out);
+    finish::<L>(p, &mut acc, out);
 }
 
 /// The evaluation representation for one `(q, ℓ)`.

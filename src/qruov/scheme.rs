@@ -253,14 +253,15 @@ pub(super) fn sign<const L: usize>(
                 idx += 1;
             }
         }
-        for (i, a) in accs.iter().enumerate() {
+        for (i, a) in accs.iter_mut().enumerate() {
             finish::<L>(p, a, &mut p1y[i * L..(i + 1) * L]);
         }
         let mut acc = [0u32; ACC];
         for i in 0..vv {
             mul_acc::<L>(&mut acc, &y[i * L..], &p1y[i * L..]);
         }
-        finish::<L>(p, &acc, &mut e1);
+        finish::<L>(p, &mut acc, &mut e1);
+        acc.zeroize();
         u[eq] = e1[p.perm0()];
         for j in 0..mm {
             let mut a2 = [0u32; ACC];
@@ -269,8 +270,10 @@ pub(super) fn sign<const L: usize>(
                 mul_acc::<L>(&mut a2, &p2[(k * mm + j) * L..], &y[k * L..]);
                 mul_acc::<L>(&mut a1, &sd[(k * mm + j) * L..], &p1y[k * L..]);
             }
-            finish::<L>(p, &a2, &mut e2);
-            finish::<L>(p, &a1, &mut e1);
+            finish::<L>(p, &mut a2, &mut e2);
+            finish::<L>(p, &mut a1, &mut e1);
+            a2.zeroize();
+            a1.zeroize();
             let row = &mut eqn[eq * m + j * L..eq * m + (j + 1) * L];
             for l in 0..L {
                 row[p.perm(l)] = p.red(2 * (e2[l] as u32 + p.q - e1[l] as u32)) as u8;
@@ -326,7 +329,8 @@ pub(super) fn sign<const L: usize>(
             for j in 0..mm {
                 mul_acc::<L>(&mut acc, &sd[(i * mm + j) * L..], &oil[j * L..]);
             }
-            finish::<L>(p, &acc, &mut e1);
+            finish::<L>(p, &mut acc, &mut e1);
+            acc.zeroize();
             for l in 0..L {
                 s[i * L + l] = p.red(y[i * L + l] as u32 + p.q - e1[l] as u32) as u8;
             }

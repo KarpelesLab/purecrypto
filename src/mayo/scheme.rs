@@ -130,6 +130,7 @@ pub(super) fn keygen<const NL: usize>(p: &Params, seed_sk: &[u8], cpk: &mut [u8]
     // q = Oᵀ (P⁽¹⁾ O + P⁽²⁾), accumulated over the rows r of P⁽¹⁾O + P⁽²⁾.
     let mut q = [[0u64; NL]; O_MAX * O_MAX];
     let mut row = [[0u64; NL]; O_MAX];
+    let mut mu = [[0u64; NL]; 4];
     for r in 0..v {
         for_each_mvec(&prf, mb, p.p1_bytes() + r * o * mb, o, |c, e| {
             row[c] = *e;
@@ -148,7 +149,7 @@ pub(super) fn keygen<const NL: usize>(p: &Params, seed_sk: &[u8], cpk: &mut [u8]
             },
         );
         for b in 0..o {
-            let mu = multiples(&row[b]);
+            mu = multiples(&row[b]);
             for a in 0..o {
                 madd(&mut q[a * o + b], &mu, om[r * o + a]);
             }
@@ -173,6 +174,7 @@ pub(super) fn keygen<const NL: usize>(p: &Params, seed_sk: &[u8], cpk: &mut [u8]
     om.zeroize();
     q.zeroize();
     row.zeroize();
+    mu.zeroize();
 }
 
 /// All-ones iff `a == b`.
@@ -209,6 +211,7 @@ fn ef(a: &mut [u8], nrows: usize, ncols: usize) {
     let mut pivot_row: u64 = 0;
     let mut prow = [0u64; ROW_LEN_MAX];
     let mut prow2 = [0u64; ROW_LEN_MAX];
+    let mut mu = [[0u64; ROW_LEN_MAX]; 4];
     for pivot_col in 0..ncols {
         let lower = (pivot_col + nrows).saturating_sub(ncols);
         let upper = (nrows - 1).min(pivot_col);
@@ -245,7 +248,6 @@ fn ef(a: &mut [u8], nrows: usize, ncols: usize) {
         }
 
         // Eliminate below the pivot row.
-        let mut mu = [[0u64; ROW_LEN_MAX]; 4];
         for j in 0..row_len {
             let m1 = super::gf16::mul_x(prow2[j]);
             let m2 = super::gf16::mul_x(m1);
@@ -280,6 +282,7 @@ fn ef(a: &mut [u8], nrows: usize, ncols: usize) {
     packed.zeroize();
     prow.zeroize();
     prow2.zeroize();
+    mu.zeroize();
 }
 
 /// `SampleSolution(A, y, r)` (Algorithm 2). `a` is the row-major `m × (ko+1)`
@@ -348,6 +351,8 @@ fn compute_m_vpv<const NL: usize>(
     // vp[t - t0][j] = Σ_{r<t} vⱼ[r] P⁽¹⁾[r][t] for a block of B columns t.
     let mut vp = [[[0u64; NL]; K_MAX]; B];
     let mut ofd = [[0u64; NL]; K_MAX];
+    let mut wm = [[0u64; NL]; 4];
+    let mut fm = [[0u64; NL]; 4];
     let mut t0 = 0;
     while t0 < v {
         let t1 = (t0 + B).min(v);
@@ -383,14 +388,14 @@ fn compute_m_vpv<const NL: usize>(
                 // Row t of vⱼᵀ(P⁽¹⁾ + P⁽¹⁾ᵀ): the diagonal cancels.
                 let mut w = vp[t - t0][j];
                 add(&mut w, &ofd[j]);
-                let wm = multiples(&w);
+                wm = multiples(&w);
                 for (c, acc) in mm[j][..o].iter_mut().enumerate() {
                     madd(acc, &wm, om[t * o + c]);
                 }
                 // (P⁽¹⁾ vⱼ)[t], diagonal included, for vᵢᵀ P⁽¹⁾ vⱼ.
                 let mut full = ofd[j];
                 madd(&mut full, &dmu, vd[j][t]);
-                let fm = multiples(&full);
+                fm = multiples(&full);
                 for (i, row) in vpv[..k].iter_mut().enumerate() {
                     madd(&mut row[j], &fm, vd[i][t]);
                 }
@@ -411,6 +416,8 @@ fn compute_m_vpv<const NL: usize>(
     });
     vp.zeroize();
     ofd.zeroize();
+    wm.zeroize();
+    fm.zeroize();
 }
 
 /// The SHAKE256 output `t ‖ seed_Λ ‖ iv_Λ` (Algorithm 7, line 11).
@@ -547,14 +554,17 @@ pub(super) fn sign<const NL: usize>(
             // m-vector operations and guards against ever releasing a
             // signature that does not verify).
             let mut ax = [0u64; NL];
+            let mut mu = [[0u64; NL]; 4];
             for (q, col) in acc[..ko].iter().enumerate() {
-                madd(&mut ax, &multiples(col), x[q]);
+                mu = multiples(col);
+                madd(&mut ax, &mu, x[q]);
             }
             let mut diff = 0u64;
             for l in 0..NL {
                 diff |= ax[l] ^ yv[l];
             }
             ax.zeroize();
+            mu.zeroize();
             if crate::ct::declassify_value(diff) == 0 {
                 found = true;
                 break;
