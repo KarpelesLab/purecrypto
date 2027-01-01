@@ -832,7 +832,7 @@ update with the commands in `tools/wycheproof/README.md`.
 
 ## Fuzzing
 
-44 `cargo-fuzz` (libFuzzer) targets under `fuzz/fuzz_targets/`, run in CI
+49 `cargo-fuzz` (libFuzzer) targets under `fuzz/fuzz_targets/`, run in CI
 (`.github/workflows/fuzz.yml`). They concentrate on the untrusted-input
 attack surface — parsers and protocol feeders. The fuzz crate builds the
 library with the opt-in parser features on (`legacy-ec`, `ec-custom`,
@@ -843,14 +843,20 @@ reach them:
 
 - **Encoding/parsers**: `der_reader`, `pem_decode`, `spki_pubkey`,
   `pkcs8_{rsa,ed25519,mldsa,slhdsa}`, `mlkem_pkcs8`, `ecdsa_sig_der`,
-  `lms_parse`, `xmss_parse`, `dh_share`, `pbes2_decrypt`, `pkcs12_parse`.
+  `lms_parse`, `xmss_parse`, `dh_share`, `pbes2_decrypt`, `pkcs12_parse`,
+  `base64_hex_decode` (both Base64 alphabets and hex, which must re-encode
+  to the input).
 - **JOSE**: `jose_json` (the JSON reader), `jose_jws_parse`, `jose_jwe_parse`
   (compact and JSON serializations, header validation) and `jose_jwk_parse`
   (JWK / JWK Set, including private-member decoding and key validation).
 - **Signature decoders (through verify)**: `falcon_verify` (key + Golomb-Rice
-  `s2` decoders), `mldsa_verify` (`z` / hint unpacking), `slhdsa_verify`.
-- **X.509 / PKI**: `x509_certificate`, `x509_crl`, `x509_csr`,
-  `ocsp_response`, `cert_decompress`, `x509_sct_list` (RFC 6962 SCT lists,
+  `s2` decoders), `mldsa_verify` (`z` / hint unpacking), `slhdsa_verify`,
+  `composite_mldsa` (the private-key, public-key and signature decoders of
+  all ten composites, behind a genuine ML-DSA half or raw).
+- **X.509 / PKI**: `x509_certificate` and `x509_csr` (every accessor, on raw
+  DER and with the input as extension values), `general_name_parse` (the
+  subjectAltName text syntax), `x509_crl`, `ocsp_response`,
+  `cert_decompress`, `x509_sct_list` (RFC 6962 SCT lists,
   raw and as the embedded-certificate extension value) and
   `x509_verify_chain` (the TLS chain verifier against a pinned root: raw
   DER leaf / intermediate chains, plus root-signed chains built from the
@@ -864,6 +870,10 @@ reach them:
   crate-private handshake / extension decoders fed directly through the
   hidden `__fuzz` feature, which the feed targets cannot reach past the key
   exchange).
+- **Live handover**: `tls_import_established` and `quic_import_established`
+  import an exported server connection, raw or a genuine one with
+  fuzz-chosen edits (the QUIC digest recomputed), and then run what was
+  accepted.
 - **TLS 1.2 renegotiation**: `tls12_reneg_feed` completes a real handshake
   between two in-process connections, derives the record keys through the
   public `KeyLog` sink, and then acts as a key-holding man in the middle

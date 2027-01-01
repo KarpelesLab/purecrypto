@@ -69,7 +69,8 @@ cargo +nightly fuzz run x509_certificate fuzz/artifacts/x509_certificate/crash-X
 - **Signature verification math** — differential testing against known
   vectors is the right tool. The *decoding* layers are covered: DER ECDSA
   via `ecdsa_sig_der`, the LMS / XMSS signature parsers via `lms_parse` /
-  `xmss_parse`, ML-DSA's `z` / hint unpacking via `mldsa_verify`, Falcon's
+  `xmss_parse`, ML-DSA's `z` / hint unpacking via `mldsa_verify`, both
+  halves of a composite ML-DSA signature via `composite_mldsa`, Falcon's
   key and Golomb-Rice `s2` decoders via `falcon_verify`, and SLH-DSA's
   fixed-layout verifier via `slhdsa_verify`.
 - **Pure crypto primitives** (cipher cores, hash cores, bignum ops) —
@@ -81,7 +82,7 @@ cargo +nightly fuzz run x509_certificate fuzz/artifacts/x509_certificate/crash-X
 
 ## Targets that drive more than a parser
 
-Most targets hand the input to one decoder. Three do more, and their
+Most targets hand the input to one decoder. These do more, and their
 module docs describe the input layout:
 
 - `tls12_reneg_feed` completes a real TLS 1.2 handshake between two
@@ -94,6 +95,13 @@ module docs describe the input layout:
   value built in the harness (an exported state, a pinned explicit curve)
   and apply fuzz-chosen patches to it, so the later validation stages are
   reachable without a seed corpus.
+- `tls_import_established` and `quic_import_established` apply an edit list
+  to a genuine exported connection, import it, and then run it (records or
+  datagrams captured from the real client, writes, timers, key updates,
+  close), because a bad carried limit or counter only bites in use.
+- `x509_certificate` and `x509_csr` also wrap the input as the extension
+  values of an otherwise well-formed certificate / request, so the
+  extension decoders run on every input.
 
 ## Feature coverage
 

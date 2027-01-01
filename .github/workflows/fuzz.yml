@@ -85,6 +85,11 @@ jobs:
           - hasher_from_state
           - ec_explicit_params
           - tls12_reneg_feed
+          - tls_import_established
+          - quic_import_established
+          - base64_hex_decode
+          - general_name_parse
+          - composite_mldsa
     steps:
       - uses: actions/checkout@v7
 
