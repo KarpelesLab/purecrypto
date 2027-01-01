@@ -398,11 +398,11 @@ pub(crate) fn verify_chain_with_crls_for_purpose(
 /// period is checked at `verification_time` when the caller pinned one, at
 /// the system clock otherwise.
 ///
-/// With no clock at all — a `no_std` build and no pinned time — the
-/// `notBefore` / `notAfter` bounds could not be enforced, and a certificate
-/// whose validity was never checked must not authenticate anyone: the chain
-/// is refused with [`Error::BadCertificate`]. Under `std` the system clock
-/// always supplies a time, so that branch is unreachable there.
+/// With no usable clock and no pinned time — a `no_std` build, or a `std`
+/// one whose system clock reads before 1970 — the `notBefore` / `notAfter`
+/// bounds could not be enforced, and a certificate whose validity was never
+/// checked must not authenticate anyone: the chain is refused with
+/// [`Error::BadCertificate`].
 pub(crate) fn verify_client_chain(
     roots: &RootCertStore,
     crls: &CrlStore,
@@ -411,21 +411,26 @@ pub(crate) fn verify_client_chain(
     policy: &SignaturePolicy,
 ) -> Result<AnyPublicKey, Error> {
     let now = verification_time.cloned().or_else(system_now);
-    #[cfg(not(feature = "std"))]
+    verify_client_chain_at(roots, crls, chain, now.as_ref(), policy)
+}
+
+/// [`verify_client_chain`] once the clock has been read: `now` is `None`
+/// when there was no time to be had, which refuses the chain.
+fn verify_client_chain_at(
+    roots: &RootCertStore,
+    crls: &CrlStore,
+    chain: &[Vec<u8>],
+    now: Option<&Time>,
+    policy: &SignaturePolicy,
+) -> Result<AnyPublicKey, Error> {
     if now.is_none() {
         return Err(Error::BadCertificate);
     }
-    verify_chain_with_crls_for_purpose(
-        roots,
-        crls,
-        chain,
-        now.as_ref(),
-        policy,
-        ChainPurpose::Client,
-    )
+    verify_chain_with_crls_for_purpose(roots, crls, chain, now, policy, ChainPurpose::Client)
 }
 
-/// The system clock as a [`Time`]; `None` on `no_std`, which has none.
+/// The system clock as a [`Time`]; `None` when it reads before 1970, which
+/// callers must treat like having no clock.
 #[cfg(feature = "std")]
 fn system_now() -> Option<Time> {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -2363,6 +2368,29 @@ mod tests {
         ));
         // Accepted when no clock is supplied (expiry skipped).
         verify_chain(&store, &[cert.to_der().to_vec()], None, &policy).unwrap();
+    }
+
+    /// Regression: with `std`, a system clock before 1970 reads as no time
+    /// at all, and the client chain was then validated without any validity
+    /// check. No time must refuse the chain on every build.
+    #[test]
+    fn client_chain_without_a_clock_is_refused() {
+        let cert = Certificate::self_signed(
+            &rsa_test_key_a(),
+            &DistinguishedName::common_name("client"),
+            &validity(),
+            1,
+            true,
+        )
+        .unwrap();
+        let mut store = RootCertStore::new();
+        store.add_der(cert.to_der().to_vec()).unwrap();
+        let chain = [cert.to_der().to_vec()];
+        let check = |now: Option<Time>| {
+            verify_client_chain_at(&store, &CrlStore::new(), &chain, now.as_ref(), &policy())
+        };
+        check(Some(Time::utc(2026, 1, 1, 0, 0, 0))).unwrap();
+        assert!(matches!(check(None), Err(Error::BadCertificate)));
     }
 
     #[test]
