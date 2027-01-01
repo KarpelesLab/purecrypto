@@ -912,8 +912,9 @@ The suite contains explicit rejection tests throughout; representative classes:
   FO + **implicit rejection** on tampered ciphertext (returns a pseudo-random
   secret, never an error); ML-DSA rejects out-of-range coefficients on decode.
 - **Stateful-key safety**: LMS/XMSS reject reuse/rollback of the one-time index,
-  enforce exhaustion (`Exhausted` / `KeyExhausted`), are not `Clone`, and LMS
-  caps legacy root-less key height to bound a load-time Merkle-recompute DoS.
+  enforce exhaustion (`Exhausted` / `KeyExhausted`), are not `Clone`, and LMS /
+  HSS cap how many Merkle leaves a legacy key file (tagged or not) can make the
+  loader derive, to bound a load-time recompute DoS.
 - **ASN.1 / DER**: non-minimal lengths, wrong tags, truncation, and trailing
   data are rejected (X.690 minimality).
 - **PKI / protocol**: tampered certificates fail verification; CSR trailing

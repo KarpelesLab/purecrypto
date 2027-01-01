@@ -918,8 +918,8 @@ fn hss_older_formats_map_onto_current_structure() {
     assert_eq!(HssPrivateKey::from_bytes(&bad).err(), Some(Error::Tampered));
 }
 
-/// Unauthenticated legacy formats refuse to derive a tree taller than H15;
-/// authenticated / non-deriving loads accept any height instantly.
+/// Legacy formats refuse to derive a tall tree; loads that derive nothing
+/// accept any height instantly.
 #[test]
 fn hss_legacy_height_cap() {
     // Legacy root-less single-level H20 blob -> rejected without recompute.
@@ -992,6 +992,133 @@ fn hss_legacy_height_cap() {
         HssPrivateKey::from_bytes(&tall).err(),
         Some(Error::Tampered),
         "the relabelled upper signature cannot verify — but nothing was derived"
+    );
+}
+
+/// A root-bearing legacy HSS file for the given per-level parameter sets, with
+/// arbitrary secrets and roots: the `v1` form, or `v2` if `tagged`.
+fn crafted_legacy_hss(params: &[(LmsType, LmotsType)], tagged: bool) -> Vec<u8> {
+    let mut v = (params.len() as u32).to_be_bytes().to_vec();
+    for (i, (lms, ots)) in params.iter().enumerate() {
+        v.extend_from_slice(&lms.typecode().to_be_bytes());
+        v.extend_from_slice(&ots.typecode().to_be_bytes());
+        v.extend_from_slice(&[i as u8; 16]); // I
+        v.extend_from_slice(&[0x40 + i as u8; N]); // seed
+        v.extend_from_slice(&0u32.to_be_bytes()); // q
+        v.extend_from_slice(&[0x7c; N]); // root
+    }
+    if tagged {
+        // Everything the tag needs is in the file, so its author can make one.
+        let tag = privkey_tag(HSS_TAG_DOMAIN_V2, &v, &[0u8; 16], &[0x40; N]);
+        v.extend_from_slice(&tag);
+    }
+    v
+}
+
+/// The `v2` tag is keyed by a seed the file carries, so it must not buy an
+/// unbounded derivation: a crafted, correctly tagged 220-byte file with a tall
+/// top level is refused instead of costing 2^25 LM-OTS key generations. The
+/// limit is on the whole file, so several medium levels do not add up to a
+/// long derivation either.
+#[test]
+fn hss_legacy_derivation_is_bounded_for_tagged_files_too() {
+    use LmotsType::Sha256N32W8 as W8;
+    use LmsType::{
+        Sha256M32H5 as H5, Sha256M32H10 as H10, Sha256M32H15 as H15, Sha256M32H20 as H20,
+        Sha256M32H25 as H25,
+    };
+    let too_tall = Some(Error::LegacyKeyTooTall);
+
+    let crafted = crafted_legacy_hss(&[(H25, W8), (H5, W8)], true);
+    assert_eq!(crafted.len(), 220);
+    assert_eq!(HssPrivateKey::from_bytes(&crafted).err(), too_tall);
+    let crafted = crafted_legacy_hss(&[(H20, W8), (H5, W8)], true);
+    assert_eq!(HssPrivateKey::from_bytes(&crafted).err(), too_tall);
+    // The cheaper levels in front must not be derived before refusing.
+    let crafted = crafted_legacy_hss(&[(H15, W8), (H20, W8), (H5, W8)], true);
+    assert_eq!(HssPrivateKey::from_bytes(&crafted).err(), too_tall);
+
+    // Eight levels that are each within the per-tree height.
+    let crafted = crafted_legacy_hss(&[(H15, W8); 8], true);
+    assert_eq!(HssPrivateKey::from_bytes(&crafted).err(), too_tall);
+    let crafted = crafted_legacy_hss(&[(H15, W8); 8], false);
+    assert_eq!(HssPrivateKey::from_bytes(&crafted).err(), too_tall);
+    let rootless: Vec<u8> = core::iter::once(&crafted[..4])
+        .chain(
+            crafted[4..]
+                .chunks(HSS_LEVEL_LEN)
+                .map(|b| &b[..HSS_LEGACY_LEVEL_LEN]),
+        )
+        .flatten()
+        .copied()
+        .collect();
+    assert_eq!(rootless.len(), 4 + 8 * HSS_LEGACY_LEVEL_LEN);
+    assert_eq!(HssPrivateKey::from_bytes(&rootless).err(), too_tall);
+
+    // A level that loading does not derive is not counted: a tagged file's
+    // bottom level, whatever its height.
+    let bottom_only = crafted_legacy_hss(&[(H25, W8)], true);
+    assert!(HssPrivateKey::from_bytes(&bottom_only).is_ok());
+
+    // The boundary, on trees small enough to derive: a two-level key needs one
+    // tree from `v2` and both from the untagged formats.
+    let (sk, _) = small_hss(b"hss-legacy-limit");
+    for (bytes, leaves) in [
+        (v2_bytes(&sk), 32),
+        (v1_bytes(&sk), 64),
+        (legacy_bytes(&sk), 64),
+    ] {
+        assert_eq!(
+            HssPrivateKey::from_bytes_limited(&bytes, leaves - 1).err(),
+            too_tall
+        );
+        let loaded = HssPrivateKey::from_bytes_limited(&bytes, leaves).unwrap();
+        assert_eq!(loaded.to_bytes(), sk.to_bytes());
+    }
+    // The public limit admits an H15/H15 key in every format.
+    assert_eq!(HSS_LEGACY_MAX_LEAVES, 2 * H15.leaves());
+    assert!(H10.leaves() * 8 < HSS_LEGACY_MAX_LEAVES);
+}
+
+/// The opt-in migration constructor lifts only the derivation limit: it loads
+/// what `from_bytes` loads, to the same key, and still authenticates the file
+/// and checks its framing.
+#[test]
+fn hss_migrate_legacy_lifts_only_the_derivation_limit() {
+    use LmotsType::Sha256N32W8 as W8;
+    use LmsType::{Sha256M32H5 as H5, Sha256M32H25 as H25};
+
+    let (sk, _) = small_hss(b"hss-migrate");
+    for bytes in [
+        v2_bytes(&sk),
+        v1_bytes(&sk),
+        legacy_bytes(&sk),
+        sk.to_bytes(),
+        sk.to_bytes_with_cache(),
+    ] {
+        let migrated = HssPrivateKey::from_bytes_migrate_legacy(&bytes).unwrap();
+        assert_eq!(migrated.to_bytes(), sk.to_bytes());
+    }
+
+    let mut bad_tag = v2_bytes(&sk);
+    *bad_tag.last_mut().unwrap() ^= 1;
+    assert_eq!(
+        HssPrivateKey::from_bytes_migrate_legacy(&bad_tag).err(),
+        Some(Error::Tampered)
+    );
+
+    // `from_bytes` stops at the H25 level; the migration constructor goes on
+    // to the next one — whose typecode is made invalid here, so that the test
+    // sees it get there without paying for the tree.
+    let mut tall = crafted_legacy_hss(&[(H25, W8), (H5, W8)], false);
+    tall[4 + HSS_LEVEL_LEN..8 + HSS_LEVEL_LEN].copy_from_slice(&0xffu32.to_be_bytes());
+    assert_eq!(
+        HssPrivateKey::from_bytes(&tall).err(),
+        Some(Error::LegacyKeyTooTall)
+    );
+    assert_eq!(
+        HssPrivateKey::from_bytes_migrate_legacy(&tall).err(),
+        Some(Error::Malformed)
     );
 }
 

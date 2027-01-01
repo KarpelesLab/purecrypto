@@ -100,15 +100,27 @@ pub enum Error {
     InvalidLevels,
     /// Serialized key/signature bytes were malformed.
     Malformed,
-    /// A legacy (pre-`v3` HSS, or root-less LMS) serialized private key
-    /// encodes a tree taller than the legacy load cap (`H15`) at a level that
-    /// loading must fully derive from its seed — an `O(2^h)` key-generation
-    /// pass (tens of seconds to minutes for `H20`/`H25`) that an attacker
-    /// could trigger as a CPU-DoS by feeding an untrusted, unauthenticated
-    /// file. Re-saving such a key with this build (load it once on a host you
-    /// control, then call `to_bytes`) — or regenerating it — removes the
-    /// limit: the current formats are authenticated or carry every value the
-    /// loader needs, so they load any height without derivation.
+    /// Loading a legacy (pre-`v3` HSS, or root-less LMS) serialized private
+    /// key would derive more Merkle trees from its seeds than `from_bytes`
+    /// allows: a root-less LMS key taller than `H15`, or an HSS key whose
+    /// to-be-derived levels add up to more leaves than two `H15` trees.
+    ///
+    /// Each such level is an `O(2^h)` key-generation pass (minutes to hours
+    /// for `H20`/`H25`) that whoever wrote the file could otherwise impose on
+    /// its reader as a CPU-DoS. The integrity tag of the HSS `v2` format does
+    /// not lift the limit: its key is a seed stored in the same file, so it
+    /// shows that the file was not edited by someone who cannot read it, not
+    /// that its author is trustworthy.
+    ///
+    /// The owner of a genuine tall legacy HSS key converts it once with
+    /// [`HssPrivateKey::from_bytes_migrate_legacy`] followed by `to_bytes`.
+    /// The current formats carry every value the loader needs, so they load at
+    /// any height without derivation.
+    #[cfg_attr(
+        not(feature = "alloc"),
+        doc = "",
+        doc = "[`HssPrivateKey::from_bytes_migrate_legacy`]: crate#no_std"
+    )]
     LegacyKeyTooTall,
     /// A serialized private key failed its integrity check: the authentication
     /// tag of a tagged format (every HSS format since `v2`, and the cached
@@ -128,16 +140,25 @@ pub enum Error {
     Tampered,
 }
 
-/// Maximum tree height that an UNAUTHENTICATED legacy private-key
-/// serialization (root-less LMS; root-less or untagged HSS) may ask the loader
-/// to derive from its seed.
+/// Maximum tree height that the root-less legacy LMS private-key
+/// serialization may ask the loader to derive from its seed.
 ///
-/// `H15` (`2^15 = 32768` leaves) derives in well under a second on the worst
-/// supported LM-OTS set and covers the common `H5`/`H10`/`H15` deployments.
+/// `H15` (`2^15 = 32768` leaves) derives in seconds (see the cost table on
+/// [`LmsPrivateKey`]) and covers the common `H5`/`H10`/`H15` deployments.
 /// Taller legacy trees are rejected with [`Error::LegacyKeyTooTall`] to deny a
-/// CPU-DoS via an untrusted file. Authenticated (tagged) formats verify their
-/// tag before any derivation and impose no height limit.
+/// CPU-DoS via an untrusted file.
 const LEGACY_RECOMPUTE_MAX_H: u32 = 15;
+
+/// Maximum number of leaves, summed over every level it has to derive, that
+/// [`HssPrivateKey::from_bytes`] computes for a pre-`v3` file — two trees of
+/// the tallest height a root-less LMS file may use, so that an ordinary
+/// two-level `H15`/`H15` key loads in every legacy format.
+///
+/// The bound is on the total because a file has up to eight levels, and it
+/// applies to tagged (`v2`) files as well: their tag is keyed by a seed the
+/// file itself carries, so its author can always produce a valid one.
+#[cfg(feature = "alloc")]
+const HSS_LEGACY_MAX_LEAVES: u64 = 2 << LEGACY_RECOMPUTE_MAX_H;
 
 /// Wipes a byte buffer through [`crate::zeroize::Zeroize`]: volatile stores
 /// plus a compiler fence, so the optimizer cannot elide them.
@@ -1352,20 +1373,27 @@ impl HssPrivateKey {
     ///   each non-bottom level's child signature — leaf `0`, deterministic
     ///   randomizer, exactly the bytes the previous format emitted, so no
     ///   one-time key is exposed twice — is produced now and that level's `q`
-    ///   becomes `1`. Producing it builds each non-bottom level's tree
-    ///   (`O(2^h)`); the tag is verified beforehand so this cannot be
-    ///   triggered by an untrusted file, and no height cap applies.
+    ///   becomes `1`. Producing it derives each non-bottom level's tree
+    ///   (`O(2^h)`).
     /// * **`v1`** (`4 + L*92`, untagged root-bearing) and **legacy**
-    ///   (`4 + L*60`, root-less) — mapped like `v2`, but with no tag to check
-    ///   every level that loading must derive (all non-bottom levels; every
-    ///   level of a root-less file; every non-top level of a `v1` file, whose
-    ///   stored root is recomputed and compared) is capped at `H15`
-    ///   (`LEGACY_RECOMPUTE_MAX_H`) and rejected with
-    ///   [`Error::LegacyKeyTooTall`] above it, to deny a CPU-DoS from an
-    ///   untrusted file. A non-bottom `q != 0` in these formats is
-    ///   [`Error::Malformed`]: they never produced one, and resuming it would
-    ///   pin a leaf that may already have signed something else.
+    ///   (`4 + L*60`, root-less) — mapped like `v2`, and with no tag to vouch
+    ///   for the file they derive more: every level of a root-less file, and
+    ///   every non-top level of a `v1` file, whose stored root is recomputed
+    ///   and compared.
     /// * anything else — [`Error::Malformed`].
+    ///
+    /// In `v2`, `v1` and legacy files a non-bottom `q != 0` is
+    /// [`Error::Malformed`]: those formats never produced one, and resuming it
+    /// would pin a leaf that may already have signed something else.
+    ///
+    /// The trees derived for one of those files may hold at most as many
+    /// leaves, summed over the levels, as two `H15` trees; a file that needs
+    /// more is rejected with [`Error::LegacyKeyTooTall`] before any derivation,
+    /// so an untrusted file cannot occupy the loader for hours. That includes
+    /// `v2`: its tag is keyed by a seed the file itself carries, so anyone who
+    /// writes a file from scratch can tag it correctly. To convert a genuine
+    /// key above the limit, use
+    /// [`from_bytes_migrate_legacy`](Self::from_bytes_migrate_legacy).
     ///
     /// Re-save any key loaded from an older format: `to_bytes` always emits
     /// `v3`, which loads instantly and is the only form that carries the
@@ -1400,6 +1428,28 @@ impl HssPrivateKey {
     /// genuinely wrote (its indices would replay used leaves); preventing that
     /// is the storage layer's job and inherent to every stateful scheme.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        Self::from_bytes_limited(bytes, HSS_LEGACY_MAX_LEAVES)
+    }
+
+    /// Like [`from_bytes`](Self::from_bytes), but without the limit on how
+    /// much a pre-`v3` file may make the loader derive: the one-time migration
+    /// path for the owner of a legacy key that `from_bytes` refuses with
+    /// [`Error::LegacyKeyTooTall`]. Every other check is the same.
+    ///
+    /// **Only call this on a key file you wrote yourself.** The derivation
+    /// costs one key generation per level (see the cost table on
+    /// [`LmsPrivateKey`]: minutes for `H20`, up to hours for `H25`), at the
+    /// choice of whoever wrote the file, and no check in the legacy formats
+    /// can tell a genuine file from a crafted one. Save the result with
+    /// [`to_bytes`](Self::to_bytes) — and retire the old file, which must not
+    /// be signed from again — so that the cost is paid once.
+    pub fn from_bytes_migrate_legacy(bytes: &[u8]) -> Result<Self, Error> {
+        Self::from_bytes_limited(bytes, u64::MAX)
+    }
+
+    /// [`from_bytes`](Self::from_bytes) deriving at most `max_leaves` leaves
+    /// for a pre-`v3` file (the current formats derive none).
+    fn from_bytes_limited(bytes: &[u8], max_leaves: u64) -> Result<Self, Error> {
         if bytes.len() >= 4 {
             if &bytes[..4] == HSS_V3_MAGIC {
                 return Self::from_bytes_tagged(bytes, false);
@@ -1408,7 +1458,7 @@ impl HssPrivateKey {
                 return Self::from_bytes_tagged(bytes, true);
             }
         }
-        Self::from_bytes_legacy(bytes)
+        Self::from_bytes_legacy(bytes, max_leaves)
     }
 
     /// Parses the `u32(L)` level count that opens every format.
@@ -1522,7 +1572,9 @@ impl HssPrivateKey {
     }
 
     /// The `v2` / `v1` / legacy loader — see [`from_bytes`](Self::from_bytes).
-    fn from_bytes_legacy(bytes: &[u8]) -> Result<Self, Error> {
+    /// Refuses with [`Error::LegacyKeyTooTall`], before deriving anything, if
+    /// the levels to derive have more than `max_leaves` leaves in total.
+    fn from_bytes_legacy(bytes: &[u8], max_leaves: u64) -> Result<Self, Error> {
         let l = Self::parse_level_count(bytes)?;
         let (per, has_root, tagged) = if bytes.len() == 4 + l * HSS_LEVEL_LEN + TAG_LEN {
             (HSS_LEVEL_LEN, true, true)
@@ -1538,6 +1590,7 @@ impl HssPrivateKey {
             check_tag(HSS_TAG_DOMAIN_V2, body, &bytes[body.len()..], 4)?;
         }
         let mut levels = Vec::with_capacity(l);
+        let mut derived_leaves = 0u64;
         for level in 0..l {
             let off = 4 + level * per;
             let (lms_type, ots_type, i_id, seed, q, root) =
@@ -1553,39 +1606,36 @@ impl HssPrivateKey {
             // levels, to produce their child signature; root-less levels, to
             // recover the root; and non-top levels of an untagged file, whose
             // stored root is the message the parent signs and so must be
-            // checked against the seed. Without a tag to vouch for the file,
-            // each such derivation is capped to deny a CPU-DoS.
-            let derives = !is_bottom || root.is_none() || (!tagged && level > 0);
-            if !tagged && derives && lms_type.h() > LEGACY_RECOMPUTE_MAX_H {
-                return Err(Error::LegacyKeyTooTall);
+            // checked against the seed. The total is capped, whatever the
+            // format, to deny a CPU-DoS: a valid tag only shows that the file
+            // was not edited by someone unable to read it, since the key of
+            // the tag is in the file.
+            if !is_bottom || root.is_none() || (!tagged && level > 0) {
+                derived_leaves += lms_type.leaves();
+                if derived_leaves > max_leaves {
+                    return Err(Error::LegacyKeyTooTall);
+                }
             }
-            let key = match root {
-                Some(r) if tagged || level == 0 => LmsPrivateKey {
-                    lms_type,
-                    ots_type,
-                    i_id,
-                    seed,
-                    q,
-                    root: r,
-                    cache: None,
-                },
-                Some(r) => {
-                    // Untagged non-top level: derive and compare the root.
-                    let mut key = LmsPrivateKey::from_seed(lms_type, ots_type, &i_id, &seed);
-                    let same: bool = key.root[..].ct_eq(&r[..]).into();
-                    if !same {
-                        return Err(Error::Tampered);
-                    }
-                    key.q = q;
-                    key
-                }
-                None => {
-                    let mut key = LmsPrivateKey::from_seed(lms_type, ots_type, &i_id, &seed);
-                    key.q = q;
-                    key
-                }
-            };
-            levels.push(key);
+            levels.push(LmsPrivateKey {
+                lms_type,
+                ots_type,
+                i_id,
+                seed,
+                q,
+                root: root.unwrap_or([0u8; N]),
+                cache: None,
+            });
+        }
+        // The whole file has parsed and its cost is accepted: derive.
+        for (level, key) in levels.iter_mut().enumerate() {
+            if !has_root {
+                let cache =
+                    tree::NodeCache::build(key.lms_type, key.ots_type, &key.i_id, &key.seed);
+                key.root = cache.root();
+                key.cache = Some(cache);
+            } else if !tagged && level > 0 {
+                key.ensure_top_tier()?;
+            }
         }
         // Map onto the current structure: every non-bottom level signs its
         // child with leaf 0 and the deterministic randomizer — byte-identical
