@@ -337,7 +337,9 @@ pub unsafe extern "C" fn pc_csr_verify_self_signed(csr: *const PcCsr) -> PcStatu
             return PcStatus::Verification;
         };
         let permitted = key.signature_algorithm(&alg).is_some_and(|algo| {
-            crate::signature_registry::SignaturePolicy::modern().permits(algo, &key.to_spki_der())
+            crate::signature_registry::SignaturePolicy::modern()
+                .permit("rsa-pkcs1-sha512")
+                .permits(algo, &key.to_spki_der())
         });
         if !permitted {
             return PcStatus::Verification;

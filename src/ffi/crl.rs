@@ -134,7 +134,10 @@ pub unsafe extern "C" fn pc_crl_verify_at(
         let crl = &unsafe { &*crl }.0;
         let issuer = super::x509::pc_cert_inner(unsafe { &*issuer });
         let checked = crl
-            .verify_issued_by(issuer, &SignaturePolicy::modern())
+            .verify_issued_by(
+                issuer,
+                &SignaturePolicy::modern().permit("rsa-pkcs1-sha512"),
+            )
             .and_then(|()| crl.check_current_at(now_unix));
         match checked {
             Ok(()) => PcStatus::Ok,
@@ -164,7 +167,7 @@ pub unsafe extern "C" fn pc_crl_verify_with(crl: *const PcCrl, issuer: *const Pc
             Ok(k) => k,
             Err(_) => return PcStatus::BadEncoding,
         };
-        let policy = SignaturePolicy::modern();
+        let policy = SignaturePolicy::modern().permit("rsa-pkcs1-sha512");
         match unsafe { &*crl }
             .0
             .verify_signature_with_policy(&key, &policy)

@@ -394,7 +394,7 @@ pub unsafe extern "C" fn pc_cert_verify(cert: *const PcCert, issuer: *const PcCe
             Ok(k) => k,
             Err(_) => return PcStatus::BadEncoding,
         };
-        let policy = SignaturePolicy::modern();
+        let policy = SignaturePolicy::modern().permit("rsa-pkcs1-sha512");
         match unsafe { &*cert }
             .0
             .verify_signature_with_policy(&issuer_key, &policy)
