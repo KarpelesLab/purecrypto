@@ -77,10 +77,63 @@ pub unsafe extern "C" fn pc_cert_to_der(
     unsafe { settle_out_len(out_len, st) }
 }
 
-/// Writes the certificate subject's public key as PKIX `SubjectPublicKeyInfo`
-/// (SPKI) DER to `out`.
+/// Writes a PEM certificate, including the final newline, without a NUL.
 ///
 /// # Safety
+/// `cert` must be a live certificate. The usual buffer rules apply to
+/// `out` and `out_len`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pc_cert_to_pem(
+    cert: *const PcCert,
+    out: *mut u8,
+    out_len: *mut usize,
+) -> PcStatus {
+    let st = guard(|| {
+        if cert.is_null() {
+            return PcStatus::NullPointer;
+        }
+        let pem = unsafe { &*cert }.0.to_pem();
+        unsafe { out_write(pem.as_bytes(), out, out_len) }
+    });
+    unsafe { settle_out_len(out_len, st) }
+}
+
+/// Checks a DNS name or IP literal against the certificate using the TLS
+/// name matcher. No trust, signature, validity or usage checks are made.
+///
+/// # Safety
+/// `cert` must be a live certificate. `host` must be readable for
+/// `host_len` bytes and contain the UTF-8 host without a terminal NUL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pc_cert_check_host(
+    cert: *const PcCert,
+    host: *const core::ffi::c_char,
+    host_len: usize,
+) -> PcStatus {
+    guard(|| {
+        if cert.is_null() {
+            return PcStatus::NullPointer;
+        }
+        let Some(bytes) = (unsafe { slice(host.cast(), host_len) }) else {
+            return PcStatus::NullPointer;
+        };
+        let Ok(host) = core::str::from_utf8(bytes) else {
+            return PcStatus::BadEncoding;
+        };
+        if host.is_empty() || host.contains('\0') {
+            return PcStatus::BadEncoding;
+        }
+        match crate::tls::verify_hostname(&unsafe { &*cert }.0, host) {
+            Ok(()) => PcStatus::Ok,
+            Err(_) => PcStatus::Verification,
+        }
+    })
+}
+
+/// Writes the exact `SubjectPublicKeyInfo` DER carried by the certificate,
+/// preserving the encoding used for public-key pins.
+///
+////// # Safety
 /// `cert` valid; buffer rules for `out`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pc_cert_public_key_spki(
@@ -92,10 +145,14 @@ pub unsafe extern "C" fn pc_cert_public_key_spki(
         if cert.is_null() {
             return PcStatus::NullPointer;
         }
-        match unsafe { &*cert }.0.subject_public_key() {
-            Ok(k) => unsafe { out_write(&k.to_spki_der(), out, out_len) },
-            Err(_) => PcStatus::BadEncoding,
+        let Ok(spki) = unsafe { &*cert }.0.spki_der() else {
+            return PcStatus::BadEncoding;
+        };
+        // Preserve the existing rejection of undecodable public keys.
+        if AnyPublicKey::from_spki_der(spki).is_err() {
+            return PcStatus::BadEncoding;
         }
+        unsafe { out_write(spki, out, out_len) }
     });
     unsafe { settle_out_len(out_len, st) }
 }
@@ -138,14 +195,6 @@ fn oid_dotted(arcs: &[u64]) -> String {
             s.push('.');
         }
         let _ = write!(s, "{a}");
-    }
-    s
-}
-
-fn hexlow(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(s, "{b:02x}");
     }
     s
 }
@@ -236,7 +285,7 @@ fn json_array<T>(items: &[T], f: impl Fn(&T) -> String) -> String {
 /// Writes a JSON summary of `cert` to `out` (see the ABI's out-buffer
 /// convention). Fields: subject/issuer (CN/O/OU/C), validity (Unix seconds),
 /// serial (hex), key {algorithm, curve, bits}, signature algorithm OID,
-/// subjectAltName DNS/IP lists, basic constraints, keyUsage bits, and extended
+/// subjectAltName DNS/IP/email/URI lists, basic constraints, keyUsage bits, and extended
 /// key usage OIDs. Consumed by the demo site's certificate analyzer.
 ///
 /// # Safety
@@ -266,13 +315,16 @@ pub unsafe extern "C" fn pc_cert_analyze(
             Ok(v) => (v.not_before.to_unix(), v.not_after.to_unix()),
             Err(_) => (0, 0),
         };
-        let serial = c.serial_bytes().map(hexlow).unwrap_or_default();
+        let serial = c.serial_bytes().map(crate::hex::encode).unwrap_or_default();
         let sig_oid = c
             .signature_algorithm_oid()
             .map(|o| oid_dotted(&o))
             .unwrap_or_default();
         let dns = c.subject_alt_names().unwrap_or_default();
         let ips = c.subject_alt_ips().unwrap_or_default();
+        let emails = c.subject_alt_emails().unwrap_or_default();
+        let uris = c.subject_alt_uris().unwrap_or_default();
+        let self_issued = matches!((c.issuer_der(), c.subject_der()), (Ok(a), Ok(b)) if a == b);
         let eku = c.extended_key_usages().unwrap_or_default();
         let (is_ca, path_len) = match c.basic_constraints() {
             Ok(Some((ca, pl))) => (
@@ -291,7 +343,8 @@ pub unsafe extern "C" fn pc_cert_analyze(
             concat!(
                 "{{\"subject\":{},\"issuer\":{},\"not_before\":{},\"not_after\":{},",
                 "\"serial\":{},\"key\":{},\"sig_alg_oid\":{},\"sans_dns\":{},",
-                "\"sans_ip\":{},\"is_ca\":{},\"path_len\":{},\"key_usage\":{},\"eku\":{}}}"
+                "\"sans_ip\":{},\"sans_email\":{},\"sans_uri\":{},\"self_issued\":{},",
+                "\"is_ca\":{},\"path_len\":{},\"key_usage\":{},\"eku\":{}}}"
             ),
             subject,
             issuer,
@@ -305,6 +358,9 @@ pub unsafe extern "C" fn pc_cert_analyze(
                 SanIp::V4(b) => jstr(&std::net::Ipv4Addr::from(*b).to_string()),
                 SanIp::V6(b) => jstr(&std::net::Ipv6Addr::from(*b).to_string()),
             }),
+            json_array(&emails, |address| jstr(address)),
+            json_array(&uris, |uri| jstr(uri)),
+            self_issued,
             is_ca,
             path_len,
             key_usage,

@@ -51,6 +51,21 @@ int main(void) {
     return fail("pc_ec_self_signed_pem");
   pc_ec_free(server_key);
 
+  PcCert *cert = pc_cert_from_pem(cert_pem, cert_pem_len);
+  if (!cert) return fail("pc_cert_from_pem");
+  if (pc_cert_check_host(cert, "ffi-tls.test", 12) != PC_OK ||
+      pc_cert_check_host(cert, "other.test", 10) != PC_VERIFICATION ||
+      pc_cert_check_host(cert, "ffi-tls.test", 13) != PC_BAD_ENCODING)
+    return fail("pc_cert_check_host");
+  uint8_t roundtrip[2048];
+  size_t roundtrip_len = 0;
+  if (pc_cert_to_pem(cert, NULL, &roundtrip_len) != PC_BUFFER_TOO_SMALL ||
+      roundtrip_len != cert_pem_len || roundtrip_len > sizeof(roundtrip) ||
+      pc_cert_to_pem(cert, roundtrip, &roundtrip_len) != PC_OK ||
+      memcmp(roundtrip, cert_pem, roundtrip_len) != 0)
+    return fail("pc_cert_to_pem round trip");
+  pc_cert_free(cert);
+
   /* 3. Server config: TLS 1.3, present (cert, key). A key from a different
    * pair must be refused up front with PC_KEY_MISMATCH. */
   PcTlsCfg *scfg = pc_tls_cfg_new(PC_TLS_SERVER, PC_TLS_1_3);

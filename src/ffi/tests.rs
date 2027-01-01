@@ -745,9 +745,13 @@ fn cert_parse_and_verify() {
     let cert = unsafe { x509::pc_cert_from_pem(pem.as_ptr(), pem.len()) };
     assert!(!cert.is_null());
 
-    // SPKI is extractable.
     let spki = read_out(|o, l| unsafe { x509::pc_cert_public_key_spki(cert, o, l) });
-    assert!(!spki.is_empty());
+    assert_eq!(
+        spki,
+        Certificate::from_pem(&pem).unwrap().spki_der().unwrap()
+    );
+    let encoded = read_out(|o, l| unsafe { x509::pc_cert_to_pem(cert, o, l) });
+    assert_eq!(encoded, pem.as_bytes());
 
     // Self-signed: verifies against itself.
     assert_eq!(unsafe { x509::pc_cert_verify(cert, cert) }, PcStatus::Ok);
@@ -3233,6 +3237,20 @@ fn cert_analyze_reports_dn_email_address() {
     let json = core::str::from_utf8(&json).unwrap();
     let dn = r#"{"cn":"mail.example","o":"Example Corp","ou":"Ops","c":"US","email":"ops@mail.example"}"#;
     assert!(json.contains(&alloc::format!("\"subject\":{dn}")), "{json}");
+    assert!(json.contains(r#""self_issued":true"#), "{json}");
+    for (name, status) in [
+        ("mail.example", PcStatus::Ok),
+        ("MAIL.EXAMPLE", PcStatus::Ok),
+        ("other.example", PcStatus::Verification),
+        ("192.0.2.1", PcStatus::Verification),
+        ("", PcStatus::BadEncoding),
+        ("mail.example\0", PcStatus::BadEncoding),
+    ] {
+        assert_eq!(
+            unsafe { x509::pc_cert_check_host(cert, name.as_ptr().cast(), name.len()) },
+            status
+        );
+    }
     // Self-signed: the issuer is the same name, so it carries the email too.
     assert_eq!(
         json.matches("\"email\":\"ops@mail.example\"").count(),

@@ -528,14 +528,24 @@ void pc_ed448_free(PcEd448Key *key);
 PcCert *pc_cert_from_pem(const uint8_t *pem, size_t len);
 PcCert *pc_cert_from_der(const uint8_t *der, size_t len);
 pc_status pc_cert_to_der(const PcCert *cert, uint8_t *out, size_t *out_len);
+/* PEM includes the final newline and no trailing NUL. */
+pc_status pc_cert_to_pem(const PcCert *cert, uint8_t *out, size_t *out_len);
+/* Exact DER from the certificate, suitable for public-key pins. */
 pc_status pc_cert_public_key_spki(const PcCert *cert, uint8_t *out,
                                   size_t *out_len);
+/* Match a DNS name or IP literal (UTF-8 without a NUL) using the TLS name
+ * matcher. PC_VERIFICATION means the name could not be verified. Does not
+ * check trust, signatures, dates or key usage. */
+pc_status pc_cert_check_host(const PcCert *cert, const char *host, size_t host_len);
+/* Check just the signature with the issuer's public key. */
 pc_status pc_cert_verify(const PcCert *cert, const PcCert *issuer);
 /* Writes a JSON summary of `cert` to `out` (out-buffer convention). Fields:
  * subject/issuer ({cn, o, ou, c, email} — the PKCS#9 emailAddress attribute
  * as `email`; each null when absent), validity (Unix seconds), serial (hex),
  * key {algorithm, curve, bits}, signature algorithm OID, subjectAltName
- * DNS/IP lists, basic constraints, keyUsage bits, extended key usage OIDs.
+ * DNS/IP/email/URI lists, basic constraints, keyUsage bits, extended key
+ * usage OIDs. self_issued compares the original issuer and subject names
+ * byte for byte. It does not check the signature.
  * The exact JSON shape is NOT part of the stable ABI — parse defensively. */
 pc_status pc_cert_analyze(const PcCert *cert, uint8_t *out, size_t *out_len);
 void pc_cert_free(PcCert *cert);
