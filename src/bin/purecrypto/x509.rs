@@ -3,13 +3,13 @@
 use std::fmt::Write;
 
 use crate::pki::{
-    Profile, default_extensions, describe_key, display_dn, guard_requester_chosen_cn, load_key,
-    parse_sans, parse_subject, random_serial, require_ca_issuer, require_key_matches_cert,
-    validity_days, verify_and_screen_csr,
+    Form, Profile, default_extensions, describe_key, display_dn, form, guard_requester_chosen_cn,
+    input_form, load_csr, load_key, parse_sans, parse_subject, random_serial, require_ca_issuer,
+    require_key_matches_cert, validity_days, verify_and_screen_csr, write_der_or_pem,
 };
 use crate::util::{Args, die, read_input, terminal_safe, write_output};
 use purecrypto::x509::extension::{Extension, GeneralName};
-use purecrypto::x509::{Certificate, CertificationRequest, oid};
+use purecrypto::x509::{Certificate, oid};
 
 fn days(args: &Args) -> u64 {
     args.value("-days")
@@ -276,43 +276,14 @@ usage: purecrypto x509 -in FILE [-inform PEM|DER] [-out FILE]
           [-pin] [-checkend SECONDS] [-checkhost NAME] [-noout]
        purecrypto x509 -in FILE [-inform PEM|DER] [-pubkey] -outform PEM|DER [-out FILE]
        purecrypto x509 -new -key FILE -subj /CN=NAME [-san NAMES] [-outform PEM|DER]
-       purecrypto x509 -req -in FILE -CA FILE -CAkey FILE [-san NAMES] [-outform PEM|DER]
+       purecrypto x509 -req -in FILE [-inform PEM|DER] -CA FILE -CAkey FILE [-san NAMES] [-outform PEM|DER]
 
 Inspection defaults to a text summary. -pubkey defaults to PEM.
 -checkhost checks a DNS name or IP address only. -checkend checks expiration.
 Neither checks the trust chain.";
 
-#[derive(Clone, Copy)]
-enum Form {
-    Pem,
-    Der,
-}
-
-fn form(args: &Args, flag: &str) -> Option<Form> {
-    args.value(flag)
-        .map(|name| match name.to_ascii_uppercase().as_str() {
-            "PEM" => Form::Pem,
-            "DER" => Form::Der,
-            _ => die(format!("{flag} requires PEM or DER")),
-        })
-}
-
-fn write_der_or_pem(args: &Args, form: Option<Form>, label: &str, bytes: &[u8]) {
-    let out = args.value("-out");
-    match form.unwrap_or(Form::Pem) {
-        Form::Der => write_output(out, bytes),
-        Form::Pem => write_output(out, purecrypto::der::pem_encode(label, bytes).as_bytes()),
-    }
-}
-
 fn load_certificate(raw: Vec<u8>, form: Option<Form>) -> Certificate {
-    let form = form.unwrap_or_else(|| {
-        if raw.first() == Some(&0x30) {
-            Form::Der
-        } else {
-            Form::Pem
-        }
-    });
+    let form = input_form(&raw, form);
     let cert = match form {
         Form::Pem => Certificate::from_pem(
             core::str::from_utf8(&raw).unwrap_or_else(|_| die("cert is not PEM")),
@@ -505,9 +476,12 @@ pub(crate) fn run(args: Args) {
         die("choose only one of -new and -req");
     }
     if (args.flag("-new") || args.flag("-req"))
-        && (fields || in_form.is_some() || args.flag("-pubkey") || args.flag("-noout"))
+        && (fields || args.flag("-pubkey") || args.flag("-noout"))
     {
         die("inspect an existing certificate separately from -new or -req");
+    }
+    if args.flag("-new") && in_form.is_some() {
+        die("-inform requires a certificate or CSR input");
     }
     let is_ca = args.flag("-ca");
 
@@ -523,17 +497,8 @@ pub(crate) fn run(args: Args) {
             .value("-CAkey")
             .unwrap_or_else(|| die("missing -CAkey <cakey.pem>"));
 
-        let raw = read_input(Some(csr_path));
-        let csr = CertificationRequest::from_pem(
-            core::str::from_utf8(&raw).unwrap_or_else(|_| die("CSR is not PEM")),
-        )
-        .unwrap_or_else(|e| die(format!("cannot parse CSR: {e}")));
-
-        let ca_raw = read_input(Some(ca_path));
-        let ca = Certificate::from_pem(
-            core::str::from_utf8(&ca_raw).unwrap_or_else(|_| die("CA is not PEM")),
-        )
-        .unwrap_or_else(|e| die(format!("cannot parse CA cert: {e}")));
+        let csr = load_csr(csr_path, in_form);
+        let ca = load_certificate(read_input(Some(ca_path)), None);
         let issuer = ca
             .subject()
             .unwrap_or_else(|e| die(format!("bad CA subject: {e}")));

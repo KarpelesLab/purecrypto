@@ -300,7 +300,7 @@ rules for updating stateful keys.
 | `pkeyutl` | Sign, verify, encrypt, decrypt with any key | `purecrypto pkeyutl sign -inkey k.pem -in msg -out msg.sig` |
 | `kem` | ML-KEM keygen / encaps / decaps | `purecrypto kem encaps -peer ek.bin -out-ct ct -out-ss ss` |
 | `kex` | X25519, X448, ECDH shared secrets | `purecrypto kex -alg X25519 -key my.x25519 -peer their.x25519.pub -out ss.bin` |
-| `req` | PKCS#10 CSRs | `purecrypto req -key leaf.pem -subj /CN=leaf -out leaf.csr` |
+| `req` | Generate, verify and convert PKCS#10 requests | `purecrypto req -key leaf.pem -subj /CN=leaf -out leaf.csr` |
 | `verify` | Verify a TLS chain offline | `purecrypto verify -CAfile ca.crt -verify_hostname leaf.example leaf.crt` |
 | `x509` | Self-signed certs, issue from CSR, inspect | `purecrypto x509 -req -in leaf.csr -CA ca.crt -CAkey ca.pem -san leaf.example -out leaf.crt` |
 | `ca` | A directory-backed development CA with revocation and CRLs | `purecrypto ca init -dir ./myca -cn "My CA"` |

@@ -2,7 +2,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::util::die;
+use crate::util::{Args, die, read_input, write_output};
 use purecrypto::ec::{BoxedEcdsaPrivateKey, CurveId, Ed448PrivateKey, Ed25519PrivateKey};
 use purecrypto::mldsa::composite::{CompositeAlgorithm, CompositePrivateKey};
 use purecrypto::mldsa::{MlDsa44PrivateKey, MlDsa65PrivateKey, MlDsa87PrivateKey};
@@ -16,6 +16,48 @@ use purecrypto::x509::{
     AnyPublicKey, CertSigner, Certificate, CertificationRequest, DistinguishedName, Time, Validity,
     oid,
 };
+
+#[derive(Clone, Copy)]
+pub(crate) enum Form {
+    Pem,
+    Der,
+}
+
+pub(crate) fn form(args: &Args, flag: &str) -> Option<Form> {
+    args.value(flag)
+        .map(|name| match name.to_ascii_uppercase().as_str() {
+            "PEM" => Form::Pem,
+            "DER" => Form::Der,
+            _ => die(format!("{flag} requires PEM or DER")),
+        })
+}
+
+pub(crate) fn write_der_or_pem(args: &Args, form: Option<Form>, label: &str, bytes: &[u8]) {
+    let out = args.value("-out");
+    match form.unwrap_or(Form::Pem) {
+        Form::Der => write_output(out, bytes),
+        Form::Pem => write_output(out, purecrypto::der::pem_encode(label, bytes).as_bytes()),
+    }
+}
+
+pub(crate) fn input_form(raw: &[u8], form: Option<Form>) -> Form {
+    form.unwrap_or(if raw.first() == Some(&0x30) {
+        Form::Der
+    } else {
+        Form::Pem
+    })
+}
+
+pub(crate) fn load_csr(path: &str, form: Option<Form>) -> CertificationRequest {
+    let raw = read_input(Some(path));
+    match input_form(&raw, form) {
+        Form::Pem => CertificationRequest::from_pem(
+            core::str::from_utf8(&raw).unwrap_or_else(|_| die("CSR is not PEM")),
+        ),
+        Form::Der => CertificationRequest::from_der(raw),
+    }
+    .unwrap_or_else(|e| die(format!("cannot parse CSR: {e}")))
+}
 
 /// A loaded private key (the owner; borrow a [`CertSigner`] from it). One
 /// instance per CLI invocation, so variant-size disparity is irrelevant.

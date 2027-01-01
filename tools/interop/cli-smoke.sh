@@ -28,6 +28,15 @@ done
 "$pc" genpkey -algorithm EC -out leaf.pem
 "$pc" req -key leaf.pem -subj /CN=leaf.example -san leaf.example,127.0.0.1,::1 -out leaf.csr
 openssl req -in leaf.csr -noout -verify
+openssl req -in leaf.csr -outform DER -out openssl.csr.der
+"$pc" req -in leaf.csr -verify -outform DER -out pure.csr.der
+cmp openssl.csr.der pure.csr.der
+"$pc" req -in openssl.csr.der -verify -outform PEM -out roundtrip.csr
+openssl req -in roundtrip.csr -noout -verify
+openssl req -in leaf.csr -pubkey -noout > openssl.csr.pub
+"$pc" req -in openssl.csr.der -pubkey -out pure.csr.pub
+cmp openssl.csr.pub pure.csr.pub
+echo 'CSR DER and public keys match'
 "$pc" ca sign-csr -dir ca -in leaf.csr -copy-csr-san -out ca.crt
 "$pc" x509 -req -CA ca/root.crt -CAkey ca/root.key -in leaf.csr -copy-csr-san -out x509.crt
 for cert in ca.crt x509.crt; do

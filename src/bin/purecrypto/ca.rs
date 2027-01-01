@@ -43,8 +43,8 @@ use purecrypto::rng::OsRng;
 use purecrypto::rsa::{BoxedRsaPrivateKey, RsaPrivateKey};
 use purecrypto::x509::extension::{Extension, GeneralName};
 use purecrypto::x509::{
-    AnyPublicKey, CertSigner, Certificate, CertificateRevocationList, CertificationRequest,
-    CrlBuilder, CrlReason, DistinguishedName, Time, Validity,
+    AnyPublicKey, CertSigner, Certificate, CertificateRevocationList, CrlBuilder, CrlReason,
+    DistinguishedName, Time, Validity,
 };
 use purecrypto::zeroize::Zeroizing;
 
@@ -659,9 +659,7 @@ fn run_sign_csr(args: Args) {
         })
         .unwrap_or(365);
 
-    let raw = read_input(Some(csr_path));
-    let pem = core::str::from_utf8(&raw).unwrap_or_else(|_| die("CSR is not PEM"));
-    let csr = CertificationRequest::from_pem(pem).unwrap_or_else(|e| die(format!("bad CSR: {e}")));
+    let csr = crate::pki::load_csr(csr_path, None);
 
     let (root_cert, root_key) = load_root_identity(&ca, &args);
     let issuer_dn = root_cert

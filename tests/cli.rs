@@ -1595,6 +1595,108 @@ fn ca_with_impersonating_csr(tag: &str) -> (std::path::PathBuf, impl Fn(&str) ->
 }
 
 #[test]
+fn req_round_trips_der_exports_spki_and_verifies_before_writing() {
+    use purecrypto::x509::{Certificate, CertificationRequest};
+    use std::fs;
+    let (dir, p) = ca_with_impersonating_csr("csr_der");
+    let csr_path = p("request.der");
+    let (out, err, ok) = run_capture(
+        &[
+            "req",
+            "-key",
+            &p("leaf.key"),
+            "-subj",
+            "/CN=leaf.example",
+            "-san",
+            "leaf.example,::1",
+            "-outform",
+            "DER",
+            "-out",
+            &csr_path,
+        ],
+        b"",
+    );
+    assert!(ok && out.is_empty(), "{err}");
+    let mut der = fs::read(&csr_path).unwrap();
+    let csr = CertificationRequest::from_der(der.clone()).unwrap();
+    csr.verify_self_signed().unwrap();
+    assert_eq!(
+        run(&["req", "-in", "-", "-outform", "PEM", "-verify"], &der),
+        (csr.to_pem(), true)
+    );
+    let pubkey = purecrypto::der::pem_encode("PUBLIC KEY", csr.spki_der().unwrap());
+    assert_eq!(run(&["req", "-in", "-", "-pubkey"], &der), (pubkey, true));
+    let output = p("request.out");
+    for (flags, expected) in [
+        (&["-pubkey"][..], csr.spki_der().unwrap()),
+        (&[][..], csr.to_der()),
+    ] {
+        let mut args = vec![
+            "req", "-in", "-", "-inform", "pem", "-outform", "der", "-verify", "-out", &output,
+        ];
+        args.extend_from_slice(flags);
+        let (out, err, ok) = run_capture(&args, csr.to_pem().as_bytes());
+        assert!(ok && out.is_empty(), "{err}");
+        assert_eq!(fs::read(&output).unwrap(), expected);
+    }
+    assert_eq!(
+        run(
+            &["req", "-in", "-", "-text", "-verify", "-out", &output],
+            &der
+        ),
+        (String::new(), true)
+    );
+    let report = fs::read_to_string(&output).unwrap();
+    assert!(
+        report.contains("leaf.example") && report.contains("::1") && report.contains("verify OK")
+    );
+    *der.last_mut().unwrap() ^= 1;
+    let (out, err, ok) = run_capture(
+        &["req", "-in", "-", "-verify", "-pubkey", "-out", &output],
+        &der,
+    );
+    assert!(!ok && out.is_empty() && err.contains("INVALID"), "{err}");
+    assert_eq!(fs::read_to_string(&output).unwrap(), report);
+    for flags in [
+        &["-inform", "PEM"][..],
+        &["-inform", "RAW"],
+        &["-outform", "DER", "-text"],
+        &["-in", "other"],
+        &["-key", "key.pem"],
+    ] {
+        let mut args = vec!["req", "-in", "-"];
+        args.extend_from_slice(flags);
+        assert!(!run(&args, csr.to_der()).1, "{args:?}");
+    }
+    let ca = Certificate::from_pem(&fs::read_to_string(p("root.crt")).unwrap()).unwrap();
+    fs::write(p("root.der"), ca.to_der()).unwrap();
+    for cmd in [
+        vec!["ca", "sign-csr", "-dir", dir.to_str().unwrap()],
+        vec![
+            "x509",
+            "-req",
+            "-inform",
+            "DER",
+            "-CA",
+            &p("root.der"),
+            "-CAkey",
+            &p("root.key"),
+        ],
+    ] {
+        let mut args = cmd;
+        args.extend(["-in", "-", "-copy-csr-san"]);
+        let (pem, err, ok) = run_capture(&args, csr.to_der());
+        assert!(ok, "{args:?}: {err}");
+        let leaf = Certificate::from_pem(&pem).unwrap();
+        assert_eq!(leaf.spki_der().unwrap(), csr.spki_der().unwrap());
+        leaf.verify_signature_with(&ca.subject_public_key().unwrap())
+            .unwrap();
+        assert!(purecrypto::tls::verify_hostname(&leaf, "::1").is_ok());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn mixed_subject_alt_names_survive_explicit_copy() {
     use purecrypto::x509::{Certificate, CertificationRequest, extension::GeneralName};
     let (dir, p) = ca_with_impersonating_csr("typed_sans");

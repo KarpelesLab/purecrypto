@@ -169,12 +169,21 @@ impl CertificationRequest {
         DistinguishedName::decode(&mut seq)
     }
 
-    /// The requested public key.
-    pub fn public_key(&self) -> Result<AnyPublicKey, Error> {
+    /// The original DER SubjectPublicKeyInfo, including its algorithm
+    /// identifier. Use [`Self::public_key`] to parse the key and
+    /// [`Self::verify_self_signed`] to check the request signature.
+    pub fn spki_der(&self) -> Result<&[u8], Error> {
         let mut seq = self.cri_after_version()?;
         DistinguishedName::decode(&mut seq)?; // subject
-        let spki = seq.read_element()?;
-        AnyPublicKey::from_spki_der(spki)
+        if seq.peek_tag() != Some(tag::SEQUENCE) {
+            return Err(Error::Malformed);
+        }
+        Ok(seq.read_element()?)
+    }
+
+    /// The requested public key.
+    pub fn public_key(&self) -> Result<AnyPublicKey, Error> {
+        AnyPublicKey::from_spki_der(self.spki_der()?)
     }
 
     /// Walks every extension requested through `extensionRequest` PKCS#9
@@ -337,6 +346,7 @@ mod tests {
 
         // Fields parse back, signature verifies.
         assert_eq!(csr.subject().unwrap(), subject);
+        assert_eq!(csr.spki_der().unwrap(), signer.public_key().to_spki_der());
         assert_eq!(
             csr.subject_alt_names().unwrap(),
             ["csr.example", "www.csr.example"]

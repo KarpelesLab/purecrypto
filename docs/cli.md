@@ -457,7 +457,22 @@ purecrypto req -key leaf.pem -subj "/CN=leaf.example/O=Acme" \
                -addext "subjectAltName=DNS:leaf.example,DNS:www.leaf.example" \
                -out leaf.csr
 purecrypto req -in leaf.csr -verify       # check the CSR self-signature
+purecrypto req -in leaf.csr -verify -text -out request.txt
+purecrypto req -in leaf.csr -verify -outform DER -out request.der
+purecrypto req -in request.der -pubkey -out request.pub
 ```
+
+Read a PEM or DER request from a file or `-in -`. Use `-inform PEM|DER`
+to require a specific encoding. `-outform PEM|DER` selects the encoding
+when creating or converting a request. `-pubkey` exports the original
+SubjectPublicKeyInfo in PEM by default. Use `-outform DER` for raw bytes.
+
+With no output options, `-in` prints a summary. `-noout` suppresses that
+default. `-verify` checks the self-signature before writing anything.
+It prints confirmation in report mode and leaves encoded output free of
+diagnostics. A successful check does not validate ownership of the names
+requested in the CSR. Both `ca sign-csr` and `x509 -req` accept DER and
+PEM requests and apply the same issuance policy to both encodings.
 
 `-template tls-server` (or `-template-file x.toml`) applies a built-in or
 custom extension template; see `ca list-templates`.
@@ -499,7 +514,8 @@ a text summary. `-text` includes the summary alongside selected fields and
 `-ext` also decodes extensions. `-noout` suppresses the default summary.
 `-out PATH` works for reports and conversions. `-outform PEM|DER` writes
 the certificate in the chosen encoding and also works with `-new` and
-`-req`. The input to `-req` remains a PEM request.
+`-req`. With `-req`, `-inform` selects the CSR encoding. The CA certificate
+can be in DER or PEM regardless of the CSR encoding.
 
 - `-serial` prints the unsigned serial in uppercase hex. `-dates` prints
   the two original ASN.1 timestamps.
