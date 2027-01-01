@@ -1461,6 +1461,13 @@ impl<R: RngCore> ServerConnection12<R> {
         }
     }
 
+    /// Test-only: handshake bytes the engine still holds on to — the
+    /// buffered transcript and the reassembly buffer's allocation.
+    #[cfg(test)]
+    pub(super) fn test_retained_handshake_bytes(&self) -> usize {
+        self.transcript.buffered_len() + self.hs_pending.capacity()
+    }
+
     /// Test-only: the limiter's clock, in seconds.
     #[cfg(test)]
     pub(super) fn test_set_renegotiation_clock(&mut self, now: u64) {
@@ -1667,6 +1674,11 @@ impl<R: RngCore> ServerConnection12<R> {
         let total = 4 + len;
         if self.hs_pending.len() < total {
             return None;
+        }
+        // The last buffered message: hand the buffer itself over, so that no
+        // (peer-sized) capacity outlives it.
+        if self.hs_pending.len() == total {
+            return Some(core::mem::take(&mut self.hs_pending));
         }
         Some(self.hs_pending.drain(..total).collect())
     }
@@ -2771,6 +2783,7 @@ impl<R: RngCore> ServerConnection12<R> {
 
         self.ccs_window_open = false;
         self.state = State::Connected;
+        self.transcript.seal();
         self.handshake_completed = true;
         Ok(())
     }
@@ -3657,10 +3670,13 @@ impl<R: RngCore> ServerConnection12<R> {
         self.complete_handshake()
     }
 
-    /// The `Connected` transition: the initial handshake starts the
+    /// The `Connected` transition: the transcript, which buffers every
+    /// (peer-sized) handshake message and has no further use, is released —
+    /// a renegotiation starts a new one; the initial handshake starts the
     /// renegotiation limiter's clock; a renegotiation flushes what the
     /// caller queued meanwhile.
     fn complete_handshake(&mut self) -> Result<(), Error> {
+        self.transcript.seal();
         if !self.handshake_completed {
             self.handshake_completed = true;
             let now = self.reneg_now();

@@ -279,6 +279,54 @@ fn declined_renegotiation_keeps_the_session() {
     assert_eq!(client.take_received_plaintext(), b"still");
 }
 
+/// The handshake messages are peer-sized (tens of KiB of ClientHello are
+/// legal) and serve nothing once the handshake is over: a connected engine
+/// keeps neither its transcript nor the reassembly buffer's capacity, after
+/// the first handshake, a renegotiation, or a declined one — and still
+/// carries data and renegotiates.
+#[test]
+fn connected_engines_release_the_handshake_buffers() {
+    let (cfg, der) = ecdsa_server12(b"reneg-server-key-a");
+    let mut server = server_with(cfg, enabled(), b"reneg-mem-s");
+    // About 50 KiB of ALPN names, which this server ignores.
+    let names = (0..200u8).map(|i| alloc::vec![i; 250]).collect();
+    let mut cfg = client_config12(roots(&der)).with_alpn(names);
+    cfg.renegotiation = enabled();
+    let mut rng = HmacDrbg::<Sha256>::new(b"reneg-mem-c", b"nonce", &[]);
+    let mut client = ClientConnection12::new_with_offer(
+        cfg,
+        "loopback.example",
+        &mut rng,
+        &[CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256],
+        &[NamedGroup::X25519],
+    );
+    assert!(client.test_retained_handshake_bytes() > 50_000);
+    let assert_released = |client: &ClientConnection12, server: &Server| {
+        assert_eq!(client.test_retained_handshake_bytes(), 0);
+        assert_eq!(server.test_retained_handshake_bytes(), 0);
+    };
+
+    pump_ok(&mut client, &mut server);
+    assert!(client.is_handshake_complete() && server.is_handshake_complete());
+    assert_released(&client, &server);
+
+    client.renegotiate().unwrap();
+    pump_ok(&mut client, &mut server);
+    assert_eq!(server.renegotiation_count(), 1);
+    assert_released(&client, &server);
+
+    server.test_replace_config(ecdsa_server12(b"reneg-server-key-a").0);
+    client.renegotiate().unwrap();
+    pump_ok(&mut client, &mut server);
+    assert!(!client.is_renegotiating());
+    assert_eq!(server.renegotiation_count(), 1, "declined");
+    assert_released(&client, &server);
+
+    client.send_application_data(b"still here").unwrap();
+    pump_ok(&mut client, &mut server);
+    assert_eq!(server.take_received_plaintext(), b"still here");
+}
+
 /// The default client declines a HelloRequest with a warning; the server
 /// clears its outstanding request and the session carries on.
 #[test]

@@ -2305,6 +2305,11 @@ impl ClientConnection12 {
         if self.hs_pending.len() < total {
             return None;
         }
+        // The last buffered message: hand the buffer itself over, so that no
+        // (peer-sized) capacity outlives it.
+        if self.hs_pending.len() == total {
+            return Some(core::mem::take(&mut self.hs_pending));
+        }
         Some(self.hs_pending.drain(..total).collect())
     }
 
@@ -2527,6 +2532,7 @@ impl ClientConnection12 {
         }
         self.restore_replaced_session();
         self.state = State::Connected;
+        self.transcript.seal();
         self.ccs_window_open = false;
         self.end_renegotiation()
     }
@@ -3298,6 +3304,13 @@ impl ClientConnection12 {
         }
     }
 
+    /// Test-only: handshake bytes the engine still holds on to — the
+    /// buffered transcript and the reassembly buffer's allocation.
+    #[cfg(test)]
+    pub(super) fn test_retained_handshake_bytes(&self) -> usize {
+        self.transcript.buffered_len() + self.hs_pending.capacity()
+    }
+
     /// Test-only: encrypt and emit an attacker-shaped record (any content
     /// type, any payload) under the client's outbound crypter, bypassing
     /// the state machine — a hostile client's hand-rolled handshake
@@ -3827,6 +3840,7 @@ impl ClientConnection12 {
             // No more ChangeCipherSpec allowed, as on the 1.2 path.
             self.ccs_window_open = false;
             self.state = State::Connected;
+            self.transcript.seal();
             self.handshake_completed = true;
             return Ok(());
         }
@@ -3919,6 +3933,9 @@ impl ClientConnection12 {
         // No more ChangeCipherSpec allowed.
         self.ccs_window_open = false;
         self.state = State::Connected;
+        // The transcript buffers every (peer-sized) handshake message and
+        // has no further use: release it. A renegotiation starts a new one.
+        self.transcript.seal();
         self.handshake_completed = true;
         if self.reneg.active {
             // The server's Finished verified: commit the new session (the
