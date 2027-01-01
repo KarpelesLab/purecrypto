@@ -12,8 +12,9 @@ const showSecret = ref(false);
 
 function generate() {
   if (state.status !== 'ready') return;
-  if (key.value) key.value.free();
-  key.value = pc.ed25519();
+  const previous = key.value;
+  key.value = pc.ed25519(); // on failure the old key stays valid
+  previous?.free();
   publicPem.value = key.value.publicPem();
   privatePem.value = key.value.privatePem();
   sign();

@@ -11,8 +11,9 @@ const keyId = ref(''); // short public-key fingerprint, changes on new keypair
 
 function generate() {
   if (state.status !== 'ready') return;
-  if (key.value) key.value.free();
-  key.value = pc.mldsa(pc.MLDSA.D65);
+  const previous = key.value;
+  key.value = pc.mldsa(pc.MLDSA.D65); // on failure the old key stays valid
+  previous?.free();
   publicPem.value = key.value.publicPem();
   keyId.value = pc.toHex(pc.digest(pc.HASH.SHA256, pc.utf8(publicPem.value))).slice(0, 16);
   sign();

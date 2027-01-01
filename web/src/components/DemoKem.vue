@@ -9,8 +9,9 @@ const r = reactive({ ct: null, ssA: null, ssB: null, agree: false, bytes: 0 });
 
 function newRecipient() {
   if (state.status !== 'ready') return;
-  if (recipient.value) recipient.value.free();
-  recipient.value = pc.mlkem(pc.MLKEM.K768);
+  const previous = recipient.value;
+  recipient.value = pc.mlkem(pc.MLKEM.K768); // on failure the old key stays valid
+  previous?.free();
   ekDer.value = recipient.value.publicDer();
   encapsulate();
 }
