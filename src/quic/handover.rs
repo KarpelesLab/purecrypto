@@ -24,13 +24,14 @@ use crate::quic::crypto_buf::CryptoBuf;
 use crate::quic::datagram::DatagramQueues;
 use crate::quic::ecn::{EcnCodepoint, EcnValidation};
 use crate::quic::endpoint::Endpoint;
-use crate::quic::frame::EcnCounts;
+use crate::quic::frame::{EcnCounts, MAX_STREAMS_LIMIT};
 use crate::quic::loss::{LossContext, LossState};
 use crate::quic::path::{Path, PathChallengeState};
 use crate::quic::pn::{AckRanges, PnSpace, PnSpaceId};
 use crate::quic::stream::{RecvState, RecvStream, SendState, SendStream, Stream, StreamId};
 use crate::quic::streams::Streams;
 use crate::quic::transport_params::TransportParameters;
+use crate::quic::varint::MAX as VARINT_MAX;
 use crate::quic::version::QuicVersion;
 use crate::tls::Error;
 use crate::tls::quic_hooks::Level;
@@ -446,12 +447,17 @@ fn write_ecn(w: &mut Writer, c: &EcnCounts) {
     w.u64(c.ce);
 }
 
+/// Reads ECN counts. Either end sends them as varints (RFC 9000 §19.3.2).
 fn read_ecn(r: &mut Reader<'_>) -> Result<EcnCounts, Error> {
-    Ok(EcnCounts {
+    let c = EcnCounts {
         ect0: r.u64()?,
         ect1: r.u64()?,
         ce: r.u64()?,
-    })
+    };
+    if c.ect0.max(c.ect1).max(c.ce) > VARINT_MAX {
+        return Err(Error::Decode);
+    }
+    Ok(c)
 }
 
 fn write_u64_set(w: &mut Writer, s: &BTreeSet<u64>) {
@@ -538,18 +544,17 @@ fn read_cid_pool(r: &mut Reader<'_>, local: bool) -> Result<CidPool, Error> {
     let retire_prior_to = r.u64()?;
     let limit = r.u64()?;
     let issued_high = r.u64()?;
-    let m = r.count(8)?;
-    let mut pending_retire = Vec::with_capacity(m);
-    for _ in 0..m {
-        pending_retire.push(r.u64()?);
+    // No connection is exported while it owes a RETIRE_CONNECTION_ID.
+    if r.count(8)? != 0 {
+        return Err(Error::Decode);
     }
     // A rotation can leave one full retiring batch alongside the new one.
     // The remote pool can retain just its current ID pending a replacement.
     let retiring = entries.range(..retire_prior_to).count() as u64;
-    if limit < 2
+    if !(2..=super::MAX_LOCAL_ACTIVE_CID_LIMIT).contains(&limit)
         || retiring > if local { limit } else { 1 }
         || entries.len() as u64 - retiring > limit
-        || issued_high > crate::quic::varint::MAX
+        || issued_high > VARINT_MAX
         || entries.keys().any(|&s| s > issued_high)
         // `CidPool::retire` refuses to drop the last usable ID by way of the
         // active one, so that has to exist. A rotation retires up to and
@@ -566,8 +571,203 @@ fn read_cid_pool(r: &mut Reader<'_>, local: bool) -> Result<CidPool, Error> {
     pool.retire_prior_to = retire_prior_to;
     pool.limit = limit;
     pool.issued_high = issued_high;
-    pool.pending_retire = pending_retire;
     Ok(pool)
+}
+
+/// Whether a send half is one a quiescent connection can have: all of its
+/// data sent within the credit the peer gave, its final size (if the FIN is
+/// out) where the data ends, and a state that agrees.
+///
+/// This and the checks below hold the values the engine computes with, and
+/// the offsets and limits it puts on the wire as varints (RFC 9000 §16), to
+/// relations it maintains itself. So what passes here stays in range however
+/// long the connection goes on.
+fn send_half_ok(s: &SendStream) -> bool {
+    let state_ok = match s.state {
+        SendState::Ready | SendState::Send => !s.fin_sent,
+        SendState::DataSent | SendState::DataRecvd => s.fin_sent,
+        SendState::ResetSent | SendState::ResetRecvd => s.reset_code.is_some(),
+    };
+    // Merged intervals: ascending, neither overlapping nor touching.
+    let mut above = None;
+    let acked_ok = s.acked_ranges.iter().all(|(&start, &end)| {
+        let ok = above.is_none_or(|e| e < start) && start < end && end <= s.sent_offset;
+        above = Some(end);
+        ok
+    });
+    s.peer_max_data <= VARINT_MAX
+        && s.sent_offset <= s.peer_max_data
+        && s.acked_offset <= s.sent_offset
+        && acked_ok
+        && s.fin_offset == s.fin_sent.then_some(s.sent_offset)
+        && (s.fin_sent || !s.fin_acked)
+        && s.blocked_at.is_none_or(|at| at <= s.peer_max_data)
+        && state_ok
+}
+
+/// Whether a receive half is one a quiescent connection can have. `window`
+/// is the credit its kind of stream starts with, `high` the highest offset
+/// the peer has used on it (RFC 9000 §4.1).
+fn recv_half_ok(r: &RecvStream, window: u64, high: u64) -> bool {
+    let final_size_ok = match r.state {
+        RecvState::Recv => r.fin_offset.is_none(),
+        RecvState::DataRecvd | RecvState::DataRead => r.fin_offset == Some(r.next_offset),
+        RecvState::SizeKnown | RecvState::ResetRecvd | RecvState::ResetRead => r
+            .fin_offset
+            .is_some_and(|fin| (r.next_offset..=high).contains(&fin)),
+    };
+    // Bytes are credited as they are read, which at this point all of them
+    // are, or as they are discarded: after STOP_SENDING, or by a reset.
+    let discards =
+        r.stop_sending_sent || matches!(r.state, RecvState::ResetRecvd | RecvState::ResetRead);
+    let credited_ok = if discards {
+        (r.next_offset..=high).contains(&r.conn_fc_credited)
+    } else {
+        r.conn_fc_credited == r.next_offset && r.next_offset <= high
+    };
+    r.window == window
+        && (window..=VARINT_MAX).contains(&r.max_data)
+        && r.max_data <= r.next_offset.saturating_add(window)
+        && r.max_data_announced <= r.max_data
+        && high <= r.max_data
+        && credited_ok
+        && final_size_ok
+}
+
+/// The peer-initiated streams of one type, as [`Streams`] counts them.
+struct PeerStreams<'a> {
+    bidi: bool,
+    /// Opened, and of those retired.
+    used: u64,
+    closed: u64,
+    /// The limit in force, the one last announced and the initial one.
+    max: u64,
+    announced: u64,
+    window: u64,
+    /// Opened by a higher-numbered stream only.
+    implicit: &'a BTreeSet<u64>,
+}
+
+impl PeerStreams<'_> {
+    /// Whether the counts agree with each other and with the streams in
+    /// `map`: every stream opened is live, implicitly open or retired, and
+    /// the limit is at most one window ahead of the retired ones.
+    fn ok(&self, map: &BTreeMap<u64, Stream>) -> bool {
+        // Client-initiated stream IDs end in 0b00 (bidi) / 0b10 (uni).
+        let kind = if self.bidi { 0 } else { 2 };
+        let live = map.keys().filter(|&&id| id & 3 == kind);
+        self.used <= self.max
+            && (self.window..=MAX_STREAMS_LIMIT).contains(&self.max)
+            && self.max <= self.closed.saturating_add(self.window)
+            && self.announced <= self.max
+            && live.clone().all(|&id| id / 4 < self.used)
+            && self
+                .implicit
+                .iter()
+                .all(|&n| n < self.used && !map.contains_key(&(n * 4 + kind)))
+            && self
+                .closed
+                .checked_add((live.count() + self.implicit.len()) as u64)
+                == Some(self.used)
+    }
+}
+
+/// Whether imported stream state is such as the engine can have built from
+/// the two sets of transport parameters. See [`send_half_ok`] for the why.
+fn streams_ok(
+    s: &Streams,
+    our_params: &TransportParameters,
+    peer_params: &TransportParameters,
+) -> bool {
+    // What the transport parameters settle once and for all.
+    let fresh = Streams::new(Role::Server, our_params, peer_params);
+    let fixed = |s: &Streams| {
+        [
+            s.self_max_bidi_window,
+            s.self_max_uni_window,
+            s.conn_recv_window,
+            s.peer_initial_max_stream_data_bidi_local,
+            s.peer_initial_max_stream_data_bidi_remote,
+            s.peer_initial_max_stream_data_uni,
+            s.self_initial_max_stream_data_bidi_local,
+            s.self_initial_max_stream_data_bidi_remote,
+            s.self_initial_max_stream_data_uni,
+        ]
+    };
+    if fixed(s) != fixed(&fresh) {
+        return false;
+    }
+
+    // Streams opened by the peer, and by us: our IDs end in 0b01 (bidi) /
+    // 0b11 (uni) and are assigned in order.
+    let peer_bidi = PeerStreams {
+        bidi: true,
+        used: s.peer_bidi_used,
+        closed: s.peer_bidi_closed,
+        max: s.self_max_bidi,
+        announced: s.self_max_bidi_announced,
+        window: s.self_max_bidi_window,
+        implicit: &s.implicit_open_bidi,
+    };
+    let peer_uni = PeerStreams {
+        bidi: false,
+        used: s.peer_uni_used,
+        closed: s.peer_uni_closed,
+        max: s.self_max_uni,
+        announced: s.self_max_uni_announced,
+        window: s.self_max_uni_window,
+        implicit: &s.implicit_open_uni,
+    };
+    if !peer_bidi.ok(&s.map)
+        || !peer_uni.ok(&s.map)
+        || s.peer_max_bidi > MAX_STREAMS_LIMIT
+        || s.peer_max_uni > MAX_STREAMS_LIMIT
+        || s.opened_local_bidi > s.peer_max_bidi
+        || s.opened_local_uni > s.peer_max_uni
+        || s.next_local_bidi != 4 * s.opened_local_bidi + 1
+        || s.next_local_uni != 4 * s.opened_local_uni + 3
+        || !s
+            .stream_high_offset
+            .keys()
+            .all(|id| s.map.get(id).is_some_and(|st| st.recv.is_some()))
+    {
+        return false;
+    }
+
+    // Each stream, adding up what the peer has used and was not credited.
+    let mut uncredited = 0u64;
+    for (&id, stream) in &s.map {
+        let (next_local, window) = match id & 3 {
+            0 => (None, s.self_initial_max_stream_data_bidi_remote),
+            1 => (
+                Some(s.next_local_bidi),
+                s.self_initial_max_stream_data_bidi_local,
+            ),
+            2 => (None, s.self_initial_max_stream_data_uni),
+            _ => (Some(s.next_local_uni), 0),
+        };
+        if next_local.is_some_and(|next| id >= next) || !stream.send.iter().all(send_half_ok) {
+            return false;
+        }
+        if let Some(recv) = stream.recv.as_ref() {
+            let high = s.stream_high_offset.get(&id).copied().unwrap_or(0);
+            if !recv_half_ok(recv, window, high) {
+                return false;
+            }
+            uncredited = uncredited.saturating_add(high - recv.conn_fc_credited);
+        }
+    }
+
+    // Connection-level flow control, in the same terms.
+    s.conn_send_used <= s.conn_send_max
+        && s.conn_send_max <= VARINT_MAX
+        && s.conn_recv_used <= s.conn_recv_max
+        && (s.conn_recv_window..=VARINT_MAX).contains(&s.conn_recv_max)
+        && s.conn_recv_max <= s.conn_consumed.saturating_add(s.conn_recv_window)
+        && s.conn_recv_max_announced <= s.conn_recv_max
+        && s.conn_consumed
+            .checked_add(uncredited)
+            .is_some_and(|total| total <= s.conn_recv_used)
 }
 
 /// The length of a traffic secret under `alg`'s hash.
@@ -633,6 +833,10 @@ impl QuicConnection {
         }) || self.endpoint.loss.probe_space().is_some()
             || self.ping_pending
         {
+            return fail;
+        }
+        // Packet numbers left to send with (RFC 9000 §12.3).
+        if self.endpoint.pn.application.next_tx > VARINT_MAX {
             return fail;
         }
         // CRYPTO streams idle at every level.
@@ -1070,6 +1274,10 @@ impl QuicConnection {
         let rx_aead_failures = r.u64()?;
         let crypto_rx = r.u64()?;
         let crypto_tx = r.u64()?;
+        // RFC 9000 §19.6.
+        if crypto_rx > VARINT_MAX || crypto_tx > VARINT_MAX {
+            return Err(Error::Decode);
+        }
 
         // -- connection IDs -------------------------------------------------
         let local_cid = r.cid()?;
@@ -1117,12 +1325,19 @@ impl QuicConnection {
         pn.ack_due = r.bool()?;
         pn.rx_ecn = read_ecn(r)?;
         // Packet numbers are varints, only packets already sent can have been
-        // acknowledged, and only received ones are owed an acknowledgment.
-        let pn_max = crate::quic::varint::MAX;
-        if pn.next_tx > pn_max
+        // acknowledged, and only received ones are owed an acknowledgment, in
+        // the replay window or ECN-marked.
+        let ecn_marked = pn
+            .rx_ecn
+            .ect0
+            .saturating_add(pn.rx_ecn.ect1)
+            .saturating_add(pn.rx_ecn.ce);
+        if pn.next_tx > VARINT_MAX
             || pn.largest_acked_tx.is_some_and(|acked| acked >= pn.next_tx)
-            || pn.largest_rx.is_some_and(|rx| rx > pn_max)
+            || pn.largest_rx.is_some_and(|rx| rx > VARINT_MAX)
             || pn.pending_ack.largest() > pn.largest_rx
+            || window.largest() > pn.largest_rx
+            || ecn_marked > pn.largest_rx.map_or(0, |rx| rx + 1)
         {
             return Err(Error::Decode);
         }
@@ -1180,10 +1395,6 @@ impl QuicConnection {
             for f in fields {
                 *f = r.u64()?;
             }
-        }
-        // Server-initiated stream IDs end in 0b01 (bidi) / 0b11 (uni).
-        if streams.next_local_bidi & 3 != 1 || streams.next_local_uni & 3 != 3 {
-            return Err(Error::Decode);
         }
         streams.implicit_open_bidi = read_u64_set(r)?;
         streams.implicit_open_uni = read_u64_set(r)?;
@@ -1250,6 +1461,9 @@ impl QuicConnection {
             if streams.map.insert(id, stream).is_some() {
                 return Err(Error::Decode);
             }
+        }
+        if !streams_ok(&streams, &our_params, &peer_params) {
+            return Err(Error::Decode);
         }
 
         // -- path -----------------------------------------------------------
@@ -1347,7 +1561,10 @@ impl QuicConnection {
         endpoint.pn.application = pn;
         endpoint.loss = loss;
         endpoint.cc.max_datagram_size = max_datagram_size;
-        endpoint.cc.cwnd = cwnd.max(crate::quic::congestion::k_minimum_window(max_datagram_size));
+        endpoint.cc.cwnd = cwnd.clamp(
+            crate::quic::congestion::k_minimum_window(max_datagram_size),
+            crate::quic::congestion::k_maximum_window(max_datagram_size),
+        );
         endpoint.cc.ssthresh = ssthresh;
         endpoint.cc.ecn_ce_counters[PnSpaceId::Application as usize] = ecn_ce_app;
         endpoint.sent_first_datagram = true;
@@ -1927,6 +2144,11 @@ mod tests {
         );
     }
 
+    /// The server's side of stream `id`.
+    fn stream(s: &mut QuicConnection, id: u64) -> &mut Stream {
+        s.streams.as_mut().unwrap().map.get_mut(&id).unwrap()
+    }
+
     /// The digest shows that a blob arrived as it was written, not that what
     /// was written makes sense. Values the rest of the engine takes for
     /// granted — validated when the connection was made, or true by
@@ -1936,9 +2158,17 @@ mod tests {
         let addr = ip4(192, 0, 2, 13, 4433);
         let (mut c, mut s) = migration_pair(addr);
         h3_like_session(&mut c, &mut s, addr);
+        // A request left open. The client streams are now 0 (retired), 4 and
+        // the uni ones 2, 6 and 10; the server's are 3, 7 and 11.
+        let open = c.open_bidi().unwrap();
+        assert_eq!(open, StreamId(4));
+        c.write(open, b"GET /slow").unwrap();
+        quiesce(&mut c, &mut s, addr);
+        read_all(&mut s);
+        s.write(open, b"200").unwrap();
         let good = export_when_quiescent(&mut c, &mut s, addr);
         type Tamper = fn(&mut QuicConnection);
-        let cases: [(&str, Tamper); 15] = [
+        let cases: &[(&str, Tamper)] = &[
             ("local ack_delay_exponent", |s| {
                 s.our_params.ack_delay_exponent = Some(64)
             }),
@@ -1970,8 +2200,11 @@ mod tests {
                 let pool = s.cid_local.as_mut().unwrap();
                 pool.retire_prior_to = pool.issued_high + 2;
             }),
-            ("next packet number out of range", |s| {
-                s.endpoint.pn.application.next_tx = 1 << 62
+            ("retirement owed", |s| {
+                s.cid_local.as_mut().unwrap().pending_retire.push(0)
+            }),
+            ("more IDs allowed than ever advertised", |s| {
+                s.cid_remote.as_mut().unwrap().limit = 65
             }),
             ("largest acknowledged never sent", |s| {
                 let pn = &mut s.endpoint.pn.application;
@@ -1989,8 +2222,132 @@ mod tests {
                 let pn = &mut s.endpoint.pn.application;
                 pn.pending_ack.insert(pn.largest_rx.unwrap() + 1);
             }),
+            ("replay window over a packet not received", |s| {
+                let next = s.endpoint.pn.application.largest_rx.unwrap() + 1;
+                let lk = s.endpoint.crypto.at_mut(Level::OneRtt);
+                lk.rx_pn_window.record(next);
+            }),
+            ("received ECN count out of range", |s| {
+                s.endpoint.pn.application.rx_ecn.ect0 = 1 << 62
+            }),
+            ("more ECN marks than packets", |s| {
+                let pn = &mut s.endpoint.pn.application;
+                pn.rx_ecn.ect0 = pn.largest_rx.unwrap() + 1;
+                pn.rx_ecn.ce = 1;
+            }),
+            ("acknowledged ECN count out of range", |s| {
+                s.ecn_acked.ce = 1 << 62
+            }),
+            ("CRYPTO offset out of range", |s| {
+                *s.endpoint.bufs.at_mut(Level::OneRtt) = CryptoBuf::with_offsets(0, 1 << 62)
+            }),
+            ("sent past the credit", |s| {
+                let send = stream(s, 3).send.as_mut().unwrap();
+                send.sent_offset = send.peer_max_data + 1;
+                send.write_off = send.sent_offset;
+            }),
+            ("stream send credit out of range", |s| {
+                stream(s, 3).send.as_mut().unwrap().peer_max_data = 1 << 62
+            }),
+            ("acknowledged more than was sent", |s| {
+                let send = stream(s, 3).send.as_mut().unwrap();
+                send.acked_ranges = BTreeMap::from([(0, send.sent_offset + 1)]);
+            }),
+            ("overlapping acknowledged ranges", |s| {
+                let send = stream(s, 4).send.as_mut().unwrap();
+                send.acked_ranges = BTreeMap::from([(0, 2), (1, 3)]);
+            }),
+            ("send half blocked beyond its credit", |s| {
+                let send = stream(s, 3).send.as_mut().unwrap();
+                send.blocked_at = Some(send.peer_max_data + 1);
+            }),
+            ("sent final size not where the data ends", |s| {
+                let send = stream(s, 3).send.as_mut().unwrap();
+                send.state = SendState::DataSent;
+                send.fin_sent = true;
+                send.fin_offset = Some(send.sent_offset + 1);
+            }),
+            ("reset without a code", |s| {
+                stream(s, 3).send.as_mut().unwrap().state = SendState::ResetRecvd
+            }),
+            ("stream credit out of range", |s| {
+                stream(s, 2).recv.as_mut().unwrap().max_data = 1 << 62
+            }),
+            ("stream credit beyond the window", |s| {
+                let recv = stream(s, 2).recv.as_mut().unwrap();
+                recv.max_data = recv.next_offset + recv.window + 1;
+            }),
+            ("stream window not the one advertised", |s| {
+                stream(s, 2).recv.as_mut().unwrap().window += 1
+            }),
+            ("received final size out of range", |s| {
+                let recv = stream(s, 2).recv.as_mut().unwrap();
+                recv.state = RecvState::SizeKnown;
+                recv.fin_offset = Some(1 << 62);
+            }),
+            ("all received but no final size", |s| {
+                stream(s, 2).recv.as_mut().unwrap().state = RecvState::DataRecvd
+            }),
+            ("read bytes not credited", |s| {
+                stream(s, 2).recv.as_mut().unwrap().conn_fc_credited -= 1
+            }),
+            ("received more than the highest offset seen", |s| {
+                s.streams.as_mut().unwrap().stream_high_offset.remove(&2);
+            }),
+            ("offsets of a stream that is not there", |s| {
+                let streams = s.streams.as_mut().unwrap();
+                streams.stream_high_offset.insert(0, 1);
+            }),
+            ("connection credit out of range", |s| {
+                s.streams.as_mut().unwrap().conn_recv_max = 1 << 62
+            }),
+            ("connection credit beyond the window", |s| {
+                let streams = s.streams.as_mut().unwrap();
+                streams.conn_recv_max = streams.conn_consumed + streams.conn_recv_window + 1;
+            }),
+            ("connection window not the one advertised", |s| {
+                s.streams.as_mut().unwrap().conn_recv_window = 1 << 61
+            }),
+            ("more consumed than received", |s| {
+                let streams = s.streams.as_mut().unwrap();
+                streams.conn_consumed = streams.conn_recv_used + 1;
+            }),
+            ("connection send credit out of range", |s| {
+                s.streams.as_mut().unwrap().conn_send_max = 1 << 62
+            }),
+            ("sent past the connection credit", |s| {
+                let streams = s.streams.as_mut().unwrap();
+                streams.conn_send_used = streams.conn_send_max + 1;
+            }),
+            ("stream limit beyond the window", |s| {
+                s.streams.as_mut().unwrap().self_max_bidi = 1 << 32
+            }),
+            ("stream limit out of range", |s| {
+                s.streams.as_mut().unwrap().peer_max_uni = (1 << 60) + 1
+            }),
+            ("local stream IDs out of step", |s| {
+                s.streams.as_mut().unwrap().next_local_uni += 4
+            }),
+            ("live stream of ours never opened", |s| {
+                let streams = s.streams.as_mut().unwrap();
+                streams.opened_local_uni = 0;
+                streams.next_local_uni = 3;
+            }),
+            ("live stream of the peer never opened", |s| {
+                let streams = s.streams.as_mut().unwrap();
+                streams.peer_uni_used = 2;
+                streams.implicit_open_uni.clear();
+            }),
+            ("open stream not accounted for", |s| {
+                s.streams.as_mut().unwrap().peer_bidi_closed = 0
+            }),
+            ("live stream also implicitly open", |s| {
+                let streams = s.streams.as_mut().unwrap();
+                streams.peer_bidi_closed = 0;
+                streams.implicit_open_bidi.insert(1);
+            }),
         ];
-        for (what, tamper) in cases {
+        for &(what, tamper) in cases {
             let mut s = import(&good);
             let same = s.export_established().expect("still quiescent");
             drop(import(&same));
@@ -2003,6 +2360,151 @@ mod tests {
                 "{what}"
             );
         }
+    }
+
+    /// A connection that used every packet number cannot go on elsewhere
+    /// either: it is not exported, and a blob claiming so is not imported.
+    #[test]
+    fn used_up_packet_numbers_are_neither_exported_nor_imported() {
+        let addr = ip4(192, 0, 2, 14, 4433);
+        let (mut c, mut s) = migration_pair(addr);
+        let mut s = import(&export_when_quiescent(&mut c, &mut s, addr));
+        let mut export_at = |next_tx| {
+            s.endpoint.pn.application.next_tx = next_tx;
+            s.export_established()
+        };
+        assert_eq!(
+            export_at(VARINT_MAX + 1).unwrap_err(),
+            Error::InappropriateState
+        );
+        let last = export_at(VARINT_MAX).unwrap();
+        drop(import(&last));
+        // The field sits where two exports that differ in it do.
+        let other = export_at(VARINT_MAX - 1).unwrap();
+        let (last, other) = (last.as_bytes(), other.as_bytes());
+        let end = 1 + last.iter().zip(other).position(|(a, b)| a != b).unwrap();
+        let mut body = last[..last.len() - DIGEST_LEN].to_vec();
+        assert_eq!(body[end - 8..end], VARINT_MAX.to_be_bytes());
+        body[end - 8..end].copy_from_slice(&(VARINT_MAX + 1).to_be_bytes());
+        let digest = Sha256::digest(&body);
+        body.extend_from_slice(&digest);
+        assert_eq!(
+            QuicConnection::import_established(&body, &import_cfg(), Instant::now()).err(),
+            Some(Error::Decode)
+        );
+    }
+
+    /// Whatever state a connection goes quiet in, the importer accepts it.
+    /// Two ends with small windows open, write, read, finish, reset and give
+    /// up streams at random, over a link that marks datagrams and, half of
+    /// the time, loses and reorders them; in between they update their keys.
+    /// The server is handed over whenever it can be.
+    #[test]
+    fn every_quiescent_state_can_be_handed_over() {
+        let addr = ip4(192, 0, 2, 15, 4433);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rand = move |n: usize| {
+            // xorshift*
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            (seed.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 33) as usize % n
+        };
+        // (A stream can be gone as soon as its last byte is read.)
+        let drain = |conn: &mut QuicConnection| {
+            for id in conn.readable_streams().collect::<Vec<_>>() {
+                while conn.read(id, &mut [0; 512]).is_ok_and(|(n, _)| n != 0) {}
+            }
+        };
+        let (mut handovers, mut with_streams, mut retired) = (0, 0, 0);
+        for _ in 0..12 {
+            let (mut c, mut s) = streams_loopback_pair_with_limits(1500, 4000);
+            // One clock; the server's restarts with each import.
+            let (mut now, mut epoch) = (Duration::ZERO, Duration::ZERO);
+            for round in 0..60 {
+                let calm = round % 2 == 0;
+                for _ in 0..rand(6) * usize::from(round > 0) {
+                    let end = if rand(2) == 0 { &mut c } else { &mut s };
+                    let ids: Vec<StreamId> = end
+                        .streams
+                        .as_ref()
+                        .map(|st| st.map.keys().map(|&id| StreamId(id)).collect())
+                        .unwrap_or_default();
+                    let id = ids.get(rand(ids.len().max(1))).copied();
+                    match (rand(16), id) {
+                        (0, _) => drop(end.open_bidi()),
+                        (1, _) => drop(end.open_uni()),
+                        (2..=5, Some(id)) => drop(end.finish(id)),
+                        (6, Some(id)) => drop(end.reset(id, 7)),
+                        (7, Some(id)) => drop(end.stop_sending(id, 7)),
+                        (8, Some(id)) => drop(end.read(id, &mut [0; 99])),
+                        (9, _) if calm => drop(end.initiate_key_update()),
+                        (_, Some(id)) => drop(end.write(id, &alloc::vec![0x55; rand(2000)])),
+                        _ => {}
+                    }
+                }
+                // A few flights run into loss, the rest settle things.
+                for i in 0..24 {
+                    let lossy = !calm && i < 3;
+                    for to_server in [true, false] {
+                        let mut flight = Vec::new();
+                        loop {
+                            let dg = if to_server {
+                                c.pop_datagram_at(now)
+                            } else {
+                                s.pop_datagram_at(now - epoch)
+                            };
+                            if dg.is_empty() {
+                                break;
+                            }
+                            flight.push(dg);
+                        }
+                        while !flight.is_empty() {
+                            let pick = if lossy { rand(flight.len()) } else { 0 };
+                            let dg = flight.remove(pick);
+                            if lossy && rand(4) == 0 {
+                                continue;
+                            }
+                            if to_server {
+                                s.current_rx_ecn = match rand(4) {
+                                    0 => EcnCodepoint::Ce,
+                                    1 => EcnCodepoint::NotEct,
+                                    _ => EcnCodepoint::Ect0,
+                                };
+                                s.feed_datagram_from_at(now - epoch, addr, &dg).unwrap();
+                                s.current_rx_ecn = EcnCodepoint::NotEct;
+                            } else {
+                                c.feed_datagram_at(now, &dg).unwrap();
+                            }
+                        }
+                    }
+                    now += Duration::from_millis(40);
+                    c.on_timeout(now);
+                    s.on_timeout(now - epoch);
+                    if lossy {
+                        continue;
+                    }
+                    if rand(3) != 0 {
+                        drain(&mut c);
+                    }
+                    drain(&mut s);
+                    let Ok(state) = s.export_established() else {
+                        continue;
+                    };
+                    handovers += 1;
+                    with_streams += usize::from(!s.streams.as_ref().unwrap().map.is_empty());
+                    retired = retired.max(s.streams.as_ref().unwrap().retired_final_size.len());
+                    s = import(&state);
+                    epoch = now;
+                    break;
+                }
+                assert!(!c.is_closing() && !c.is_closed() && !s.is_closing() && !s.is_closed());
+            }
+        }
+        assert!(
+            handovers > 300 && with_streams > 100 && retired > 5,
+            "{handovers} handovers, {with_streams} with open streams, {retired} retired"
+        );
     }
 
     #[test]
