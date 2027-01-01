@@ -2308,6 +2308,53 @@ mod loopback_tests {
         assert!(!client.holds_ephemeral_keys());
     }
 
+    /// Both engines drop the key schedule and the handshake traffic secrets
+    /// once the handshake is over (RFC 8446 §7.1). They used to keep the
+    /// Master Secret next to them for the connection's lifetime, from which
+    /// every application traffic secret — also the generations `KeyUpdate`
+    /// had retired — can be recomputed. What comes after the handshake still
+    /// works without them: application data, `KeyUpdate` both ways and the
+    /// exporter.
+    #[test]
+    fn handshake_secrets_are_dropped_at_completion() {
+        let (server_config, cert_der) = rsa_server();
+        let mut roots = RootCertStore::new();
+        roots.add_der(cert_der).unwrap();
+        let mut crng = HmacDrbg::<Sha256>::new(b"hs-drop-c", b"nonce", &[]);
+        let srng = HmacDrbg::<Sha256>::new(b"hs-drop-s", b"nonce", &[]);
+        let mut client =
+            ClientConnection::new(client_config(roots), "loopback.example", &mut crng).unwrap();
+        let mut server = ServerConnection::new(server_config, srng);
+
+        server.read_tls(&client.write_tls());
+        server.process_new_packets().unwrap();
+        assert!(server.holds_handshake_secrets(), "client Finished pending");
+        client.read_tls(&server.write_tls());
+        client.process_new_packets().unwrap();
+        assert!(client.is_handshake_complete());
+        assert!(!client.holds_handshake_secrets());
+        server.read_tls(&client.write_tls());
+        server.process_new_packets().unwrap();
+        assert!(server.is_handshake_complete());
+        assert!(!server.holds_handshake_secrets());
+
+        client.request_key_update().unwrap();
+        client.send_application_data(b"ping").unwrap();
+        server.read_tls(&client.write_tls());
+        server.process_new_packets().unwrap();
+        assert_eq!(server.take_received_plaintext(), b"ping");
+        server.request_key_update().unwrap();
+        server.send_application_data(b"pong").unwrap();
+        client.read_tls(&server.write_tls());
+        client.process_new_packets().unwrap();
+        assert_eq!(client.take_received_plaintext(), b"pong");
+
+        let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+        client.tls_exporter(b"EXPORTER-t", b"ctx", &mut a).unwrap();
+        server.tls_exporter(b"EXPORTER-t", b"ctx", &mut b).unwrap();
+        assert_eq!(a, b);
+    }
+
     /// The exporter refuses until the handshake has completed: the server
     /// derives `exporter_master_secret` when it sends its flight, before
     /// the client's Finished is verified, and must not export then.
@@ -3985,6 +4032,9 @@ mod loopback_tests {
         assert!(server2.early_data_accepted());
         assert!(server2.take_received_plaintext().is_empty());
         assert_eq!(server2.take_early_data(), payload);
+        // A resumed 0-RTT handshake also leaves no early or handshake
+        // traffic secret behind.
+        assert!(!client2.holds_handshake_secrets() && !server2.holds_handshake_secrets());
     }
 
     /// After the client's `EndOfEarlyData` rotates the server onto the
@@ -4091,10 +4141,10 @@ mod loopback_tests {
 
         // Forge an ApplicationData record encrypted under the SAME
         // client-handshake key the server will install on EOED, at seq 0 —
-        // exactly where the server expects the client Finished.
-        let chts = client2
-            .client_handshake_traffic_secret()
-            .expect("client handshake secret");
+        // exactly where the server expects the client Finished. (Read from
+        // the server: the client has completed and dropped its copy.)
+        let chts = server2.client_hs_secret_bytes();
+        assert!(!chts.is_empty(), "client handshake secret");
         let mut crypter =
             RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, 16, &Secret::new(&chts));
         let forged = crypter

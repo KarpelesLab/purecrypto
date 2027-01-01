@@ -1462,20 +1462,15 @@ impl ClientConnection {
         self.client_random
     }
 
-    /// The negotiated client_handshake_traffic_secret, available after
-    /// `ServerHello` is processed. Intended for keylogfile output.
-    pub fn client_handshake_traffic_secret(&self) -> Option<Vec<u8>> {
-        self.client_hs_secret
-            .as_ref()
-            .map(|s| s.as_slice().to_vec())
-    }
-
-    /// The negotiated server_handshake_traffic_secret. See
-    /// `client_handshake_traffic_secret`.
-    pub fn server_handshake_traffic_secret(&self) -> Option<Vec<u8>> {
-        self.server_hs_secret
-            .as_ref()
-            .map(|s| s.as_slice().to_vec())
+    /// Test hook: whether any handshake-phase secret is still held. `false`
+    /// once the handshake has completed (see `drop_handshake_secrets`).
+    #[cfg(test)]
+    pub(crate) fn holds_handshake_secrets(&self) -> bool {
+        self.ks.is_some()
+            || self.client_hs_secret.is_some()
+            || self.server_hs_secret.is_some()
+            || self.cets.is_some()
+            || self.deferred_client_hs_secret.is_some()
     }
 
     /// `client_application_traffic_secret_0`, available after the handshake
@@ -4746,6 +4741,7 @@ impl ClientConnection {
             ks.resumption_master_secret(th_rms.as_slice())
         };
         self.rms = Some(rms);
+        self.drop_handshake_secrets();
 
         // Switch to application traffic keys (TLS / DTLS only; the QUIC
         // layer holds 1-RTT AEAD state in its own crypto module).
@@ -4777,6 +4773,23 @@ impl ClientConnection {
         self.state = State::Connected;
         self.handshake_completed = true;
         Ok(())
+    }
+
+    /// Wipes the secrets only the handshake needed. RFC 8446 §7.1: "Once all
+    /// the values which are to be derived from a given secret have been
+    /// computed, that secret SHOULD be erased."
+    ///
+    /// Kept for the life of the connection they would undo the `KeyUpdate`
+    /// ratchet: with the handshake traffic secrets and the Master Secret,
+    /// whoever reads this process's memory can decrypt a recorded handshake,
+    /// rebuild its transcript hash and re-derive the first application
+    /// traffic secrets — and from those every later generation.
+    fn drop_handshake_secrets(&mut self) {
+        self.ks = None;
+        self.client_hs_secret = None;
+        self.server_hs_secret = None;
+        self.cets = None;
+        self.deferred_client_hs_secret = None;
     }
 
     /// mTLS external signing: emits the client `CertificateVerify` with the

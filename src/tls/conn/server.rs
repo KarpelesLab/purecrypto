@@ -3764,11 +3764,17 @@ impl<R: RngCore> ServerConnection<R> {
         }
         self.core.transcript.update(raw);
 
-        // Derive resumption_master_secret over Hash(CH..client Finished).
-        if let Some(ks) = self.ks.as_ref() {
+        // Derive resumption_master_secret over Hash(CH..client Finished) —
+        // the last use of the key schedule. RFC 8446 §7.1: a secret "SHOULD
+        // be erased" once everything derived from it has been computed, so
+        // the Master Secret and the client handshake traffic secret go here
+        // instead of living as long as the connection.
+        if let Some(ks) = self.ks.take() {
             let th_rms = self.core.transcript.current_hash();
             self.rms = Some(ks.resumption_master_secret(th_rms.as_slice()));
         }
+        self.client_hs_secret = None;
+        self.deferred_chts = None;
 
         // The client now talks under its application traffic key. In QUIC
         // mode the QUIC layer holds the 1-RTT read-side AEAD state itself.
@@ -3927,6 +3933,23 @@ impl<R: RngCore> ServerConnection<R> {
         self.emit_handshake_at(super::super::quic_hooks::Level::OneRtt, nst.encode());
         self.pending_nst = false;
         Ok(())
+    }
+
+    /// Test hook: the client handshake traffic secret. Empty once the
+    /// client's Finished has been verified.
+    #[cfg(all(test, feature = "std"))] // its only user needs the 0-RTT clock
+    pub(crate) fn client_hs_secret_bytes(&self) -> Vec<u8> {
+        self.client_hs_secret
+            .as_ref()
+            .map(|s| s.as_slice().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Test hook: whether any handshake-phase secret is still held. `false`
+    /// once the handshake has completed.
+    #[cfg(test)]
+    pub(crate) fn holds_handshake_secrets(&self) -> bool {
+        self.ks.is_some() || self.client_hs_secret.is_some() || self.deferred_chts.is_some()
     }
 
     /// Test hook: the server handshake traffic secret, for KAT comparison.
