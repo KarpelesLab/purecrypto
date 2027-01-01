@@ -726,6 +726,27 @@ enum State {
     Closed,
 }
 
+/// The client's ephemeral ECDH private keys for one handshake, one per
+/// supported group: the server only names its pick in the
+/// ServerKeyExchange. Each key wipes itself on drop.
+struct Ephemerals12 {
+    x25519: X25519PrivateKey,
+    p256: BoxedEcdhPrivateKey,
+    p384: BoxedEcdhPrivateKey,
+    p521: BoxedEcdhPrivateKey,
+}
+
+impl Ephemerals12 {
+    fn generate<R: RngCore>(rng: &mut R) -> Self {
+        Ephemerals12 {
+            x25519: X25519PrivateKey::generate(rng),
+            p256: BoxedEcdhPrivateKey::generate(CurveId::P256, rng),
+            p384: BoxedEcdhPrivateKey::generate(CurveId::P384, rng),
+            p521: BoxedEcdhPrivateKey::generate(CurveId::P521, rng),
+        }
+    }
+}
+
 /// The system clock, when available; `None` for `no_std`.
 #[cfg(feature = "std")]
 fn system_now() -> Option<Time> {
@@ -859,14 +880,9 @@ pub struct ClientConnection12 {
     /// §7.1 allows exactly one).
     ccs_received: bool,
 
-    /// Ephemeral X25519 private key (used when the server picks X25519).
-    x25519: X25519PrivateKey,
-    /// Ephemeral P-256 ECDH private key (used when the server picks SECP256R1).
-    p256: BoxedEcdhPrivateKey,
-    /// Ephemeral P-384 ECDH private key (used when the server picks SECP384R1).
-    p384: BoxedEcdhPrivateKey,
-    /// Ephemeral P-521 ECDH private key (used when the server picks SECP521R1).
-    p521: BoxedEcdhPrivateKey,
+    /// The ephemeral ECDH private keys, until the key exchange consumes them
+    /// (or the handshake turns out not to need any).
+    ephemerals: Option<Ephemerals12>,
 
     /// Our handshake randoms (sent in CH, echoed by SH).
     client_random: Random,
@@ -1086,10 +1102,7 @@ impl ClientConnection12 {
     ) -> Result<Self, Error> {
         let mut config = config;
         drop_unusable_session(&mut config, server_name);
-        let x25519 = X25519PrivateKey::generate(rng);
-        let p256 = BoxedEcdhPrivateKey::generate(CurveId::P256, rng);
-        let p384 = BoxedEcdhPrivateKey::generate(CurveId::P384, rng);
-        let p521 = BoxedEcdhPrivateKey::generate(CurveId::P521, rng);
+        let ephemerals = Some(Ephemerals12::generate(rng));
         let mut random: Random = [0u8; 32];
         rng.fill_bytes(&mut random);
 
@@ -1164,10 +1177,7 @@ impl ClientConnection12 {
             transcript: Transcript::new(),
             ccs_window_open: true,
             ccs_received: false,
-            x25519,
-            p256,
-            p384,
-            p521,
+            ephemerals,
             client_random: random,
             server_random: None,
             offered_suites: offered_suites.clone(),
@@ -1299,10 +1309,7 @@ impl ClientConnection12 {
                 None => Vec::new(),
             };
 
-        let x25519 = X25519PrivateKey::generate(rng);
-        let p256 = BoxedEcdhPrivateKey::generate(CurveId::P256, rng);
-        let p384 = BoxedEcdhPrivateKey::generate(CurveId::P384, rng);
-        let p521 = BoxedEcdhPrivateKey::generate(CurveId::P521, rng);
+        let ephemerals = Some(Ephemerals12::generate(rng));
 
         #[cfg(feature = "tls-legacy")]
         let legacy_rng = {
@@ -1340,10 +1347,7 @@ impl ClientConnection12 {
             transcript: Transcript::new(),
             ccs_window_open: true,
             ccs_received: false,
-            x25519,
-            p256,
-            p384,
-            p521,
+            ephemerals,
             client_random,
             server_random: None,
             offered_suites,
@@ -2494,10 +2498,7 @@ impl ClientConnection12 {
     /// change only at the ChangeCipherSpecs.
     fn start_renegotiation(&mut self) -> Result<(), Error> {
         let rng = self.reneg_rng.as_mut().ok_or(Error::InappropriateState)?;
-        self.x25519 = X25519PrivateKey::generate(rng);
-        self.p256 = BoxedEcdhPrivateKey::generate(CurveId::P256, rng);
-        self.p384 = BoxedEcdhPrivateKey::generate(CurveId::P384, rng);
-        self.p521 = BoxedEcdhPrivateKey::generate(CurveId::P521, rng);
+        self.ephemerals = Some(Ephemerals12::generate(rng));
         let mut random: Random = [0u8; 32];
         rng.fill_bytes(&mut random);
         // What the new handshake's certificate is held to.
@@ -2563,6 +2564,7 @@ impl ClientConnection12 {
         self.restore_replaced_session();
         self.state = State::Connected;
         self.transcript.seal();
+        self.ephemerals = None;
         self.ccs_window_open = false;
         self.end_renegotiation()
     }
@@ -2864,6 +2866,7 @@ impl ClientConnection12 {
             let sr = sh.random;
             self.master = Some(stored.master_secret);
             self.resumed = true;
+            self.ephemerals = None;
             // No Certificate on this path: the identity a renegotiation
             // will be held to is the one the stored session remembers.
             self.resumed_leaf_pin = stored.server_leaf_sha256;
@@ -3180,6 +3183,8 @@ impl ClientConnection12 {
                 pm
             }
             LegacyKx::Rsa => {
+                // Key transport: the ephemeral keys go unused.
+                self.ephemerals = None;
                 // RFC 5246 §7.4.7.1: premaster = client_version(2) || 46 random.
                 // The version is the client's offered maximum (rollback guard).
                 let cv = self.config.max_version.as_u16().min(0x0303);
@@ -3324,6 +3329,12 @@ impl ClientConnection12 {
         if let Some(b) = self.reneg.client_verify_data.first_mut() {
             *b ^= 1;
         }
+    }
+
+    /// Test-only: whether any ephemeral key-exchange secret is still held.
+    #[cfg(test)]
+    pub(super) fn test_holds_ephemeral_keys(&self) -> bool {
+        self.ephemerals.is_some()
     }
 
     /// Test-only: handshake bytes the engine still holds on to — the
@@ -3966,41 +3977,43 @@ impl ClientConnection12 {
     }
 
     /// Builds the ECDHE shared secret with the server. Returns
-    /// `(premaster, our_public_point)`.
-    fn ecdhe(&self, group: NamedGroup, peer_point: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    /// `(premaster, our_public_point)`. Consumes the handshake's ephemeral
+    /// keys: they have no use past the key exchange.
+    fn ecdhe(&mut self, group: NamedGroup, peer_point: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Error> {
+        let keys = self.ephemerals.take().ok_or(Error::InappropriateState)?;
         match group {
             NamedGroup::X25519 => {
                 let peer: [u8; 32] = peer_point.try_into().map_err(|_| Error::Decode)?;
                 // RFC 8446 §7.4.2 / RFC 7748 §6.1: small-order peer rejection.
-                let ss = self
+                let ss = keys
                     .x25519
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::IllegalParameter)?;
-                Ok((ss.to_vec(), self.x25519.public_key().to_vec()))
+                Ok((ss.to_vec(), keys.x25519.public_key().to_vec()))
             }
             NamedGroup::SECP256R1 => {
                 let peer = peer_uncompressed_point(CurveId::P256, peer_point)?;
-                let ss = self
+                let ss = keys
                     .p256
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::PeerMisbehaved)?;
-                Ok((ss, self.p256.public_key().to_sec1()))
+                Ok((ss, keys.p256.public_key().to_sec1()))
             }
             NamedGroup::SECP384R1 => {
                 let peer = peer_uncompressed_point(CurveId::P384, peer_point)?;
-                let ss = self
+                let ss = keys
                     .p384
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::PeerMisbehaved)?;
-                Ok((ss, self.p384.public_key().to_sec1()))
+                Ok((ss, keys.p384.public_key().to_sec1()))
             }
             NamedGroup::SECP521R1 => {
                 let peer = peer_uncompressed_point(CurveId::P521, peer_point)?;
-                let ss = self
+                let ss = keys
                     .p521
                     .diffie_hellman(&peer)
                     .map_err(|_| Error::PeerMisbehaved)?;
-                Ok((ss, self.p521.public_key().to_sec1()))
+                Ok((ss, keys.p521.public_key().to_sec1()))
             }
             _ => Err(Error::HandshakeFailure),
         }

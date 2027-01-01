@@ -9657,6 +9657,8 @@ mod tls12_loopback_tests {
         assert!(!client2.is_handshaking() && !server2.is_handshaking());
         assert!(client2.did_resume(), "second handshake must resume");
         assert!(server2.did_resume(), "server must see this as a resume");
+        // No key exchange: the ephemerals behind the offer went unused.
+        assert!(!client2.test_holds_ephemeral_keys());
 
         // App data both ways on the resumed session.
         client2.send_application_data(b"resumed-ping").unwrap();

@@ -283,7 +283,7 @@ fn declined_renegotiation_keeps_the_session() {
 /// legal) and serve nothing once the handshake is over: a connected engine
 /// keeps neither its transcript nor the reassembly buffer's capacity, after
 /// the first handshake, a renegotiation, or a declined one — and still
-/// carries data and renegotiates.
+/// carries data and renegotiates. Nor does it keep the ephemeral keys.
 #[test]
 fn connected_engines_release_the_handshake_buffers() {
     let (cfg, der) = ecdsa_server12(b"reneg-server-key-a");
@@ -301,9 +301,12 @@ fn connected_engines_release_the_handshake_buffers() {
         &[NamedGroup::X25519],
     );
     assert!(client.test_retained_handshake_bytes() > 50_000);
+    assert!(client.test_holds_ephemeral_keys());
     let assert_released = |client: &ClientConnection12, server: &Server| {
         assert_eq!(client.test_retained_handshake_bytes(), 0);
         assert_eq!(server.test_retained_handshake_bytes(), 0);
+        assert!(!client.test_holds_ephemeral_keys());
+        assert!(!server.test_holds_ephemeral_keys());
     };
 
     pump_ok(&mut client, &mut server);

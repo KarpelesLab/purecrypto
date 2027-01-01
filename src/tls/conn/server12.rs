@@ -710,6 +710,8 @@ pub struct ServerConnection12<R: RngCore> {
     /// `negotiated_version` when `max_version` caps the negotiation.
     #[cfg(feature = "tls-legacy")]
     client_offered_version: u16,
+    // The ephemeral keys: the one of the group we picked is generated with
+    // the ServerKeyExchange, and consumed by the ClientKeyExchange.
     /// Ephemeral X25519 private key (used when we pick X25519).
     x25519: Option<X25519PrivateKey>,
     /// Ephemeral P-256 ECDH private key (used when we pick SECP256R1).
@@ -1480,6 +1482,12 @@ impl<R: RngCore> ServerConnection12<R> {
         if let Some(b) = self.reneg.server_verify_data.first_mut() {
             *b ^= 1;
         }
+    }
+
+    /// Test-only: whether any ephemeral key-exchange secret is still held.
+    #[cfg(test)]
+    pub(super) fn test_holds_ephemeral_keys(&self) -> bool {
+        self.x25519.is_some() || self.p256.is_some() || self.p384.is_some() || self.p521.is_some()
     }
 
     /// Test-only: handshake bytes the engine still holds on to — the
@@ -2662,7 +2670,7 @@ impl<R: RngCore> ServerConnection12<R> {
                 let group = self.group.expect("group set");
                 match group {
                     NamedGroup::X25519 => {
-                        let sk = self.x25519.as_ref().ok_or(Error::InappropriateState)?;
+                        let sk = self.x25519.take().ok_or(Error::InappropriateState)?;
                         let peer: [u8; 32] =
                             cke.point.as_slice().try_into().map_err(|_| Error::Decode)?;
                         sk.diffie_hellman(&peer)
@@ -2670,21 +2678,21 @@ impl<R: RngCore> ServerConnection12<R> {
                             .to_vec()
                     }
                     NamedGroup::SECP256R1 => {
-                        let sk = self.p256.as_ref().ok_or(Error::InappropriateState)?;
+                        let sk = self.p256.take().ok_or(Error::InappropriateState)?;
                         let peer =
                             super::client12::peer_uncompressed_point(CurveId::P256, &cke.point)?;
                         sk.diffie_hellman(&peer)
                             .map_err(|_| Error::PeerMisbehaved)?
                     }
                     NamedGroup::SECP384R1 => {
-                        let sk = self.p384.as_ref().ok_or(Error::InappropriateState)?;
+                        let sk = self.p384.take().ok_or(Error::InappropriateState)?;
                         let peer =
                             super::client12::peer_uncompressed_point(CurveId::P384, &cke.point)?;
                         sk.diffie_hellman(&peer)
                             .map_err(|_| Error::PeerMisbehaved)?
                     }
                     NamedGroup::SECP521R1 => {
-                        let sk = self.p521.as_ref().ok_or(Error::InappropriateState)?;
+                        let sk = self.p521.take().ok_or(Error::InappropriateState)?;
                         let peer =
                             super::client12::peer_uncompressed_point(CurveId::P521, &cke.point)?;
                         sk.diffie_hellman(&peer)
@@ -3571,10 +3579,11 @@ impl<R: RngCore> ServerConnection12<R> {
         let group = self.group.expect("group set");
         let suite = self.suite.expect("suite set");
 
-        // Complete ECDHE and derive the premaster.
+        // Complete ECDHE and derive the premaster. The ephemeral key has
+        // served its purpose either way, and is dropped (wiped) here.
         let premaster: Vec<u8> = match group {
             NamedGroup::X25519 => {
-                let sk = self.x25519.as_ref().ok_or(Error::InappropriateState)?;
+                let sk = self.x25519.take().ok_or(Error::InappropriateState)?;
                 let peer: [u8; 32] = cke.point.as_slice().try_into().map_err(|_| Error::Decode)?;
                 // RFC 7748 §6.1: reject the all-zero (small-order) DH output.
                 sk.diffie_hellman(&peer)
@@ -3582,19 +3591,19 @@ impl<R: RngCore> ServerConnection12<R> {
                     .to_vec()
             }
             NamedGroup::SECP256R1 => {
-                let sk = self.p256.as_ref().ok_or(Error::InappropriateState)?;
+                let sk = self.p256.take().ok_or(Error::InappropriateState)?;
                 let peer = super::client12::peer_uncompressed_point(CurveId::P256, &cke.point)?;
                 sk.diffie_hellman(&peer)
                     .map_err(|_| Error::PeerMisbehaved)?
             }
             NamedGroup::SECP384R1 => {
-                let sk = self.p384.as_ref().ok_or(Error::InappropriateState)?;
+                let sk = self.p384.take().ok_or(Error::InappropriateState)?;
                 let peer = super::client12::peer_uncompressed_point(CurveId::P384, &cke.point)?;
                 sk.diffie_hellman(&peer)
                     .map_err(|_| Error::PeerMisbehaved)?
             }
             NamedGroup::SECP521R1 => {
-                let sk = self.p521.as_ref().ok_or(Error::InappropriateState)?;
+                let sk = self.p521.take().ok_or(Error::InappropriateState)?;
                 let peer = super::client12::peer_uncompressed_point(CurveId::P521, &cke.point)?;
                 sk.diffie_hellman(&peer)
                     .map_err(|_| Error::PeerMisbehaved)?
