@@ -1,11 +1,19 @@
 //! C ABI for X.509 CSR (PKCS#10) creation, parse, verify.
 
 use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::net::{Ipv4Addr, Ipv6Addr};
 
 use super::common::{PcStatus, guard, out_write, settle_out_len, slice};
 use super::rsa::PcRsaKey;
-use crate::x509::{CertSigner, CertificationRequest, DistinguishedName, GeneralName};
+use super::x509::{dn_json, json_array, jstr, key_json, oid_dotted};
+use crate::der::{Reader, base64_encode, parse_oid, tag};
+use crate::x509::{
+    CertSigner, CertificationRequest, DistinguishedName, Error, GeneralName,
+    decode_directory_string, oid, read_default_false_boolean,
+};
 
 /// An opaque CSR.
 pub struct PcCsr(CertificationRequest);
@@ -351,6 +359,203 @@ pub unsafe extern "C" fn pc_csr_subject_cn(
             return PcStatus::BadEncoding;
         };
         unsafe { out_write(cn.as_bytes(), out, out_len) }
+    });
+    unsafe { settle_out_len(out_len, st) }
+}
+
+/// The usual short name of a subject attribute, request attribute or
+/// extension OID, for display next to the dotted form.
+fn oid_name(arcs: &[u64]) -> Option<&'static str> {
+    Some(match arcs {
+        [2, 5, 4, 3] => "CN",
+        [2, 5, 4, 4] => "surname",
+        [2, 5, 4, 5] => "serialNumber",
+        [2, 5, 4, 6] => "C",
+        [2, 5, 4, 7] => "L",
+        [2, 5, 4, 8] => "ST",
+        [2, 5, 4, 9] => "street",
+        [2, 5, 4, 10] => "O",
+        [2, 5, 4, 11] => "OU",
+        [2, 5, 4, 12] => "title",
+        [2, 5, 4, 42] => "givenName",
+        [0, 9, 2342, 19200300, 100, 1, 1] => "UID",
+        [0, 9, 2342, 19200300, 100, 1, 25] => "DC",
+        [1, 2, 840, 113549, 1, 9, 1] => "emailAddress",
+        [1, 2, 840, 113549, 1, 9, 2] => "unstructuredName",
+        [1, 2, 840, 113549, 1, 9, 7] => "challengePassword",
+        [1, 3, 6, 1, 4, 1, 311, 2, 1, 14] => "msExtensionRequest",
+        [1, 3, 6, 1, 5, 5, 7, 1, 24] => "tlsFeature",
+        [2, 5, 29, 14] => "subjectKeyIdentifier",
+        [2, 5, 29, 15] => "keyUsage",
+        [2, 5, 29, 17] => "subjectAltName",
+        [2, 5, 29, 19] => "basicConstraints",
+        [2, 5, 29, 30] => "nameConstraints",
+        [2, 5, 29, 31] => "cRLDistributionPoints",
+        [2, 5, 29, 32] => "certificatePolicies",
+        [2, 5, 29, 35] => "authorityKeyIdentifier",
+        [2, 5, 29, 36] => "policyConstraints",
+        [2, 5, 29, 37] => "extKeyUsage",
+        _ => return None,
+    })
+}
+
+/// `"oid":"…","name":…`, the members that open every OID-keyed JSON object.
+fn oid_members(arcs: &[u64]) -> String {
+    format!(
+        "\"oid\":{},\"name\":{}",
+        jstr(&oid_dotted(arcs)),
+        oid_name(arcs).map_or_else(|| "null".to_string(), jstr),
+    )
+}
+
+fn general_name_json(name: &GeneralName) -> String {
+    let (kind, value) = match name {
+        GeneralName::Dns(s) => ("dns", jstr(s)),
+        GeneralName::IpV4(ip) => ("ip", jstr(&Ipv4Addr::from(*ip).to_string())),
+        GeneralName::IpV6(ip) => ("ip", jstr(&Ipv6Addr::from(*ip).to_string())),
+        GeneralName::Email(s) => ("email", jstr(s)),
+        GeneralName::Uri(s) => ("uri", jstr(s)),
+        GeneralName::DirectoryName(dn) => ("dirname", dn_json(dn)),
+    };
+    format!("{{\"type\":\"{kind}\",\"value\":{value}}}")
+}
+
+/// `(cA, pathLenConstraint)` of a requested `basicConstraints`, held to the
+/// rules [`Certificate::basic_constraints`](crate::x509::Certificate) applies
+/// to an issued one.
+fn requested_basic_constraints(value: &[u8]) -> Result<(bool, Option<u32>), Error> {
+    let mut reader = Reader::new(value);
+    let mut seq = reader.read_sequence()?;
+    reader.finish()?;
+    let is_ca = read_default_false_boolean(&mut seq)?;
+    let mut path_len = None;
+    if !seq.is_empty() {
+        let raw = seq.read_unsigned_integer_bytes()?;
+        // One leading zero octet is the DER sign byte.
+        let raw = match raw {
+            [0, rest @ ..] if !rest.is_empty() => rest,
+            _ => raw,
+        };
+        if !is_ca || raw.len() > 4 {
+            return Err(Error::Malformed);
+        }
+        path_len = Some(raw.iter().fold(0u32, |n, &b| (n << 8) | u32::from(b)));
+    }
+    seq.finish()?;
+    Ok((is_ca, path_len))
+}
+
+/// The JSON behind [`pc_csr_analyze`]. Any part that does not decode fails
+/// the whole report: a summary with a name silently missing is worse than
+/// none for the reviewer reading it.
+fn analyze_json(csr: &CertificationRequest) -> Result<String, Error> {
+    // Applies the strict name rules the raw walk below relies on.
+    let subject = csr.subject()?;
+    let extensions = csr.extension_requests()?;
+    let sans = csr.subject_alt_general_names()?;
+    let (is_ca, path_len) = match extensions.iter().find(|e| e.oid == oid::BASIC_CONSTRAINTS) {
+        Some(e) => {
+            let (ca, path_len) = requested_basic_constraints(&e.value)?;
+            (ca.to_string(), path_len.map(|n| n.to_string()))
+        }
+        None => ("null".to_string(), None),
+    };
+
+    // `DistinguishedName` keeps five attribute types and the last of each,
+    // and the extension walk skips other request attributes. List all of
+    // them from the original encoding.
+    let mut outer = Reader::new(csr.to_der());
+    let mut info = outer.read_sequence()?.read_sequence()?;
+    info.read_element()?; // version
+    let mut name = info.read_sequence()?;
+    let mut subject_attributes: Vec<String> = Vec::new();
+    while !name.is_empty() {
+        let mut rdn = Reader::new(name.read_tlv(tag::SET)?);
+        while !rdn.is_empty() {
+            let mut attribute = rdn.read_sequence()?;
+            let id = parse_oid(attribute.read_oid()?)?;
+            let (value_tag, value) = attribute.read_any()?;
+            let value = decode_directory_string(value_tag, value)?;
+            subject_attributes.push(format!(
+                "{{{},\"value\":{}}}",
+                oid_members(&id),
+                jstr(&value)
+            ));
+        }
+    }
+    info.read_element()?; // subjectPublicKeyInfo
+    let mut other_attributes: Vec<String> = Vec::new();
+    if !info.is_empty() {
+        let mut attributes = Reader::new(info.read_tlv(tag::context(0))?);
+        info.finish()?;
+        while !attributes.is_empty() {
+            let id = parse_oid(attributes.read_sequence()?.read_oid()?)?;
+            if id != oid::EXTENSION_REQUEST {
+                other_attributes.push(format!("{{{}}}", oid_members(&id)));
+            }
+        }
+    }
+
+    let pin = base64_encode(&crate::hash::sha256(csr.spki_der()?));
+    Ok(format!(
+        concat!(
+            "{{\"subject\":{},\"subject_attributes\":[{}],\"sans\":{},",
+            "\"is_ca\":{},\"path_len\":{},\"extensions\":{},\"other_attributes\":[{}],",
+            "\"key\":{},\"spki_pin\":{},\"sig_alg_oid\":{}}}"
+        ),
+        dn_json(&subject),
+        subject_attributes.join(","),
+        json_array(&sans, general_name_json),
+        is_ca,
+        path_len.as_deref().unwrap_or("null"),
+        json_array(&extensions, |e| format!(
+            "{{{},\"critical\":{},\"value\":{}}}",
+            oid_members(&e.oid),
+            e.critical,
+            jstr(&crate::hex::encode(&e.value)),
+        )),
+        other_attributes.join(","),
+        key_json(csr.public_key()),
+        jstr(&format!("sha256//{pin}")),
+        jstr(&oid_dotted(&csr.signature_algorithm_oid()?)),
+    ))
+}
+
+/// Writes a JSON summary of everything the request asks for to `out` (see
+/// the ABI's out-buffer convention). Fields: `subject` (CN/O/OU/C/email, as
+/// in `pc_cert_analyze`), `subject_attributes` (every subject attribute in
+/// order, as `{oid, name, value}`), `sans` (every requested subjectAltName in
+/// order, as `{type, value}`), `is_ca` / `path_len` of a requested
+/// basicConstraints (`null` when absent), `extensions` (every requested
+/// extension as `{oid, name, critical, value}`, the value being its DER in
+/// hex), `other_attributes` (request attributes other than `extensionRequest`,
+/// which are not decoded), `key` {algorithm, curve, bits}, `spki_pin` and
+/// `sig_alg_oid`.
+///
+/// Returns [`PcStatus::BadEncoding`] when the subject, the extension request,
+/// a requested subjectAltName or a requested basicConstraints does not
+/// decode, and [`PcStatus::Unsupported`] when the request carries a
+/// subjectAltName form that cannot be reported faithfully (e.g. `otherName`).
+/// An absent common name is `null`, not an error. The signature is not
+/// checked; see [`pc_csr_verify_self_signed`].
+///
+/// # Safety
+/// `csr` valid; buffer rules.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pc_csr_analyze(
+    csr: *const PcCsr,
+    out: *mut u8,
+    out_len: *mut usize,
+) -> PcStatus {
+    let st = guard(|| {
+        if csr.is_null() {
+            return PcStatus::NullPointer;
+        }
+        match analyze_json(&unsafe { &*csr }.0) {
+            Ok(json) => unsafe { out_write(json.as_bytes(), out, out_len) },
+            Err(Error::UnsupportedGeneralName(_)) => PcStatus::Unsupported,
+            Err(_) => PcStatus::BadEncoding,
+        }
     });
     unsafe { settle_out_len(out_len, st) }
 }

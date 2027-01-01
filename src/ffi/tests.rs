@@ -3246,6 +3246,250 @@ fn csr_builder_preserves_typed_names() {
     unsafe { ec::pc_ed25519_free(key) };
 }
 
+/// `pc_csr_analyze` reports what a request asks for: the names a reviewer
+/// has to check are the SANs, which no CSR entry point used to expose, and
+/// `pc_csr_subject_cn` answers `BadEncoding` both for "no CN" and for "the
+/// subject does not decode".
+#[test]
+fn csr_analyze_reports_names_and_refuses_undecodable_requests() {
+    use super::csr::{
+        pc_csr_analyze, pc_csr_free, pc_csr_from_der, pc_csr_subject_cn, pc_csr_verify_self_signed,
+    };
+    use crate::der::{
+        encode_bit_string, encode_context, encode_integer, encode_sequence, encode_string,
+        encode_tlv, oid_tlv, tag,
+    };
+    use crate::ec::Ed25519PrivateKey;
+    use crate::x509::{CertSigner, DistinguishedName, Extension, GeneralName, extension, oid};
+
+    let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::new(b"ffi-csr", b"nonce", &[]);
+    let key = Ed25519PrivateKey::generate(&mut rng);
+    let signer = CertSigner::Ed25519(&key);
+    let spki = signer.public_key().to_spki_der();
+    // A correctly signed request around a hand-made Name and attribute list,
+    // so that only the field under test is unusual.
+    let request = |name: &[u8], attributes: &[u8]| {
+        let info = [
+            &encode_integer(&[0]),
+            name,
+            &spki,
+            &encode_context(0, attributes),
+        ];
+        let info = encode_sequence(&info.concat());
+        let signature = encode_bit_string(&signer.sign(&info).unwrap());
+        encode_sequence(&[info, signer.algorithm_identifier(), signature].concat())
+    };
+    let name = |attributes: &[(&[u64], u8, &str)]| {
+        let rdns: Vec<Vec<u8>> = attributes
+            .iter()
+            .map(|(id, string_tag, value)| {
+                let value = encode_string(*string_tag, value);
+                encode_tlv(tag::SET, &encode_sequence(&[oid_tlv(id), value].concat()))
+            })
+            .collect();
+        encode_sequence(&rdns.concat())
+    };
+    let attribute = |id: &[u64], value: &[u8]| {
+        encode_sequence(&[oid_tlv(id), encode_tlv(tag::SET, value)].concat())
+    };
+    let extensions = |list: &[Extension]| {
+        let list: Vec<Vec<u8>> = list.iter().map(Extension::to_der).collect();
+        attribute(oid::EXTENSION_REQUEST, &encode_sequence(&list.concat()))
+    };
+    // (signature status, CN status, analyze status, JSON)
+    let inspect = |der: &[u8]| {
+        let csr = unsafe { pc_csr_from_der(der.as_ptr(), der.len()) };
+        assert!(!csr.is_null());
+        let verified = unsafe { pc_csr_verify_self_signed(csr) };
+        let mut buf = [0u8; 4096];
+        let mut len = buf.len();
+        let cn = unsafe { pc_csr_subject_cn(csr, buf.as_mut_ptr(), &mut len) };
+        buf.fill(0xaa);
+        len = buf.len();
+        let st = unsafe { pc_csr_analyze(csr, buf.as_mut_ptr(), &mut len) };
+        if st == PcStatus::Ok {
+            let json = read_out(|p, l| unsafe { pc_csr_analyze(csr, p, l) });
+            assert_eq!(json, buf[..len]);
+        } else {
+            // A refused request reports nothing, not even in part.
+            assert_eq!(len, 0);
+            assert!(buf.iter().all(|&b| b == 0xaa));
+        }
+        unsafe { pc_csr_free(csr) };
+        let json = core::str::from_utf8(&buf[..len]).unwrap();
+        (verified, cn, st, alloc::string::String::from(json))
+    };
+
+    // A harmless CN in front of the names the applicant is really after, a
+    // request to become a CA, and attributes `DistinguishedName` drops: a
+    // second CN and a localityName.
+    let plain = DistinguishedName::common_name("intranet.example").to_der();
+    let cn_then_cn = name(&[
+        (&[2, 5, 4, 7], tag::UTF8_STRING, "Tokyo \"\\\" \u{e9}"),
+        (oid::COMMON_NAME, tag::UTF8_STRING, "login.victim.example"),
+        (oid::COMMON_NAME, tag::UTF8_STRING, "intranet.example"),
+    ]);
+    let sans = extension::subject_alt_name(&[
+        GeneralName::Dns("*.victim.example".into()),
+        GeneralName::IpV4([192, 0, 2, 1]),
+        GeneralName::IpV6(core::net::Ipv6Addr::LOCALHOST.octets()),
+        GeneralName::Email("ops@victim.example".into()),
+        GeneralName::Uri("https://victim.example/\"".into()),
+        GeneralName::DirectoryName(DistinguishedName::common_name("dir").with_country("FR")),
+    ]);
+    let attributes = [
+        extensions(&[
+            sans,
+            extension::basic_constraints(true, Some(300)),
+            Extension {
+                oid: vec![1, 2, 3, 4],
+                critical: false,
+                value: vec![5, 0],
+            },
+        ]),
+        attribute(
+            &[1, 2, 840, 113549, 1, 9, 7],
+            &encode_string(tag::UTF8_STRING, "hunter2"),
+        ),
+        // Microsoft's own extension request: other CAs honour it, so its
+        // presence must show.
+        attribute(&[1, 3, 6, 1, 4, 1, 311, 2, 1, 14], &encode_sequence(&[])),
+    ];
+    let (verified, cn, st, json) = inspect(&request(&cn_then_cn, &attributes.concat()));
+    assert_eq!(
+        (verified, cn, st),
+        (PcStatus::Ok, PcStatus::Ok, PcStatus::Ok)
+    );
+    for expected in [
+        r#""subject":{"cn":"intranet.example","o":null,"ou":null,"c":null,"email":null}"#,
+        concat!(
+            r#""subject_attributes":[{"oid":"2.5.4.7","name":"L","value":"Tokyo \"\\\" é"},"#,
+            r#"{"oid":"2.5.4.3","name":"CN","value":"login.victim.example"},"#,
+            r#"{"oid":"2.5.4.3","name":"CN","value":"intranet.example"}]"#
+        ),
+        concat!(
+            r#""sans":[{"type":"dns","value":"*.victim.example"},"#,
+            r#"{"type":"ip","value":"192.0.2.1"},{"type":"ip","value":"::1"},"#,
+            r#"{"type":"email","value":"ops@victim.example"},"#,
+            r#"{"type":"uri","value":"https://victim.example/\""},"#,
+            r#"{"type":"dirname","value":{"cn":"dir","o":null,"ou":null,"c":"FR","email":null}}]"#
+        ),
+        r#""is_ca":true,"path_len":300,"#,
+        concat!(
+            r#"{"oid":"2.5.29.19","name":"basicConstraints","critical":true,"#,
+            r#""value":"30070101ff0202012c"},"#,
+            r#"{"oid":"1.2.3.4","name":null,"critical":false,"value":"0500"}]"#
+        ),
+        concat!(
+            r#""other_attributes":[{"oid":"1.2.840.113549.1.9.7","name":"challengePassword"},"#,
+            r#"{"oid":"1.3.6.1.4.1.311.2.1.14","name":"msExtensionRequest"}]"#
+        ),
+        r#""key":{"algorithm":"Ed25519","curve":null,"bits":null}"#,
+        r#""sig_alg_oid":"1.3.101.112""#,
+    ] {
+        assert!(json.contains(expected), "{expected} not in {json}");
+    }
+    let pin = crate::der::base64_encode(&crate::hash::sha256(&spki));
+    assert!(
+        json.contains(&alloc::format!(r#""spki_pin":"sha256//{pin}""#)),
+        "{json}"
+    );
+    assert!(!json.contains("hunter2"), "{json}");
+
+    // No CN and no extensions: nulls and empty lists, not an error.
+    let (verified, cn, st, json) = inspect(&request(
+        &name(&[(&[2, 5, 4, 7], tag::UTF8_STRING, "Paris")]),
+        &[],
+    ));
+    assert_eq!(
+        (verified, cn, st),
+        (PcStatus::Ok, PcStatus::BadEncoding, PcStatus::Ok)
+    );
+    assert!(json.contains(r#""subject":{"cn":null,"#), "{json}");
+    assert!(
+        json.contains(
+            r#""sans":[],"is_ca":null,"path_len":null,"extensions":[],"other_attributes":[]"#
+        ),
+        "{json}"
+    );
+
+    // A subject that does not decode is an error, and its signature is never
+    // reported as valid either.
+    for bad_name in [
+        name(&[(oid::COMMON_NAME, tag::OCTET_STRING, "intranet.example")]),
+        name(&[(oid::COMMON_NAME, tag::UTF8_STRING, "a\nb")]),
+    ] {
+        let (verified, cn, st, _) = inspect(&request(&bad_name, &[]));
+        assert_eq!(
+            (verified, cn, st),
+            (
+                PcStatus::Verification,
+                PcStatus::BadEncoding,
+                PcStatus::BadEncoding
+            )
+        );
+    }
+
+    // Validly signed requests whose extensions cannot be reported in full.
+    let raw = |id: &[u64], value: &[u8]| {
+        extensions(&[Extension {
+            oid: id.to_vec(),
+            critical: false,
+            value: value.to_vec(),
+        }])
+    };
+    let other_name = encode_sequence(&encode_tlv(0xa0, &oid_tlv(&[1, 2, 3, 4])));
+    for (attributes, expected) in [
+        (
+            raw(oid::SUBJECT_ALT_NAME, &[0x30, 0x00]),
+            PcStatus::BadEncoding,
+        ),
+        (
+            raw(oid::SUBJECT_ALT_NAME, &other_name),
+            PcStatus::Unsupported,
+        ),
+        // cA FALSE spelled out, pathLen without cA, trailing bytes, a
+        // pathLen past 32 bits.
+        (
+            raw(oid::BASIC_CONSTRAINTS, &[0x30, 3, 1, 1, 0]),
+            PcStatus::BadEncoding,
+        ),
+        (
+            raw(oid::BASIC_CONSTRAINTS, &[0x30, 3, 2, 1, 0]),
+            PcStatus::BadEncoding,
+        ),
+        (
+            raw(oid::BASIC_CONSTRAINTS, &[0x30, 0, 5, 0]),
+            PcStatus::BadEncoding,
+        ),
+        (
+            raw(
+                oid::BASIC_CONSTRAINTS,
+                &[0x30, 10, 1, 1, 0xff, 2, 5, 1, 0, 0, 0, 0],
+            ),
+            PcStatus::BadEncoding,
+        ),
+        (
+            attribute(oid::EXTENSION_REQUEST, &[5, 0]),
+            PcStatus::BadEncoding,
+        ),
+    ] {
+        let (verified, _, st, _) = inspect(&request(&plain, &attributes));
+        assert_eq!(
+            (verified, st),
+            (PcStatus::Ok, expected),
+            "{attributes:02x?}"
+        );
+    }
+
+    let mut len = 7usize;
+    assert_eq!(
+        unsafe { pc_csr_analyze(core::ptr::null(), core::ptr::null_mut(), &mut len) },
+        PcStatus::NullPointer
+    );
+    assert_eq!(len, 0);
+}
+
 // ---- pc_cert_analyze reports every DN attribute ----------------------------
 
 /// The analyze JSON used to drop a DN's PKCS#9 `emailAddress` (the one

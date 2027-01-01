@@ -8,7 +8,7 @@ use core::fmt::Write;
 
 use super::common::{PcStatus, guard, out_write, settle_out_len, slice};
 use crate::ec::CurveId;
-use crate::x509::{AnyPublicKey, Certificate, DistinguishedName, SanIp};
+use crate::x509::{AnyPublicKey, Certificate, DistinguishedName, Error, SanIp};
 
 /// An opaque parsed X.509 certificate.
 pub struct PcCert(Certificate);
@@ -162,7 +162,7 @@ pub unsafe extern "C" fn pc_cert_public_key_spki(
 /// Minimal JSON string literal for a control-char-free string (DN values are
 /// already rejected if they contain control chars; escape quotes/backslashes
 /// and any stray control byte defensively).
-fn jstr(s: &str) -> String {
+pub(super) fn jstr(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + 2);
     o.push('"');
     for c in s.chars() {
@@ -188,7 +188,7 @@ fn jopt(v: &Option<String>) -> String {
 }
 
 /// Dotted-decimal OID string from its arcs.
-fn oid_dotted(arcs: &[u64]) -> String {
+pub(super) fn oid_dotted(arcs: &[u64]) -> String {
     let mut s = String::new();
     for (i, a) in arcs.iter().enumerate() {
         if i > 0 {
@@ -230,7 +230,7 @@ fn curve_label(c: CurveId) -> &'static str {
 /// Every attribute [`DistinguishedName`] carries, as
 /// `{"cn","o","ou","c","email"}` (`null` when absent). `email` is the
 /// PKCS#9 `emailAddress` attribute (RFC 5280 §4.1.2.6).
-fn dn_json(dn: &DistinguishedName) -> String {
+pub(super) fn dn_json(dn: &DistinguishedName) -> String {
     format!(
         "{{\"cn\":{},\"o\":{},\"ou\":{},\"c\":{},\"email\":{}}}",
         jopt(&dn.common_name),
@@ -241,8 +241,8 @@ fn dn_json(dn: &DistinguishedName) -> String {
     )
 }
 
-fn key_json(cert: &Certificate) -> String {
-    let Ok(pk) = cert.subject_public_key() else {
+pub(super) fn key_json(key: Result<AnyPublicKey, Error>) -> String {
+    let Ok(pk) = key else {
         return "null".to_string();
     };
     let (alg, curve, bits): (&str, Option<&str>, Option<usize>) = match &pk {
@@ -277,7 +277,7 @@ fn key_json(cert: &Certificate) -> String {
     )
 }
 
-fn json_array<T>(items: &[T], f: impl Fn(&T) -> String) -> String {
+pub(super) fn json_array<T>(items: &[T], f: impl Fn(&T) -> String) -> String {
     let parts: Vec<String> = items.iter().map(f).collect();
     format!("[{}]", parts.join(","))
 }
@@ -351,7 +351,7 @@ pub unsafe extern "C" fn pc_cert_analyze(
             nb,
             na,
             jstr(&serial),
-            key_json(c),
+            key_json(c.subject_public_key()),
             jstr(&sig_oid),
             json_array(&dns, |s| jstr(s)),
             json_array(&ips, |ip| match ip {

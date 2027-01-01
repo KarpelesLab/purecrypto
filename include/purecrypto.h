@@ -742,6 +742,25 @@ PcCsr *pc_csr_from_pem(const uint8_t *pem, size_t len);
 pc_status pc_csr_to_pem(const PcCsr *csr, uint8_t *out, size_t *out_len);
 pc_status pc_csr_verify_self_signed(const PcCsr *csr);
 pc_status pc_csr_subject_cn(const PcCsr *csr, uint8_t *out, size_t *out_len);
+/* Writes a JSON summary of everything the request asks for to `out`
+ * (out-buffer convention). Fields: subject ({cn, o, ou, c, email}, each null
+ * when absent), subject_attributes (every subject attribute in order, as
+ * {oid, name, value}), sans (every requested subjectAltName in order, as
+ * {type, value} with type dns, ip, email, uri or dirname; a dirname value is
+ * an object shaped like subject), is_ca and path_len of a requested
+ * basicConstraints (null when absent), extensions (every requested extension,
+ * as {oid, name, critical, value}, value being its DER in hex),
+ * other_attributes (request attributes other than extensionRequest, as
+ * {oid, name}; their contents are not decoded), key {algorithm, curve, bits},
+ * spki_pin ("sha256//" + Base64) and sig_alg_oid. name is null for OIDs the
+ * library has no short name for.
+ * Returns PC_BAD_ENCODING when the subject, the extension request, a
+ * subjectAltName or basicConstraints does not decode, and PC_UNSUPPORTED when
+ * a requested subjectAltName has a form that cannot be reported faithfully
+ * (e.g. otherName). Nothing is reported in part. It does not check the
+ * signature: call pc_csr_verify_self_signed as well.
+ * The exact JSON shape is NOT part of the stable ABI — parse defensively. */
+pc_status pc_csr_analyze(const PcCsr *csr, uint8_t *out, size_t *out_len);
 void pc_csr_free(PcCsr *csr);
 
 /* One-shot CSR builders: sign with the given key and write the PKCS#10 PEM
