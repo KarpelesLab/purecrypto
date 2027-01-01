@@ -40,7 +40,24 @@ pub struct Hmac<D: Digest> {
 
 impl<D: Digest> Hmac<D> {
     /// Creates an HMAC instance keyed with `key`.
+    ///
+    /// RFC 2104 defines HMAC only for a hash whose output is no longer than
+    /// its block: a long key is replaced by its digest, which then has to fit
+    /// in one block. Naming any other digest — `AsconHash256`, with 32 bytes
+    /// of output from 8-byte blocks — is a compile-time error, here and in
+    /// everything built on HMAC (HKDF, PBKDF2, `HmacDrbg`, …):
+    ///
+    /// ```compile_fail
+    /// use purecrypto::{ascon::AsconHash256, hash::Hmac};
+    /// let _ = Hmac::<AsconHash256>::new(b"key");
+    /// ```
     pub fn new(key: &[u8]) -> Self {
+        const {
+            assert!(
+                D::OUTPUT_LEN <= D::BLOCK_LEN,
+                "HMAC is undefined for a digest whose output is longer than its block (RFC 2104)"
+            );
+        }
         // Reduce the key to a single zero-padded block.
         let mut block = D::zeroed_block();
         let buf = block.as_mut();
