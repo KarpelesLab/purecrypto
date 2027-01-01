@@ -22,7 +22,7 @@ use super::Error;
 use super::boxed::reduce_once;
 use super::curves::CurveId;
 use crate::bignum::BoxedUint;
-use crate::ct::ConstantTimeEq;
+use crate::ct::{Choice, ConstantTimeEq};
 use crate::hash::{Digest, Sm3};
 use crate::rng::{CryptoRng, RngCore};
 #[cfg(feature = "der")]
@@ -630,6 +630,10 @@ impl Sm2PrivateKey {
     /// Decrypts an SM2 `C1 ‖ C3 ‖ C2` ciphertext (GB/T 32918.4, RFC 8998 §3).
     /// Validates `C1` is a non-identity on-curve point and checks `C3` in
     /// constant time.
+    ///
+    /// Past the public checks on the encoding and on `C1`, every rejection is
+    /// the same [`Error::Verification`] after the same work: a `C3` mismatch
+    /// and the standard's all-zero key-stream rule are not told apart.
     pub fn decrypt(&self, ct: &[u8]) -> Result<Vec<u8>, Error> {
         let c = CURVE.curve();
         let flen = CURVE.field_len();
@@ -664,35 +668,38 @@ impl Sm2PrivateKey {
         x2.zeroize();
         y2.zeroize();
         let mut t = kdf(&z, c2.len());
-        // GB/T 32918.4-2016 §7 step B4: abort when the KDF stream is all
-        // zeros (the ciphertext would then equal the plaintext). The C3 hash
-        // check below catches it in practice, but the standard mandates the
-        // explicit test. Accumulate in constant time — `t` is derived from
-        // the shared secret.
+        // GB/T 32918.4-2016 §7 step B4: refuse a KDF stream of all zeros (the
+        // ciphertext would then equal the plaintext); an empty `C2` has an
+        // empty stream, which is not one. Accumulate in constant time — `t`
+        // is derived from the shared secret.
         let mut acc = 0u8;
         for &b in &t {
             acc |= b;
         }
-        // Declassified (Valgrind harness), here and for `u == C3` below: the
-        // verdicts are returned as errors.
-        let result = if !c2.is_empty() && acc.ct_eq(&0).declassify() {
-            Err(Error::InvalidInput)
-        } else {
-            let mut msg: Vec<u8> = c2.iter().zip(&t).map(|(c, k)| c ^ k).collect();
+        let zero_stream = Choice::from(u8::from(!c2.is_empty())) & acc.ct_eq(&0);
+        let mut msg: Vec<u8> = c2.iter().zip(&t).map(|(c, k)| c ^ k).collect();
 
-            // u = SM3(x2 ‖ M ‖ y2); verify u == C3 in constant time.
-            let mut h = Sm3::new();
-            h.update(&z[..32]);
-            h.update(&msg);
-            h.update(&z[32..]);
-            let u = h.finalize();
-            if u.as_ref().ct_eq(c3).declassify() {
-                Ok(msg)
-            } else {
-                // A rejected decryption must not leak the candidate plaintext.
-                wipe(&mut msg);
-                Err(Error::Verification)
-            }
+        // u = SM3(x2 ‖ M ‖ y2); verify u == C3 in constant time.
+        let mut h = Sm3::new();
+        h.update(&z[..32]);
+        h.update(&msg);
+        h.update(&z[32..]);
+        let u = h.finalize();
+        // One verdict for both rules. The stream's first bytes do not depend
+        // on `|C2|`, which the submitter chooses, so an error (or a shortcut)
+        // of its own for the all-zero stream would tell anyone replaying
+        // someone else's `C1` with a one-byte `C2` whether that ciphertext's
+        // first key-stream byte is zero.
+        //
+        // Declassified (Valgrind harness): the verdict is returned as an
+        // error.
+        let ok = u.as_ref().ct_eq(c3) & !zero_stream;
+        let result = if ok.declassify() {
+            Ok(msg)
+        } else {
+            // A rejected decryption must not leak the candidate plaintext.
+            wipe(&mut msg);
+            Err(Error::Verification)
         };
         // The shared point and the key stream are secret on every path.
         wipe(&mut z);
@@ -1218,6 +1225,67 @@ mod tests {
         let last = ct.len() - 1;
         ct[last] ^= 0x01;
         assert!(sk.decrypt(&ct).is_err());
+    }
+
+    /// The all-zero key-stream rule (GB/T 32918.4 §7 step B4) must not be
+    /// told apart from a `C3` mismatch: whoever submits `C1* ‖ junk ‖ 1 byte`
+    /// for someone else's `C1*` would learn whether that ciphertext's first
+    /// key-stream byte is zero.
+    #[test]
+    fn decrypt_zero_key_stream_is_a_plain_verification_failure() {
+        let sk = Sm2PrivateKey::from_bytes(&[0x42; 32]).unwrap();
+        let pk = sk.public_key();
+        let c = CURVE.curve();
+        let pb = c.lift_affine(&pk.x, &pk.y);
+
+        // Walk C1 = [i]G, whose shared point is [i]PB, until the first
+        // key-stream byte is zero (1/256 per step). `[1]G` has a nonzero one.
+        let mut shared = pb.clone();
+        let mut i = 1u64;
+        let (zero_i, zero_z) = loop {
+            let (x, y) = c.to_affine(&shared).unwrap();
+            let z = shared_z(&x, &y);
+            if kdf(&z, 1)[0] == 0 {
+                break (i, z);
+            }
+            i += 1;
+            assert!(i < 1 << 14, "no zero key-stream byte found");
+            shared = c.point_add(&shared, &pb);
+        };
+        assert!(zero_i > 1);
+
+        let ciphertext = |i: u64, c3: &[u8], c2: &[u8]| {
+            let (x, y) = c
+                .to_affine(&c.mul_generator(&BoxedUint::from_u64(i)))
+                .unwrap();
+            let mut ct = vec![0x04];
+            ct.extend_from_slice(&x.to_be_bytes(32));
+            ct.extend_from_slice(&y.to_be_bytes(32));
+            ct.extend_from_slice(c3);
+            ct.extend_from_slice(c2);
+            ct
+        };
+
+        // A junk C3: the same error whatever the key stream.
+        for i in [1, zero_i] {
+            assert_eq!(
+                sk.decrypt(&ciphertext(i, &[0; 32], &[0x5a])),
+                Err(Error::Verification),
+                "i = {i}"
+            );
+        }
+
+        // The rule itself still holds: a zero key stream (M = C2) is refused
+        // even under the C3 that matches it.
+        let mut h = Sm3::new();
+        h.update(&zero_z[..32]);
+        h.update(&[0x5a]);
+        h.update(&zero_z[32..]);
+        let c3 = h.finalize();
+        assert_eq!(
+            sk.decrypt(&ciphertext(zero_i, c3.as_ref(), &[0x5a])),
+            Err(Error::Verification)
+        );
     }
 
     #[cfg(feature = "der")]

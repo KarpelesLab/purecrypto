@@ -1170,7 +1170,8 @@ on a secret is a bug:
   Bleichenbacher caveat is documented), the RSA fault-check result, the
   X25519 / X448 all-zero output check, ECDSA's degenerate `r = 0` /
   `s = 0`, the DH contributory-failure check, the ML-DSA secret-vector
-  range check, the SM2 `C3` hash and all-zero key-stream checks, the
+  range check, SM2 decryption's single verdict (the `C3` hash folded with
+  the all-zero key-stream rule), the
   AES-XTS `k1 == k2` check, the JOSE HS-family MAC verdict, a
   secp256k1 scalar's range and zero checks (`Scalar::from_bytes_be`, the
   BIP340 / sign-to-contract / adaptor / whitelist key checks), the DSA
