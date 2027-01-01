@@ -91,7 +91,18 @@ pub(super) fn check(chunk: &[u8]) -> Result<(), &'static str> {
 /// Fills `dest` through `host`, handing it between [`TAIL_WINDOW`] and
 /// [`MAX_CHUNK`] bytes per call and failing closed (panicking) on any chunk
 /// the host did not fill.
-pub(super) fn fill_chunked(dest: &mut [u8], mut host: impl FnMut(&mut [u8])) {
+pub(super) fn fill_chunked(dest: &mut [u8], host: impl FnMut(&mut [u8])) {
+    if let Err(what) = try_fill_chunked(dest, host) {
+        panic!("purecrypto.random_get host import {what}");
+    }
+}
+
+/// [`fill_chunked`], returning the description of the failure instead of
+/// panicking with it. `dest` then holds no usable entropy.
+pub(super) fn try_fill_chunked(
+    dest: &mut [u8],
+    mut host: impl FnMut(&mut [u8]),
+) -> Result<(), &'static str> {
     for chunk in dest.chunks_mut(MAX_CHUNK) {
         if chunk.len() < TAIL_WINDOW {
             // Only the last chunk can be this short. Draw a full window so
@@ -99,24 +110,23 @@ pub(super) fn fill_chunked(dest: &mut [u8], mut host: impl FnMut(&mut [u8])) {
             // hand back the prefix. The unused tail is fresh entropy nobody
             // will consume; wipe it rather than leave it on the stack.
             let mut scratch = [0u8; TAIL_WINDOW];
-            fill_one(&mut scratch, &mut host);
+            fill_one(&mut scratch, &mut host)?;
             chunk.copy_from_slice(&scratch[..chunk.len()]);
             crate::zeroize::Zeroize::zeroize(&mut scratch);
         } else {
-            fill_one(chunk, &mut host);
+            fill_one(chunk, &mut host)?;
         }
     }
+    Ok(())
 }
 
 /// One poisoned, checked host call over `chunk` (`TAIL_WINDOW..=MAX_CHUNK`
 /// bytes).
-fn fill_one(chunk: &mut [u8], host: &mut impl FnMut(&mut [u8])) {
+fn fill_one(chunk: &mut [u8], host: &mut impl FnMut(&mut [u8])) -> Result<(), &'static str> {
     debug_assert!((TAIL_WINDOW..=MAX_CHUNK).contains(&chunk.len()));
     poison(chunk);
     host(chunk);
-    if let Err(what) = check(chunk) {
-        panic!("purecrypto.random_get host import {what}");
-    }
+    check(chunk)
 }
 
 // The mock host records every request length in a `Vec`, and two of the cases
@@ -279,6 +289,22 @@ mod tests {
     fn host_that_writes_nothing_is_rejected() {
         let mut dest = [0u8; 32];
         fill_chunked(&mut dest, |_| {});
+    }
+
+    /// The same failures come back as values from the non-panicking form,
+    /// which the best-effort `try_os_entropy` path is built on.
+    #[test]
+    fn try_fill_reports_instead_of_panicking() {
+        let mut dest = vec![0u8; 100];
+        let r = try_fill_chunked(&mut dest, |_| {});
+        assert!(r.unwrap_err().starts_with("wrote nothing"));
+        let r = try_fill_chunked(&mut dest, |chunk| chunk.fill(0));
+        assert_eq!(r, Err("returned all-zero bytes"));
+        let mut host = MockHost::new();
+        let r = try_fill_chunked(&mut dest, |chunk| host.write_prefix(chunk, 50));
+        assert!(r.unwrap_err().starts_with("wrote only a prefix"));
+        let r = try_fill_chunked(&mut dest, |chunk| host.write_prefix(chunk, 100));
+        assert_eq!(r, Ok(()));
     }
 
     #[test]

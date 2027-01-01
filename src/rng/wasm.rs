@@ -74,12 +74,19 @@ mod backend {
         // sentinel pattern and panics (fails closed, like every sibling
         // backend) if the host did not overwrite all of it. See that
         // module's docs for the failure modes this guards against.
-        crate::rng::host_fill::fill_chunked(dest, |chunk| {
-            // SAFETY: `chunk` is a valid, uniquely-borrowed slice of
-            // `chunk.len()` bytes living in linear memory; the host contract
-            // is to write exactly that many bytes into it and nothing beyond.
-            unsafe { random_get(chunk.as_mut_ptr(), chunk.len()) };
-        });
+        crate::rng::host_fill::fill_chunked(dest, host);
+    }
+
+    /// [`fill`], reporting a host that did not write the bytes as `false`.
+    pub(super) fn try_fill(dest: &mut [u8]) -> bool {
+        crate::rng::host_fill::try_fill_chunked(dest, host).is_ok()
+    }
+
+    fn host(chunk: &mut [u8]) {
+        // SAFETY: `chunk` is a valid, uniquely-borrowed slice of
+        // `chunk.len()` bytes living in linear memory; the host contract
+        // is to write exactly that many bytes into it and nothing beyond.
+        unsafe { random_get(chunk.as_mut_ptr(), chunk.len()) };
     }
 }
 
@@ -95,14 +102,29 @@ mod backend {
     }
 
     pub(super) fn fill(dest: &mut [u8]) {
-        // SAFETY: `dest` is a valid, uniquely-borrowed slice of `dest.len()`
-        // bytes; on success the runtime writes exactly that many bytes.
-        let errno = unsafe { random_get(dest.as_mut_ptr(), dest.len()) };
+        let errno = host(dest);
         assert!(
             errno == 0,
             "wasi_snapshot_preview1::random_get failed (errno {errno})"
         );
     }
+
+    /// [`fill`], reporting a non-zero errno as `false`.
+    pub(super) fn try_fill(dest: &mut [u8]) -> bool {
+        host(dest) == 0
+    }
+
+    fn host(dest: &mut [u8]) -> u16 {
+        // SAFETY: `dest` is a valid, uniquely-borrowed slice of `dest.len()`
+        // bytes; on success the runtime writes exactly that many bytes.
+        unsafe { random_get(dest.as_mut_ptr(), dest.len()) }
+    }
+}
+
+/// The backend of [`try_os_entropy`](super::try_os_entropy): `dest` is
+/// non-empty, and may be partly written when this returns `false`.
+pub(super) fn try_fill(dest: &mut [u8]) -> bool {
+    backend::try_fill(dest)
 }
 
 impl RngCore for OsRng {

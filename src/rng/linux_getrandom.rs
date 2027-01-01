@@ -10,7 +10,7 @@
 //!   harvested). `/dev/urandom` historically returned bytes from a
 //!   not-yet-seeded pool — fine on a long-running process, occasionally
 //!   weak on a freshly-booted ephemeral container.
-//! * **No file descriptor.** Saves one open fd per thread and one
+//! * **No file descriptor.** Saves one open fd per process and one
 //!   read-from-`/dev/urandom` VFS traversal per call.
 //!
 //! Architectures supported: x86_64, aarch64, armv7 (EABI, both ARM and Thumb
@@ -35,6 +35,9 @@
 //! The syscall is interrupted by signals (`EINTR`) and may return fewer
 //! bytes than requested for `len > 256`; [`try_getrandom`] handles both by
 //! looping.
+//!
+//! [`try_getrandom_nonblock`] is the same draw with `GRND_NONBLOCK`, for
+//! callers that prefer no entropy over waiting for the kernel CSPRNG at boot.
 
 #![allow(unsafe_code)]
 // syscall asm — `rng/` is one of the two unsafe carve-outs
@@ -53,8 +56,9 @@ pub(super) enum Error {
     /// The kernel doesn't have `getrandom(2)` (Linux < 3.17 → ENOSYS) or we
     /// were built for an unsupported architecture.
     NotImplemented,
-    /// Any other error (EFAULT, EAGAIN with GRND_NONBLOCK — we don't pass
-    /// that flag — etc.). Treated as fatal by the caller.
+    /// Any other error (EFAULT, EPERM from a sandbox, EAGAIN from
+    /// [`try_getrandom_nonblock`] on an unseeded kernel CSPRNG, etc.).
+    /// Treated as fatal by `OsRng`.
     // Constructed only by the real syscall path (supported arches); the
     // unsupported-arch `try_getrandom` stub below returns `NotImplemented`
     // exclusively, so the variant is never built on those targets — hence the
@@ -85,15 +89,43 @@ pub(super) enum Error {
     )
 ))]
 pub(super) fn try_getrandom(buf: &mut [u8]) -> Result<(), Error> {
+    // flags = 0 — block until seeded, read from urandom pool.
+    getrandom_with_flags(buf, 0)
+}
+
+/// [`try_getrandom`] with `GRND_NONBLOCK`: while the kernel CSPRNG is not
+/// seeded yet this returns `Err(Other(EAGAIN))` instead of waiting.
+#[cfg(all(
+    target_os = "linux",
+    not(miri),
+    any(
+        all(target_arch = "x86_64", target_pointer_width = "64"),
+        all(target_arch = "aarch64", target_pointer_width = "64"),
+        target_arch = "arm",
+        target_arch = "riscv64",
+    )
+))]
+pub(super) fn try_getrandom_nonblock(buf: &mut [u8]) -> Result<(), Error> {
+    const GRND_NONBLOCK: u32 = 1;
+    getrandom_with_flags(buf, GRND_NONBLOCK)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    not(miri),
+    any(
+        all(target_arch = "x86_64", target_pointer_width = "64"),
+        all(target_arch = "aarch64", target_pointer_width = "64"),
+        target_arch = "arm",
+        target_arch = "riscv64",
+    )
+))]
+fn getrandom_with_flags(buf: &mut [u8], flags: u32) -> Result<(), Error> {
     fill_with(buf, |ptr, len| {
         // SAFETY: `ptr`/`len` describe the unfilled tail of `buf`, a valid,
         // uniquely-borrowed range; the kernel writes at most `len` bytes
         // into it.
-        unsafe {
-            getrandom_syscall(
-                ptr, len, 0, // flags = 0 — block until seeded, read from urandom pool.
-            )
-        }
+        unsafe { getrandom_syscall(ptr, len, flags) }
     })
 }
 
@@ -163,6 +195,23 @@ fn fill_with(
     )
 ))]
 pub(super) fn try_getrandom(_buf: &mut [u8]) -> Result<(), Error> {
+    Err(Error::NotImplemented)
+}
+
+/// See the [`try_getrandom`] stub.
+#[cfg(all(
+    target_os = "linux",
+    any(
+        miri,
+        not(any(
+            all(target_arch = "x86_64", target_pointer_width = "64"),
+            all(target_arch = "aarch64", target_pointer_width = "64"),
+            target_arch = "arm",
+            target_arch = "riscv64",
+        ))
+    )
+))]
+pub(super) fn try_getrandom_nonblock(_buf: &mut [u8]) -> Result<(), Error> {
     Err(Error::NotImplemented)
 }
 
@@ -287,6 +336,12 @@ mod tests {
         try_getrandom(&mut buf).expect("getrandom should succeed on a supported Linux arch");
         // Vanishingly unlikely to be all-zero from a 256-bit kernel read.
         assert!(buf.iter().any(|&b| b != 0));
+
+        // The test runner booted long ago, so the non-blocking form succeeds
+        // as well.
+        let mut buf = [0u8; 32];
+        try_getrandom_nonblock(&mut buf).expect("the kernel CSPRNG should be seeded");
+        assert!(buf.iter().any(|&b| b != 0));
     }
 
     /// Exercise the short-read loop with a length over the kernel's
@@ -388,6 +443,10 @@ mod tests {
         let mut buf = [0u8; 8];
         assert_eq!(fill_with(&mut buf, |_, _| -38), Err(Error::NotImplemented));
         assert_eq!(fill_with(&mut buf, |_, _| -14), Err(Error::Other(14)));
+        // EPERM (a sandbox) and EAGAIN (`GRND_NONBLOCK`, not seeded yet) are
+        // errors to report, neither retried nor mistaken for ENOSYS.
+        assert_eq!(fill_with(&mut buf, |_, _| -1), Err(Error::Other(1)));
+        assert_eq!(fill_with(&mut buf, |_, _| -11), Err(Error::Other(11)));
         // Zero-length requests never call the syscall.
         assert_eq!(fill_with(&mut [], |_, _| panic!("called")), Ok(()));
     }

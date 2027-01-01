@@ -74,6 +74,14 @@ mod host_fill;
     )
 ))]
 pub use wasm::OsRng;
+#[cfg(all(
+    target_arch = "wasm32",
+    any(
+        target_os = "unknown",
+        all(target_os = "wasi", feature = "wasi-getrandom"),
+    )
+))]
+use wasm::try_fill;
 
 pub use hmac_drbg::HmacDrbg;
 
@@ -146,9 +154,11 @@ impl<T: RngCore + CryptoRng + ?Sized> CryptoRngCore for T {}
 /// infallible (currently the RSA blinding salts).
 ///
 /// Fills `dest` and returns `true` when the target has an [`OsRng`] — `std`
-/// on unix / windows / `fullrust`, or one of the wasm host backends. On a
-/// bare-metal `no_std` build it returns `false` without touching `dest` and
-/// the caller must fall back to its deterministic derivation. Deliberately
+/// on unix / windows / `fullrust`, or one of the wasm host backends — and it
+/// delivered. Unlike [`OsRng`], which fails closed by panicking and on Linux
+/// blocks until the kernel CSPRNG is seeded, this reports any failure at once
+/// as `false`, with `dest` zeroed; so does a bare-metal `no_std` build. The
+/// caller must then fall back to its deterministic derivation. Deliberately
 /// not a `Result`: these callers cannot be made fallible without a breaking
 /// change, and a missing OS CSPRNG must degrade to the previous (still
 /// constant-time) behaviour rather than abort an operation.
@@ -164,9 +174,12 @@ impl<T: RngCore + CryptoRng + ?Sized> CryptoRngCore for T {}
 ))]
 #[cfg_attr(not(feature = "rsa"), allow(dead_code))]
 pub(crate) fn try_os_entropy(dest: &mut [u8]) -> bool {
-    let mut rng = OsRng;
-    rng.fill_bytes(dest);
-    true
+    let ok = dest.is_empty() || try_fill(dest);
+    if !ok {
+        // A failed draw may have written part of the buffer.
+        dest.fill(0);
+    }
+    ok
 }
 
 /// No OS CSPRNG on this target (bare-metal `no_std`): the caller keeps its
@@ -183,7 +196,7 @@ pub(crate) fn try_os_entropy(dest: &mut [u8]) -> bool {
 )))]
 #[cfg_attr(not(feature = "rsa"), allow(dead_code))]
 pub(crate) fn try_os_entropy(dest: &mut [u8]) -> bool {
-    let _ = dest;
+    dest.fill(0);
     false
 }
 
@@ -207,18 +220,28 @@ pub struct OsRng;
 #[cfg(all(feature = "std", target_os = "fullrust"))]
 impl RngCore for OsRng {
     fn fill_bytes(&mut self, dest: &mut [u8]) {
-        use std::io::Read;
         if dest.is_empty() {
             return;
         }
-        std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(dest))
-            .expect("OsRng: reading /dev/urandom failed");
+        read_urandom(dest).expect("OsRng: reading /dev/urandom failed");
     }
 }
 
 #[cfg(all(feature = "std", target_os = "fullrust"))]
 impl CryptoRng for OsRng {}
+
+#[cfg(all(feature = "std", target_os = "fullrust"))]
+fn read_urandom(dest: &mut [u8]) -> std::io::Result<()> {
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(dest))
+}
+
+/// The backend of [`try_os_entropy`]: `dest` is non-empty, and may be partly
+/// written when this returns `false`.
+#[cfg(all(feature = "std", target_os = "fullrust"))]
+fn try_fill(dest: &mut [u8]) -> bool {
+    read_urandom(dest).is_ok()
+}
 
 // The process-wide `/dev/urandom` reader. Skipped on Apple targets:
 // arc4random_buf is always used there.
@@ -287,6 +310,29 @@ impl RngCore for OsRng {
     }
 }
 
+/// The backend of [`try_os_entropy`]: `dest` is non-empty, and may be partly
+/// written when this returns `false`. Same sources as [`OsRng`], except that
+/// `getrandom(2)` is asked not to block.
+#[cfg(all(feature = "std", unix))]
+fn try_fill(dest: &mut [u8]) -> bool {
+    // `arc4random_buf` neither fails nor blocks.
+    #[cfg(target_vendor = "apple")]
+    {
+        OsRng.fill_bytes(dest);
+        true
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        #[cfg(all(feature = "linux-getrandom", target_os = "linux"))]
+        match linux_getrandom::try_getrandom_nonblock(dest) {
+            Ok(()) => return true,
+            Err(linux_getrandom::Error::NotImplemented) => {} // fall through
+            Err(_) => return false,
+        }
+        URANDOM.fill(dest).is_ok()
+    }
+}
+
 #[cfg(all(feature = "std", unix))]
 impl CryptoRng for OsRng {}
 
@@ -320,16 +366,26 @@ mod os_windows {
             if dest.is_empty() {
                 return;
             }
-            let ok = unsafe { ProcessPrng(dest.as_mut_ptr(), dest.len()) };
-            assert!(ok != 0, "ProcessPrng failed to produce entropy");
+            assert!(try_fill(dest), "ProcessPrng failed to produce entropy");
         }
     }
 
     impl CryptoRng for OsRng {}
+
+    /// Draws `dest` from the system CSPRNG, reporting a failure as `false`.
+    /// Also the backend of [`try_os_entropy`](super::try_os_entropy).
+    pub(super) fn try_fill(dest: &mut [u8]) -> bool {
+        // SAFETY: `dest` is a valid, uniquely-borrowed range of `dest.len()`
+        // bytes, which is all the callee writes.
+        let ok = unsafe { ProcessPrng(dest.as_mut_ptr(), dest.len()) };
+        ok != 0
+    }
 }
 
 #[cfg(all(feature = "std", windows))]
 pub use os_windows::OsRng;
+#[cfg(all(feature = "std", windows))]
+use os_windows::try_fill;
 
 #[cfg(all(test, feature = "std", any(unix, windows)))]
 mod tests {
@@ -345,5 +401,16 @@ mod tests {
         // Astronomically unlikely to be all-zero or identical.
         assert_ne!(a, [0u8; 32]);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn try_os_entropy_fills_and_varies() {
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        assert!(try_os_entropy(&mut a));
+        assert!(try_os_entropy(&mut b));
+        assert_ne!(a, [0u8; 32]);
+        assert_ne!(a, b);
+        assert!(try_os_entropy(&mut []));
     }
 }
