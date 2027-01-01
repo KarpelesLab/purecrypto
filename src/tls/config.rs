@@ -1504,7 +1504,9 @@ impl ConfigBuilder {
     ///   against this one instant, so a ticket that is within its lifetime
     ///   then is accepted for as long as the config (and the
     ///   [`ticket_key`](Self::ticket_key)) lives. Rebuild the `Config` with
-    ///   a current time, or rotate the ticket key, to age tickets out.
+    ///   a current time, or rotate the ticket key, to age tickets out. (Not
+    ///   on the TLS 1.2 server under `std`, which expires its tickets by the
+    ///   system clock whatever is pinned here.)
     /// - **0-RTT is disabled on the TLS 1.3 and DTLS 1.3 servers.** The
     ///   RFC 8446 §8.2 ticket-age freshness check cannot bound replay
     ///   against a clock that never moves (a captured early-data flight

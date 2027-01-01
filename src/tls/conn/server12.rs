@@ -450,6 +450,10 @@ impl ServerConfig12 {
     /// validity period of client certificates under mTLS. Set this on `no_std`
     /// targets (where the system clock is unavailable) or for reproducible
     /// verification; under `std` the system clock is used when this is unset.
+    ///
+    /// Session tickets ([`Self::with_ticket_key`]) are aged by the system
+    /// clock under `std`, whatever is set here. On `no_std` this constant is
+    /// the only clock there is, and ticket expiry is frozen at it.
     pub fn with_verification_time(mut self, t: crate::x509::Time) -> Self {
         self.verification_time = Some(t);
         self
@@ -498,6 +502,13 @@ impl ServerConfig12 {
     /// under it** (NIST SP 800-38D §8.3). The ticket records whether the
     /// issuing handshake authenticated the client; see
     /// [`Self::with_client_auth`].
+    ///
+    /// Tickets expire [`Self::with_ticket_lifetime`] after they were issued
+    /// by the system clock. A `no_std` server has no clock that advances: it
+    /// measures against [`Self::with_verification_time`], so a ticket that
+    /// is acceptable once stays so until the configuration is rebuilt with a
+    /// current time or the key is rotated (and with no time configured,
+    /// tickets are neither issued nor accepted).
     pub fn with_ticket_key(mut self, key: [u8; 32]) -> Self {
         self.ticket_key = Some(key);
         self
@@ -804,6 +815,9 @@ pub struct ServerConnection12<R: RngCore> {
     /// time.
     #[cfg(test)]
     pub(crate) test_reneg_now: Option<u64>,
+    /// Test-only: the session-ticket clock, overriding the system time.
+    #[cfg(test)]
+    pub(crate) test_ticket_now: Option<u64>,
     /// RFC 7627 §4 — snapshot of `Hash(CH ‖ SH ‖ … ‖ CKE)` captured the
     /// instant the ClientKeyExchange is fed into the transcript. Used as
     /// the `session_hash` input to `extended_master_secret`.
@@ -899,6 +913,8 @@ impl<R: RngCore> ServerConnection12<R> {
             test_force_no_ems: false,
             #[cfg(test)]
             test_reneg_now: None,
+            #[cfg(test)]
+            test_ticket_now: None,
             peer_offered_server_cert_type: false,
             peer_offered_client_cert_type: false,
             negotiated_server_cert_type: cert_type::X509,
@@ -2854,19 +2870,33 @@ impl<R: RngCore> ServerConnection12<R> {
         }
     }
 
-    /// The clock this engine uses for session tickets: the configured
-    /// [`ServerConfig12::with_verification_time`] when set, else the system
-    /// clock. `None` when neither is available (a `no_std` build without an
-    /// explicit verification time) — tickets are then disabled outright
-    /// rather than issued with a `creation_time` of 0, which could never
-    /// expire and would turn every ticket into a permanent bearer token.
+    /// The clock this engine ages session tickets by: the system clock
+    /// under `std`, whether or not a
+    /// [`ServerConfig12::with_verification_time`] is pinned. A pinned time
+    /// never advances, so a ticket stamped with it and checked against it
+    /// would stay within its lifetime for as long as the ticket key is in
+    /// use.
+    ///
+    /// A `no_std` build has no other clock than the pinned time, and that is
+    /// exactly what happens there: ticket expiry is frozen at it. Only
+    /// rebuilding the configuration with a current time, or rotating the
+    /// ticket key, ages tickets out.
+    ///
+    /// `None` without a usable clock (no configured time on `no_std`, a
+    /// system clock at or before 1970 under `std`) — tickets are then
+    /// disabled outright rather than issued with a `creation_time` of 0,
+    /// which could never expire and would turn every ticket into a permanent
+    /// bearer token.
     fn ticket_now(&self) -> Option<u64> {
-        self.config
-            .verification_time
-            .clone()
-            .or_else(system_now)
-            .and_then(|t| t.to_unix_checked())
-            .filter(|t| *t != 0)
+        #[cfg(test)]
+        if let Some(t) = self.test_ticket_now {
+            return Some(t);
+        }
+        #[cfg(feature = "std")]
+        let now = system_now();
+        #[cfg(not(feature = "std"))]
+        let now = self.config.verification_time.clone();
+        now.and_then(|t| t.to_unix_checked()).filter(|t| *t != 0)
     }
 
     /// Whether this engine can issue / accept RFC 5077 tickets: a key must be
@@ -2975,6 +3005,9 @@ impl<R: RngCore> ServerConnection12<R> {
         // carried across it. Fall back to a full handshake, which re-verifies
         // the chain from scratch.
         if let Some(leaf) = parsed.client_leaf.as_ref() {
+            // Certificate validity is judged at the verification time, like
+            // the chain's in a full handshake — not by the ticket clock.
+            let cert_now = self.config.verification_time.clone().or_else(system_now)?;
             // Discriminate on the validity period, not on whether the bytes
             // "parse as a certificate": `Certificate::from_der` only checks
             // the outer SEQUENCE, which a bare SPKI also satisfies, so a
@@ -2985,7 +3018,7 @@ impl<R: RngCore> ServerConnection12<R> {
                 .and_then(|cert| cert.validity().ok());
             match validity {
                 Some(validity) => {
-                    if !validity.accepts(&crate::x509::Time::from_unix(now)) {
+                    if !validity.accepts(&cert_now) {
                         return None;
                     }
                 }
@@ -5168,11 +5201,11 @@ mod tests {
         assert!(delisted.try_resume(&ticket, &[TICKET_SUITE]).is_none());
     }
 
-    /// Expiry is enforced against the configured verification time, so a
-    /// clock-less (`no_std`) build no longer accepts tickets forever. A
-    /// ticket older than `ticket_lifetime` is refused.
+    /// A ticket older than `ticket_lifetime` by the ticket clock is refused
+    /// (on `no_std`, where that is the configured verification time, as
+    /// under `std`).
     #[test]
-    fn tls12_ticket_expiry_uses_the_configured_clock() {
+    fn tls12_ticket_expiry_is_enforced() {
         use crate::x509::Time;
         let key = [0x55u8; 32];
         let cfg = || {
@@ -5194,6 +5227,57 @@ mod tests {
         // mint) is refused outright rather than living forever.
         let timeless = seal_test_ticket(&mut engine, None, 0);
         assert!(engine.try_resume(&timeless, &[TICKET_SUITE]).is_none());
+    }
+
+    /// A pinned verification time does not freeze ticket expiry where a
+    /// system clock exists: a ticket issued and presented under the same
+    /// pinned time still dies of old age. The client leaf it records, on the
+    /// other hand, is judged at the pinned time: this one expired in 2020 by
+    /// the system clock.
+    #[cfg(feature = "std")]
+    #[test]
+    fn tls12_ticket_expires_under_a_pinned_verification_time() {
+        use crate::tls::codec::handshake12::NewSessionTicket12;
+        use crate::x509::Time;
+        let leaf = ticket_test_client_leaf(
+            b"ticket-pinned",
+            Time::utc(2020, 1, 1, 0, 0, 0),
+            Time::utc(2020, 12, 31, 0, 0, 0),
+        );
+        let engine = || {
+            let mut roots = RootCertStore::new();
+            roots.add_der(leaf.clone()).unwrap();
+            ticket_engine(
+                test_rsa_server_config()
+                    .with_ticket_key([0x56u8; 32])
+                    .with_ticket_lifetime(3600)
+                    .with_client_auth(roots, true)
+                    .with_verification_time(Time::utc(2020, 6, 1, 0, 0, 0)),
+            )
+        };
+
+        // Issued by the engine itself, which stamps it.
+        let mut issuer = engine();
+        issuer.client_cert_chain = alloc::vec![leaf.clone()];
+        let before = system_now().unwrap().to_unix_checked().unwrap();
+        let suite = lookup_suite_12(TICKET_SUITE).unwrap();
+        issuer.emit_session_ticket(suite, &[0x5au8; 48]).unwrap();
+        let out = issuer.write_tls();
+        let rec = read_record(&out).unwrap().unwrap();
+        let ticket = NewSessionTicket12::decode(&rec.fragment[4..])
+            .unwrap()
+            .ticket;
+
+        assert!(engine().try_resume(&ticket, &[TICKET_SUITE]).is_some());
+        let mut later = engine();
+        later.test_ticket_now = Some(before + 1800);
+        assert!(later.try_resume(&ticket, &[TICKET_SUITE]).is_some());
+        // Allow for the test itself taking a while to issue the ticket.
+        later.test_ticket_now = Some(before + 2 * 3600);
+        assert!(
+            later.try_resume(&ticket, &[TICKET_SUITE]).is_none(),
+            "a ticket past its lifetime must not resume"
+        );
     }
 
     /// RFC 7301 §3.2: ALPN is negotiated on every connection. The protocol
