@@ -7,6 +7,7 @@
 //! multiplications followed by a fixed reduction.
 
 use super::params::{MAX_T, Params};
+use crate::zeroize::Zeroize;
 
 /// A field element of `GF(2^m)`, low `m` bits used.
 pub(crate) type Gf = u16;
@@ -124,6 +125,8 @@ pub(crate) fn poly_mul_mod<P: Params>(out: &mut [Gf], a: &[Gf], b: &[Gf]) {
         };
     }
     out[..t].copy_from_slice(&prod[..t]);
+    // Powers of the secret field element that defines the Goppa polynomial.
+    prod.zeroize();
 }
 
 #[cfg(test)]
