@@ -1000,7 +1000,11 @@ pub fn verify(
 /// * `nonce` seeds every random choice in the proof. It **must be unique per
 ///   proof** and secret from anyone who should not learn the value: whoever
 ///   holds it can [`rewind`] the proof. Reusing it across proofs can leak
-///   `blind`.
+///   `blind`. "Per proof" includes `extra_commit` and `message`, not only the
+///   commitment: as in the reference implementation the seed covers neither,
+///   so proving the same commitment again with either one changed (a new
+///   script, a new memo) needs a fresh `nonce`. Under the old one the two
+///   published proofs together can give away `value` and `blind`.
 /// * `exp` is the base-10 exponent, `-1..=18`. `-1` publishes the value; `0`
 ///   is the most private. Larger exponents shrink the proof by making the
 ///   low decimal digits public.
@@ -1062,6 +1066,10 @@ pub fn sign(
 }
 
 /// [`sign`] writing into a caller-supplied buffer instead of allocating.
+///
+/// The same rule applies to `nonce`: it must be fresh for every distinct
+/// combination of commitment, `extra_commit` and `message`, or the proofs
+/// sharing it can give away `value` and `blind`.
 ///
 /// `out` must be at least [`MAX_PROOF_LEN`] bytes — the proof's exact length
 /// depends on the shape [`sign`] picks, which is not known until it has run —
