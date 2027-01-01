@@ -73,8 +73,7 @@ use core::time::Duration;
 
 use super::cid::{CidState, connection_id_extension, negotiate_client};
 use super::reassembly::{
-    DTLS12_MAX_MESSAGE_LEN, HandshakeFragment, MAX_IN_PROGRESS, Reassembler, read_fragment,
-    transcript_message, write_fragments,
+    HandshakeFragment, Reassembler, read_fragment, transcript_message, write_fragments,
 };
 use super::record::{self, ParsedDtlsRecord};
 use super::reliability::{Flight, FlightRecord, Retransmit};
@@ -441,10 +440,10 @@ impl DtlsClientConnection12 {
             peer_addr,
             state: State::WaitServerHelloOrHvr,
             out_msg_seq: 0,
-            // The server's flight arrives in plaintext: cap each message's
-            // claim at the stream engines' handshake ceiling (see
-            // `DTLS12_MAX_MESSAGE_LEN`).
-            reassembler: Reassembler::with_limits(DTLS12_MAX_MESSAGE_LEN, MAX_IN_PROGRESS),
+            // The server's flight arrives in plaintext: what it may claim
+            // is capped, per message and in total (see
+            // `DTLS12_MAX_MESSAGE_LEN`, `DTLS12_MAX_BUFFERED`).
+            reassembler: Reassembler::dtls12_client(),
             out_dgrams: Vec::new(),
             app_in: Vec::new(),
             rx_scratch: Vec::new(),
@@ -628,7 +627,7 @@ impl DtlsClientConnection12 {
     pub fn handshake_flight_pending(&self) -> bool {
         // (A closed connection waits for nothing.)
         self.state != State::Closed
-            && (self.retransmit.next_timeout().is_some()
+            && (self.retransmit.flight_pending()
                 || (self.state == State::Connected && self.final_flight.is_some()))
     }
 
@@ -645,8 +644,12 @@ impl DtlsClientConnection12 {
     }
 
     /// Returns the next absolute monotonic time at which the caller should
-    /// invoke `on_timeout`. None when the handshake is complete or no
-    /// retransmit is armed.
+    /// invoke `on_timeout`: for a retransmission or, while the server's
+    /// flight is arriving, for the deadline of the unfinished handshake.
+    /// That deadline is the retransmission budget of our last flight, which
+    /// nothing unauthenticated lifts: a handshake the server abandons closes
+    /// the connection about two minutes later. `None` from then on, and once
+    /// the handshake is complete.
     pub fn next_timeout(&self) -> Option<Duration> {
         self.retransmit.next_timeout()
     }
@@ -685,6 +688,7 @@ impl DtlsClientConnection12 {
                     self.retransmit.on_peer_response();
                 } else {
                     self.state = State::Closed;
+                    self.reassembler.shut();
                 }
             }
             super::reliability::Action::Idle => {}
@@ -1360,7 +1364,7 @@ impl DtlsClientConnection12 {
         // use a different approach.
         //
         // Easier: rebuild the reassembler so it starts at msg_seq=1.
-        self.reassembler = Reassembler::with_limits(DTLS12_MAX_MESSAGE_LEN, MAX_IN_PROGRESS);
+        self.reassembler = Reassembler::dtls12_client();
         // Replay a "completed" msg_seq=0 to advance the counter.
         // Feed an empty-body fragment with msg_seq=0; total_length=0;
         // fragment_length=0 — this completes msg_seq=0 and advances to 1.
@@ -1539,9 +1543,11 @@ impl DtlsClientConnection12 {
         } else {
             State::WaitCertificate
         };
-        // We've received the first real flight from the server; cancel the
-        // retransmit timer for our CH-with-cookie.
-        self.retransmit.on_peer_response();
+        // The server's flight is arriving, so our CH-with-cookie need not be
+        // retransmitted. The timer keeps running all the same: a ServerHello
+        // is unauthenticated, and if this one was forged, or the rest never
+        // comes, only the timer ends the handshake (`GiveUp`).
+        self.retransmit.release_flight();
         Ok(())
     }
 
@@ -1867,6 +1873,18 @@ impl DtlsClientConnection12 {
         for frag in write_fragments(msg_type, msg_seq, body, DEFAULT_MAX_FRAGMENT) {
             flight.push_record(ContentType::Handshake, 0, frag);
         }
+    }
+
+    /// Test-only: the bytes held by the reassembler.
+    #[cfg(test)]
+    pub(crate) fn reassembler_buffered_bytes_for_test(&self) -> usize {
+        self.reassembler.buffered_bytes()
+    }
+
+    /// Test-only: whether the connection has closed.
+    #[cfg(test)]
+    pub(crate) fn is_closed_for_test(&self) -> bool {
+        self.state == State::Closed
     }
 
     /// Test-only: queues a raw 2-byte alert (`level ‖ description`) under

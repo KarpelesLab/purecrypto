@@ -308,6 +308,24 @@ pub(crate) const MAX_SEQ_AHEAD: u16 = 8;
 /// the connection.
 pub(crate) const DTLS12_MAX_MESSAGE_LEN: u32 = crate::tls::conn::MAX_HANDSHAKE_REASSEMBLY as u32;
 
+/// `message_seq` lookahead for the DTLS 1.2 server once the cookie exchange
+/// is done ([`Reassembler::dtls12_server`]): the client's flight is at most
+/// `[Certificate] ClientKeyExchange [CertificateVerify] Finished`, and
+/// nothing follows it.
+pub(crate) const DTLS12_SERVER_MAX_SEQ_AHEAD: u16 = 4;
+/// `message_seq` lookahead for the DTLS 1.2 client
+/// ([`Reassembler::dtls12_client`]): the longest server flight is
+/// `ServerHello Certificate ServerKeyExchange [CertificateRequest]
+/// ServerHelloDone`.
+pub(crate) const DTLS12_CLIENT_MAX_SEQ_AHEAD: u16 = 5;
+/// Total bytes of reassembly buffers either DTLS 1.2 engine may hold at
+/// once: one maximal (`DTLS12_MAX_MESSAGE_LEN`) `Certificate` plus room for
+/// the rest of its flight (a `CertificateRequest` naming many CAs is the
+/// largest of it, tens of KiB) — instead of `MAX_IN_PROGRESS ×
+/// DTLS12_MAX_MESSAGE_LEN` (1 MiB), which eight 25-byte plaintext fragments
+/// could claim.
+pub(crate) const DTLS12_MAX_BUFFERED: usize = DTLS12_MAX_MESSAGE_LEN as usize + 64 * 1024;
+
 /// Caps for the DTLS 1.3 client while it waits for the ServerHello /
 /// HelloRetryRequest — the only messages that reach it at epoch 0, in
 /// plaintext. Even a hybrid ML-KEM-1024 key share keeps a ServerHello
@@ -425,6 +443,28 @@ impl Reassembler {
         let mut r = Self::with_limits(MAX_MESSAGE_LEN, DTLS13_SERVER_MAX_IN_PROGRESS);
         r.max_seq_ahead = DTLS13_SERVER_MAX_SEQ_AHEAD;
         r.max_buffered = DTLS13_SERVER_MAX_BUFFERED;
+        r
+    }
+
+    /// The DTLS 1.2 server's reassembler after the cookie exchange, sized
+    /// to the client's one flight (see [`DTLS12_SERVER_MAX_SEQ_AHEAD`],
+    /// [`DTLS12_MAX_BUFFERED`]). The flight arrives in plaintext, so the
+    /// candidate count keeps its default: a spoofed claim and the genuine
+    /// message must be able to coexist at one `message_seq`.
+    pub(crate) fn dtls12_server() -> Self {
+        Self::dtls12(DTLS12_SERVER_MAX_SEQ_AHEAD)
+    }
+
+    /// The DTLS 1.2 client's reassembler, sized to the server's flights
+    /// (see [`DTLS12_CLIENT_MAX_SEQ_AHEAD`], [`DTLS12_MAX_BUFFERED`]).
+    pub(crate) fn dtls12_client() -> Self {
+        Self::dtls12(DTLS12_CLIENT_MAX_SEQ_AHEAD)
+    }
+
+    fn dtls12(max_seq_ahead: u16) -> Self {
+        let mut r = Self::with_limits(DTLS12_MAX_MESSAGE_LEN, MAX_IN_PROGRESS);
+        r.max_seq_ahead = max_seq_ahead;
+        r.max_buffered = DTLS12_MAX_BUFFERED;
         r
     }
 
@@ -661,6 +701,14 @@ impl Reassembler {
         self.in_progress.clear();
         self.progressed = false;
         self.stalled_fires = 0;
+    }
+
+    /// Drops every in-progress reassembly and refuses all further input:
+    /// the handshake was abandoned, and what still arrives for it must not
+    /// pin memory again.
+    pub(crate) fn shut(&mut self) {
+        self.clear();
+        self.set_limits(0, 0);
     }
 
     /// Drops every in-progress reassembly once [`STALLED_FIRES_TO_CLEAR`]
@@ -1256,6 +1304,59 @@ mod tests {
         assert_eq!((ty, body), (11, cert));
         assert_eq!(r.pop_ready().unwrap().0, 15);
         assert_eq!(r.pop_ready().unwrap().0, 20);
+    }
+
+    /// The DTLS 1.2 reassemblers, whose input is plaintext: what it can
+    /// claim is bounded in total, not only per message, nothing is admitted
+    /// further ahead than a flight is long, and the longest genuine flight
+    /// fits. Once shut, nothing is admitted at all.
+    #[test]
+    fn dtls12_reassemblers_bound_buffered_bytes() {
+        let claim = |message_seq: u16| {
+            let mut f = Vec::new();
+            write_fragment_header(&mut f, 11, DTLS12_MAX_MESSAGE_LEN, message_seq, 0, 1);
+            f.push(0xab);
+            f
+        };
+        for (mut r, flight) in [
+            (Reassembler::dtls12_server(), DTLS12_SERVER_MAX_SEQ_AHEAD),
+            (Reassembler::dtls12_client(), DTLS12_CLIENT_MAX_SEQ_AHEAD),
+        ] {
+            for seq in 0..MAX_IN_PROGRESS as u16 {
+                assert!(r.feed(read_fragment(&claim(seq)).unwrap()).is_none());
+            }
+            assert!(r.buffered_bytes() <= DTLS12_MAX_BUFFERED);
+            r.clear();
+
+            // A maximal Certificate at the head, arriving last; the other
+            // messages of the flight wait for it.
+            for seq in 1..flight {
+                let mut m = Vec::new();
+                write_message(&mut m, 12, seq, &[seq as u8; 8 * 1024], 0);
+                assert!(r.feed(read_fragment(&m).unwrap()).is_none());
+            }
+            let mut beyond = Vec::new();
+            write_message(&mut beyond, 12, flight, b"beyond the flight", 0);
+            assert!(r.feed(read_fragment(&beyond).unwrap()).is_none());
+            let mut cert = Vec::new();
+            let body = alloc::vec![0x5a; DTLS12_MAX_MESSAGE_LEN as usize];
+            write_message(&mut cert, 11, 0, &body, 0);
+            assert_eq!(r.feed(read_fragment(&cert).unwrap()).unwrap().1, body);
+            for seq in 1..flight {
+                assert_eq!(r.pop_ready().unwrap().1[0], seq as u8);
+            }
+            assert!(r.pop_ready().is_none());
+            assert_eq!(r.buffered_bytes(), 0);
+
+            r.shut();
+            let head = r.expected_msg_seq();
+            for body in [&b""[..], b"late"] {
+                let mut m = Vec::new();
+                write_message(&mut m, 12, head, body, 0);
+                assert!(r.feed(read_fragment(&m).unwrap()).is_none());
+            }
+            assert_eq!(r.buffered_bytes(), 0);
+        }
     }
 
     #[test]

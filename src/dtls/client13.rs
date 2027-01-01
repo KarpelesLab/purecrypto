@@ -721,7 +721,7 @@ impl DtlsClientConnection13 {
             pending_acks: Vec::new(),
             ack_deadline: None,
             open_dgram: None,
-            retransmit: Retransmit13::new(),
+            retransmit: Retransmit13::for_handshake(),
             last_now: Duration::from_secs(0),
             cid: None,
             cid_pool,
@@ -1173,7 +1173,13 @@ impl DtlsClientConnection13 {
     }
 
     /// Returns the next absolute monotonic time at which the caller should
-    /// invoke `on_timeout`. None when no retransmit is armed.
+    /// invoke `on_timeout`: for a retransmission, a delayed ACK or, while
+    /// the server's flight is arriving, for the deadline of the unfinished
+    /// handshake. That deadline is the retransmission budget of our last
+    /// flight, restarted only when an authenticated handshake message is
+    /// accepted: a handshake the server abandons closes the connection about
+    /// two minutes later. `None` when closed, and on an established
+    /// connection with nothing in flight.
     pub fn next_timeout(&self) -> Option<Duration> {
         match (self.retransmit.next_timeout(), self.ack_deadline) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -1196,15 +1202,16 @@ impl DtlsClientConnection13 {
         match self.retransmit.on_timeout(now) {
             super::reliability::Action::Retransmit => {
                 self.retransmit_in_flight();
-                // See the matching comment in the DTLS 1.3 server: drop
-                // the half-assembled inbound messages only when nothing of
+                // While the ServerHello is awaited, drop half-assembled
+                // inbound messages, but only when nothing of
                 // the peer's flight arrived since the last timer fire. A
                 // fragmented ServerHello (hybrid key share) must assemble
                 // from fragments that survived different retransmissions;
                 // a stalled map is cleared to evict any poisoned candidate
-                // seeded by a spoofed epoch-0 fragment. Established
-                // connections keep their partials.
-                if self.state != State::Connected {
+                // seeded by a spoofed epoch-0 fragment. Past the ServerHello
+                // partials are authenticated, and acknowledged: the server
+                // will not send them again, so they are kept.
+                if self.state == State::WaitServerHello {
                     self.reassembler.clear_if_stalled();
                 }
             }
@@ -1226,6 +1233,7 @@ impl DtlsClientConnection13 {
                     // and the peer may already have — the epochs can no
                     // longer be reconciled.
                     self.state = State::Closed;
+                    self.reassembler.shut();
                 }
             }
             super::reliability::Action::Idle => {}
@@ -2052,7 +2060,9 @@ impl DtlsClientConnection13 {
         raw.push((n & 0xff) as u8);
         raw.extend_from_slice(body);
         match self.state {
-            State::WaitServerHello => self.on_server_hello(msg_type, body, &raw),
+            // Unauthenticated, hence not the progress noted below: the
+            // deadline our ClientHello started keeps running.
+            State::WaitServerHello => return self.on_server_hello(msg_type, body, &raw),
             State::WaitEncryptedExtensions => self.on_encrypted_extensions(msg_type, &raw),
             State::WaitCertificate => self.on_certificate(msg_type, body, &raw),
             State::WaitCertificateVerify => self.on_certificate_verify(msg_type, body, &raw),
@@ -2062,7 +2072,11 @@ impl DtlsClientConnection13 {
             // retransmission of its flight is a duplicate the reassembler
             // already dropped.
             State::AwaitingCertVerifySignature | State::Closed => Err(Error::UnexpectedMessage),
-        }
+        }?;
+        // An accepted message is progress: the handshake deadline starts
+        // over (no-op once the handshake is complete).
+        self.retransmit.note_progress(self.last_now);
+        Ok(())
     }
 
     fn on_server_hello(&mut self, msg_type: u8, body: &[u8], raw: &[u8]) -> Result<(), Error> {
@@ -2252,8 +2266,10 @@ impl DtlsClientConnection13 {
         // this release the CH would sit in the in-flight set forever, the
         // retransmit timer would keep firing after the handshake completed,
         // and the GiveUp cap would eventually tear down a healthy
-        // connection.
-        self.retransmit = Retransmit13::new();
+        // connection. The timer itself keeps running until the handshake is
+        // over: if this (unauthenticated) ServerHello was forged, or the
+        // rest of the flight never comes, it is all that ends the attempt.
+        self.retransmit.release_epoch(0);
         self.state = State::WaitEncryptedExtensions;
         Ok(())
     }
@@ -2331,7 +2347,7 @@ impl DtlsClientConnection13 {
         self.early_write = None;
         // Re-arm the retransmit cycle for the new flight (drop any leftover
         // in-flight state from the prior CH).
-        self.retransmit = Retransmit13::new();
+        self.retransmit = Retransmit13::for_handshake();
 
         // Build and send CH2 (cookie + narrowed key_share, per HRR).
         for frag in self.build_client_hello() {
@@ -2665,6 +2681,9 @@ impl DtlsClientConnection13 {
                     // queued goes out (and is retransmitted) meanwhile.
                     self.pending_flight = Some(PendingFlight { scheme, content });
                     self.state = State::AwaitingCertVerifySignature;
+                    // The handshake now waits for our caller, not the
+                    // server: only the records in flight are on the clock.
+                    self.retransmit.end_handshake();
                     return Ok(());
                 }
                 let cc = self
@@ -2814,6 +2833,8 @@ impl DtlsClientConnection13 {
         self.arm_prev_read_expiry();
 
         self.state = State::Connected;
+        // What remains on the timer is the acknowledgement of our flight.
+        self.retransmit.end_handshake();
         Ok(())
     }
 
@@ -3236,6 +3257,12 @@ impl DtlsClientConnection13 {
     #[cfg(test)]
     pub(crate) fn reassembler_buffered_bytes_for_test(&self) -> usize {
         self.reassembler.buffered_bytes()
+    }
+
+    /// Test-only: whether the connection has closed.
+    #[cfg(test)]
+    pub(crate) fn is_closed_for_test(&self) -> bool {
+        self.state == State::Closed
     }
 
     /// Test-only: pins the outbound handshake `message_seq`, so a test can

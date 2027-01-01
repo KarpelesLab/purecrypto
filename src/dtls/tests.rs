@@ -979,14 +979,14 @@ fn spoofed_client_key_exchange_keeps_server_flight_12() {
     }
     let flight = server.pop_outbound_datagrams();
     assert!(!flight.is_empty());
-    assert!(server.next_timeout().is_some());
+    assert!(server.handshake_flight_pending());
 
     // Spoofed CKE at the client's next message_seq (1): the ECDH point's
     // length prefix lies, so `ClientKeyExchange::decode` fails.
     let forged = dtls12_plaintext_handshake_record(16, 1, &[0x05, 0x01]);
     assert_eq!(server.feed_datagram(&forged), Ok(()));
     assert!(
-        server.next_timeout().is_some(),
+        server.handshake_flight_pending(),
         "a spoofed CKE must not clear the server's stored flight"
     );
 
@@ -995,6 +995,141 @@ fn spoofed_client_key_exchange_keeps_server_flight_12() {
         client.feed_datagram(dg).unwrap();
     }
     assert!(pump_handshake(&mut client, &mut server));
+}
+
+/// A plaintext handshake record carrying the one byte at `offset` of a
+/// message that claims to be `total_length` long.
+fn dtls12_plaintext_fragment_record(message_seq: u16, total_length: u32, offset: u32) -> Vec<u8> {
+    let mut rec = dtls12_plaintext_handshake_record(11, message_seq, &[0xab]);
+    rec[14..17].copy_from_slice(&total_length.to_be_bytes()[1..]);
+    rec[19..22].copy_from_slice(&offset.to_be_bytes()[1..]);
+    rec
+}
+
+/// Fires every timer a connection arms, calling `between` after each, until
+/// it arms none; returns the time of the last one. The budget of one flight
+/// (1 + 2 + 4 + … s, capped at 60 s) is a little over two minutes.
+fn run_timers<C>(
+    conn: &mut C,
+    next: impl Fn(&C) -> Option<core::time::Duration>,
+    fire: impl Fn(&mut C, core::time::Duration),
+    mut between: impl FnMut(&mut C),
+) -> core::time::Duration {
+    let mut last = core::time::Duration::ZERO;
+    for _ in 0..64 {
+        let Some(t) = next(conn) else {
+            return last;
+        };
+        last = last.max(t);
+        fire(conn, last);
+        between(conn);
+    }
+    panic!("the timers never end");
+}
+
+/// Regression (handshake without a deadline): any 32 bytes are a valid
+/// X25519 share, so a plaintext ClientKeyExchange is no evidence of a
+/// client that means to finish — but it used to cancel the only timer the
+/// half-open handshake had, leaving it (and whatever plaintext fragments
+/// were sent along) in memory for good. The timer now runs on: eight claims
+/// of 128 KiB are held to the flight budget, more fragments do not postpone
+/// the deadline, and when it passes the connection is closed, its buffers
+/// are released, and it takes no more.
+#[test]
+fn abandoned_handshake_expires_after_client_key_exchange_12() {
+    use crate::dtls::reassembly::{DTLS12_MAX_BUFFERED, DTLS12_MAX_MESSAGE_LEN};
+    use core::time::Duration;
+    let (server_cfg, cert) = make_server();
+    let server_cfg = server_cfg
+        .with_cookie_secret([0xa5; 32])
+        .require_cookie_exchange(true);
+    let mut client = make_client(&cert);
+    let srng = HmacDrbg::<Sha256>::new(b"dtls12-abandoned", b"nonce", &[]);
+    let mut server =
+        DtlsServerConnection12::new(Arc::new(server_cfg), b"client-addr".to_vec(), srng);
+    for _ in 0..2 {
+        for dg in client.pop_outbound_datagrams() {
+            server.feed_datagram(&dg).unwrap();
+        }
+        for dg in server.pop_outbound_datagrams() {
+            client.feed_datagram(&dg).unwrap();
+        }
+    }
+    assert!(server.handshake_flight_pending());
+
+    // Cookie-bearing ClientHello at message_seq 1, so the CKE is 2.
+    let mut cke = alloc::vec![32u8];
+    cke.extend_from_slice(&[0x09; 32]);
+    server
+        .feed_datagram(&dtls12_plaintext_handshake_record(16, 2, &cke))
+        .unwrap();
+    assert!(!server.handshake_flight_pending(), "flight acknowledged");
+    for i in 0..8 {
+        let dg = dtls12_plaintext_fragment_record(3 + i, DTLS12_MAX_MESSAGE_LEN, 0);
+        server.feed_datagram(&dg).unwrap();
+    }
+    let held = server.reassembler_buffered_bytes_for_test();
+    assert!(
+        (1..=DTLS12_MAX_BUFFERED).contains(&held),
+        "{held} bytes held"
+    );
+
+    let mut offset = 0;
+    let closed_at = run_timers(
+        &mut server,
+        |s| s.next_timeout(),
+        |s, t| s.on_timeout(t),
+        |s| {
+            assert!(s.pop_outbound_datagrams().is_empty(), "nothing to resend");
+            if !s.is_closed_for_test() {
+                offset += 1;
+                let dg = dtls12_plaintext_fragment_record(3, DTLS12_MAX_MESSAGE_LEN, offset);
+                s.feed_datagram(&dg).unwrap();
+                assert!(s.reassembler_buffered_bytes_for_test() > 0);
+            }
+        },
+    );
+    assert!(closed_at <= Duration::from_secs(130), "{closed_at:?}");
+    assert!(server.is_closed_for_test());
+    assert_eq!(server.reassembler_buffered_bytes_for_test(), 0);
+    let dg = dtls12_plaintext_fragment_record(3, 1000, 0);
+    assert_eq!(server.feed_datagram(&dg), Ok(()));
+    assert_eq!(server.reassembler_buffered_bytes_for_test(), 0);
+}
+
+/// Regression (handshake without a deadline), the client's side: a
+/// ServerHello is plaintext, so a forged one used to cancel the client's
+/// retransmit timer and turn "the handshake fails after the retransmission
+/// budget" into "it never ends, with no timeout armed".
+#[test]
+fn handshake_expires_after_a_lone_server_hello_12() {
+    use core::time::Duration;
+    let (server_cfg, cert) = make_server();
+    let server_cfg = server_cfg.require_cookie_exchange(false);
+    let mut client = make_client(&cert);
+    let srng = HmacDrbg::<Sha256>::new(b"dtls12-lone-sh", b"nonce", &[]);
+    let mut server =
+        DtlsServerConnection12::new(Arc::new(server_cfg), b"client-addr".to_vec(), srng);
+    for dg in client.pop_outbound_datagrams() {
+        server.feed_datagram(&dg).unwrap();
+    }
+    let flight = server.pop_outbound_datagrams();
+    client.feed_datagram(&flight[0]).unwrap();
+    assert!(!client.handshake_flight_pending(), "ServerHello accepted");
+    // One fragment of a Certificate that never completes.
+    client
+        .feed_datagram(&dtls12_plaintext_fragment_record(1, 1000, 0))
+        .unwrap();
+    assert_eq!(client.reassembler_buffered_bytes_for_test(), 1000);
+    let closed_at = run_timers(
+        &mut client,
+        |c| c.next_timeout(),
+        |c, t| c.on_timeout(t),
+        |c| assert!(c.pop_outbound_datagrams().is_empty()),
+    );
+    assert!(closed_at <= Duration::from_secs(130), "{closed_at:?}");
+    assert!(client.is_closed_for_test());
+    assert_eq!(client.reassembler_buffered_bytes_for_test(), 0);
 }
 
 /// RFC 5705 §4 — DTLS 1.2 exporter agrees on both sides for a given
@@ -2223,6 +2358,40 @@ mod dtls13 {
             client.feed_datagram(&dg).unwrap();
         }
         assert_eq!(client.take_received(), b"ack");
+    }
+
+    /// The DTLS 1.3 twin of `handshake_expires_after_a_lone_server_hello_12`:
+    /// the deadline armed by the ClientHello outlives the (unauthenticated)
+    /// ServerHello.
+    #[test]
+    fn handshake_expires_after_a_lone_server_hello_13() {
+        use core::time::Duration;
+        let (server_cfg, cert) = make_server13();
+        let mut client = make_client13(&cert);
+        let srng = HmacDrbg::<Sha256>::new(b"dtls13-lone-sh", b"nonce", &[]);
+        let mut server = DtlsServerConnection13::new(
+            Arc::new(server_cfg.with_no_cookie()),
+            b"client-addr".to_vec(),
+            srng,
+        );
+        for dg in client.pop_outbound_datagrams() {
+            server.feed_datagram(&dg).unwrap();
+        }
+        // The plaintext (epoch 0) part of the flight: the ServerHello.
+        for dg in server.pop_outbound_datagrams() {
+            if dg[0] == 22 {
+                client.feed_datagram(&dg).unwrap();
+            }
+        }
+        assert!(!client.handshake_flight_pending(), "ServerHello accepted");
+        let closed_at = super::run_timers(
+            &mut client,
+            |c| c.next_timeout(),
+            |c, t| c.on_timeout(t),
+            |c| assert!(c.pop_outbound_datagrams().is_empty()),
+        );
+        assert!(closed_at <= Duration::from_secs(130), "{closed_at:?}");
+        assert!(client.is_closed_for_test());
     }
 
     /// Regression (GiveUp guard): when the server's final ACK (covering the
@@ -5895,16 +6064,16 @@ mod audit_2026_09 {
         sh[60] = 0x13;
         sh[61] = 0x01; // AES-128-GCM: never offered
         // Plaintext (epoch 0) input: a rejected SH is a silent drop. The
-        // observable is that the CH retransmit timer stays armed — an
-        // accepted SH disarms it — and that the genuine SH is still
-        // accepted afterwards (nothing was pinned by the bad one).
-        assert!(client.next_timeout().is_some());
+        // observable is that the CH is still retransmitted — an accepted
+        // SH ends that — and that the genuine SH is still accepted
+        // afterwards (nothing was pinned by the bad one).
+        assert!(client.handshake_flight_pending());
         assert_eq!(client.feed_datagram(&sh), Ok(()));
         for dg in &s[1..n_sh] {
             assert_eq!(client.feed_datagram(dg), Ok(()));
         }
         assert!(
-            client.next_timeout().is_some(),
+            client.handshake_flight_pending(),
             "patched ServerHello was accepted"
         );
         assert!(!client.is_handshake_complete());
@@ -5912,8 +6081,8 @@ mod audit_2026_09 {
             client.feed_datagram(dg).unwrap();
         }
         assert!(
-            client.next_timeout().is_none(),
-            "genuine SH must disarm the CH timer"
+            !client.handshake_flight_pending(),
+            "genuine SH must release the CH"
         );
         for dg in &s[n_sh..] {
             client.feed_datagram(dg).unwrap();
@@ -5948,12 +6117,12 @@ mod audit_2026_09 {
         let flight = server.pop_outbound_datagrams();
         assert!(!flight.is_empty());
         assert_eq!(&flight[0][60..62], &[0x13, 0x01]);
-        // Silent drop (plaintext input): the CH2 retransmit timer stays
-        // armed and the handshake never completes.
-        assert!(client.next_timeout().is_some());
+        // Silent drop (plaintext input): CH2 is still retransmitted and the
+        // handshake never completes.
+        assert!(client.handshake_flight_pending());
         assert_eq!(client.feed_datagram(&flight[0]), Ok(()));
         assert!(
-            client.next_timeout().is_some(),
+            client.handshake_flight_pending(),
             "ServerHello with a suite differing from the HRR was accepted"
         );
         for dg in &flight[1..] {
@@ -6013,7 +6182,7 @@ mod audit_2026_09 {
             client.pop_outbound_datagrams().is_empty(),
             "HRR selecting an already-offered group was accepted"
         );
-        assert!(client.next_timeout().is_some());
+        assert!(client.handshake_flight_pending());
 
         // Control: with only a P-256 share offered, an HRR for X25519 is
         // legitimate and yields a CH2 carrying exactly that share.

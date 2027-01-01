@@ -1104,7 +1104,14 @@ impl<R: RngCore> DtlsServerConnection13<R> {
         Ok(())
     }
 
-    /// Absolute monotonic time at which `on_timeout` should be called next.
+    /// Absolute monotonic time at which `on_timeout` should be called next:
+    /// for a retransmission, a delayed ACK or, once our flight is
+    /// acknowledged, for the deadline of the unfinished handshake. That
+    /// deadline is the retransmission budget, restarted only when a
+    /// handshake message of the client is accepted: a handshake abandoned
+    /// half-way closes the connection about two minutes later. `None` when
+    /// closed, before a client has passed the cookie exchange, and on an
+    /// established connection with nothing in flight.
     pub fn next_timeout(&self) -> Option<Duration> {
         match (self.retransmit.next_timeout(), self.ack_deadline) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -1164,21 +1171,14 @@ impl<R: RngCore> DtlsServerConnection13<R> {
                 if self.retransmission_allowed() {
                     self.retransmit_in_flight();
                 }
-                // Handshake retransmit: if nothing of the peer's flight
-                // arrived since the last timer fire, drop the half-assembled
-                // inbound handshake messages — evicting any poisoned
-                // reassembly candidate seeded by a spoofed epoch-0 fragment,
-                // which otherwise has no expiry at all. Partials that grew
-                // since then are kept so a fragmented message can assemble
-                // across retransmissions under loss. Only while still
-                // handshaking — an established connection's partials are
-                // AEAD-authenticated and must survive.
-                if self.state != State::Connected {
-                    self.pre_cookie.clear();
-                    if let Some(r) = self.reassembler.as_mut() {
-                        r.clear_if_stalled();
-                    }
-                }
+                // Half-assembled inbound messages are kept, however long the
+                // client's flight stalls. This timer only runs past the
+                // cookie exchange, where the reassembler holds nothing but
+                // fragments authenticated under the handshake keys — and
+                // acknowledged (`schedule_acks`), so the client will not
+                // send them again (RFC 9147 §7.2): dropping them would wedge
+                // its flight for good. The reassembler's byte budget bounds
+                // them, and `GiveUp` drops them with the handshake.
             }
             super::reliability::Action::GiveUp => {
                 if self.state == State::Connected && !self.key_update_pending {
@@ -1194,6 +1194,10 @@ impl<R: RngCore> DtlsServerConnection13<R> {
                     // and the peer may already have — the epochs can no
                     // longer be reconciled.
                     self.state = State::Closed;
+                    self.pre_cookie.clear();
+                    if let Some(r) = self.reassembler.as_mut() {
+                        r.shut();
+                    }
                 }
             }
             super::reliability::Action::Idle => {}
@@ -2029,7 +2033,12 @@ impl<R: RngCore> DtlsServerConnection13<R> {
             State::WaitClientFinished => self.on_client_finished(msg_type, body, &raw),
             State::Connected => self.on_post_handshake(msg_type, body),
             _ => Err(Error::UnexpectedMessage),
-        }
+        }?;
+        // An accepted message is progress: the handshake deadline starts
+        // over (no-op once the handshake is complete). Anything less —
+        // acknowledging our flight, a partial Certificate — is not.
+        self.retransmit.note_progress(self.last_now);
+        Ok(())
     }
 
     /// Handle a fresh CH (no reassembler state).
@@ -2533,6 +2542,9 @@ impl<R: RngCore> DtlsServerConnection13<R> {
         // The cookie proved the address, or the operator does not ask for
         // proof; a resumption that skipped it has yet to answer.
         self.address_validated = !resume_skip_cookie;
+        // From the first record of our flight on, the handshake has a
+        // deadline.
+        self.retransmit = Retransmit13::for_handshake();
 
         // 0-RTT: accept only when a PSK was taken, the client offered early
         // data, no HRR intervened (RFC 8446 §4.2.10), our policy is
@@ -2750,6 +2762,9 @@ impl<R: RngCore> DtlsServerConnection13<R> {
                     signature_scheme_for(&self.config.key).ok_or(Error::UnsupportedKeyType)?;
                 self.pending_flight = Some(PendingFlight { scheme, content });
                 self.state = State::AwaitingCertVerifySignature;
+                // The handshake now waits for our caller, not the client:
+                // only the records in flight are on the clock.
+                self.retransmit.end_handshake();
                 return Ok(());
             }
             self.send_certificate_verify()?;
@@ -2835,10 +2850,15 @@ impl<R: RngCore> DtlsServerConnection13<R> {
     /// emits the CertificateVerify with the caller-supplied `signature`, then
     /// finishes the flight.
     pub(crate) fn provide_signature(&mut self, signature: Vec<u8>) -> Result<(), Error> {
+        // Not on a connection that has closed in the meantime.
+        if self.state != State::AwaitingCertVerifySignature {
+            return Err(Error::InappropriateState);
+        }
         let pf = self
             .pending_flight
             .take()
             .ok_or(Error::InappropriateState)?;
+        self.retransmit.resume_handshake();
         self.emit_certificate_verify(pf.scheme, &signature)?;
         self.finish_server_flight()
     }
@@ -3433,6 +3453,18 @@ impl<R: RngCore> DtlsServerConnection13<R> {
                 self.push_datagram(dg);
             }
         }
+    }
+
+    /// Test-only: the bytes held by the post-cookie reassembler.
+    #[cfg(test)]
+    pub(crate) fn reassembler_buffered_bytes_for_test(&self) -> usize {
+        self.reassembler.as_ref().map_or(0, |r| r.buffered_bytes())
+    }
+
+    /// Test-only: whether the connection has closed.
+    #[cfg(test)]
+    pub(crate) fn is_closed_for_test(&self) -> bool {
+        self.state == State::Closed
     }
 
     /// Test-only: queues a raw 2-byte alert (`level ‖ description`) under

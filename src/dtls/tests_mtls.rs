@@ -454,6 +454,100 @@ fn lost_certificate_fragment_is_the_only_retransmission_13() {
     assert!(!client.handshake_flight_pending());
 }
 
+/// An acknowledged fragment is not sent again (RFC 9147 §7.2), so the
+/// server keeps it for as long as the handshake lives: a Certificate whose
+/// missing fragment is lost over and over still completes. Dropping the
+/// partial after two fires of the server's own timer without news, as it
+/// used to, left the client's flight unfinishable.
+#[test]
+fn acknowledged_fragments_outlive_a_stalled_flight_13() {
+    let mut setup = Setup::mutual(true);
+    setup.client_mtu = 256;
+    let (mut client, mut server) = setup.pair13();
+    let flight = client_final_flight_13(&mut client, &mut server);
+    for (i, dg) in flight.iter().enumerate() {
+        if i != 1 {
+            server.feed_datagram(dg).unwrap();
+        }
+    }
+    // The ACK for the rest gets through.
+    server.on_timeout(server.next_timeout().expect("ACK timer armed"));
+    for dg in &server.pop_outbound_datagrams() {
+        client.feed_datagram(dg).unwrap();
+    }
+    // Both sides' timers fire; whatever they send is lost, four times.
+    let mut resent = Vec::new();
+    for _ in 0..4 {
+        client.on_timeout(client.next_timeout().expect("fragment in flight"));
+        resent = client.pop_outbound_datagrams();
+        assert_eq!(resent.len(), 1, "only the lost record is retransmitted");
+        server.on_timeout(server.next_timeout().expect("handshake deadline"));
+        server.pop_outbound_datagrams();
+    }
+    server.feed_datagram(&resent[0]).unwrap();
+    assert!(server.is_handshake_complete());
+}
+
+/// Regression (handshake without a deadline): a client that completed the
+/// cookie exchange and the key agreement, acknowledged the server's flight
+/// and went silent used to leave the server waiting forever, its timer
+/// cancelled by the ACK and a partial Certificate still buffered. An ACK
+/// now only ends the retransmissions. (The client here is one that waits
+/// for an external signer, which is what makes it acknowledge the flight
+/// instead of answering it.)
+#[test]
+fn abandoned_handshake_expires_after_the_flight_is_acknowledged_13() {
+    use core::time::Duration;
+    let (skey, scert) = server_identity();
+    let (_, ccert) = client_identity();
+    let mut ccfg = PcClientConfig13::new(roots(&scert), "dtls.example")
+        .with_verification_time(now())
+        .with_client_cert(ClientCertConfig::with_external(
+            alloc::vec![ccert.clone()],
+            alloc::vec![SignatureScheme::ECDSA_SECP256R1_SHA256.0],
+        ));
+    ccfg.max_record_size = 256;
+    let mut crng = HmacDrbg::<Sha256>::new(b"mtls13-abandon-c", b"nonce", &[]);
+    let mut client = DtlsClientConnection13::new(ccfg, b"peer".to_vec(), &mut crng);
+    let mut scfg = PcServerConfig13::with_ecdsa(alloc::vec![scert], skey)
+        .with_client_auth(roots(&ccert), true)
+        .with_cookie_secret([7u8; 32]);
+    scfg.verification_time = Some(now());
+    let srng = HmacDrbg::<Sha256>::new(b"mtls13-abandon-s", b"nonce", &[]);
+    let mut server = DtlsServerConnection13::new(Arc::new(scfg), b"peer".to_vec(), srng);
+    for _ in 0..2 {
+        for dg in &client.pop_outbound_datagrams() {
+            server.feed_datagram(dg).unwrap();
+        }
+        for dg in &server.pop_outbound_datagrams() {
+            client.feed_datagram(dg).unwrap();
+        }
+    }
+    assert!(client.pending_signature().is_some());
+    // The start of the client's Certificate, then its ACKs, then nothing.
+    let certificate = client.pop_outbound_datagrams();
+    assert!(certificate.len() > 1);
+    server.feed_datagram(&certificate[0]).unwrap();
+    client.on_timeout(client.next_timeout().expect("ACK timer armed"));
+    for dg in &client.pop_outbound_datagrams() {
+        server.feed_datagram(dg).unwrap();
+    }
+    assert!(!server.handshake_flight_pending(), "flight acknowledged");
+    assert!(server.reassembler_buffered_bytes_for_test() > 0);
+    server.on_timeout(server.next_timeout().expect("ACK timer armed"));
+    assert_eq!(server.pop_outbound_datagrams().len(), 1, "our ACK");
+
+    let mut last = Duration::ZERO;
+    while let Some(t) = server.next_timeout() {
+        last = t;
+        server.on_timeout(t);
+        assert!(server.pop_outbound_datagrams().is_empty());
+    }
+    assert!(last <= Duration::from_secs(130), "{last:?}");
+    assert!(server.is_closed_for_test());
+    assert_eq!(server.reassembler_buffered_bytes_for_test(), 0);
+}
+
 /// The whole final flight lost, the application writing and closing right
 /// away: the close_notify is held behind the (retransmitted) flight until
 /// the server acknowledges it, and the server — still in its handshake

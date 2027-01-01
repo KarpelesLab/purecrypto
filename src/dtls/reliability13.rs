@@ -58,6 +58,13 @@
 //! }
 //! ```
 //!
+//! While a handshake is in progress the timer is also its only deadline
+//! ([`Retransmit13::for_handshake`]): `GiveUp` is what ends an attempt the
+//! peer abandoned. An ACK that drains the in-flight set then only ends the
+//! retransmissions, not the timer, which runs on towards `GiveUp` until the
+//! engine reports progress ([`Retransmit13::note_progress`]) or the end of
+//! the handshake ([`Retransmit13::end_handshake`]).
+//!
 //! Consumed by the DTLS 1.3 client / server state machines.
 
 use super::ack::RecordNumber;
@@ -128,6 +135,9 @@ pub(crate) struct Retransmit13 {
     /// Retransmit attempts performed since the in-flight set last went
     /// from empty to non-empty. Resets when the set is fully drained.
     attempts: u32,
+    /// The timer doubles as the deadline of a handshake in progress:
+    /// draining the in-flight set does not stop it.
+    handshake: bool,
 }
 
 impl Retransmit13 {
@@ -139,6 +149,56 @@ impl Retransmit13 {
             deadline: None,
             timeout: INITIAL_TIMEOUT,
             attempts: 0,
+            handshake: false,
+        }
+    }
+
+    /// [`Self::new`] for a handshake in progress: armed by the first record
+    /// sent, the timer then runs until [`Self::end_handshake`], whether or
+    /// not anything is in flight. What the peer can do without having
+    /// completed a step of the handshake (acknowledge records, answer with
+    /// a message that turns out to be forged) ends retransmissions but
+    /// never the wait, so an abandoned handshake always reaches
+    /// [`Action::GiveUp`].
+    pub(crate) fn for_handshake() -> Self {
+        Self {
+            handshake: true,
+            ..Self::new()
+        }
+    }
+
+    /// The peer completed a step of the handshake (one of its messages was
+    /// authenticated and accepted) at `now`: with nothing of ours in
+    /// flight, the wait for the next one starts over. Records in flight
+    /// keep their schedule.
+    pub(crate) fn note_progress(&mut self, now: Instant) {
+        if self.handshake && self.in_flight.is_empty() {
+            self.timeout = INITIAL_TIMEOUT;
+            self.attempts = 0;
+            self.deadline = Some(now + INITIAL_TIMEOUT);
+        }
+    }
+
+    /// The handshake is over, or waits for something other than the peer:
+    /// from now on the timer only covers records in flight.
+    pub(crate) fn end_handshake(&mut self) {
+        self.handshake = false;
+        self.stop_if_drained();
+    }
+
+    /// The handshake waits for the peer again (see [`Self::end_handshake`]).
+    /// The caller is about to send the record that arms the timer.
+    pub(crate) fn resume_handshake(&mut self) {
+        self.handshake = true;
+    }
+
+    /// Cancels the timer and resets the backoff when nothing is left to
+    /// wait for.
+    fn stop_if_drained(&mut self) {
+        if self.in_flight.is_empty() && !self.handshake {
+            self.deadline = None;
+            self.timeout = INITIAL_TIMEOUT;
+            self.attempts = 0;
         }
     }
 
@@ -163,7 +223,8 @@ impl Retransmit13 {
     /// Applies an ACK from the peer: removes every in-flight record whose
     /// `RecordNumber` appears in `acks`. If the in-flight set becomes
     /// empty, cancels the timer and resets backoff state so the next send
-    /// starts from `INITIAL_TIMEOUT` again.
+    /// starts from `INITIAL_TIMEOUT` again — except during a handshake
+    /// ([`Self::for_handshake`]), whose deadline an ACK does not move.
     ///
     /// ACK entries that reference records we never sent (or that we
     /// already saw ACKed) are silently ignored — the peer is permitted to
@@ -176,11 +237,7 @@ impl Retransmit13 {
         // bounded by the number of records in a single flight (a handful).
         self.in_flight
             .retain(|r| !r.record_numbers.iter().any(|rn| acks.contains(rn)));
-        if self.in_flight.is_empty() {
-            self.deadline = None;
-            self.timeout = INITIAL_TIMEOUT;
-            self.attempts = 0;
-        }
+        self.stop_if_drained();
     }
 
     /// RFC 9147 §7.1 implicit acknowledgement: removes every in-flight
@@ -189,31 +246,28 @@ impl Retransmit13 {
     /// flight is the only proof of delivery — so the connection state
     /// machines call this when that proof arrives. Mirrors [`Self::on_ack`]:
     /// if the in-flight set drains, the timer is cancelled and the backoff
-    /// state reset.
+    /// state reset, except during a handshake.
     pub(crate) fn release_epoch(&mut self, epoch: u64) {
         if self.in_flight.is_empty() {
             return;
         }
         self.in_flight.retain(|r| r.epoch as u64 != epoch);
-        if self.in_flight.is_empty() {
-            self.deadline = None;
-            self.timeout = INITIAL_TIMEOUT;
-            self.attempts = 0;
-        }
+        self.stop_if_drained();
     }
 
     /// Returns the absolute time at which `on_timeout` should next be
-    /// invoked, or `None` if no records are in flight.
+    /// invoked, or `None` if nothing is waited for.
     pub(crate) fn next_timeout(&self) -> Option<Instant> {
         self.deadline
     }
 
     /// Timer-expiry handler. Mirrors [`super::reliability::Retransmit::on_timeout`]:
     ///
-    /// - [`Action::Idle`] if no records are in flight, or the caller polled
+    /// - [`Action::Idle`] if nothing is waited for, or the caller polled
     ///   before the deadline.
     /// - [`Action::Retransmit`] if the deadline elapsed and attempts remain.
-    ///   The caller re-frames every record in [`Self::in_flight`] under a
+    ///   The caller re-frames every record in [`Self::in_flight`] (none, if
+    ///   a handshake only waits for the peer) under a
     ///   fresh record number (registering it with [`Self::note_resent`])
     ///   and the next deadline is armed at `now + 2 * previous_timeout`
     ///   (capped at `MAX_TIMEOUT`).
@@ -224,7 +278,7 @@ impl Retransmit13 {
         let Some(deadline) = self.deadline else {
             return Action::Idle;
         };
-        if self.in_flight.is_empty() {
+        if self.in_flight.is_empty() && !self.handshake {
             // Defensive: deadline should always be `None` when empty, but
             // never gives an early-fire on a stale timer.
             self.deadline = None;
@@ -303,6 +357,52 @@ mod tests {
         r.on_ack(&[RecordNumber { epoch: 2, seq: 7 }]);
         assert!(r.is_empty());
         assert_eq!(r.next_timeout(), None);
+    }
+
+    /// During a handshake the timer is a deadline: an ACK ends the
+    /// retransmissions without moving it, however often it is repeated, and
+    /// it ends in `GiveUp`. Progress starts it over; the end of the
+    /// handshake stops it.
+    #[test]
+    fn handshake_deadline_survives_acks() {
+        let ack = [RecordNumber { epoch: 2, seq: 0 }];
+        let mut r = Retransmit13::for_handshake();
+        assert_eq!(r.next_timeout(), None, "nothing sent yet");
+        r.on_record_sent(rec(2, 0, b"flight"), Duration::ZERO);
+        assert_eq!(r.on_timeout(Duration::from_secs(1)), Action::Retransmit);
+        let deadline = r.next_timeout();
+        for _ in 0..2 {
+            r.on_ack(&ack);
+            assert!(r.is_empty());
+            assert_eq!(r.next_timeout(), deadline);
+        }
+        let mut fires = 1;
+        while let Some(t) = r.next_timeout() {
+            r.on_ack(&ack);
+            fires += 1;
+            if r.on_timeout(t) == Action::GiveUp {
+                break;
+            }
+        }
+        assert_eq!(fires, MAX_RETRANSMITS + 1);
+        assert_eq!(r.next_timeout(), None);
+
+        let mut r = Retransmit13::for_handshake();
+        r.on_record_sent(rec(2, 0, b"flight"), Duration::ZERO);
+        r.on_timeout(Duration::from_secs(1));
+        r.note_progress(Duration::from_secs(2));
+        assert_eq!(
+            r.next_timeout(),
+            Some(Duration::from_secs(3)),
+            "records in flight keep their schedule (1 s + 2 s)"
+        );
+        r.on_ack(&ack);
+        r.note_progress(Duration::from_secs(10));
+        assert_eq!(r.next_timeout(), Some(Duration::from_secs(11)));
+        r.end_handshake();
+        assert_eq!(r.next_timeout(), None);
+        r.note_progress(Duration::from_secs(12));
+        assert_eq!(r.next_timeout(), None, "no deadline after the handshake");
     }
 
     #[test]

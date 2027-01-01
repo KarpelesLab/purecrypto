@@ -38,6 +38,14 @@
 //! retransmit.on_peer_response();
 //! ```
 //!
+//! The same timer is the handshake's only deadline: `GiveUp` is what ends
+//! an attempt the peer abandoned, so nothing unauthenticated may stop it.
+//! A plaintext message that merely *looks* like the peer's next flight —
+//! all but the Finished are, in DTLS 1.2 — calls [`Retransmit::release_flight`]
+//! instead: nothing is retransmitted any more, but the clock keeps running
+//! towards `GiveUp`. [`Retransmit::on_peer_response`] is for a verified
+//! Finished (or for replacing the flight by our next one).
+//!
 //! Using a generic `Duration`-since-epoch instant keeps this `no_std`-clean
 //! (`std::time::Instant` is not available without `std`) while still
 //! letting the std-using caller plug in `Instant::elapsed_since(epoch)`.
@@ -180,8 +188,8 @@ impl Retransmit {
     }
 
     /// Returns the absolute time the timer will next fire, or `None` if
-    /// no flight is pending (peer already responded, or `set_flight` was
-    /// never called).
+    /// nothing is waited for (the peer's Finished verified, or `set_flight`
+    /// was never called).
     pub(crate) fn next_timeout(&self) -> Option<Instant> {
         self.deadline
     }
@@ -212,6 +220,23 @@ impl Retransmit {
         Action::Retransmit
     }
 
+    /// Called when the peer's next flight has begun to arrive but nothing
+    /// of it is authenticated: the last flight was evidently received, so
+    /// it is not sent again, but the timer runs on. Its remaining fires
+    /// retransmit nothing (`flight_records` is empty) and end in
+    /// [`Action::GiveUp`] on the schedule the flight started, unless the
+    /// handshake makes real progress first. A peer — or a spoofer — that
+    /// sends one message and goes silent thus cannot leave the handshake
+    /// waiting forever.
+    pub(crate) fn release_flight(&mut self) {
+        self.last_flight.clear();
+    }
+
+    /// True while a flight of ours awaits the peer's answer.
+    pub(crate) fn flight_pending(&self) -> bool {
+        !self.last_flight.records.is_empty()
+    }
+
     /// Called when the *next* expected flight has arrived from the peer.
     /// Cancels the timer, drops the last flight, and resets the attempt
     /// counter so the next `set_flight` starts from `INITIAL_TIMEOUT`.
@@ -238,6 +263,37 @@ impl Default for Retransmit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A released flight is not retransmitted, but its timer still ends in
+    /// `GiveUp`, when it would have without the release.
+    #[test]
+    fn released_flight_still_gives_up_on_schedule() {
+        let run = |release: bool| {
+            let mut r = Retransmit::new();
+            let mut flight = Flight::new();
+            flight.push_record(ContentType::Handshake, 0, alloc::vec![1]);
+            r.set_flight(flight, Duration::from_secs(10));
+            assert!(r.flight_pending());
+            if release {
+                r.release_flight();
+                assert!(!r.flight_pending());
+                assert!(r.flight_records().is_empty());
+            }
+            let mut fires = Vec::new();
+            loop {
+                let t = r.next_timeout().expect("the timer runs on");
+                fires.push(t);
+                match r.on_timeout(t) {
+                    Action::Retransmit => {}
+                    Action::GiveUp => break,
+                    Action::Idle => panic!("fired on time"),
+                }
+            }
+            assert_eq!(r.next_timeout(), None);
+            fires
+        };
+        assert_eq!(run(true), run(false));
+    }
     use alloc::vec;
 
     fn flight_of(datagrams: &[&[u8]]) -> Flight {

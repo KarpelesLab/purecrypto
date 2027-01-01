@@ -58,8 +58,8 @@ use core::time::Duration;
 use super::cid::{CidState, connection_id_extension, negotiate_server};
 use super::cookie::{CookieGenerator, build_ch_fingerprint};
 use super::reassembly::{
-    DTLS12_MAX_MESSAGE_LEN, HandshakeFragment, MAX_HS_MSG_SEQ, MAX_IN_PROGRESS, PreCookieBuffer,
-    Reassembler, read_fragment, transcript_message, write_fragments, write_message,
+    HandshakeFragment, MAX_HS_MSG_SEQ, PreCookieBuffer, Reassembler, read_fragment,
+    transcript_message, write_fragments, write_message,
 };
 use super::record::{self, ParsedDtlsRecord, TLS12_CID_CONTENT_TYPE};
 use super::reliability::{Flight, FlightRecord, Retransmit};
@@ -783,7 +783,7 @@ impl<R: RngCore> DtlsServerConnection12<R> {
     pub fn handshake_flight_pending(&self) -> bool {
         // (A closed connection waits for nothing.)
         self.state != State::Closed
-            && (self.retransmit.next_timeout().is_some() || self.final_flight_unconfirmed())
+            && (self.retransmit.flight_pending() || self.final_flight_unconfirmed())
     }
 
     /// Connected, with the final flight still kept for a re-send.
@@ -903,7 +903,14 @@ impl<R: RngCore> DtlsServerConnection12<R> {
         Ok(())
     }
 
-    /// Absolute monotonic time at which `on_timeout` should be called next.
+    /// Absolute monotonic time at which `on_timeout` should be called next:
+    /// for a retransmission or, once the client's flight has begun to
+    /// arrive, for the deadline of the unfinished handshake. That deadline
+    /// is the retransmission budget of our flight, and only the client's
+    /// verified Finished lifts it: a handshake abandoned half-way closes the
+    /// connection about two minutes later, and then — like on an
+    /// established connection, or before a client has passed the cookie
+    /// exchange — this is `None`.
     pub fn next_timeout(&self) -> Option<Duration> {
         self.retransmit.next_timeout()
     }
@@ -979,6 +986,10 @@ impl<R: RngCore> DtlsServerConnection12<R> {
                     self.retransmit.on_peer_response();
                 } else {
                     self.state = State::Closed;
+                    self.pre_cookie.clear();
+                    if let Some(r) = self.reassembler.as_mut() {
+                        r.shut();
+                    }
                 }
             }
             super::reliability::Action::Idle => {}
@@ -1821,9 +1832,9 @@ impl<R: RngCore> DtlsServerConnection12<R> {
         self.peer_offered_session_ticket = offered_ticket;
         // Initialise the reassembler at expected_msg_seq = msg_seq + 1
         // (the client's next handshake msg after CH). The client's flight
-        // arrives in plaintext, so its per-message claim is capped at the
-        // stream engines' handshake ceiling (see `DTLS12_MAX_MESSAGE_LEN`).
-        let mut reasm = Reassembler::with_limits(DTLS12_MAX_MESSAGE_LEN, MAX_IN_PROGRESS);
+        // arrives in plaintext, so what it may claim is capped, per message
+        // and in total (see `DTLS12_MAX_MESSAGE_LEN`, `DTLS12_MAX_BUFFERED`).
+        let mut reasm = Reassembler::dtls12_server();
         for s in 0..=msg_seq {
             // Drive its counter up to msg_seq+1 by feeding synthetic
             // zero-length messages of type CLIENT_HELLO. Each call
@@ -2043,6 +2054,10 @@ impl<R: RngCore> DtlsServerConnection12<R> {
     /// assembles the SKE with the caller-supplied `signature`, then sends the
     /// flight.
     pub(crate) fn provide_signature(&mut self, signature: Vec<u8>) -> Result<(), Error> {
+        // Not on a connection that has closed in the meantime.
+        if self.state != State::AwaitingSkeSignature {
+            return Err(Error::InappropriateState);
+        }
         let p = self.pending_ske.take().ok_or(Error::InappropriateState)?;
         self.finish_ske_flight(p.flight, p.scheme, p.group, p.our_point, signature)
     }
@@ -2205,6 +2220,18 @@ impl<R: RngCore> DtlsServerConnection12<R> {
         rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
         rec.extend_from_slice(&hs);
         rec
+    }
+
+    /// Test-only: the bytes held by the post-cookie reassembler.
+    #[cfg(test)]
+    pub(crate) fn reassembler_buffered_bytes_for_test(&self) -> usize {
+        self.reassembler.as_ref().map_or(0, |r| r.buffered_bytes())
+    }
+
+    /// Test-only: whether the connection has closed.
+    #[cfg(test)]
+    pub(crate) fn is_closed_for_test(&self) -> bool {
+        self.state == State::Closed
     }
 
     /// Test-only: queues a raw 2-byte alert (`level ‖ description`) under
@@ -2418,17 +2445,18 @@ impl<R: RngCore> DtlsServerConnection12<R> {
         self.pending_write_crypter = Some(write_crypter);
         self.master = Some(master);
         // RFC 6347 §4.2.4: receipt of the client's responding flight
-        // implicitly acknowledges our ServerHello..ServerHelloDone flight.
-        // Cancel its retransmit timer (mirrors the client's
-        // `on_server_hello`); leaving it armed would keep re-emitting the
-        // flight on every backoff step.
+        // implicitly acknowledges our ServerHello..ServerHelloDone flight:
+        // stop retransmitting it (mirrors the client's `on_server_hello`).
         //
         // Only once the key agreement has succeeded: this message arrives
         // at epoch 0, unauthenticated, so a spoofed garbage CKE would
-        // otherwise drop the stored flight (and disarm its timer) and the
-        // genuine client would wait out the handshake with nothing left to
-        // retransmit to it.
-        self.retransmit.on_peer_response();
+        // otherwise drop the stored flight and the genuine client would
+        // wait out the handshake with nothing left to retransmit to it. And
+        // the timer keeps running: any 32 bytes are a valid X25519 share,
+        // so this message proves nothing about a client that means to
+        // finish, and the timer is the only thing that ends a handshake it
+        // abandons here (`GiveUp`).
+        self.retransmit.release_flight();
         Ok(())
     }
 
