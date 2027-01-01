@@ -29,7 +29,9 @@ use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
-use purecrypto::tls::{Connection, Error};
+use crate::util::{die, zero_buf};
+use purecrypto::rng::{OsRng, RngCore};
+use purecrypto::tls::{Config, Connection, Error};
 
 /// How long a DTLS handshake may take. A flight lost `n` times in a row
 /// costs 2ⁿ − 1 seconds of backoff (1 s doubling, RFC 9147 §5.8.2 / RFC
@@ -60,6 +62,90 @@ impl Clock {
     }
 }
 
+/// Encodes a peer's transport address the way the DTLS engines expect it
+/// (RFC 9147 §5.1 return-routability / cookie binding, and the DTLS 1.3
+/// ticket's address slot): 16 bytes of IPv6 (an IPv4 peer as its v4-mapped
+/// form) followed by the 2-byte big-endian port.
+fn peer_addr_bytes(peer: SocketAddr) -> Vec<u8> {
+    let mut a = Vec::with_capacity(18);
+    match peer.ip() {
+        std::net::IpAddr::V4(v4) => a.extend_from_slice(&v4.to_ipv6_mapped().octets()),
+        std::net::IpAddr::V6(v6) => a.extend_from_slice(&v6.octets()),
+    }
+    a.extend_from_slice(&peer.port().to_be_bytes());
+    a
+}
+
+/// A server's connection with one client, from its first datagram on.
+pub(crate) struct Served {
+    pub(crate) conn: Connection,
+    /// One clock for the connection's whole life (see the module docs).
+    pub(crate) clock: Clock,
+    pub(crate) peer: SocketAddr,
+}
+
+impl Served {
+    /// An engine for the client at `peer`, given the ClientHello datagram
+    /// it opened with.
+    ///
+    /// The DTLS cookie is bound to that source address. Without it a
+    /// cookie-requiring server refuses to handshake at all (an
+    /// address-independent cookie is replayable from any spoofed source),
+    /// and with it the cookie becomes a real return-routability proof.
+    pub(crate) fn start(cfg: &Config, peer: SocketAddr, hello: &[u8]) -> Self {
+        let mut served = Self::new(cfg.clone(), peer, peer_addr_bytes(peer));
+        served.feed(hello);
+        served
+    }
+
+    /// An engine for a possible next connection from `peer`, whose current
+    /// one is still being served: it accepts a ClientHello only once that
+    /// has answered a cookie challenge *of this engine* — even on a
+    /// `-no_cookie` server, and where the cookie could otherwise be skipped.
+    fn challenger(cfg: &Config, peer: SocketAddr) -> Self {
+        let mut cfg = cfg.clone();
+        // A secret of its own: under the server's, the hellos that opened
+        // the current connection would pass again when replayed.
+        let mut secret = [0u8; 32];
+        OsRng.fill_bytes(&mut secret);
+        cfg.cookie_secret = Some(secret.into());
+        zero_buf(&mut secret);
+        cfg.previous_cookie_secret = None;
+        cfg.require_cookie = true;
+        // A DTLS 1.3 ticket issued to this address would stand in for the
+        // cookie (RFC 9147 §5.1), and the hello that presented it can be
+        // replayed too. The engine compares addresses as opaque bytes, so
+        // one more byte makes this a new address: resumption is unaffected,
+        // at the price of a round trip (and of 0-RTT).
+        let mut address = peer_addr_bytes(peer);
+        address.push(0);
+        Self::new(cfg, peer, address)
+    }
+
+    fn new(mut cfg: Config, peer: SocketAddr, address: Vec<u8>) -> Self {
+        cfg.peer_address = address;
+        let conn = Connection::server(&cfg)
+            .unwrap_or_else(|e| die(format!("server config rejected: {e:?}")));
+        Self {
+            conn,
+            clock: Clock::start(),
+            peer,
+        }
+    }
+
+    fn feed(&mut self, datagram: &[u8]) {
+        self.conn.set_now(self.clock.now());
+        let _ = self.conn.feed(datagram);
+    }
+
+    /// Whether the engine has accepted a ClientHello, and so has a flight
+    /// of its own in the air. (A cookie challenge is not one: nothing is
+    /// kept of it.)
+    fn has_begun(&self) -> bool {
+        self.conn.handshake_flight_pending()
+    }
+}
+
 /// A connection's UDP socket and where its datagrams go.
 ///
 /// A [`connected`](Self::connected) link is a `connect()`ed socket: the
@@ -81,29 +167,35 @@ impl Clock {
 /// `-naccept` server serving sequential connections on one socket. A
 /// plaintext ClientHello is the start of the NEXT connection, and the
 /// current engine would drop it as a stray epoch-0 record (RFC 9147
-/// §4.5.2); what the link does with it depends on where it comes from:
+/// §4.5.2). It is unauthenticated and its source trivially spoofed, so it
+/// must not by itself evict a live — possibly client-authenticated —
+/// session; what the link does with it depends on where it comes from:
 ///
 /// - from the current peer, once its handshake is complete (a
 ///   `-reconnect` client reusing its source port, whose close_notify for
-///   the first connection may have been lost): held for the caller
-///   ([`Step::Handoff`], [`take_handoff`](Self::take_handoff)), which
-///   ends the current connection and serves the new one;
-/// - from any other address: discarded. A ClientHello is unauthenticated
-///   and its source is trivially spoofed, so it must not be allowed to
-///   evict a live — possibly client-authenticated — session. The client
-///   that sent it retransmits it on its backoff (RFC 6347 §4.2.4, RFC
-///   9147 §5.8.2) and is served once the current connection has ended,
-///   by the caller's own wait for the next ClientHello.
+///   the first connection may have been lost): answered with a cookie
+///   challenge by the engine of a possible next connection, beside the
+///   current one. Only when a ClientHello comes back with that cookie has
+///   the client proved that it is there and has moved on (RFC 6347 §4.2.8,
+///   RFC 9147 §5.11); then the current connection ends
+///   ([`Step::Handoff`]) and that engine carries on as the next
+///   ([`take_handoff`](Self::take_handoff));
+/// - from any other address: discarded. The client that sent it
+///   retransmits it on its backoff (RFC 6347 §4.2.4, RFC 9147 §5.8.2) and
+///   is served once the current connection has ended, by the caller's own
+///   wait for the next ClientHello.
 pub(crate) struct Link {
     socket: UdpSocket,
     /// The peer, for an unconnected socket; `None` for a connected one.
     peer: Option<SocketAddr>,
     /// The last address change adopted, for the caller to report.
     moved: Option<(SocketAddr, SocketAddr)>,
-    /// Hold back the next connection's ClientHello (see the type docs).
-    accepting: bool,
-    /// The next connection's ClientHello and its source, once seen.
-    handoff: Option<(Vec<u8>, SocketAddr)>,
+    /// What to serve the next connection with, when there may be one (see
+    /// the type docs).
+    accepting: Option<Config>,
+    /// The possible next connection of the current peer, once it has sent
+    /// a ClientHello.
+    next: Option<Served>,
 }
 
 impl Link {
@@ -113,8 +205,8 @@ impl Link {
             socket,
             peer: None,
             moved: None,
-            accepting: false,
-            handoff: None,
+            accepting: None,
+            next: None,
         }
     }
 
@@ -125,16 +217,16 @@ impl Link {
             socket,
             peer: Some(peer),
             moved: None,
-            accepting: false,
-            handoff: None,
+            accepting: None,
+            next: None,
         }
     }
 
-    /// An addressed link that also holds back the next connection's
-    /// ClientHello (see the type docs).
-    pub(crate) fn accepting(socket: UdpSocket, peer: SocketAddr) -> Self {
+    /// An addressed link that also answers the current peer's ClientHello
+    /// for its next connection, served with `cfg` (see the type docs).
+    pub(crate) fn accepting(socket: UdpSocket, peer: SocketAddr, cfg: Config) -> Self {
         Self {
-            accepting: true,
+            accepting: Some(cfg),
             ..Self::addressed(socket, peer)
         }
     }
@@ -143,17 +235,41 @@ impl Link {
     pub(crate) fn retarget(&mut self, peer: SocketAddr) {
         self.peer = Some(peer);
         self.moved = None;
+        self.next = None;
     }
 
-    /// The next connection's ClientHello and source, held back by an
-    /// accepting link.
-    pub(crate) fn take_handoff(&mut self) -> Option<(Vec<u8>, SocketAddr)> {
-        self.handoff.take()
+    /// Whether `src` is the current peer, and has been sent a cookie
+    /// challenge: what it sends next is for [`offer`](Self::offer).
+    pub(crate) fn has_challenged(&self, src: SocketAddr) -> bool {
+        self.next.as_ref().is_some_and(|next| next.peer == src)
     }
 
-    /// Whether the next connection's ClientHello is being held back.
+    /// Gives a ClientHello (or a fragment of one) from the current peer to
+    /// the engine of its next connection and sends the answer; `true` once
+    /// that engine has accepted one.
+    pub(crate) fn offer(&mut self, hello: &[u8]) -> bool {
+        let (Some(cfg), Some(peer)) = (&self.accepting, self.peer) else {
+            return false;
+        };
+        let mut next = match self.next.take() {
+            Some(next) => next,
+            None => Served::challenger(cfg, peer),
+        };
+        next.feed(hello);
+        flush(&mut next.conn, self);
+        self.next = Some(next);
+        self.has_handoff()
+    }
+
+    /// The next connection, once its client has answered the cookie
+    /// challenge.
+    pub(crate) fn take_handoff(&mut self) -> Option<Served> {
+        self.next.take_if(|next| next.has_begun())
+    }
+
+    /// Whether there is one to take.
     pub(crate) fn has_handoff(&self) -> bool {
-        self.handoff.is_some()
+        self.next.as_ref().is_some_and(Served::has_begun)
     }
 
     /// Replaces the socket (a client re-binding to a new local port, as a
@@ -195,6 +311,8 @@ impl Link {
         {
             self.peer = Some(src);
             self.moved = Some((cur, src));
+            // (A cookie challenge was for the old address.)
+            self.next = None;
         }
     }
 }
@@ -204,14 +322,14 @@ pub(crate) enum Step {
     /// A datagram arrived and was processed.
     Datagram,
     /// Nothing arrived within the poll interval (a timer may have fired),
-    /// or what arrived was discarded unfed (a ClientHello from a foreign
-    /// address on an accepting link — see [`Link`]).
+    /// or what arrived was not for this connection (on an accepting link, a
+    /// ClientHello for the next one — see [`Link`]).
     Quiet,
     /// The socket failed — for a connected UDP socket typically an ICMP
     /// port-unreachable: the peer is gone.
     Gone,
-    /// An accepting link received the current peer's ClientHello for its
-    /// next connection and held it back, unfed ([`Link::take_handoff`]).
+    /// On an accepting link, the current peer has begun its next
+    /// connection, and proved it ([`Link::take_handoff`]): this one is over.
     Handoff,
 }
 
@@ -234,7 +352,7 @@ pub(crate) fn flush(conn: &mut Connection, link: &Link) {
 /// carrying a handshake fragment whose type byte (at offset 13) is
 /// `client_hello` (1). Once one connection is established, such a datagram
 /// is the next client's opening flight: the current engine would drop it
-/// as a spoofed epoch-0 record (RFC 9147 §4.5.2), so it is held for a
+/// as a spoofed epoch-0 record (RFC 9147 §4.5.2), so it is given to a
 /// fresh engine — or, from an address other than the current peer's,
 /// discarded until that connection has ended (see [`Link`]). The shape
 /// is all that is checked: anyone can send it, which is why it must never
@@ -276,24 +394,21 @@ pub(crate) fn step(
         .socket
         .set_read_timeout(Some(wait.max(Duration::from_millis(1))));
     let seen = match link.recv(buf) {
-        // A ClientHello from another address while this connection is
-        // live, in handshake or not: discarded, never fed and never a
-        // handoff (see `Link` — it is unauthenticated, and acting on it
-        // would let any host end this session). Its sender retransmits.
+        // A ClientHello on an accepting link (see `Link`). From another
+        // address while this connection is live, in handshake or not:
+        // discarded, and its sender retransmits. From the current peer:
+        // its next connection, if it can show that it is there. (During
+        // its handshake it is a retransmission, or its answer to a
+        // HelloRetryRequest / HelloVerifyRequest, and is fed below.)
         Ok((n, Some(src)))
-            if link.accepting && is_new_client_hello(&buf[..n]) && Some(src) != link.peer =>
+            if link.accepting.is_some()
+                && is_new_client_hello(&buf[..n])
+                && (Some(src) != link.peer || conn.is_handshake_complete()) =>
         {
+            if Some(src) == link.peer && link.offer(&buf[..n]) {
+                return Ok(Step::Handoff);
+            }
             Step::Quiet
-        }
-        Ok((n, Some(src)))
-            if link.accepting && is_new_client_hello(&buf[..n]) && conn.is_handshake_complete() =>
-        {
-            // The current peer's next connection (see `Link`). A
-            // ClientHello from it during its handshake is a
-            // retransmission (or its answer to a HelloRetryRequest /
-            // HelloVerifyRequest) and is fed below.
-            link.handoff = Some((buf[..n].to_vec(), src));
-            return Ok(Step::Handoff);
         }
         Ok((n, src)) => {
             conn.set_now(clock.now());

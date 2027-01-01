@@ -15,7 +15,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
-use crate::dtls_io::{self, Clock, Link, Step};
+use crate::dtls_io::{self, Clock, Link, Served, Step};
 use crate::net::{self, ProtocolVersion};
 use crate::tlsinfo::{self, Role};
 use crate::util::{Args, die, load_cert_chain, open_keylog, parse_alpn, zero_buf};
@@ -665,20 +665,6 @@ fn drive_tcp_handshake(conn: &mut Connection, sock: &mut TcpStream, ech: bool) {
     }
 }
 
-/// Encodes a peer's transport address the way the DTLS engines expect it
-/// (RFC 9147 §5.1 return-routability / cookie binding, and the DTLS 1.3
-/// ticket's address slot): 16 bytes of IPv6 (an IPv4 peer as its v4-mapped
-/// form) followed by the 2-byte big-endian port.
-fn peer_addr_bytes(peer: SocketAddr) -> Vec<u8> {
-    let mut a = Vec::with_capacity(18);
-    match peer.ip() {
-        std::net::IpAddr::V4(v4) => a.extend_from_slice(&v4.to_ipv6_mapped().octets()),
-        std::net::IpAddr::V6(v6) => a.extend_from_slice(&v6.octets()),
-    }
-    a.extend_from_slice(&peer.port().to_be_bytes());
-    a
-}
-
 fn run_udp(
     cfg: &Config,
     accept: &str,
@@ -697,7 +683,7 @@ fn run_udp(
         }
     }
     let mut buf = vec![0u8; mtu.max(1500) + 256];
-    let mut pending = recv_client_hello(&socket, &mut buf, Duration::from_secs(60))
+    let (hello, peer) = recv_client_hello(&socket, &mut buf, Duration::from_secs(60))
         .unwrap_or_else(|| die("UDP recv (initial) failed: no DTLS ClientHello arrived"));
     // With connection IDs the socket stays unconnected: the client may
     // move to another address mid-connection, and the link follows it
@@ -709,58 +695,78 @@ fn run_udp(
     // either from the same 4-tuple (OpenSSL, this CLI) or from a fresh
     // source port (the wolfSSL example client), so each connection is
     // served by address. The next one's ClientHello is picked up once the
-    // current connection has ended (`recv_client_hello`) — or, when it
-    // comes from the current peer itself after its handshake, handed
-    // forward to a fresh engine at once (`Link::accepting`); one from any
-    // other address is ignored while a connection is live, since it is
-    // unauthenticated and must not be able to end that connection. The
-    // per-process ticket key is shared across them, so the later
-    // connections resume the earlier ones; DTLS 1.3 0-RTT is accepted only
-    // from the address the ticket was issued to (RFC 9147 §5.1).
-    let first_peer = pending.1;
+    // current connection has ended (`next_client`) — or, when it comes from
+    // the current peer itself after its handshake, answered at once with a
+    // cookie challenge, and the connection served as soon as the client has
+    // met it (`Link::accepting`); one from any other address is ignored
+    // while a connection is live. Either way a ClientHello alone, being
+    // unauthenticated, cannot end that connection. The per-process ticket
+    // key is shared across them, so the later connections resume the
+    // earlier ones; DTLS 1.3 0-RTT is accepted only from the address the
+    // ticket was issued to (RFC 9147 §5.1).
     let mut link = if naccept > 1 {
-        Link::accepting(socket, first_peer)
+        Link::accepting(socket, peer, cfg.clone())
     } else if with_cid {
-        Link::addressed(socket, first_peer)
+        Link::addressed(socket, peer)
     } else {
         socket
-            .connect(first_peer)
-            .unwrap_or_else(|e| die(format!("UDP connect to peer {first_peer}: {e}")));
+            .connect(peer)
+            .unwrap_or_else(|e| die(format!("UDP connect to peer {peer}: {e}")));
         Link::connected(socket)
     };
-    for i in 0..naccept.max(1) {
+    let mut client = Served::start(cfg, peer, &hello);
+    let mut served = 0;
+    loop {
         if !quiet && naccept > 1 {
-            eprintln!("=== connection {}", i + 1);
+            eprintln!("=== connection {}", served + 1);
         }
-        let (first, peer) = pending;
         if !quiet {
-            eprintln!("accepted handshake start from {peer}");
+            eprintln!("accepted handshake start from {}", client.peer);
         }
-        if i > 0 {
-            link.retarget(peer);
+        let result = run_udp_one(&mut client, &mut link, mtu, quiet, key_update);
+        match &result {
+            Ok(()) => served += 1,
+            // A single-shot server is done either way, and says how it went
+            // by its exit status. One that serves several goes on to the
+            // next client: whoever this was may have been nobody (a
+            // ClientHello is easily forged), and does not count.
+            Err(e) if naccept == 1 => die(e),
+            Err(e) => eprintln!("purecrypto: {e}; waiting for another client"),
         }
-        // Bind the DTLS cookie to the source address we just learned.
-        // Without it a cookie-requiring server refuses to handshake at all
-        // (an address-independent cookie is replayable from any spoofed
-        // source), and with it the cookie becomes a real return-routability
-        // proof.
-        let mut cfg = cfg.clone();
-        cfg.peer_address = peer_addr_bytes(peer);
-        let handoff = run_udp_one(&cfg, &mut link, mtu, quiet, key_update, &first);
-        // The next connection's opening flight: the one handed forward by
-        // this connection, or — if this connection ended cleanly — the next
-        // ClientHello to arrive (bounded), so `-naccept` completes even when
+        if served == naccept {
+            break;
+        }
+        // The next connection: the one that superseded this connection, or
+        // the next to be opened (bounded), so `-naccept` completes even when
         // the client pauses between connections.
-        pending = match handoff {
+        client = match next_client(cfg, &mut link, &mut buf, Duration::from_secs(30)) {
             Some(next) => next,
-            None if i + 1 < naccept => {
-                match recv_client_hello(link.socket(), &mut buf, Duration::from_secs(30)) {
-                    Some(p) => p,
-                    None => break,
-                }
-            }
-            None => break,
+            None => match result {
+                Ok(()) => break,
+                Err(e) => die(e),
+            },
         };
+        link.retarget(client.peer);
+    }
+}
+
+/// Waits for the connection after the one `link` has served; `None` on
+/// timeout.
+fn next_client(cfg: &Config, link: &mut Link, buf: &mut [u8], timeout: Duration) -> Option<Served> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(next) = link.take_handoff() {
+            return Some(next);
+        }
+        let left = deadline.checked_duration_since(Instant::now())?;
+        let (hello, src) = recv_client_hello(link.socket(), buf, left)?;
+        // The last client may have been sent a cookie challenge before its
+        // connection ended; only the engine that made it knows the cookie.
+        if link.has_challenged(src) {
+            link.offer(&hello);
+        } else {
+            return Some(Served::start(cfg, src, &hello));
+        }
     }
 }
 
@@ -797,31 +803,18 @@ fn recv_client_hello(
     }
 }
 
-/// One DTLS connection over `link`, its opening flight in `first_dgram`.
-/// Returns the next connection's ClientHello + source when a reconnecting
-/// client opens it while this one is still running (see `Link::accepting`).
+/// One DTLS connection over `link`, from its handshake to its end. An error
+/// is a handshake that failed.
 fn run_udp_one(
-    cfg: &Config,
+    client: &mut Served,
     link: &mut Link,
     mtu: usize,
     quiet: bool,
     key_update: bool,
-    first_dgram: &[u8],
-) -> Option<(Vec<u8>, SocketAddr)> {
-    let mut conn =
-        Connection::server(cfg).unwrap_or_else(|e| die(format!("server config rejected: {e:?}")));
-    // One clock for the connection's whole life: the engine's timers are
-    // expressed in it (see `dtls_io`).
-    let clock = Clock::start();
-    conn.set_now(clock.now());
-    let _ = conn.feed(first_dgram);
-
-    if !drive_udp_handshake(&mut conn, link, &clock, mtu) {
-        // (Unreachable in practice: a handoff needs a completed handshake —
-        // see `dtls_io::step` — but hand on whatever was held rather than
-        // lose it.)
-        return link.take_handoff();
-    }
+) -> Result<(), String> {
+    let Served { conn, clock, .. } = client;
+    let clock = &*clock;
+    drive_udp_handshake(conn, link, clock, mtu)?;
 
     if !quiet {
         let v_str = match conn.negotiated_version() {
@@ -836,7 +829,7 @@ fn run_udp_one(
                 crate::util::terminal_safe(&String::from_utf8_lossy(p))
             );
         }
-        tlsinfo::report_handshake(&conn, Role::Server);
+        tlsinfo::report_handshake(conn, Role::Server);
     }
     // Accepted 0-RTT is replayable (RFC 8446 §8); echo it like any other
     // input so a client can see it landed.
@@ -846,7 +839,7 @@ fn run_udp_one(
             eprintln!("early data: {} bytes", early.len());
         }
         let _ = conn.send(&early);
-        dtls_io::flush(&mut conn, link);
+        dtls_io::flush(conn, link);
     }
     // `-key_update`: rekey before the first byte of application data
     // (RFC 9147 §8) and ask the client to rekey too.
@@ -854,40 +847,46 @@ fn run_udp_one(
         conn.set_now(clock.now());
         conn.request_key_update()
             .unwrap_or_else(|e| die(format!("KeyUpdate refused: {e:?}")));
-        dtls_io::flush(&mut conn, link);
+        dtls_io::flush(conn, link);
     }
-    drive_udp_echo(&mut conn, link, &clock, mtu, Duration::from_secs(5), quiet);
+    drive_udp_echo(conn, link, clock, mtu, Duration::from_secs(5), quiet);
     if !quiet {
-        tlsinfo::report_session_end(&conn);
+        tlsinfo::report_session_end(conn);
     }
-    link.take_handoff()
+    Ok(())
 }
 
 /// Drives the server handshake, firing the retransmit timer on the
 /// connection's clock (1 s doubling — RFC 6347 §4.2.4.1 / RFC 9147
-/// §5.8.2). `false` when a ClientHello was held back on an accepting link
-/// (a `Step::Handoff`, which `dtls_io::step` only reports once the
-/// handshake is complete — so not before this returns `true`). A
-/// ClientHello from another address is dropped inside `step`.
-fn drive_udp_handshake(conn: &mut Connection, link: &mut Link, clock: &Clock, mtu: usize) -> bool {
+/// §5.8.2). A ClientHello from another address is dropped inside
+/// `dtls_io::step`.
+fn drive_udp_handshake(
+    conn: &mut Connection,
+    link: &mut Link,
+    clock: &Clock,
+    mtu: usize,
+) -> Result<(), String> {
     let mut buf = vec![0u8; mtu.max(1500) + 256];
+    // (The clock of a connection that superseded another has been running
+    // since its client was first challenged.)
+    let deadline = clock.now() + dtls_io::HANDSHAKE_DEADLINE;
     while !conn.is_handshake_complete() {
-        if clock.now() > dtls_io::HANDSHAKE_DEADLINE {
-            die("DTLS handshake deadline exceeded");
+        if clock.now() > deadline {
+            return Err("DTLS handshake deadline exceeded".into());
         }
         // The retransmit timer fires on the engine's own schedule (1 s,
         // doubling: RFC 6347 §4.2.4.1 / RFC 9147 §5.8.2), on the
         // connection's clock; see the matching note in `s_client`.
         match dtls_io::step(conn, link, clock, &mut buf) {
-            Ok(Step::Datagram | Step::Quiet) => {}
-            Ok(Step::Handoff) => return false,
-            Ok(Step::Gone) => die("UDP recv failed: the client is unreachable"),
-            Err(e) => die(format!("DTLS handshake failed: {e:?}")),
+            // (A handoff takes a completed handshake.)
+            Ok(Step::Datagram | Step::Quiet | Step::Handoff) => {}
+            Ok(Step::Gone) => return Err("UDP recv failed: the client is unreachable".into()),
+            Err(e) => return Err(format!("DTLS handshake failed: {e:?}")),
         }
     }
     // The flight that completed the handshake (the final flight, ACKs).
     dtls_io::flush(conn, link);
-    true
+    Ok(())
 }
 
 /// Echoes the application data in `plain`; `false` when the engine
@@ -896,11 +895,20 @@ fn echo(conn: &mut Connection, plain: &[u8]) -> bool {
     plain.is_empty() || conn.send(plain).is_ok()
 }
 
+/// How long one DTLS connection may go on echoing: a sequential server must
+/// get to its next client some day, however much this one has to say.
+const MAX_UDP_ECHO: Duration = Duration::from_secs(600);
+
 /// Echoes application data until the client says goodbye (its close_notify
-/// is answered in kind) or `idle_limit` passes without a datagram; the
-/// session then ends with this side's close_notify (RFC 8446 §6.1 / RFC
-/// 5246 §7.2.1). The engine's retransmit timer (a KeyUpdate in flight) is
-/// fired on the way.
+/// is answered in kind) or `idle_limit` passes without a sign of life from
+/// it, and for [`MAX_UDP_ECHO`] at most; the session then ends with this
+/// side's close_notify (RFC 8446 §6.1 / RFC 5246 §7.2.1). The engine's
+/// retransmit timer (a KeyUpdate in flight) is fired on the way.
+///
+/// A sign of life is something that authenticated. The engine drops
+/// whatever does not without a word, so that a datagram was received is not
+/// one: on an unconnected socket anybody can send those, and would keep the
+/// server in a session whose client is long gone.
 ///
 /// A client that has not been heard from since the handshake is given
 /// longer than `idle_limit`: it may still be inside its handshake — the
@@ -909,12 +917,11 @@ fn echo(conn: &mut Connection, plain: &[u8]) -> bool {
 /// retransmits its Finished on a backoff that outgrows the idle limit. A
 /// close_notify sent into that gap fails its handshake.
 ///
-/// On an accepting link, a ClientHello from this same peer ends this
-/// connection without a close_notify: the client is done with it and has
-/// opened its next one from the same port, which would take the alert for
-/// the new connection's. A ClientHello from any other address is dropped
-/// in `dtls_io::step` and does not touch this connection: its sender is
-/// served once this one ends and `run_udp` waits for the next ClientHello.
+/// On an accepting link, this connection ends without a close_notify when
+/// the same peer has begun its next one, answering a cookie challenge: the
+/// client is done with this connection, and would take the alert for the
+/// new one's. A mere ClientHello, from any address, does not touch it (see
+/// `dtls_io::Link`).
 fn drive_udp_echo(
     conn: &mut Connection,
     link: &mut Link,
@@ -924,10 +931,11 @@ fn drive_udp_echo(
     quiet: bool,
 ) {
     let mut buf = vec![0u8; mtu.max(1500) + 256];
-    let mut last_activity = Instant::now();
+    let start = Instant::now();
+    let mut last_activity = start;
     let mut handed_off = false;
     loop {
-        if conn.received_close_notify() {
+        if conn.received_close_notify() || start.elapsed() > MAX_UDP_ECHO {
             break;
         }
         if last_activity.elapsed() > idle_limit {
@@ -945,9 +953,9 @@ fn drive_udp_echo(
             }
             break;
         }
+        let key_updates = conn.peer_key_updates();
         match dtls_io::step(conn, link, clock, &mut buf) {
             Ok(Step::Datagram) => {
-                last_activity = Instant::now();
                 // The client moved (RFC 9146 §6: an authenticated, newer
                 // record under its connection ID from a new address); the
                 // echo below already goes there.
@@ -959,6 +967,13 @@ fn drive_udp_echo(
                 // (A KeyUpdate reply the engine owed the client went out
                 // in `step`, before any echo under the new key.)
                 let plain = conn.recv().unwrap_or_default();
+                // (With connection IDs the engine says so of any record.)
+                if !plain.is_empty()
+                    || conn.peer_key_updates() != key_updates
+                    || conn.datagram_allows_peer_address_update()
+                {
+                    last_activity = Instant::now();
+                }
                 if !echo(conn, &plain) {
                     break;
                 }
@@ -967,6 +982,9 @@ fn drive_udp_echo(
             Ok(Step::Quiet) => {}
             Ok(Step::Handoff) => {
                 handed_off = true;
+                if !quiet {
+                    eprintln!("the client has begun a new connection");
+                }
                 break;
             }
             Ok(Step::Gone) | Err(_) => break,

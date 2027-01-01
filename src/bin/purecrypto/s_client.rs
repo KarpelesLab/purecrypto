@@ -689,8 +689,15 @@ fn run_udp_for_ticket(
     if !opts.quiet {
         eprintln!("session ticket received");
     }
-    // Say goodbye so the server does not keep the connection around.
+    // Say goodbye so the server does not keep the connection around. The
+    // ticket may overtake the ACK of our Finished, and the engine holds the
+    // close_notify back until that arrives: leaving at once would mean
+    // opening the next connection from this same port beside a live one,
+    // which a server meets with a cookie challenge at best (RFC 9147
+    // §5.11) — and then there is no 0-RTT.
     if conn.close().is_ok() {
+        dtls_io::flush(&mut conn, link);
+        dtls_io::settle(&mut conn, link, &clock, &mut buf, |_, _| {});
         dtls_io::flush(&mut conn, link);
     }
     session

@@ -981,7 +981,12 @@ Behaviour worth knowing:
   fresh port is handled too. DTLS 1.3 0-RTT is accepted only from the
   address the ticket was issued to (RFC 9147 §5.1), so a resumption that
   takes a cookie HelloRetryRequest (or comes from a new address) resumes
-  1-RTT with its early data rejected.
+  1-RTT with its early data rejected. While it serves one client, the DTLS
+  server lets no ClientHello end that session by itself: one from another
+  address waits until the session is over, one from the client's own address
+  must first answer a cookie challenge (RFC 6347 §4.2.8, RFC 9147 §5.11;
+  with `-no_cookie` too). A DTLS handshake that fails does not count
+  towards N.
 - PSK key-exchange modes and external PSKs (TLS 1.3 over TCP; RFC 8446
   §4.2.9 / §4.2.11). `-psk_modes psk_dhe_ke:psk_ke` sets the modes a PSK —
   a resumption ticket or an external one — may be used with, in preference
@@ -1173,9 +1178,11 @@ the servers keep answering a retransmitted client Finished — with the ACK
 on DTLS 1.3, with their final flight on DTLS 1.2 (RFC 6347 §4.2.4) — and,
 while the client has not been heard from since the handshake, put off
 their idle `close_notify` by up to 20 s. (A `close_notify` that reaches a
-peer still in its handshake fails that handshake.) Application data is
-not retransmitted by DTLS: `s_client -resend N` sends the input again, up
-to N more times, each time `-read_timeout` passes without an answer.
+peer still in its handshake fails that handshake.) The server otherwise
+ends a session after 5 s in which nothing from the client authenticated,
+and after 10 minutes in any case. Application data is not retransmitted by
+DTLS: `s_client -resend N` sends the input again, up to N more times, each
+time `-read_timeout` passes without an answer.
 
 Connection IDs (RFC 9146; RFC 9147 §9 on DTLS 1.3) let a server find a
 connection whose 4-tuple changed — a NAT rebinding, a client that moved
