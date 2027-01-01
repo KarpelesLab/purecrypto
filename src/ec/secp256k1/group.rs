@@ -313,10 +313,12 @@ impl Point {
     /// every window costs four doublings (bar the first) and, per term, one
     /// eight-entry masked gather, one masked negation and one unconditional
     /// complete addition. No digit is ever zero, so no add is a no-op.
+    /// The scalars and tables are secret; they are borrowed from the caller,
+    /// which wipes them.
     fn mul_signed<F: FieldBackend, const TERMS: usize>(
         f: &F,
-        v: &[[u64; 4]; TERMS],
-        tables: &[[Point; ODD_TABLE_LEN]; TERMS],
+        v: &[&[u64; 4]; TERMS],
+        tables: &[&[Point; ODD_TABLE_LEN]; TERMS],
         windows: usize,
     ) -> Point {
         let mut acc = Point::identity(f);
@@ -330,8 +332,8 @@ impl Point {
                 acc = Point::double(f, &acc);
             }
             for t in 0..TERMS {
-                let (idx, neg) = signed_window(&v[t], w);
-                let mut e = gather_point(&tables[t], idx);
+                let (idx, neg) = signed_window(v[t], w);
+                let mut e = gather_point(tables[t], idx);
                 e.y = negate_masked(f, &e.y, neg);
                 acc = Point::add(f, &acc, &e);
                 e.zeroize();
@@ -359,15 +361,17 @@ impl Point {
     /// depends on the scalar. This path carries the ECDSA nonce, private
     /// keys, ECDH scalars and every zkp prover's secret multipliers.
     pub(crate) fn mul<F: FieldBackend>(f: &F, scalar: &[u64; 4], point: &Point) -> Point {
-        let (mut v1, mut v2) = glv::glv_prepare(&Fe::from_limbs(*scalar));
+        let mut k = Fe::from_limbs(*scalar);
+        let (mut v1, mut v2) = glv::glv_prepare(&k);
         let mut t1 = Self::odd_multiples(f, point);
         let mut t2 = t1;
         for e in &mut t2 {
             e.x = f.mul(&e.x, &glv::BETA);
         }
-        let acc = Self::mul_signed(f, &[*v1.as_limbs(), *v2.as_limbs()], &[t1, t2], GLV_WINDOWS);
+        let acc = Self::mul_signed(f, &[v1.as_limbs(), v2.as_limbs()], &[&t1, &t2], GLV_WINDOWS);
         // The split halves and the tables of multiples of the input point are
         // as secret as the scalar; wipe them before the frame goes away.
+        k.zeroize();
         v1.zeroize();
         v2.zeroize();
         t1.zeroize();
@@ -397,7 +401,7 @@ impl Point {
         let windows = BITS / 4 + 1;
         let (mut v, even) = half_with_top(scalar, 4 * windows - 1);
         let mut table = Self::odd_multiples(f, point);
-        let acc = Self::mul_signed(f, &[v], &[table], windows);
+        let acc = Self::mul_signed(f, &[&v], &[&table], windows);
         let corrected = Point::add(f, &acc, &Point::negate(f, point));
         let out = Point::select_mask(&acc, &corrected, mask_from_bit(even));
         v.zeroize();

@@ -80,8 +80,10 @@ impl Point {
     /// `v = (k + 2²⁵⁶ − 1)·2⁻¹ mod n` so that `D(v) ≡ k`, then all 64
     /// windows run, each the same work.
     pub(crate) fn mul_comb<F: FieldBackend>(f: &F, scalar: &[u64; 4], table: &CombTable) -> Point {
-        let mut v = glv::comb_prepare(&Fe::from_limbs(*scalar));
+        let mut k = Fe::from_limbs(*scalar);
+        let mut v = glv::comb_prepare(&k);
         let acc = Self::comb_signed(f, v.as_limbs(), table, COMB_WINDOWS);
+        k.zeroize();
         v.zeroize();
         acc
     }

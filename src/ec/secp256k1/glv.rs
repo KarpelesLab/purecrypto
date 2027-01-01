@@ -12,6 +12,7 @@
 
 use super::Scalar;
 use super::field_backend::{Fe, fe_from_hex};
+use crate::zeroize::Zeroize;
 
 /// `β`, a primitive cube root of unity mod `p`: `(x, y) ↦ (β·x, y)` is the
 /// endomorphism acting as multiplication by [`LAMBDA`].
@@ -52,8 +53,9 @@ const COMB_OFFSET: Fe =
     fe_from_hex("00000000000000000000000000000000a2a8918ca85bafe22016d0b997e4df5f");
 
 /// `round(k·g / 2³⁸⁴)` for 256-bit `k` and `g`. Constant time: fixed loops,
-/// no data-dependent control flow.
-fn mul_shift_384(k: &Fe, g: &Fe) -> Fe {
+/// no data-dependent control flow. `SECRET` wipes the product, which
+/// determines `k` (see [`split_residues`]).
+fn mul_shift_384<const SECRET: bool>(k: &Fe, g: &Fe) -> Fe {
     let (k, g) = (k.as_limbs(), g.as_limbs());
     let mut t = [0u64; 8];
     for i in 0..4 {
@@ -69,19 +71,36 @@ fn mul_shift_384(k: &Fe, g: &Fe) -> Fe {
     // < 2¹²⁸ since g < 2²⁵⁶ and k < 2²⁵⁶).
     let round = t[5] >> 63;
     let (lo, c) = t[6].overflowing_add(round);
-    Fe::from_limbs([lo, t[7] + c as u64, 0, 0])
+    let out = Fe::from_limbs([lo, t[7] + c as u64, 0, 0]);
+    if SECRET {
+        t.zeroize();
+    }
+    out
 }
 
 /// GLV split of `k < n` as residues: returns `(k₁, k₂)` with
 /// `k ≡ k₁ + k₂·λ (mod n)` where each residue is the image of a signed
 /// integer of magnitude below `2¹²⁸` (i.e. `kᵢ < 2¹²⁸` or `kᵢ > n − 2¹²⁸`).
 /// **Constant time** in `k`: a fixed sequence of modular operations.
-pub(super) fn split_residues(k: &Fe) -> (Fe, Fe) {
+///
+/// Every intermediate determines `k` (or half of it) by public arithmetic.
+/// `SECRET` wipes them, for the scalars of the constant-time ladder; the
+/// verifier splits public scalars and skips the wipes. The caller wipes the
+/// halves.
+pub(super) fn split_residues<const SECRET: bool>(k: &Fe) -> (Fe, Fe) {
     let m = &Scalar::MODULUS;
-    let c1 = mul_shift_384(k, &G1);
-    let c2 = mul_shift_384(k, &G2);
-    let k2 = m.add_mod(&m.mul_mod(&c1, &MINUS_B1), &m.mul_mod(&c2, &MINUS_B2));
-    let k1 = m.sub_mod(k, &m.mul_mod(&k2, &LAMBDA));
+    let mut c1 = mul_shift_384::<SECRET>(k, &G1);
+    let mut c2 = mul_shift_384::<SECRET>(k, &G2);
+    let mut c1b1 = m.mul_mod(&c1, &MINUS_B1);
+    let mut c2b2 = m.mul_mod(&c2, &MINUS_B2);
+    let k2 = m.add_mod(&c1b1, &c2b2);
+    let mut k2l = m.mul_mod(&k2, &LAMBDA);
+    let k1 = m.sub_mod(k, &k2l);
+    if SECRET {
+        for v in [&mut c1, &mut c2, &mut c1b1, &mut c2b2, &mut k2l] {
+            v.zeroize();
+        }
+    }
     (k1, k2)
 }
 
@@ -94,21 +113,31 @@ pub(super) fn split_residues(k: &Fe) -> (Fe, Fe) {
 /// `D(v₁) + D(v₂)·λ = 2q + (2¹²⁹ + 1 − 2¹³²)(1 + λ)`, so the scalar to split
 /// is `q = k·2⁻¹ + (2¹³² − 2¹²⁹ − 1)·2⁻¹·(1 + λ)`. The offset keeps every
 /// half non-negative without a sign-dependent negation.
-/// **Constant time** in `k`.
+/// **Constant time** in `k`, a secret: every intermediate is wiped, and the
+/// caller wipes the result.
 pub(super) fn glv_prepare(k: &Fe) -> (Fe, Fe) {
     let m = &Scalar::MODULUS;
-    let q = m.add_mod(&m.mul_mod(k, &INV2), &GLV_OFFSET);
-    let (s1, s2) = split_residues(&q);
-    (m.add_mod(&s1, &TWO_128), m.add_mod(&s2, &TWO_128))
+    let mut half = m.mul_mod(k, &INV2);
+    let mut q = m.add_mod(&half, &GLV_OFFSET);
+    let (mut s1, mut s2) = split_residues::<true>(&q);
+    let out = (m.add_mod(&s1, &TWO_128), m.add_mod(&s2, &TWO_128));
+    for v in [&mut half, &mut q, &mut s1, &mut s2] {
+        v.zeroize();
+    }
+    out
 }
 
 /// Prepares `k < n` for the 64-window signed-digit comb: returns `v < n`
 /// with `k ≡ D(v) = 2v + 1 − 2²⁵⁶ (mod n)`, i.e. `v = (k + 2²⁵⁶ − 1)·2⁻¹`.
-/// **Constant time** in `k`.
+/// **Constant time** in `k`, a secret: the intermediate is wiped, and the
+/// caller wipes the result.
 #[cfg(feature = "secp256k1-table")]
 pub(super) fn comb_prepare(k: &Fe) -> Fe {
     let m = &Scalar::MODULUS;
-    m.add_mod(&m.mul_mod(k, &INV2), &COMB_OFFSET)
+    let mut half = m.mul_mod(k, &INV2);
+    let v = m.add_mod(&half, &COMB_OFFSET);
+    half.zeroize();
+    v
 }
 
 #[cfg(test)]

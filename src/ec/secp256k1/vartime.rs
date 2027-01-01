@@ -40,7 +40,7 @@ fn half_order() -> Fe {
 /// **Variable time** (public scalars only): the sign normalisation of the
 /// constant-time [`split_residues`] branches.
 fn split_lambda(k: &Fe) -> [(Fe, bool); 2] {
-    let (k1, k2) = split_residues(k);
+    let (k1, k2) = split_residues::<false>(k);
     let half = half_order();
     [k1, k2].map(|v| {
         if bool::from(half.ct_lt(&v)) {
