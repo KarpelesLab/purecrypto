@@ -5,7 +5,7 @@
  * data both directions, and closes.
  *
  * Build:
- *   cargo rustc --release --features ffi --crate-type staticlib
+ *   cargo rustc --lib --release --features ffi --crate-type staticlib
  *   cc tests/ffi_tls_smoke.c -I include target/release/libpurecrypto.a \
  *      -lpthread -ldl -lm -o /tmp/ffi_tls_smoke && /tmp/ffi_tls_smoke
  */
@@ -206,6 +206,35 @@ int main(void) {
   if (rc != PC_OK) return fail("pc_tls_recv client");
   if (app_len != sizeof(hi) - 1 || memcmp(app, hi, app_len) != 0)
     return fail("client received wrong app data");
+
+  /* A new send can follow a size query before the retry. The two wire
+   * chunks and the two plaintext chunks must remain in their original order.
+   * Repeat after recycling both engine buffers. */
+  for (int i = 0; i < 3; i++) {
+    if (pc_tls_send(client, hello, sizeof(hello) - 1) != PC_OK) return fail("queue first");
+    size_t need = 0;
+    if (pc_tls_pop(client, NULL, &need) != PC_BUFFER_TOO_SMALL || !need || need > sizeof(buf))
+      return fail("query first wire chunk");
+    if (pc_tls_send(client, hi, sizeof(hi) - 1) != PC_OK) return fail("queue second");
+    n = need;
+    if (pc_tls_pop(client, buf, &n) != PC_OK || n != need ||
+        pc_tls_feed(server, buf, n, NULL) != PC_OK) return fail("retry first wire chunk");
+
+    app_len = 1;
+    if (pc_tls_recv(server, app, &app_len) != PC_BUFFER_TOO_SMALL || app_len != sizeof(hello) - 1)
+      return fail("query first message");
+    n = sizeof(buf);
+    if (pc_tls_pop(client, buf, &n) != PC_OK || n == 0 ||
+        pc_tls_feed(server, buf, n, NULL) != PC_OK) return fail("deliver second wire chunk");
+    if (pc_tls_recv(server, app, &app_len) != PC_OK || app_len != sizeof(hello) - 1 ||
+        memcmp(app, hello, app_len) != 0) return fail("retry first message");
+    app_len = sizeof(app);
+    if (pc_tls_recv(server, app, &app_len) != PC_OK || app_len != sizeof(hi) - 1 ||
+        memcmp(app, hi, app_len) != 0) return fail("deliver second message");
+    app_len = sizeof(app);
+    if (pc_tls_recv(server, app, &app_len) != PC_OK || app_len != 0)
+      return fail("empty receive queue");
+  }
 
   /* 10. ALPN was not configured; expect an empty selected protocol. */
   uint8_t alpn[64];

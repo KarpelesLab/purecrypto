@@ -1151,7 +1151,7 @@ impl Connection {
     /// Live plaintext and wire queues of the selected stream engine. A
     /// deferred server has neither before it resolves the ClientHello.
     /// DTLS has datagram boundaries and must use its own drain operations.
-    pub(super) fn stream_buffers(&mut self) -> Option<(&mut Vec<u8>, &mut Vec<u8>)> {
+    pub(crate) fn stream_buffers(&mut self) -> Option<(&mut Vec<u8>, &mut Vec<u8>)> {
         Some(match &mut self.inner {
             Engine::ClientTls13(c) => c.stream_buffers(),
             Engine::ClientTls12(c) => c.stream_buffers(),

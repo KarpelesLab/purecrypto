@@ -1034,6 +1034,18 @@ pub unsafe extern "C" fn pc_tls_feed(
     })
 }
 
+/// Return a drained stream allocation to the engine after delivery. A
+/// size query may have been followed by another send or feed before the
+/// retry, so the live queue may already contain newer data. Avoid pinning
+/// a large one-off batch for the lifetime of the connection.
+fn recycle_stream_buffer(queue: &mut Vec<u8>, mut drained: Vec<u8>) {
+    if queue.is_empty() && drained.capacity() > queue.capacity() && drained.capacity() <= 64 * 1024
+    {
+        drained.clear();
+        *queue = drained;
+    }
+}
+
 /// Pop the next chunk of wire bytes the engine wants to send to the peer.
 /// For DTLS the output is one datagram (the caller MUST send it whole). For
 /// TLS it is any number of records; the caller may chunk it freely on the
@@ -1067,7 +1079,11 @@ pub unsafe extern "C" fn pc_tls_pop(
         // Keep an undelivered chunk for the next call; an empty one
         // (nothing was popped) must not be stashed, or the next call would
         // report 0 bytes once before serving what the engine has by then.
-        if st != PcStatus::Ok && !bytes.is_empty() {
+        if st == PcStatus::Ok {
+            if let Some((_, wire)) = handle.inner.stream_buffers() {
+                recycle_stream_buffer(wire, bytes);
+            }
+        } else if !bytes.is_empty() {
             handle.pending_pop = Some(bytes);
         }
         st
@@ -1155,7 +1171,7 @@ pub unsafe extern "C" fn pc_tls_recv(
         };
         let st = unsafe { out_write(&bytes, app_out, out_len) };
         if st == PcStatus::Ok {
-            // Delivered: scrub our copy of the plaintext before dropping it.
+            // Delivered: scrub plaintext before reusing or freeing the allocation.
             wipe_vec(&mut bytes);
             // Nothing pending and the peer has said goodbye: report the
             // TLS-level EOF so the caller can tell it apart from a bare
@@ -1163,7 +1179,10 @@ pub unsafe extern "C" fn pc_tls_recv(
             if bytes.is_empty() && handle.inner.received_close_notify() {
                 return PcStatus::Closed;
             }
-        } else {
+            if let Some((plain, _)) = handle.inner.stream_buffers() {
+                recycle_stream_buffer(plain, bytes);
+            }
+        } else if !bytes.is_empty() {
             handle.pending_recv = Some(bytes);
         }
         st

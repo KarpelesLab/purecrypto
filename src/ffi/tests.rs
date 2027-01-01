@@ -1526,6 +1526,12 @@ fn tls_pop_and_recv_too_small_are_non_destructive() {
     assert_eq!(unsafe { tls::pc_tls_is_handshake_complete(client) }, 1);
     assert_eq!(unsafe { tls::pc_tls_is_handshake_complete(server) }, 1);
 
+    // An invalid query while empty must not delay the next delivery.
+    assert_eq!(
+        unsafe { tls::pc_tls_recv(client, core::ptr::null_mut(), core::ptr::null_mut()) },
+        PcStatus::NullPointer
+    );
+
     // Server -> client application data.
     let msg = b"pop/recv must not eat plaintext";
     let st = unsafe { tls::pc_tls_send(server, msg.as_ptr(), msg.len()) };

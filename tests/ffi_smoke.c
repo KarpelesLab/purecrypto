@@ -2,7 +2,7 @@
  * Smoke test for the purecrypto C ABI. Links against libpurecrypto and exercises
  * a representative slice of the API. Build & run, e.g.:
  *
- *   cargo rustc --release --features ffi --crate-type staticlib
+ *   cargo rustc --lib --release --features ffi --crate-type staticlib
  *   cc tests/ffi_smoke.c -I include -L target/release -lpurecrypto \
  *      -lpthread -ldl -lm -o /tmp/ffi_smoke && /tmp/ffi_smoke
  *

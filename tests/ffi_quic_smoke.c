@@ -7,7 +7,7 @@
  * and tears down.
  *
  * Build:
- *   cargo rustc --release --features ffi --crate-type staticlib
+ *   cargo rustc --lib --release --features ffi --crate-type staticlib
  *   cc tests/ffi_quic_smoke.c -I include target/release/libpurecrypto.a \
  *      -lpthread -ldl -lm -o /tmp/ffi_quic_smoke && /tmp/ffi_quic_smoke
  */
