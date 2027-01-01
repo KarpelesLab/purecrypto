@@ -224,6 +224,13 @@ pub struct QuicConfig {
     /// falls back to the RFC 9000 §8.1 3× anti-amplification limit. A
     /// deployment that relies on Retry must make sure the clock is set.
     ///
+    /// **Requires the client's address.** A token is bound to it, so a
+    /// connection that was not told where its datagrams come from
+    /// ([`QuicConnection::feed_datagram_from`] or
+    /// [`QuicConnection::set_peer_addr`]) can neither issue nor check one.
+    /// Once the clock is set such a connection drops every Initial: nothing
+    /// is processed for an address that could not be validated.
+    ///
     /// Ignored on the client side.
     pub require_retry: bool,
     /// Server-only — HMAC-SHA256 key used to authenticate the stateless
@@ -1639,7 +1646,8 @@ impl QuicConnection {
     /// Records the peer's UDP address. Mandatory for the server-side
     /// stateless-retry path: the retry token is HMAC'd over this address,
     /// so the server must observe it before processing the first Initial
-    /// (or before deciding whether to send a Retry).
+    /// (or before deciding whether to send a Retry). While it is unknown a
+    /// server that requires a Retry drops every Initial it is fed.
     ///
     /// The client may also set this (purely informational on the client
     /// side; retry-token enforcement is server-only).
@@ -1985,6 +1993,9 @@ impl QuicConnection {
     /// * If the inbound Initial has a token, validate it; on success,
     ///   mark address validated and let normal processing continue. On
     ///   failure, drop the datagram silently.
+    /// * If the peer's address is unknown → drop the datagram: no token can
+    ///   be minted or checked, and the Initial must not be processed as if
+    ///   Retry were not required.
     /// * If the datagram carries no Initial → continue normally (Retry only
     ///   applies to fresh Initials).
     ///
@@ -2031,6 +2042,15 @@ impl QuicConnection {
             return Ok(None);
         }
 
+        // The token binds the client's address, so without one there is no
+        // Retry to send and no token to check. The requirement stands all
+        // the same: fail closed and drop the Initial. It used to be processed
+        // as if Retry were off, which let a host that forgot to supply the
+        // address run full handshakes for spoofed sources.
+        let Some(peer_addr) = self.peer_addr else {
+            return Ok(Some(datagram.len()));
+        };
+
         if hdr.token.is_empty() {
             // G-1 hardening: if we've already sent a Retry to this
             // 4-tuple, any subsequent tokenless Initial is either a
@@ -2050,16 +2070,6 @@ impl QuicConnection {
                 return Ok(Some(datagram.len()));
             }
             // First Initial — emit Retry.
-            let peer_addr = match self.peer_addr {
-                Some(a) => a,
-                None => {
-                    // No address known → we can't mint a binding token.
-                    // Phase 7 tests use loopback; loopback callers set the
-                    // address before the first feed. Production callers
-                    // that don't supply an address opt out of Retry.
-                    return Ok(None);
-                }
-            };
             let addr_bytes = encode_retry_addr(&peer_addr);
             let odcid_bytes = hdr.dcid.to_vec();
 
@@ -2113,10 +2123,6 @@ impl QuicConnection {
         }
 
         // Token present — validate.
-        let peer_addr = match self.peer_addr {
-            Some(a) => a,
-            None => return Ok(None),
-        };
         let addr_bytes = encode_retry_addr(&peer_addr);
         match crate::quic::retry::validate(secret.as_bytes(), &addr_bytes, hdr.token, self.now_secs)
         {
@@ -12628,6 +12634,41 @@ mod tests {
             s.pop_datagram().is_empty(),
             "sub-1200-byte Initial must draw no response at all"
         );
+    }
+
+    /// RFC 9000 §8.1.2 — a Retry token is bound to the client's address. A
+    /// server that requires one but was never told the address used to skip
+    /// the Retry and run the handshake, exactly as if the option were off.
+    /// It must process no Initial at all, with or without a token.
+    #[test]
+    fn required_retry_without_a_peer_address_drops_the_initial() {
+        let secret = [0x5cu8; 32];
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433);
+        let (mut c, mut s) = retry_loopback_pair(secret);
+        s.set_now_secs(1_700_000_000);
+        let first = c.pop_datagram();
+        let untouched = |s: &mut QuicConnection| {
+            s.pop_datagram().is_empty() && !s.initial_keys_installed && !s.active_path.validated
+        };
+        s.feed_datagram(&first).expect("dropped, not fatal");
+        assert!(untouched(&mut s), "no handshake for an unknown address");
+        assert!(!s.retry_sent, "and no Retry bound to nothing");
+
+        // Same for a token-bearing Initial: a twin that knows the address
+        // issues the Retry; this one still cannot check what comes back.
+        let (_, mut twin) = retry_loopback_pair(secret);
+        twin.set_now_secs(1_700_000_000);
+        twin.feed_datagram_from(addr, &first).expect("feed");
+        c.feed_datagram(&twin.pop_datagram()).expect("client feed");
+        assert!(c.retry_processed);
+        let retried = c.pop_datagram();
+        s.feed_datagram(&retried).expect("dropped, not fatal");
+        assert!(untouched(&mut s));
+
+        // Once the address is known the same datagrams work.
+        s.feed_datagram_from(addr, &retried).expect("feed");
+        assert!(s.active_path.validated && s.initial_keys_installed);
+        assert!(!s.pop_datagram().is_empty(), "the handshake proceeds");
     }
 
     /// H-1 (companion) — a full-size Initial still gets its Retry, and the
