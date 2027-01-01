@@ -960,7 +960,13 @@ impl SendStream {
     /// A FIN that was not sent yet is abandoned with the data: the stream
     /// now ends at the RESET_STREAM's final size. A queued
     /// STREAM_DATA_BLOCKED is dropped too (RFC 9000 §3.3).
-    pub(crate) fn enter_reset(&mut self, code: u64) {
+    ///
+    /// Returns how many of the dropped bytes had never been put into a
+    /// frame. They are not part of the final size, so the caller takes them
+    /// off what the stream was charged at the connection level (§4.5).
+    pub(crate) fn enter_reset(&mut self, code: u64) -> u64 {
+        let buffered_end = self.write_off + self.write_buf.len() as u64;
+        let unsent = buffered_end.saturating_sub(self.sent_offset);
         self.release_buffers();
         if !self.fin_sent {
             self.fin_offset = None;
@@ -969,6 +975,7 @@ impl SendStream {
         self.reset_code = Some(code);
         self.reset_pending = true;
         self.state = SendState::ResetSent;
+        unsent
     }
 }
 

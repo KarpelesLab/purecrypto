@@ -593,8 +593,9 @@ pub(crate) struct Streams {
     /// Connection-level send credit ceiling — the peer's MAX_DATA.
     pub(crate) conn_send_max: u64,
     /// Bytes that have ever been counted toward the peer's MAX_DATA
-    /// (sum of new bytes carved into STREAM frames). Retransmissions
-    /// don't bump this; per RFC 9000 §4.1.2 only new bytes count.
+    /// (sum of new bytes accepted for STREAM frames, less those a reset
+    /// kept from ever being sent). Retransmissions don't bump this; per
+    /// RFC 9000 §4.1.2 only new bytes count.
     pub(crate) conn_send_used: u64,
     /// Connection-level receive limit we have promised the peer.
     pub(crate) conn_recv_max: u64,
@@ -1011,7 +1012,8 @@ impl Streams {
         }
         let stream = self.map.get_mut(&id.0).ok_or(Error::InappropriateState)?;
         let send = stream.send.as_mut().ok_or(Error::InappropriateState)?;
-        send.enter_reset(app_error);
+        let unsent = send.enter_reset(app_error);
+        self.conn_send_used = self.conn_send_used.saturating_sub(unsent);
         self.enqueue_ready(id.0);
         Ok(())
     }
@@ -1284,7 +1286,8 @@ impl Streams {
         // RFC 9000 §19.5: receiving STOP_SENDING for a receive-only stream
         // is a STREAM_STATE_ERROR.
         let send = stream.send.as_mut().ok_or(StreamError::StreamState)?;
-        send.enter_reset(app_error);
+        let unsent = send.enter_reset(app_error);
+        self.conn_send_used = self.conn_send_used.saturating_sub(unsent);
         self.enqueue_ready(id);
         Ok(())
     }
@@ -3006,6 +3009,44 @@ mod tests {
             s.on_control_acked(ControlHint::ResetStream { id: 0 });
             assert!(s.map.is_empty(), "reset stream not retired");
             assert_eq!(s.peer_bidi_closed, 1);
+        }
+    }
+
+    /// `write` charges the connection-level send credit for what it
+    /// accepts, but a reset stream only ever uses its final size, i.e. what
+    /// was put into frames (RFC 9000 §4.5). The credit of the rest used to
+    /// be lost: a peer cancelling responses with STOP_SENDING would bring
+    /// the whole connection's sending to a stop.
+    #[test]
+    fn resetting_a_stream_returns_the_credit_of_unsent_data() {
+        for by_peer in [true, false] {
+            let our = params_with(1 << 16, 1 << 20, 100);
+            let peer = params_with(1 << 16, 100_000, 100);
+            let mut s = Streams::new(Role::Server, &our, &peer);
+            let mut sent = 0;
+            for id in (0..40).step_by(4) {
+                s.on_stream(id, 0, true, b"get").expect("request");
+                let n = s.write(StreamId(id), &[0u8; 50_000]).expect("write");
+                assert_eq!(n, 50_000, "stream {id}: credit lost");
+                let Some(PoppedFrame::Stream { len, .. }) = s.pop_frame(1000) else {
+                    panic!("response data")
+                };
+                sent += len;
+                for _ in 0..2 {
+                    if by_peer {
+                        s.on_stop_sending(id, 7).expect("stop sending");
+                    } else {
+                        s.reset(StreamId(id), 7).expect("reset");
+                    }
+                }
+                let frames = pop_all(&mut s);
+                assert!(
+                    matches!(frames[..], [PoppedFrame::ResetStream { final_size, .. }]
+                        if final_size == len),
+                    "{frames:?}"
+                );
+                assert_eq!(s.conn_send_used, sent, "the sum of the final sizes");
+            }
         }
     }
 
