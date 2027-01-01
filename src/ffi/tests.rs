@@ -3958,28 +3958,33 @@ fn csr_analyze_reports_names_and_refuses_undecodable_requests() {
         }])
     };
     let other_name = encode_sequence(&encode_tlv(0xa0, &oid_tlv(&[1, 2, 3, 4])));
-    for (attributes, expected) in [
+    for (attributes, expected, signature) in [
         (
             raw(oid::SUBJECT_ALT_NAME, &[0x30, 0x00]),
             PcStatus::BadEncoding,
+            PcStatus::Ok,
         ),
         (
             raw(oid::SUBJECT_ALT_NAME, &other_name),
             PcStatus::Unsupported,
+            PcStatus::Ok,
         ),
         // cA FALSE spelled out, pathLen without cA, trailing bytes, a
         // pathLen past 32 bits.
         (
             raw(oid::BASIC_CONSTRAINTS, &[0x30, 3, 1, 1, 0]),
             PcStatus::BadEncoding,
+            PcStatus::Ok,
         ),
         (
             raw(oid::BASIC_CONSTRAINTS, &[0x30, 3, 2, 1, 0]),
             PcStatus::BadEncoding,
+            PcStatus::Ok,
         ),
         (
             raw(oid::BASIC_CONSTRAINTS, &[0x30, 0, 5, 0]),
             PcStatus::BadEncoding,
+            PcStatus::Ok,
         ),
         (
             raw(
@@ -3987,18 +3992,18 @@ fn csr_analyze_reports_names_and_refuses_undecodable_requests() {
                 &[0x30, 10, 1, 1, 0xff, 2, 5, 1, 0, 0, 0, 0],
             ),
             PcStatus::BadEncoding,
+            PcStatus::Ok,
         ),
         (
             attribute(oid::EXTENSION_REQUEST, &[5, 0]),
             PcStatus::BadEncoding,
+            // The request's own attribute is malformed, so verifying it
+            // refuses it as well.
+            PcStatus::Verification,
         ),
     ] {
         let (verified, _, st, _) = inspect(&request(&plain, &attributes));
-        assert_eq!(
-            (verified, st),
-            (PcStatus::Ok, expected),
-            "{attributes:02x?}"
-        );
+        assert_eq!((verified, st), (signature, expected), "{attributes:02x?}");
     }
 
     let mut len = 7usize;

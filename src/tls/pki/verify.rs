@@ -7160,6 +7160,8 @@ mod tests {
             ("https://example.com", Name("example.com")),
             ("https://example.com/p", Name("example.com")),
             ("https://example.com?x", Name("example.com")),
+            // An underscore is an ordinary host byte to every URI parser.
+            ("https://ex_ample.com/", Name("ex_ample.com")),
             ("https://example.com#x", Name("example.com")),
             ("ldap://Example.COM.:389/dc=x", Name("Example.COM.")),
             ("https://u:p@example.com:/", Name("example.com")),
@@ -7183,7 +7185,6 @@ mod tests {
             ("https://u@/", Unclear),
             ("https://.example.com/", Unclear),
             ("https://example.com../", Unclear),
-            ("https://ex_ample.com/", Unclear),
             ("https://example.com%2f/", Unclear),
             ("https://example.com\\/", Unclear),
             // Userinfo, port and bracket tricks.
