@@ -442,8 +442,14 @@ For a custom router, register the imported connection's `local_cids()`
 immediately. Refresh that set after `pop_datagram()` **before sending** its
 output, and after `feed_datagram()` processes retirements. Remove an old
 route only when its ID disappears from the iterator. `QuicServer` updates
-its own routing table automatically. Another rotation can start once all
-IDs from the previous generation have retired.
+its own routing table automatically.
+
+`retiring_local_cids()` lists the subset still awaiting retirement. A second
+import during that overlap preserves the list. Keep routing every ID in
+`local_cids()`, since both generations may now have foreign prefixes. Once
+the retiring set is empty and the connection is stable, request the next
+rotation. A request made before the previous rotation finishes returns
+`Error::InappropriateState` without scheduling a third generation.
 
 ### Signature algorithms
 

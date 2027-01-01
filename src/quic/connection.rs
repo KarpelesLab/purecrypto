@@ -4232,6 +4232,24 @@ impl QuicConnection {
             .flat_map(|pool| pool.entries.values().map(|entry| entry.cid.as_slice()))
     }
 
+    /// Old local IDs still awaiting peer retirement, in sequence order.
+    ///
+    /// This subset of [`Self::local_cids`] becomes visible immediately after
+    /// [`Self::rotate_local_cids`], even before the first announcement leaves.
+    /// Each ID remains routable until its RETIRE_CONNECTION_ID is processed.
+    /// The set also survives [`Self::export_established`] and reimport.
+    ///
+    /// A router using generation prefixes can track the remaining old routes
+    /// here. Always register *all* live IDs from [`Self::local_cids`] on import:
+    /// the active generation may also belong to an earlier process.
+    pub fn retiring_local_cids(&self) -> impl Iterator<Item = &[u8]> {
+        self.cid_local.iter().flat_map(|pool| {
+            pool.entries
+                .range(..pool.retire_prior_to)
+                .map(|(_, entry)| entry.cid.as_slice())
+        })
+    }
+
     /// Owned keys for the server's routing table.
     pub(crate) fn local_cid_snapshot(&self) -> Vec<ConnectionId> {
         self.cid_local
@@ -4244,7 +4262,8 @@ impl QuicConnection {
     /// (RFC 9000 §5.1.2). The next available 1-RTT packets advertise a fresh
     /// batch from the configured generator, up to the peer's active ID limit
     /// and this implementation's cap of eight. Keep routing every ID returned
-    /// by [`Self::local_cids`] until the peer retires it.
+    /// by [`Self::local_cids`] until the peer retires it. Poll
+    /// [`Self::retiring_local_cids`] to follow the outstanding retirements.
     ///
     /// Call this after [`Self::import_established`] to move the peer onto IDs
     /// issued by the new process. [`Self::switch_connection_id`] changes the
@@ -13524,6 +13543,45 @@ mod tests {
         s.feed_datagram(&c.pop_datagram()).unwrap();
         assert_eq!(s.recv_datagram().as_deref(), Some(&b"new"[..]));
         s.rotate_local_cids().expect("previous batch retired");
+    }
+
+    #[test]
+    fn rotate_local_cids_tracks_individual_retirements_across_varint_widths() {
+        let addr = ip4(192, 0, 2, 1, 443);
+        let (mut c, mut s) = migration_pair(addr);
+        quiesce(&mut c, &mut s, addr);
+        // Cross the single-byte varint boundary for both the sequence
+        // number and the Retire Prior To field on a long-lived connection.
+        for first in (2..=68).step_by(2) {
+            let old = s.local_cid_snapshot();
+            assert_eq!(old.len(), 2);
+            assert!(s.retiring_local_cids().next().is_none());
+            s.rotate_local_cids().unwrap();
+            assert!(
+                s.retiring_local_cids()
+                    .eq(old.iter().map(ConnectionId::as_slice))
+            );
+            c.feed_datagram(&s.pop_datagram()).unwrap();
+            let peer = c.cid_remote.as_mut().unwrap();
+            assert_eq!(peer.retire_prior_to, first);
+            assert_eq!(peer.pending_retire.len(), 2);
+
+            // Deliver the two retirements in different packets.
+            let last = peer.pending_retire.pop().unwrap();
+            let remaining = old[(last - (first - 2)) as usize];
+            quiesce(&mut c, &mut s, addr);
+            assert!(s.retiring_local_cids().eq([remaining.as_slice()]));
+            assert_eq!(s.local_cids().count(), 3);
+            assert_eq!(s.rotate_local_cids(), Err(Error::InappropriateState));
+            c.cid_remote.as_mut().unwrap().pending_retire.push(last);
+            quiesce(&mut c, &mut s, addr);
+            assert!(s.retiring_local_cids().next().is_none());
+            assert_eq!(s.local_cids().count(), 2);
+            assert!(
+                s.local_cids()
+                    .all(|id| old.iter().all(|prior| prior.as_slice() != id))
+            );
+        }
     }
 
     #[test]

@@ -1704,7 +1704,14 @@ mod tests {
         let mut second = restore(export_when_quiescent(&mut c, &mut first, addr), b'B');
         assert!(second.local_cids().eq(first.local_cids()));
         drop(first);
+        let imported = second.local_cid_snapshot();
+        assert!(second.retiring_local_cids().next().is_none());
         second.rotate_local_cids().unwrap();
+        assert!(
+            second
+                .retiring_local_cids()
+                .eq(imported.iter().map(ConnectionId::as_slice))
+        );
         assert_eq!(
             second.export_established().unwrap_err(),
             Error::InappropriateState
@@ -1721,12 +1728,18 @@ mod tests {
         assert_eq!(retires.len(), 2);
         let mut third = restore(export_when_quiescent(&mut c, &mut second, addr), b'C');
         assert!(third.local_cids().eq(second.local_cids()));
+        assert!(
+            third
+                .retiring_local_cids()
+                .eq(imported.iter().map(ConnectionId::as_slice))
+        );
         drop(second);
         assert_eq!(third.rotate_local_cids(), Err(Error::InappropriateState));
         c.cid_remote.as_mut().unwrap().pending_retire = retires;
         quiesce(&mut c, &mut third, addr);
         assert_eq!(third.local_cids().count(), 2);
         assert!(third.local_cids().all(|cid| cid[0] == b'B'));
+        assert!(third.retiring_local_cids().next().is_none());
         third.rotate_local_cids().unwrap();
         quiesce(&mut c, &mut third, addr);
         assert_eq!(c.cid_remote.as_ref().unwrap().retire_prior_to, 4);
