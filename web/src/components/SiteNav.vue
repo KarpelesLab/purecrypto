@@ -9,7 +9,7 @@ import { state } from '../store.js';
         <span class="mark" aria-hidden="true"></span>
         <span class="brand-name mono">purecrypto</span>
       </a>
-      <nav class="links">
+      <nav class="links" aria-label="Page sections">
         <a href="#capabilities">Capabilities</a>
         <a href="#demos">Live demos</a>
         <a href="#tools">Tools</a>

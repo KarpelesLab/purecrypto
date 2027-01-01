@@ -44,8 +44,8 @@ onBeforeUnmount(() => key.value && key.value.free());
     <template #badge><span class="tag pq">post-quantum</span></template>
 
     <div>
-      <label>Message</label>
-      <textarea v-model="message" rows="2" spellcheck="false"></textarea>
+      <label for="mldsa-message">ML-DSA message</label>
+      <textarea id="mldsa-message" v-model="message" rows="2" spellcheck="false"></textarea>
     </div>
 
     <div class="stat-row">
@@ -77,7 +77,7 @@ onBeforeUnmount(() => key.value && key.value.free());
     </div>
 
     <div class="verify-row">
-      <div class="verdict" :class="verified === false ? 'bad' : verified ? 'ok' : ''">
+      <div role="status" class="verdict" :class="verified === false ? 'bad' : verified ? 'ok' : ''">
         <span v-if="verified === true">✓ signature valid for this message</span>
         <span v-else-if="verified === false">✗ invalid — message changed since signing</span>
         <span v-else>—</span>

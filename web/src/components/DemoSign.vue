@@ -52,7 +52,7 @@ onBeforeUnmount(() => key.value && key.value.free());
           </button>
         </div>
         <pre v-if="showSecret" class="hex secret">{{ privatePem.trim() }}</pre>
-        <pre v-else class="hex secret redacted">{{ '••••• PKCS#8 private key hidden •••••' }}</pre>
+        <pre v-else class="hex secret">{{ '••••• PKCS#8 private key hidden •••••' }}</pre>
       </div>
       <div class="pem">
         <div class="pem-head"><span class="tag public">public key</span></div>
@@ -61,8 +61,8 @@ onBeforeUnmount(() => key.value && key.value.free());
     </div>
 
     <div>
-      <label>Message</label>
-      <textarea v-model="message" rows="2" spellcheck="false"></textarea>
+      <label for="ed25519-message">Ed25519 message</label>
+      <textarea id="ed25519-message" v-model="message" rows="2" spellcheck="false"></textarea>
     </div>
 
     <div class="sig-row">
@@ -71,7 +71,7 @@ onBeforeUnmount(() => key.value && key.value.free());
     </div>
 
     <div class="verify-row">
-      <div class="verdict" :class="verified === false ? 'bad' : verified ? 'ok' : ''">
+      <div role="status" class="verdict" :class="verified === false ? 'bad' : verified ? 'ok' : ''">
         <span v-if="verified === true">✓ signature valid for this message</span>
         <span v-else-if="verified === false">✗ invalid — message changed since signing</span>
         <span v-else>—</span>
@@ -106,9 +106,6 @@ pre {
   white-space: pre-wrap;
   font-size: 0.68rem;
   line-height: 1.5;
-}
-.redacted {
-  opacity: 0.6;
 }
 .link {
   background: none;

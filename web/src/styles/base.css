@@ -13,7 +13,7 @@
 
   --paper: #e9ebf6;
   --dim: #aab2cc;
-  --muted: #737c9c;
+  --muted: #8d96b6;
 
   --violet: #8b6cff; /* secret / private */
   --violet-2: #a88dff;
@@ -156,7 +156,7 @@ a {
   transform: translateY(-1px);
 }
 .btn-primary {
-  background: linear-gradient(180deg, var(--violet), #6f4bff);
+  background: linear-gradient(180deg, #7250e5, #5f39d9);
   border-color: transparent;
   color: #fff;
   box-shadow: 0 8px 30px -12px var(--violet);
@@ -169,6 +169,7 @@ button:focus-visible,
 [role='tabpanel']:focus-visible,
 a:focus-visible,
 input:focus-visible,
+textarea:focus-visible,
 select:focus-visible {
   outline: 2px solid var(--teal);
   outline-offset: 2px;
@@ -227,7 +228,6 @@ input[type='text']:focus,
 textarea:focus,
 select:focus {
   border-color: var(--violet);
-  outline: none;
 }
 textarea {
   resize: vertical;

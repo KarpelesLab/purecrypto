@@ -27,7 +27,7 @@ import CopyChip from './ui/CopyChip.vue';
           <span class="mark" aria-hidden="true"></span>
           <span class="mono">purecrypto</span>
         </div>
-        <nav class="foot-links">
+        <nav class="foot-links" aria-label="Project resources">
           <a href="https://github.com/KarpelesLab/purecrypto" target="_blank" rel="noopener">Source</a>
           <a href="https://docs.rs/purecrypto" target="_blank" rel="noopener">docs.rs</a>
           <a href="https://crates.io/crates/purecrypto" target="_blank" rel="noopener">crates.io</a>

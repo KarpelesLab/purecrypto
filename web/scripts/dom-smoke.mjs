@@ -84,6 +84,21 @@ check('hero produced a live digest (hex bytes)', doc.querySelectorAll('.instrume
 check('AEAD demo decrypted round-trip', /decrypt →/.test(text) && !/authentication failed/.test(text));
 check('Ed25519 verified', !!cardBy('D.02') && /signature valid/.test(cardBy('D.02').textContent));
 check('ML-KEM secrets agreed', /shared secrets match/.test(text));
+const demoFields = [...doc.querySelectorAll('#demos input, #demos select, #demos textarea')];
+check('every demo input has a linked, visible label', demoFields.length >= 5
+  && demoFields.every(field => field.labels?.[0]?.textContent.trim()));
+const navigation = [...doc.querySelectorAll('nav')].map(nav => nav.getAttribute('aria-label'));
+check('navigation regions have distinct names', navigation.length >= 2
+  && navigation.every(Boolean) && new Set(navigation).size === navigation.length);
+for (const id of ['ed25519-message', 'mldsa-message']) {
+  const field = doc.getElementById(id);
+  const verdict = field.closest('.demo').querySelector('[role="status"]');
+  const original = field.value;
+  await setValue(id, original + '!');
+  check(id + ' reports when the signed message changes', verdict?.textContent.includes('invalid'));
+  await setValue(id, original);
+  check(id + ' reports when the signed message is restored', verdict?.textContent.includes('signature valid'));
+}
 
 function clipboard(value) {
   Object.defineProperty(globalThis.navigator, 'clipboard', { configurable: true, value });

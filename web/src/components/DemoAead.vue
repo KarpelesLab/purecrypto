@@ -68,20 +68,20 @@ watch([algo, message, aad, key, nonce, () => state.status], () => run(false), { 
 
     <div class="row">
       <div class="col">
-        <label>Cipher</label>
-        <select v-model="algo">
+        <label for="aead-cipher">Cipher</label>
+        <select id="aead-cipher" v-model="algo">
           <option v-for="[k, l] in algos" :key="k" :value="k">{{ l }}</option>
         </select>
       </div>
       <div class="col grow">
-        <label>Associated data (authenticated, not encrypted)</label>
-        <input type="text" v-model="aad" spellcheck="false" />
+        <label for="aead-aad">Associated data (authenticated, not encrypted)</label>
+        <input id="aead-aad" type="text" v-model="aad" spellcheck="false" />
       </div>
     </div>
 
     <div>
-      <label>Plaintext</label>
-      <textarea v-model="message" rows="2" spellcheck="false"></textarea>
+      <label for="aead-plaintext">Plaintext</label>
+      <textarea id="aead-plaintext" v-model="message" rows="2" spellcheck="false"></textarea>
     </div>
 
     <div class="keys">
