@@ -344,7 +344,7 @@ default (against the embedded roots or `-CAfile`) and prints a loud warning
 under `-insecure`, and a TCP close without a TLS `close_notify` is reported
 as a possible truncation with a non-zero exit. When issuing from a CSR
 (`x509 -req`, `ca sign-csr`) the request's subjectAltName is not certified
-unless you pass `-copy-csr-san`, and a leaf with no vetted SAN whose CSR
+unless you pass `-copy-csr-san`, and a leaf with no vetted DNS SAN whose CSR
 commonName looks like a DNS name, wildcard, or IP literal is refused: name
 the SANs with `-san`, replace the subject with `-subj /CN=...`, or override
 with `-allow-cn-hostname`. See [docs/cli.md](docs/cli.md#subject-and-san-vetting-on--req).
