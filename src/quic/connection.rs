@@ -4130,8 +4130,15 @@ impl QuicConnection {
     /// Both sides know it — the client picked it, the server read it — and
     /// it never changes, unlike the connection IDs in use, so it is the
     /// natural stable handle for per-connection host state and logs (qlog
-    /// names its traces by it). `None` on a server before the first Initial
-    /// has been processed.
+    /// names its traces by it). A Retry does not change it: it stays the DCID
+    /// of the Initial the Retry answered. `None` on a server before the first
+    /// Initial has been processed.
+    ///
+    /// The client picks the value and sends it in clear, so it names a
+    /// connection without authenticating one, and anyone who saw it can use
+    /// it again. A [`QuicServer`](crate::quic::QuicServer) therefore never
+    /// hosts two connections with the same one; a host that routes datagrams
+    /// to connections itself has to refuse the second one likewise.
     pub fn original_dcid(&self) -> Option<&[u8]> {
         self.original_dcid.as_ref().map(|c| c.as_slice())
     }

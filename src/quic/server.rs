@@ -113,7 +113,7 @@ pub(crate) fn set_cids_from_first_initial(
 }
 
 use core::time::Duration;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::time::Instant;
 
@@ -221,6 +221,9 @@ struct Hosted {
     /// on accept and cleared the first time the router sees the peer's
     /// address validated (a connection never goes back to half-open).
     half_open: bool,
+    /// The original DCID this connection holds in
+    /// `QuicServer::original_dcids` (see `QuicServer::claim_original_dcid`).
+    odcid: Option<ConnectionId>,
 }
 
 /// A sans-I/O QUIC server that demultiplexes inbound UDP datagrams to per-peer
@@ -239,6 +242,20 @@ struct Hosted {
 /// All hosted connections share one stateless-reset key, so a reset can be
 /// regenerated for any connection ID the server ever issued — even after the
 /// connection's own state has been dropped.
+///
+/// # Connection handles
+///
+/// [`QuicConnection::original_dcid`] is the handle a host keys its
+/// per-connection state by, and no two connections of one server share it:
+/// an Initial that would start a second connection under the original DCID of
+/// a connection still hosted — or of a closed one still waiting to be
+/// reported by [`Self::drain_closed`] — is dropped, whatever address it comes
+/// from, and [`Self::import_connection`] refuses such a connection. The
+/// connection that is already there is never disturbed. Collect
+/// [`Self::drain_closed`] before looking up state by handle, so that state
+/// left by a closed connection is not taken for a new one's. The client
+/// chooses the value and sends it in clear: it identifies a connection, it
+/// does not authenticate one.
 pub struct QuicServer {
     make_config: Box<dyn FnMut() -> Result<QuicConfig, Error>>,
     reset_key: crate::tls::Secret32,
@@ -288,6 +305,10 @@ pub struct QuicServer {
     /// an unknown connection — but it is not unknown, and no stateless reset
     /// is ever issued for it (see `queue_reset`).
     initial_cid_refs: HashMap<ConnectionId, usize>,
+    /// The original DCID of every hosted connection that has one. The client
+    /// picks that value and sends it in clear, yet hosts key their state by
+    /// it, so the router keeps it unique (see [`Self::claim_original_dcid`]).
+    original_dcids: HashSet<ConnectionId>,
     /// Connection-less datagrams (resets, Version Negotiation) awaiting send.
     pending: VecDeque<(SocketAddr, EcnCodepoint, Vec<u8>)>,
     /// Connections dropped from the table after they closed, for
@@ -334,7 +355,8 @@ const MAX_RECENTLY_CLOSED: usize = 64;
 #[non_exhaustive]
 pub struct ClosedConnection {
     /// [`QuicConnection::original_dcid`] — the stable handle the host keyed
-    /// its per-connection state by.
+    /// its per-connection state by. The server accepts no new connection
+    /// under it until this report has been collected.
     pub original_dcid: Vec<u8>,
     /// The peer address the connection was last using.
     pub peer: SocketAddr,
@@ -388,6 +410,7 @@ impl QuicServer {
             by_addr: HashMap::new(),
             by_initial: HashMap::new(),
             initial_cid_refs: HashMap::new(),
+            original_dcids: HashSet::new(),
             pending: VecDeque::new(),
             recently_closed: VecDeque::new(),
             version_negotiations: 0,
@@ -640,6 +663,18 @@ impl QuicServer {
                 if hdr.dcid.len() < MIN_INITIAL_DCID_LEN.min(self.local_cids.len()) {
                     return Ok(());
                 }
+                // This DCID is about to become the new connection's original
+                // DCID, the handle the host will key it by, so it must not be
+                // another connection's. Nothing is built or evicted for such
+                // an Initial: a copy of an established client's first flight
+                // (from a second address, or a straggler from its own once
+                // the pre-handshake route is gone) costs nothing and reaches
+                // no one. An Initial with a token may be a retried one,
+                // addressed to the SCID of our Retry and not to its original
+                // DCID; `feed` judges it once the token has been read.
+                if hdr.token.is_empty() && self.original_dcid_in_use(&dcid) {
+                    return Ok(());
+                }
                 self.accept(from, ecn, datagram)?;
             } else {
                 // A Handshake/0-RTT packet for a connection we have no state
@@ -783,10 +818,11 @@ impl QuicServer {
     }
 
     /// Exports the hosted connection whose [`QuicConnection::original_dcid`]
-    /// is `original_dcid` for a live process handover, and on success removes
-    /// it from this server: from then on its packets must go to the process
-    /// that imports the blob (see [`QuicConnection::export_established`] for
-    /// the quiescence conditions and the [`ExportedState`] format).
+    /// is `original_dcid` (at most one is hosted, see [`QuicServer`]) for a
+    /// live process handover, and on success removes it from this server:
+    /// from then on its packets must go to the process that imports the blob
+    /// (see [`QuicConnection::export_established`] for the quiescence
+    /// conditions and the [`ExportedState`] format).
     ///
     /// Fails with [`Error::InappropriateState`] when no such connection is
     /// hosted or it is not quiescent yet — it then stays hosted, untouched,
@@ -817,7 +853,8 @@ impl QuicServer {
     /// be the exporting process's too — see [`Self::with_reset_key`]), and
     /// datagrams for any of its connection IDs, or from its peer address, are
     /// routed to it from now on. Returns the connection's
-    /// [`QuicConnection::original_dcid`], the handle the host keys it by.
+    /// [`QuicConnection::original_dcid`], the handle the host keys it by,
+    /// which no other connection of this server has.
     ///
     /// To advertise IDs from the importing server's generator, find the
     /// connection in [`Self::connections_mut`] and call
@@ -834,7 +871,14 @@ impl QuicServer {
     /// [`Error::IllegalParameter`] among them when the connection's CIDs do
     /// not have this server's [`Self::local_cid_len`] — and
     /// [`Error::InappropriateState`] when one of the connection's IDs is
-    /// already routed to a hosted connection (the same blob imported twice).
+    /// already routed to a hosted connection (the same blob imported twice),
+    /// or when its original DCID is the handle of a connection this server
+    /// hosts or has yet to report through [`Self::drain_closed`]. Two
+    /// connections under one handle would share the host's state for it. The
+    /// hosted connection is left alone and the blob stays good: import it
+    /// again once the other connection is gone and reported. As the client
+    /// chooses its original DCID and sends it in clear, an observer can bring
+    /// such a collision about by connecting here first.
     pub fn import_connection(&mut self, state: &[u8]) -> Result<Vec<u8>, Error> {
         let mut cfg = (self.make_config)()?;
         cfg.reset_key = Some(self.reset_key.clone());
@@ -850,11 +894,14 @@ impl QuicServer {
         let mut conn = QuicConnection::import_established(state, &cfg, Instant::now())?;
         conn.set_now_secs(self.now_secs);
         let cids = conn.local_cid_snapshot();
-        if cids.iter().any(|c| self.by_cid.contains_key(c)) {
+        let odcid = conn
+            .original_dcid()
+            .and_then(ConnectionId::from_slice)
+            .ok_or(Error::Decode)?;
+        if cids.iter().any(|c| self.by_cid.contains_key(c)) || self.original_dcid_in_use(&odcid) {
             return Err(Error::InappropriateState);
         }
         let addr = conn.peer_address().ok_or(Error::Decode)?;
-        let handle = conn.original_dcid().unwrap_or_default().to_vec();
         let validated = conn.is_address_validated();
         let id = self.next_id;
         self.next_id += 1;
@@ -866,13 +913,15 @@ impl QuicServer {
                 cids: Vec::new(),
                 initial_routes: Vec::new(),
                 half_open: false,
+                odcid: None,
             },
         );
+        self.set_original_dcid(id, Some(odcid));
         if validated {
             self.by_addr.insert(addr, id);
         }
         self.refresh_cid_routes(id);
-        Ok(handle)
+        Ok(odcid.as_slice().to_vec())
     }
 
     // ---- internals ----
@@ -889,25 +938,33 @@ impl QuicServer {
     }
 
     fn feed(&mut self, id: u64, from: SocketAddr, ecn: EcnCodepoint, datagram: &[u8]) {
+        if let Some(h) = self.conns.get_mut(&id) {
+            if !self.host_clock {
+                h.conn.set_now_secs(self.now_secs);
+            }
+            // Per-packet decode/auth errors are non-fatal: drop the bad
+            // packet, keep the connection (RFC 9000 §5.2). A *fatal*
+            // error — one raised by a packet that authenticated, so a
+            // protocol violation or a TLS failure — has already put the
+            // connection into the closing state and queued its
+            // CONNECTION_CLOSE (see `QuicConnection::feed_datagram`), which
+            // `poll_transmit` sends and `reap_closed` cleans up after; the
+            // application observes it through
+            // `connections_mut()` + `close_info()`.
+            let _ = h.conn.feed_datagram_from_with_ecn(from, ecn, datagram);
+            if h.half_open && !Self::is_half_open(h) {
+                h.half_open = false;
+                self.half_open -= 1;
+            }
+        }
+        // Before any route is touched or any reply leaves: a connection whose
+        // handle turns out to be another's is dropped without a trace.
+        if !self.claim_original_dcid(id) {
+            self.remove_conn(id);
+            return;
+        }
         let (wanted, prev_routes) = match self.conns.get_mut(&id) {
             Some(h) => {
-                if !self.host_clock {
-                    h.conn.set_now_secs(self.now_secs);
-                }
-                // Per-packet decode/auth errors are non-fatal: drop the bad
-                // packet, keep the connection (RFC 9000 §5.2). A *fatal*
-                // error — one raised by a packet that authenticated, so a
-                // protocol violation or a TLS failure — has already put the
-                // connection into the closing state and queued its
-                // CONNECTION_CLOSE (see `QuicConnection::feed_datagram`), which
-                // `poll_transmit` sends and `reap_closed` cleans up after; the
-                // application observes it through
-                // `connections_mut()` + `close_info()`.
-                let _ = h.conn.feed_datagram_from_with_ecn(from, ecn, datagram);
-                if h.half_open && !Self::is_half_open(h) {
-                    h.half_open = false;
-                    self.half_open -= 1;
-                }
                 // RFC 9000 §9 — the *connection* decides where replies go. It
                 // follows the peer to a new address only after an
                 // authenticated, non-probing, highest-numbered 1-RTT packet
@@ -955,6 +1012,58 @@ impl QuicServer {
             }
         }
         self.refresh_cid_routes(id);
+    }
+
+    /// Whether `odcid` is the handle of a connection the host still knows by
+    /// it: a hosted one, or a closed one it has yet to be told about through
+    /// [`Self::drain_closed`].
+    fn original_dcid_in_use(&self, odcid: &ConnectionId) -> bool {
+        self.original_dcids.contains(odcid)
+            || self
+                .recently_closed
+                .iter()
+                .any(|c| c.original_dcid == odcid.as_slice())
+    }
+
+    /// Brings `original_dcids` in step with the original DCID connection `id`
+    /// reports after a datagram. That value is settled by the connection, not
+    /// by the header the router saw: it is the DCID of the first Initial that
+    /// authenticated or drew a Retry, and after a Retry the one sealed in the
+    /// token of the retried Initial — which may reach a connection that never
+    /// saw the first one.
+    ///
+    /// Returns `false` when it is already another connection's handle. `id`
+    /// is then the later arrival and the caller drops it: whoever holds the
+    /// handle keeps it, so replaying an observed original DCID (or a Retry
+    /// token naming it) cannot dislodge the connection it was copied from.
+    fn claim_original_dcid(&mut self, id: u64) -> bool {
+        let Some(h) = self.conns.get(&id) else {
+            return true;
+        };
+        let odcid = h.conn.original_dcid();
+        if odcid == h.odcid.as_ref().map(ConnectionId::as_slice) {
+            return true;
+        }
+        let odcid = odcid.and_then(ConnectionId::from_slice);
+        if odcid.is_some_and(|cid| self.original_dcid_in_use(&cid)) {
+            return false;
+        }
+        self.set_original_dcid(id, odcid);
+        true
+    }
+
+    /// Records `odcid` as the original DCID of connection `id`, releasing the
+    /// one it held before.
+    fn set_original_dcid(&mut self, id: u64, odcid: Option<ConnectionId>) {
+        let Some(h) = self.conns.get_mut(&id) else {
+            return;
+        };
+        if let Some(prev) = core::mem::replace(&mut h.odcid, odcid) {
+            self.original_dcids.remove(&prev);
+        }
+        if let Some(cid) = odcid {
+            self.original_dcids.insert(cid);
+        }
     }
 
     /// Points the pre-handshake route `key` at connection `id`, keeping
@@ -1075,6 +1184,7 @@ impl QuicServer {
                 cids: Vec::new(),
                 initial_routes: Vec::new(),
                 half_open: true,
+                odcid: None,
             },
         );
         self.half_open += 1;
@@ -1239,6 +1349,9 @@ impl QuicServer {
         for key in h.initial_routes {
             self.unroute_initial(key, id);
         }
+        if let Some(odcid) = &h.odcid {
+            self.original_dcids.remove(odcid);
+        }
         #[cfg(test)]
         self.assert_tables_consistent(Some(id));
     }
@@ -1261,6 +1374,17 @@ impl QuicServer {
         assert_eq!(
             self.initial_cid_refs.values().sum::<usize>(),
             self.by_initial.len()
+        );
+        let held: Vec<&ConnectionId> = self
+            .conns
+            .values()
+            .filter_map(|h| h.odcid.as_ref())
+            .collect();
+        assert!(held.iter().all(|c| self.original_dcids.contains(c)));
+        assert_eq!(
+            held.len(),
+            self.original_dcids.len(),
+            "one connection per original DCID"
         );
         let flagged = self.conns.values().filter(|h| h.half_open).count();
         assert_eq!(self.half_open, flagged, "half-open count drifted");
@@ -1959,6 +2083,204 @@ mod server_tests {
             Some(&owner),
             "the address route stays with the validated connection"
         );
+    }
+
+    /// A client whose first Initial is addressed to `dcid`.
+    fn client_with_dcid(cert_der: &[u8], dcid: &[u8]) -> QuicConnection {
+        QuicConnection::client_with_fixed_dcid(
+            QuicConfig {
+                tls: client_config(cert_der),
+                transport_params: tp(),
+                ..QuicConfig::default()
+            },
+            "loopback.example",
+            ConnectionId::from_slice(dcid).unwrap(),
+        )
+        .expect("client build")
+    }
+
+    /// Sends `tag` from `c` and checks that it reaches the one connection
+    /// hosted for the peer at `ca`.
+    fn assert_still_served(
+        srv: &mut QuicServer,
+        c: &mut QuicConnection,
+        ca: SocketAddr,
+        tag: &[u8],
+    ) {
+        let sid = c.open_bidi().unwrap();
+        c.write(sid, tag).unwrap();
+        drive_router(srv, c, ca);
+        let mut peers = srv.connections_mut().filter(|(a, _)| *a == ca);
+        let (_, conn) = peers.next().expect("hosted");
+        assert!(peers.next().is_none(), "one connection for {ca}");
+        let mut buf = [0u8; 32];
+        let (n, _) = conn.read(sid, &mut buf).expect("delivered");
+        assert_eq!(&buf[..n], tag);
+    }
+
+    /// The original DCID travels in clear in a client's first Initial, and it
+    /// is the handle the host keys its state by. Another connection opened
+    /// with the same value — by someone who saw it go by — used to be hosted
+    /// alongside the first under the same handle, and the two shared whatever
+    /// the host stored for it. The first connection keeps the handle, whether
+    /// it is mid-handshake or established, and the copy gets no reply.
+    #[test]
+    fn a_second_connection_cannot_reuse_a_live_original_dcid() {
+        const DCID: [u8; 8] = [0xD1; 8];
+        let (_, cert) = server_identity();
+        let mut srv = server([0x37; 32]);
+        let (ca, attacker) = (addr(41500), addr(41666));
+        let copy = || client_with_dcid(&cert, &DCID).pop_datagram();
+
+        // Mid-handshake: the server has answered nothing yet.
+        let mut c = client_with_dcid(&cert, &DCID);
+        let first = c.pop_datagram();
+        srv.recv(ca, EcnCodepoint::NotEct, &first).unwrap();
+        srv.recv(attacker, EcnCodepoint::NotEct, &copy()).unwrap();
+        // The client's own Initial, seen again from another address.
+        srv.recv(attacker, EcnCodepoint::NotEct, &first).unwrap();
+        assert_eq!(srv.connection_count(), 1);
+        while let Some((to, _, d)) = srv.poll_transmit() {
+            assert_eq!(to, ca, "the copies are not answered");
+            c.feed_datagram_from(addr(443), &d).unwrap();
+        }
+        drive_router(&mut srv, &mut c, ca);
+        assert_still_served(&mut srv, &mut c, ca, b"one");
+
+        // Established: from elsewhere, and from the client's own address,
+        // where the pre-handshake route is gone by now.
+        for from in [attacker, ca] {
+            srv.recv(from, EcnCodepoint::NotEct, &copy()).unwrap();
+            srv.recv(from, EcnCodepoint::NotEct, &first).unwrap();
+            assert_eq!(srv.connection_count(), 1, "copy from {from}");
+            assert!(srv.poll_transmit().is_none());
+        }
+        assert_still_served(&mut srv, &mut c, ca, b"two");
+
+        // A full half-open budget evicts nobody for the sake of a copy.
+        srv.set_max_half_open(1);
+        let pending = client(&cert).pop_datagram();
+        srv.recv(addr(41501), EcnCodepoint::NotEct, &pending)
+            .unwrap();
+        assert_eq!(srv.connection_count(), 2);
+        srv.recv(attacker, EcnCodepoint::NotEct, &copy()).unwrap();
+        assert!(srv.connections_mut().any(|(a, _)| a == addr(41501)));
+        srv.assert_tables_consistent(None);
+
+        // The handle is free again once the host has learned that the
+        // connection is gone — and not before, or it would find the old
+        // connection's state under the new one's handle.
+        let past = Instant::now() - Duration::from_secs(600);
+        for h in srv.conns.values_mut() {
+            h.conn.set_start_for_test(past);
+        }
+        srv.on_timeout();
+        while srv.poll_transmit().is_some() {}
+        assert_eq!(srv.connection_count(), 0);
+        srv.recv(attacker, EcnCodepoint::NotEct, &copy()).unwrap();
+        assert_eq!(srv.connection_count(), 0, "closed but not yet reported");
+        assert!(srv.drain_closed().iter().any(|g| g.original_dcid == DCID));
+        srv.recv(attacker, EcnCodepoint::NotEct, &copy()).unwrap();
+        assert_eq!(srv.connection_count(), 1);
+    }
+
+    /// After a Retry the original DCID is the one sealed in the token, not the
+    /// one in the header, so a retried Initial reaching a server that has
+    /// forgotten the Retry could still bring a second connection in under a
+    /// live handle. Conversely its header DCID — the Retry SCID, visible on
+    /// the wire — may meanwhile be another connection's original DCID, which
+    /// must not lock the retrying client out.
+    #[test]
+    fn a_retry_token_cannot_reuse_a_live_original_dcid() {
+        const DCID: [u8; 8] = [0xD2; 8];
+        let (_, cert) = server_identity();
+        let mut srv = retry_server();
+        let (ca, attacker) = (addr(41700), addr(41766));
+
+        // The attacker collects a token for DCID, and its connection ages out.
+        let mut a = client_with_dcid(&cert, &DCID);
+        exchange_retry(&mut srv, &mut a, attacker);
+        let id = *srv.conns.keys().next().unwrap();
+        srv.remove_conn(id);
+
+        let mut c = client_with_dcid(&cert, &DCID);
+        exchange_retry(&mut srv, &mut c, ca);
+        drive_router(&mut srv, &mut c, ca);
+        let (_, conn) = srv.connections_mut().next().expect("hosted");
+        assert!(conn.retry_used());
+        assert_eq!(conn.original_dcid(), Some(&DCID[..]));
+
+        let retried = a.pop_datagram();
+        assert!(!retried.is_empty());
+        srv.recv(attacker, EcnCodepoint::NotEct, &retried).unwrap();
+        assert_eq!(srv.connection_count(), 1, "the handle is taken");
+        assert!(srv.poll_transmit().is_none());
+        srv.assert_tables_consistent(None);
+        assert_still_served(&mut srv, &mut c, ca, b"retry");
+
+        // Someone takes the Retry SCID of a pending client as its own
+        // original DCID after the server dropped that client's state.
+        let mut b = client(&cert);
+        let cb = addr(41701);
+        let retry_scid = exchange_retry(&mut srv, &mut b, cb);
+        let id = *srv.conns.keys().next_back().unwrap();
+        srv.remove_conn(id);
+        let squat = client_with_dcid(&cert, retry_scid.as_slice()).pop_datagram();
+        srv.recv(attacker, EcnCodepoint::NotEct, &squat).unwrap();
+        assert!(srv.original_dcids.contains(&retry_scid));
+        while srv.poll_transmit().is_some() {}
+        drive_router(&mut srv, &mut b, cb);
+        assert_still_served(&mut srv, &mut b, cb, b"squat");
+    }
+
+    /// Exports the connection whose handle is `dcid`, driving it with its
+    /// client at `ca` until it is quiescent.
+    fn export_from(
+        srv: &mut QuicServer,
+        c: &mut QuicConnection,
+        ca: SocketAddr,
+        dcid: &[u8],
+    ) -> crate::quic::ExportedState {
+        for _ in 0..8 {
+            drive_router(srv, c, ca);
+            if let Ok(state) = srv.export_connection(dcid) {
+                return state;
+            }
+        }
+        panic!("never became quiescent");
+    }
+
+    /// A handed-over connection keeps its handle, so the importer must not be
+    /// hosting another connection under it. Refusing leaves both intact: the
+    /// one already hosted carries on, and the blob is good for a later try.
+    #[test]
+    fn import_refuses_a_live_original_dcid() {
+        const DCID: [u8; 8] = [0xD3; 8];
+        let (_, cert) = server_identity();
+        let (mut old, mut new) = (server([0x38; 32]), server([0x38; 32]));
+        let (ca, other) = (addr(41800), addr(41801));
+        let mut c = client_with_dcid(&cert, &DCID);
+        let state = export_from(&mut old, &mut c, ca, &DCID);
+
+        let mut o = client_with_dcid(&cert, &DCID);
+        drive_router(&mut new, &mut o, other);
+        assert_eq!(
+            new.import_connection(state.as_bytes()).unwrap_err(),
+            Error::InappropriateState
+        );
+        assert_eq!(new.connection_count(), 1);
+        new.assert_tables_consistent(None);
+        assert_still_served(&mut new, &mut o, other, b"other");
+
+        let id = *new.conns.keys().next().unwrap();
+        new.remove_conn(id);
+        assert_eq!(new.import_connection(state.as_bytes()).unwrap(), DCID);
+        assert_still_served(&mut new, &mut c, ca, b"imported");
+        // From here on the imported connection holds the handle.
+        let copy = client_with_dcid(&cert, &DCID).pop_datagram();
+        new.recv(other, EcnCodepoint::NotEct, &copy).unwrap();
+        assert_eq!(new.connection_count(), 1);
+        assert!(new.poll_transmit().is_none());
     }
 
     /// Two clients sharing one `QuicServer` both complete the handshake (routed
