@@ -112,6 +112,23 @@ pub(crate) trait RawPrivate {
     fn modulus_be_into(&self, out: &mut [u8]);
 }
 
+/// Refuses a key whose modulus is shorter than the `k = key_size()` octets
+/// the encoded messages are sized by.
+///
+/// RFC 8017 defines `k` as the octet length of `n`, which holds for every
+/// runtime-sized key and every parsed one. A fixed-width key assembled with
+/// an unvalidated constructor can hold a narrower modulus; its `k` is still
+/// the type's width, so an encoded message would exceed `n` and the
+/// Montgomery kernels, which run at the modulus's significant width, would
+/// drop its top limbs — padding included. PSS sizes its encoded message by
+/// the modulus bit length instead and needs no such check.
+fn check_modulus_width(k: usize, modulus_bits: usize) -> Result<(), Error> {
+    if modulus_bits.div_ceil(8) != k {
+        return Err(Error::InvalidKey);
+    }
+    Ok(())
+}
+
 // --------------------------------------------------------------------------
 // PKCS#1 v1.5
 // --------------------------------------------------------------------------
@@ -125,6 +142,7 @@ pub(crate) fn encrypt_pkcs1v15<K: RawPublic, R: RngCore>(
     out: &mut [u8],
 ) -> Result<(), Error> {
     let k = key.key_size();
+    check_modulus_width(k, key.modulus_bits())?;
     if out.len() != k {
         return Err(Error::InvalidLength);
     }
@@ -204,6 +222,7 @@ pub(crate) fn decrypt_pkcs1v15<K: RawPrivate>(
     out: &mut [u8],
 ) -> Result<usize, Error> {
     let k = key.key_size();
+    check_modulus_width(k, key.modulus_bits())?;
     if ct.len() != k || scratch.len() != k {
         return Err(Error::InvalidLength);
     }
@@ -295,9 +314,10 @@ pub(crate) fn ct_shift_left(buf: &mut [u8], shift: u32) {
 /// failure and yields the synthetic output too (RFC 5246 §7.4.7.1).
 ///
 /// # Errors
-/// Only [`Error::InvalidLength`] when the ciphertext length is wrong (this is
-/// public, not secret-dependent). All padding outcomes return `Ok` — either
-/// the real plaintext or the synthetic fallback.
+/// Only [`Error::InvalidLength`] when the ciphertext length is wrong and
+/// [`Error::InvalidKey`] when the modulus does not fill a fixed-width key's
+/// type (both public, not secret-dependent). All padding outcomes return `Ok`
+/// — either the real plaintext or the synthetic fallback.
 /// `out.len()` is the `expected_len` of the construction: the caller sizes the
 /// buffer to the plaintext length its protocol mandates, and the buffer is
 /// always filled completely. `scratch` must be exactly `key_size()` octets.
@@ -311,6 +331,7 @@ pub(crate) fn decrypt_pkcs1v15_session<K: RawPrivate>(
     use crate::hash::HmacSha256;
 
     let k = key.key_size();
+    check_modulus_width(k, key.modulus_bits())?;
     if ct.len() != k || scratch.len() != k {
         return Err(Error::InvalidLength);
     }
@@ -486,7 +507,9 @@ fn synthetic_len(secret: &[u8; 32], ct: &[u8], max_len: usize) -> u32 {
 /// recovered length is returned.
 ///
 /// # Errors
-/// Only [`Error::InvalidLength`], for buffer sizes — all of which are public.
+/// Only [`Error::InvalidLength`], for buffer sizes, and
+/// [`Error::InvalidKey`], for a modulus that does not fill a fixed-width
+/// key's type — all of which are public.
 pub(crate) fn decrypt_pkcs1v15_implicit<K: RawPrivate>(
     key: &K,
     ct: &[u8],
@@ -496,6 +519,7 @@ pub(crate) fn decrypt_pkcs1v15_implicit<K: RawPrivate>(
     use crate::hash::HmacSha256;
 
     let k = key.key_size();
+    check_modulus_width(k, key.modulus_bits())?;
     if ct.len() != k || scratch.len() != k || k < 11 {
         return Err(Error::InvalidLength);
     }
@@ -571,6 +595,7 @@ pub(crate) fn sign_pkcs1v15<D: Pkcs1Digest, K: RawPrivate>(
     msg: &[u8],
     out: &mut [u8],
 ) -> Result<(), Error> {
+    check_modulus_width(key.key_size(), key.modulus_bits())?;
     if out.len() != key.key_size() {
         return Err(Error::InvalidLength);
     }
@@ -590,6 +615,7 @@ pub(crate) fn verify_pkcs1v15<D: Pkcs1Digest, K: RawPublic + PublicModulus>(
     expected: &mut [u8],
 ) -> Result<(), Error> {
     let k = key.key_size();
+    check_modulus_width(k, key.modulus_bits())?;
     if sig.len() != k || em.len() != k || expected.len() != k {
         return Err(Error::InvalidLength);
     }
@@ -643,6 +669,7 @@ pub(crate) fn sign_pkcs1v15_raw<K: RawPrivate>(
     t: &[u8],
     out: &mut [u8],
 ) -> Result<(), Error> {
+    check_modulus_width(key.key_size(), key.modulus_bits())?;
     if out.len() != key.key_size() {
         return Err(Error::InvalidLength);
     }
@@ -661,6 +688,7 @@ pub(crate) fn verify_pkcs1v15_raw<K: RawPublic + PublicModulus>(
     expected: &mut [u8],
 ) -> Result<(), Error> {
     let k = key.key_size();
+    check_modulus_width(k, key.modulus_bits())?;
     if sig.len() != k || em.len() != k || expected.len() != k {
         return Err(Error::InvalidLength);
     }
@@ -1005,6 +1033,7 @@ pub(crate) fn encrypt_oaep<D: Digest, M: Digest, K: RawPublic, R: RngCore>(
 ) -> Result<(), Error> {
     let k = key.key_size();
     let h_len = D::OUTPUT_LEN;
+    check_modulus_width(k, key.modulus_bits())?;
     if out.len() != k {
         return Err(Error::InvalidLength);
     }
@@ -1045,6 +1074,7 @@ pub(crate) fn decrypt_oaep<D: Digest, M: Digest, K: RawPrivate>(
 ) -> Result<usize, Error> {
     let k = key.key_size();
     let h_len = D::OUTPUT_LEN;
+    check_modulus_width(k, key.modulus_bits())?;
     if ciphertext.len() != k || k < 2 * h_len + 2 {
         return Err(Error::Decryption);
     }

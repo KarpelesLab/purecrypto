@@ -634,6 +634,72 @@ mod tests {
         );
     }
 
+    /// A modulus that does not fill its type makes the `LIMBS * 8`-octet
+    /// encoded messages wider than `n`, and the Montgomery kernels then drop
+    /// their top limbs: PKCS#1 v1.5 encryption of a long message came out as
+    /// deterministic textbook RSA of the message tail. Every scheme that
+    /// sizes its block by the type must refuse such a key.
+    #[test]
+    fn modulus_narrower_than_the_type_is_refused() {
+        // 1024-bit `n` in a 2048-bit type, a message longer than `n`.
+        fn widen(v: &Uint<16>) -> Uint<32> {
+            let mut l = [0u64; 32];
+            l[..16].copy_from_slice(v.as_limbs());
+            Uint::from_limbs(l)
+        }
+        let real = key();
+        let (n, e) = (widen(real.modulus()), widen(real.exponent()));
+        let pk = RsaPublicKey::<32>::new(n, e);
+        let sk = RsaPrivateKey::<32>::from_components(n, e, widen(real.private_exponent()));
+        let mut rng = HmacDrbg::<Sha256>::new(b"narrow-n", b"nonce", &[]);
+        let err = Err(Error::InvalidKey);
+
+        let mut out = [0u8; 256];
+        let long = [0x5au8; 200];
+        assert_eq!(pk.encrypt_pkcs1v15_into(&long, &mut rng, &mut out), err);
+        assert_eq!(pk.encrypt_pkcs1v15_into(b"m", &mut rng, &mut out), err);
+        assert_eq!(
+            pk.encrypt_oaep_into::<Sha256, _>(b"m", b"", &mut rng, &mut out),
+            err
+        );
+        assert_eq!(out, [0u8; 256], "nothing may be written for a refused key");
+        assert_eq!(sk.sign_pkcs1v15_into::<Sha256>(b"m", &mut out), err);
+        assert_eq!(pk.verify_pkcs1v15_noalloc::<Sha256>(b"m", &out), err);
+
+        // 0 < ct < n, so only the width check can refuse it.
+        let mut ct = [0u8; 256];
+        ct[255] = 2;
+        let mut pt = [0u8; 256];
+        let err = Err(Error::InvalidKey);
+        assert_eq!(sk.decrypt_pkcs1v15_into(&ct, &mut pt), err);
+        assert_eq!(sk.decrypt_pkcs1v15_implicit_into(&ct, &mut pt), err);
+        assert_eq!(sk.decrypt_oaep_into::<Sha256>(&ct, b"", &mut pt), err);
+        assert_eq!(
+            sk.decrypt_pkcs1v15_session_into(&ct, &mut pt[..48]),
+            Err(Error::InvalidKey)
+        );
+
+        // PSS sizes its encoded message by the modulus: still usable.
+        sk.sign_pss_into::<Sha256, _>(b"m", &mut rng, &mut out)
+            .unwrap();
+        pk.verify_pss_noalloc::<Sha256>(b"m", &out).unwrap();
+    }
+
+    /// The width bound is the octet length RFC 8017 calls `k`: a modulus that
+    /// reaches into the top octet is usable, one bit less is not.
+    #[test]
+    fn modulus_width_bound_is_the_top_octet() {
+        let mut rng = HmacDrbg::<Sha256>::new(b"narrow-n-bound", b"nonce", &[]);
+        let mut out = [0u8; 32];
+        for (top, want) in [(1u64 << 56, Ok(())), (1 << 55, Err(Error::InvalidKey))] {
+            let pk = RsaPublicKey::<4>::new(
+                Uint::from_limbs([0x1234_5679, 7, 9, top]),
+                Uint::from_u64(65537),
+            );
+            assert_eq!(pk.encrypt_pkcs1v15_into(b"m", &mut rng, &mut out), want);
+        }
+    }
+
     #[test]
     fn implicit_rejection_fills_the_whole_buffer() {
         let sk = key();

@@ -141,8 +141,10 @@ impl<const LIMBS: usize> RsaPrivateKey<LIMBS> {
     /// synthetic output (RFC 5246 §7.4.7.1).
     ///
     /// # Errors
-    /// Only [`Error::InvalidLength`] when `ct.len() != LIMBS*8`. All other
-    /// failure modes are folded into the synthetic plaintext.
+    /// Only [`Error::InvalidLength`] when `ct.len() != LIMBS*8`, and
+    /// [`Error::InvalidKey`] when the modulus does not fill the type (see
+    /// [`RsaPublicKey::new`]). All other failure modes are folded into the
+    /// synthetic plaintext.
     pub fn decrypt_pkcs1v15_session(
         &self,
         ct: &[u8],
@@ -172,7 +174,9 @@ impl<const LIMBS: usize> RsaPrivateKey<LIMBS> {
     /// (as every sound PKCS#1 v1.5 protocol already does).
     ///
     /// # Errors
-    /// Only [`Error::InvalidLength`] when `ct.len() != LIMBS*8`.
+    /// Only [`Error::InvalidLength`] when `ct.len() != LIMBS*8`, and
+    /// [`Error::InvalidKey`] when the modulus does not fill the type (see
+    /// [`RsaPublicKey::new`]).
     pub fn decrypt_pkcs1v15_implicit(&self, ct: &[u8]) -> Result<Vec<u8>, Error> {
         let mut scratch = vec![0u8; LIMBS * 8];
         let mut out = vec![0u8; LIMBS * 8];

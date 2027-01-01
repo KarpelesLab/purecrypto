@@ -461,6 +461,12 @@ impl<const LIMBS: usize> RsaPublicKey<LIMBS> {
     /// [`Self::from_spki_der`] — which reject a zero/even modulus and a
     /// degenerate exponent before a key is built.
     ///
+    /// The modulus should fill the type: `n` of more than `LIMBS * 64 − 8`
+    /// bits, as the parsers require. PKCS#1 v1.5 and OAEP size their encoded
+    /// messages to the `LIMBS * 8` octets of the type, which a narrower `n`
+    /// cannot represent, so `encrypt_*` and `verify_pkcs1v15*` return
+    /// [`Error::InvalidKey`](super::Error::InvalidKey) for such a key.
+    ///
     /// # Panics
     /// A key built here with an even (or zero) modulus does not panic
     /// immediately, but every subsequent public operation
@@ -696,7 +702,10 @@ impl<const LIMBS: usize> RsaPrivateKey<LIMBS> {
     /// [`Self::from_pkcs1_der`] / [`Self::from_pkcs8_der`] — which validate
     /// the components first. A key built here with an even (or zero) modulus
     /// panics in `MontModulus::new` on every private operation
-    /// ([`Self::raw`], `sign_*`, `decrypt_*`).
+    /// ([`Self::raw`], `sign_*`, `decrypt_*`); one whose modulus does not
+    /// fill the type (see [`RsaPublicKey::new`]) gets
+    /// [`Error::InvalidKey`](super::Error::InvalidKey) from `decrypt_*` and
+    /// `sign_pkcs1v15*`.
     #[cfg_attr(
         not(all(feature = "der", feature = "alloc")),
         doc = "",
