@@ -3200,6 +3200,52 @@ fn tls_and_quic_set_certificate_accept_the_same_key_forms() {
     }
 }
 
+#[test]
+fn csr_builder_preserves_typed_names() {
+    use super::csr::pc_csr_create_ed25519_pem;
+    use crate::x509::{CertificationRequest, GeneralName};
+    let key = ec::pc_ed25519_generate();
+    assert!(!key.is_null());
+    let cn = "test.example";
+    let build = |names: &str, out, len| unsafe {
+        pc_csr_create_ed25519_pem(
+            key,
+            cn.as_ptr().cast(),
+            cn.len(),
+            names.as_ptr().cast(),
+            names.len(),
+            out,
+            len,
+        )
+    };
+    let names =
+        "test.example\r\nIP:192.0.2.1\n::1\nemail:ops@example.org\nURI:https://example.org/\n";
+    let pem = read_out(|p, l| build(names, p, l));
+    let req = CertificationRequest::from_pem(core::str::from_utf8(&pem).unwrap()).unwrap();
+    req.verify_self_signed().unwrap();
+    assert_eq!(
+        req.subject_alt_general_names().unwrap(),
+        vec![
+            GeneralName::Dns(cn.into()),
+            GeneralName::IpV4([192, 0, 2, 1]),
+            GeneralName::IpV6(core::net::Ipv6Addr::LOCALHOST.octets()),
+            GeneralName::Email("ops@example.org".into()),
+            GeneralName::Uri("https://example.org/".into()),
+        ]
+    );
+    for invalid in ["IP:example.org", "URI:", "one\0two", "host.example\nemail:"] {
+        let mut scratch = [0xaa; 10];
+        let mut n = scratch.len();
+        assert_eq!(
+            build(invalid, scratch.as_mut_ptr(), &mut n),
+            PcStatus::BadEncoding
+        );
+        assert_eq!(n, 0);
+        assert_eq!(scratch, [0xaa; 10]);
+    }
+    unsafe { ec::pc_ed25519_free(key) };
+}
+
 // ---- pc_cert_analyze reports every DN attribute ----------------------------
 
 /// The analyze JSON used to drop a DN's PKCS#9 `emailAddress` (the one

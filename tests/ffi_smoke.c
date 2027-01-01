@@ -523,7 +523,23 @@ int main(void) {
       return fail("pc_csr_subject_cn");
     if (cn_len != 8 || memcmp(cn, "ffi.test", 8) != 0)
       return fail("csr cn mismatch");
+    uint8_t request[2048], requested_key[1024];
+    size_t req_len = 0, requested_len = sizeof(requested_key);
+    if (pc_csr_to_der(csr, NULL, &req_len) != PC_BUFFER_TOO_SMALL ||
+        req_len == 0 || req_len >= sizeof(request) ||
+        pc_csr_to_der(csr, request, &req_len) != PC_OK)
+      return fail("pc_csr_to_der");
     pc_csr_free(csr);
+    csr = pc_csr_from_der(request, req_len);
+    if (!csr || pc_csr_verify_self_signed(csr) != PC_OK)
+      return fail("pc_csr_from_der");
+    if (pc_csr_public_key_spki(csr, requested_key, &requested_len) != PC_OK ||
+        requested_len != spki_len || memcmp(spki, requested_key, spki_len) != 0)
+      return fail("pc_csr_public_key_spki");
+    pc_csr_free(csr);
+    request[req_len] = 0;
+    if (pc_csr_from_der(request, req_len + 1) != NULL)
+      return fail("CSR trailing bytes");
 
     pc_rsa_free(rsa);
   }

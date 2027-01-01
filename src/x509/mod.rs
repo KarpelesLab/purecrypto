@@ -28,7 +28,7 @@ pub use anykey::{AnyDecapsulationKey, AnyEncapsulationKey, AnyKey, AnyKeyPublic}
 pub use cert::{Certificate, NameConstraints, NameSubtrees, PreparedCertificate, SanIp};
 pub use crl::{CertificateRevocationList, CrlBuilder, CrlReason, PreparedCrl, RevokedCertificate};
 pub use csr::CertificationRequest;
-pub use extension::{Extension, GeneralName, KeyUsageBits};
+pub use extension::{Extension, GeneralName, KeyUsageBits, ParseGeneralNameError};
 pub use name::DistinguishedName;
 #[cfg_attr(not(feature = "tls"), allow(unused_imports))]
 pub(crate) use name::decode_directory_string;

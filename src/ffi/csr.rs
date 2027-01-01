@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use super::common::{PcStatus, guard, out_write, settle_out_len, slice};
 use super::rsa::PcRsaKey;
-use crate::x509::{CertSigner, CertificationRequest, DistinguishedName};
+use crate::x509::{CertSigner, CertificationRequest, DistinguishedName, GeneralName};
 
 /// An opaque CSR.
 pub struct PcCsr(CertificationRequest);
@@ -90,7 +90,7 @@ impl PcRsaKeyAccess for PcRsaKey {
 }
 
 /// Builds a CSR for common-name `cn` signed by `signer`, requesting each
-/// newline-separated entry of `sans` as a DNS `subjectAltName`, and writes the
+/// newline-separated entry of `sans` as a typed [`GeneralName`], and writes the
 /// PEM to `out`. A JS/wasm-friendly path: strings are `ptr`+`len` (not C
 /// strings) and the PEM is returned directly rather than via an opaque handle.
 ///
@@ -118,13 +118,17 @@ unsafe fn create_csr_pem(
     let Ok(sans_str) = core::str::from_utf8(sans_bytes) else {
         return PcStatus::BadEncoding;
     };
-    let dns: Vec<&str> = sans_str
-        .split('\n')
+    let Ok(names) = sans_str
+        .lines()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .collect();
+        .map(str::parse::<GeneralName>)
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return PcStatus::BadEncoding;
+    };
     let subject = DistinguishedName::common_name(cn_str);
-    match CertificationRequest::create(signer, &subject, &dns) {
+    match CertificationRequest::create_with_sans(signer, &subject, &names) {
         Ok(csr) => unsafe { out_write(csr.to_pem().as_bytes(), out, out_len) },
         Err(_) => PcStatus::Internal,
     }
@@ -220,6 +224,69 @@ pub unsafe extern "C" fn pc_csr_from_pem(pem: *const u8, len: usize) -> *mut PcC
             Err(_) => core::ptr::null_mut(),
         }
     })
+}
+
+/// Parses one DER-encoded CSR with no trailing bytes. Parsing checks
+/// framing only. Use [`pc_csr_verify_self_signed`] to check the signature.
+///
+/// # Safety
+/// `der` must be readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pc_csr_from_der(der: *const u8, len: usize) -> *mut PcCsr {
+    crate::ffi::common::guard_ptr(|| {
+        let Some(bytes) = (unsafe { slice(der, len) }) else {
+            return core::ptr::null_mut();
+        };
+        match CertificationRequest::from_der(bytes.to_vec()) {
+            Ok(csr) => Box::into_raw(Box::new(PcCsr(csr))),
+            Err(_) => core::ptr::null_mut(),
+        }
+    })
+}
+
+/// Writes the request's complete DER encoding.
+///
+/// # Safety
+/// `csr` must be a live request. The usual buffer rules apply to `out` and
+/// `out_len`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pc_csr_to_der(
+    csr: *const PcCsr,
+    out: *mut u8,
+    out_len: *mut usize,
+) -> PcStatus {
+    let st = guard(|| {
+        if csr.is_null() {
+            return PcStatus::NullPointer;
+        }
+        let der = unsafe { &*csr }.0.to_der();
+        unsafe { out_write(der, out, out_len) }
+    });
+    unsafe { settle_out_len(out_len, st) }
+}
+
+/// Writes the original DER SubjectPublicKeyInfo from a request. This
+/// extracts the bytes without checking the signature or decoding the key.
+///
+/// # Safety
+/// `csr` must be a live request. The usual buffer rules apply to `out` and
+/// `out_len`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pc_csr_public_key_spki(
+    csr: *const PcCsr,
+    out: *mut u8,
+    out_len: *mut usize,
+) -> PcStatus {
+    let st = guard(|| {
+        if csr.is_null() {
+            return PcStatus::NullPointer;
+        }
+        match unsafe { &*csr }.0.spki_der() {
+            Ok(spki) => unsafe { out_write(spki, out, out_len) },
+            Err(_) => PcStatus::BadEncoding,
+        }
+    });
+    unsafe { settle_out_len(out_len, st) }
 }
 
 /// Writes the CSR as a `CERTIFICATE REQUEST` PEM to `out`.

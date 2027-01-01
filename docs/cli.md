@@ -603,6 +603,9 @@ CSPRNG for every certificate.
 addresses, `email:` addresses and `URI:` values. For example,
 `-san leaf.example,192.0.2.1,::1,email:me@example.com,URI:https://leaf.example/`
 requests five distinct names. The `DNS:` and `IP:` prefixes are optional.
+Bare IP literals are encoded as IP addresses. `DNS:` explicitly selects
+the DNS form even if the value resembles an IPv4 address. A TLS client
+checking an IP address requires a matching IP entry.
 
 Both `x509 -req` and `ca sign-csr` preserve name types when copying.
 They also accept directory names that the X.509 builder can reproduce

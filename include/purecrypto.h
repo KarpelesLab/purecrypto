@@ -732,6 +732,12 @@ void pc_xmssmt_free(PcXmssMt *k);
 /* ---- CSR (PKCS#10) ---- */
 PcCsr *pc_csr_create_rsa(const PcRsaKey *rsa_key, const char *subject_cn,
                          const char *const *dns_names, size_t dns_count);
+/* The PEM and DER constructors check framing. Call pc_csr_verify_self_signed
+ * separately before relying on the contents of a request. */
+PcCsr *pc_csr_from_der(const uint8_t *der, size_t len);
+pc_status pc_csr_to_der(const PcCsr *csr, uint8_t *out, size_t *out_len);
+/* Extract the original SubjectPublicKeyInfo DER without decoding the key. */
+pc_status pc_csr_public_key_spki(const PcCsr *csr, uint8_t *out, size_t *out_len);
 PcCsr *pc_csr_from_pem(const uint8_t *pem, size_t len);
 pc_status pc_csr_to_pem(const PcCsr *csr, uint8_t *out, size_t *out_len);
 pc_status pc_csr_verify_self_signed(const PcCsr *csr);
@@ -741,9 +747,12 @@ void pc_csr_free(PcCsr *csr);
 /* One-shot CSR builders: sign with the given key and write the PKCS#10 PEM
  * straight to `out` (out-buffer convention), without minting a PcCsr handle.
  * `cn`/`cn_len` is the subject common name (UTF-8, not NUL-terminated).
- * `sans`/`sans_len` is an optional newline-separated list of DNS names for the
- * requested subjectAltName extension; pass NULL/0 for none. Blank lines and
- * surrounding whitespace are ignored.
+ * `sans`/`sans_len` is an optional newline-separated list of subjectAltName
+ * requests. Pass NULL/0 for none. Blank lines and surrounding whitespace
+ * are ignored. Entries may be DNS names, IPv4/IPv6 literals or explicitly
+ * tagged DNS:, IP:, email: and URI: values. Use DNS: to request a DNS entry
+ * that looks like an IPv4 address. Invalid entries return PC_BAD_ENCODING.
+ * The older pc_csr_create_rsa function still accepts DNS names only.
  *
  * NOTE for CA operators: a subjectAltName in a CSR is a *request*, not an
  * entitlement. Never copy these names into an issued certificate without

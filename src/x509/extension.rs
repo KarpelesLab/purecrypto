@@ -64,6 +64,81 @@ pub enum GeneralName {
     DirectoryName(DistinguishedName),
 }
 
+/// A SAN string cannot be represented by the supported text forms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ParseGeneralNameError {
+    /// Empty name or non-ASCII IA5String.
+    InvalidText,
+    /// An ASCII control character occurs in the input.
+    ControlCharacter,
+    /// Invalid IP literal, IPv4-mapped IPv6 address or unsupported prefix.
+    InvalidTypeOrAddress,
+}
+
+impl core::fmt::Display for ParseGeneralNameError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidText => "subjectAltName entries must be non-empty ASCII",
+            Self::ControlCharacter => "subjectAltName entry contains a control character",
+            Self::InvalidTypeOrAddress => "invalid IP address or unsupported subjectAltName prefix",
+        })
+    }
+}
+
+impl core::error::Error for ParseGeneralNameError {}
+
+/// Parse a single subject alternative name. Accepts bare DNS names and
+/// IP literals or the prefixes `DNS:`, `IP:`, `email:` and `URI:`. Bare IP
+/// addresses use the binary iPAddress form. For directory names, construct
+/// [`GeneralName::DirectoryName`] directly.
+///
+/// This checks the text encoding and IP address syntax only. Callers must
+/// validate the name for their application and authorize any requested SAN
+/// before including it in a certificate.
+///
+/// ```
+/// use purecrypto::x509::GeneralName;
+/// assert_eq!("192.0.2.1".parse(), Ok(GeneralName::IpV4([192, 0, 2, 1])));
+/// assert_eq!("URI:https://example.org/".parse(), Ok(GeneralName::Uri("https://example.org/".into())));
+/// ```
+impl core::str::FromStr for GeneralName {
+    type Err = ParseGeneralNameError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        use core::net::IpAddr;
+        if s.bytes().any(|b| b.is_ascii_control()) {
+            return Err(Self::Err::ControlCharacter);
+        }
+        let text = |value: &str| {
+            if value.is_empty() || !value.is_ascii() {
+                Err(Self::Err::InvalidText)
+            } else {
+                Ok(String::from(value))
+            }
+        };
+        if let Some(uri) = s.strip_prefix("URI:") {
+            return Ok(Self::Uri(text(uri)?));
+        }
+        if let Some(email) = s.strip_prefix("email:") {
+            return Ok(Self::Email(text(email)?));
+        }
+        let literal = s.strip_prefix("IP:").unwrap_or(s);
+        match literal.parse::<IpAddr>() {
+            Ok(IpAddr::V4(v4)) => Ok(Self::IpV4(v4.octets())),
+            Ok(IpAddr::V6(v6)) if v6.to_ipv4_mapped().is_none() => Ok(Self::IpV6(v6.octets())),
+            Err(_) => {
+                let name = s.strip_prefix("DNS:").unwrap_or(s);
+                if name.contains(':') {
+                    return Err(Self::Err::InvalidTypeOrAddress);
+                }
+                Ok(Self::Dns(text(name)?))
+            }
+            _ => Err(Self::Err::InvalidTypeOrAddress),
+        }
+    }
+}
+
 impl GeneralName {
     /// DER-encodes this entry as one `GeneralName` element, using the
     /// IMPLICIT context tag matching the variant.
@@ -466,6 +541,48 @@ mod tests {
     use super::*;
     use crate::der::{Reader, parse_oid};
     use alloc::vec;
+
+    #[test]
+    fn text_general_names() {
+        for (s, expected) in [
+            ("host.example", GeneralName::Dns("host.example".into())),
+            ("DNS:example.org", GeneralName::Dns("example.org".into())),
+            ("DNS:127.0.0.1", GeneralName::Dns("127.0.0.1".into())),
+            ("127.0.0.1", GeneralName::IpV4([127, 0, 0, 1])),
+            ("IP:192.0.2.1", GeneralName::IpV4([192, 0, 2, 1])),
+            (
+                "::1",
+                GeneralName::IpV6(core::net::Ipv6Addr::LOCALHOST.octets()),
+            ),
+            (
+                "IP:::1",
+                GeneralName::IpV6(core::net::Ipv6Addr::LOCALHOST.octets()),
+            ),
+            (
+                "email:user@example.org",
+                GeneralName::Email("user@example.org".into()),
+            ),
+            ("URI:urn:test:42", GeneralName::Uri("urn:test:42".into())),
+        ] {
+            assert_eq!(s.parse::<GeneralName>(), Ok(expected), "{s}");
+        }
+        for s in [
+            "",
+            "DNS:",
+            "IP:",
+            "URI:",
+            "email:",
+            "IP:invalid",
+            "IP:::ffff:127.0.0.1",
+            "::ffff:127.0.0.1",
+            "other:name",
+            "a\nb",
+            "a\0b",
+            "münchen.example",
+        ] {
+            assert!(s.parse::<GeneralName>().is_err(), "{s:?}");
+        }
+    }
 
     #[test]
     fn basic_constraints_ca_false() {

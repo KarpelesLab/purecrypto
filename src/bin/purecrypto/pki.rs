@@ -643,32 +643,10 @@ pub(crate) fn parse_sans(spec: &str) -> Vec<GeneralName> {
     list.split(',')
         .map(str::trim)
         .filter(|e| !e.is_empty())
-        .map(|e| {
-            if e.bytes().any(|b| b < 0x20 || b == 0x7f) {
-                die("subjectAltName entry contains a control character");
-            }
-            let name = |s: &str| {
-                if s.is_empty() || !s.is_ascii() {
-                    die("subjectAltName entries must be non-empty ASCII");
-                }
-                s.to_owned()
-            };
-            if let Some(uri) = e.strip_prefix("URI:") {
-                return GeneralName::Uri(name(uri));
-            }
-            if let Some(email) = e.strip_prefix("email:") {
-                return GeneralName::Email(name(email));
-            }
-            let s = e.strip_prefix("DNS:").unwrap_or(e);
-            let literal = s.strip_prefix("IP:").unwrap_or(s);
-            match literal.parse::<std::net::IpAddr>() {
-                Ok(std::net::IpAddr::V4(v4)) => GeneralName::IpV4(v4.octets()),
-                Ok(std::net::IpAddr::V6(v6)) if v6.to_ipv4_mapped().is_none() => {
-                    GeneralName::IpV6(v6.octets())
-                }
-                Err(_) if !s.starts_with("IP:") && !s.contains(':') => GeneralName::Dns(name(s)),
-                _ => die("invalid IP address or unsupported subjectAltName prefix"),
-            }
+        .map(|entry| {
+            entry
+                .parse::<GeneralName>()
+                .unwrap_or_else(|e| die(e.to_string()))
         })
         .collect()
 }

@@ -1,12 +1,11 @@
 //! PKCS#10 certification requests (CSRs).
 //!
 //! A `CertificationRequest` binds a subject name (and optional `subjectAltName`
-//! dNSNames, carried as an `extensionRequest` attribute) to a public key, signed
+//! entries, carried as an `extensionRequest` attribute) to a public key, signed
 //! by the corresponding private key. A CA turns one into a certificate with
 //! [`Certificate::issue_from_csr`](super::Certificate::issue_from_csr).
 
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use super::cert::parse_dns_names;
@@ -65,16 +64,25 @@ impl CertificationRequest {
         subject: &DistinguishedName,
         dns_names: &[&str],
     ) -> Result<Self, Error> {
-        let exts = if dns_names.is_empty() {
-            Vec::new()
+        let names: Vec<GeneralName> = dns_names
+            .iter()
+            .map(|s| GeneralName::Dns((*s).into()))
+            .collect();
+        Self::create_with_sans(signer, subject, &names)
+    }
+
+    /// Creates a signed request for the supplied typed subject alternative
+    /// names, in order. An empty slice omits the SAN extension.
+    pub fn create_with_sans(
+        signer: &CertSigner,
+        subject: &DistinguishedName,
+        names: &[GeneralName],
+    ) -> Result<Self, Error> {
+        if names.is_empty() {
+            Self::create_with_extensions(signer, subject, &[])
         } else {
-            let names: Vec<GeneralName> = dns_names
-                .iter()
-                .map(|s| GeneralName::Dns((*s).into()))
-                .collect();
-            vec![extension::subject_alt_name(&names)]
-        };
-        Self::create_with_extensions(signer, subject, &exts)
+            Self::create_with_extensions(signer, subject, &[extension::subject_alt_name(names)])
+        }
     }
 
     /// Creates a CSR for `subject` carrying an arbitrary slice of v3 extensions
