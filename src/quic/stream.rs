@@ -425,7 +425,18 @@ impl SendStream {
             && !matches!(self.state, SendState::ResetSent | SendState::ResetRecvd)
         {
             self.state = SendState::DataRecvd;
+            self.release_buffers();
         }
+    }
+
+    /// Drops everything buffered together with the buffers' capacity, which
+    /// is that of their peak use: for a half that will not send stream data
+    /// again, but whose stream can outlive it by far.
+    fn release_buffers(&mut self) {
+        self.write_buf = VecDeque::new();
+        self.rtx_queue = VecDeque::new();
+        self.sent_chunks = VecDeque::new();
+        self.sent_sorted = true;
     }
 
     /// [`Self::on_range_acked`]'s fast path: with `sent_chunks` sorted by
@@ -950,10 +961,7 @@ impl SendStream {
     /// now ends at the RESET_STREAM's final size. A queued
     /// STREAM_DATA_BLOCKED is dropped too (RFC 9000 §3.3).
     pub(crate) fn enter_reset(&mut self, code: u64) {
-        self.write_buf.clear();
-        self.rtx_queue.clear();
-        self.sent_chunks.clear();
-        self.sent_sorted = true;
+        self.release_buffers();
         if !self.fin_sent {
             self.fin_offset = None;
         }
@@ -1328,8 +1336,18 @@ impl RecvStream {
             );
         if fin_seen && self.delivered.is_empty() {
             self.state = RecvState::DataRead;
+            self.release_buffers();
         }
         (copied, fin_seen)
+    }
+
+    /// Drops everything buffered together with the buffers' capacity (up to
+    /// a stream window), for a half the application will read no more data
+    /// from.
+    fn release_buffers(&mut self) {
+        self.delivered = VecDeque::new();
+        self.pending = BTreeMap::new();
+        self.pending_bytes = 0;
     }
 
     /// True when the recv half has reached a terminal state (RFC 9000
@@ -1384,14 +1402,12 @@ impl RecvStream {
         if !matches!(self.state, RecvState::Recv | RecvState::SizeKnown) {
             return Ok(()); // nothing left to abort
         }
-        self.pending.clear();
-        self.pending_bytes = 0;
         // RFC 9000 §3.2 — on RESET_STREAM the receiver discards data it
         // already received but the application has not read. (This also
         // keeps the connection-level consumed accounting exact: the
         // unread remainder of the stream is counted as consumed once,
         // at reset time, and can never be read again afterwards.)
-        self.delivered.clear();
+        self.release_buffers();
         self.reset_code = Some(code);
         self.fin_offset = Some(final_size);
         self.state = RecvState::ResetRecvd;
@@ -1412,9 +1428,7 @@ impl RecvStream {
         if !self.stop_sending_sent || matches!(self.state, RecvState::DataRead) {
             return 0;
         }
-        self.pending.clear();
-        self.pending_bytes = 0;
-        self.delivered.clear();
+        self.release_buffers();
         self.read_off = self.next_offset;
         self.max_data_pending = false;
         self.state = RecvState::ResetRead;

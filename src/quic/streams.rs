@@ -62,7 +62,7 @@ const REPLENISH_RATIO_DEN: u64 = 2;
 /// never refused a stream it was authorized to open.
 const MIN_LIVE_STREAMS: usize = 4096;
 
-/// How many retired peer streams keep their final size around
+/// How many retired streams keep their final size around
 /// ([`Streams::retired_final_size`]) so a late frame past it can still be
 /// reported as a FINAL_SIZE_ERROR (RFC 9000 §4.5). Beyond this the final
 /// size is forgotten and late frames on the stream are silently discarded,
@@ -71,6 +71,10 @@ const MIN_LIVE_STREAMS: usize = 4096;
 /// stream for the life of the connection, so a peer churning streams grew
 /// our memory without bound; every retirement structure is now bounded.
 const RETIRED_FINAL_SIZES: usize = 256;
+
+/// How many retired streams of ours are remembered as read to their FIN
+/// ([`Streams::retired_local_fins`]).
+const RETIRED_LOCAL_FINS: usize = 256;
 
 /// Frame produced by [`Streams::pop_frame`]. Owned so the packet packer
 /// can serialize it without juggling lifetimes against the borrow on
@@ -555,12 +559,18 @@ pub(crate) struct Streams {
     pub(crate) implicit_open_bidi: BTreeSet<u64>,
     /// Same for peer-initiated uni streams.
     pub(crate) implicit_open_uni: BTreeSet<u64>,
-    /// Final size of the most recently retired peer streams, so a frame
-    /// claiming bytes past it can still be rejected as FINAL_SIZE_ERROR
-    /// (RFC 9000 §4.5). Bounded to [`RETIRED_FINAL_SIZES`] entries, oldest
-    /// (lowest id) evicted first; a late frame on an evicted stream is
-    /// silently discarded.
+    /// Final size of the most recently retired streams the peer sends on
+    /// (its own and our bidi ones), so a frame claiming bytes past it can
+    /// still be rejected as FINAL_SIZE_ERROR (RFC 9000 §4.5). Bounded to
+    /// [`RETIRED_FINAL_SIZES`] entries, oldest (lowest id) evicted first; a
+    /// late frame on an evicted stream is silently discarded.
     pub(crate) retired_final_size: BTreeMap<u64, u64>,
+    /// The bidi streams of ours retired most recently, in that order, whose
+    /// data the application read up to the FIN. Keeps a further
+    /// [`Self::read`] on one — as a loop reading until it gets no more
+    /// bytes makes — reporting the end of the stream, and not reporting one
+    /// for a stream that was reset. Bounded to [`RETIRED_LOCAL_FINS`].
+    retired_local_fins: VecDeque<u64>,
     /// Size of the bidi stream-credit window: the `initial_max_streams_bidi`
     /// WE advertised. Fresh credit is granted as `peer_bidi_closed + window`,
     /// so this stays FIXED for the connection's lifetime (unlike
@@ -694,6 +704,7 @@ impl Streams {
             implicit_open_bidi: BTreeSet::new(),
             implicit_open_uni: BTreeSet::new(),
             retired_final_size: BTreeMap::new(),
+            retired_local_fins: VecDeque::new(),
             self_max_bidi_window: our_params.initial_max_streams_bidi.unwrap_or(0),
             self_max_uni_window: our_params.initial_max_streams_uni.unwrap_or(0),
             next_local_bidi: next_bidi,
@@ -995,6 +1006,9 @@ impl Streams {
 
     /// RESET_STREAM on `id` with `app_error`.
     pub(crate) fn reset(&mut self, id: StreamId, app_error: u64) -> Result<(), Error> {
+        if self.is_retired_local(id) {
+            return Ok(()); // complete already, nothing left to abort
+        }
         let stream = self.map.get_mut(&id.0).ok_or(Error::InappropriateState)?;
         let send = stream.send.as_mut().ok_or(Error::InappropriateState)?;
         send.enter_reset(app_error);
@@ -1004,6 +1018,9 @@ impl Streams {
 
     /// STOP_SENDING on `id` with `app_error`.
     pub(crate) fn stop_sending(&mut self, id: StreamId, app_error: u64) -> Result<(), Error> {
+        if id.is_bidi() && self.is_retired_local(id) {
+            return Ok(()); // the peer is done sending already
+        }
         let stream = self.map.get_mut(&id.0).ok_or(Error::InappropriateState)?;
         let recv = stream.recv.as_mut().ok_or(Error::InappropriateState)?;
         recv.stop_sending_sent = true;
@@ -1045,6 +1062,9 @@ impl Streams {
         fin: bool,
         data: &[u8],
     ) -> Result<(), StreamError> {
+        // RFC 9000 §19.8 — a STREAM_STATE_ERROR whatever became of the
+        // stream, so checked before a retired one is ignored.
+        self.reject_recv_half_frame_on_local_uni(id)?;
         // RFC 9000 §4.6 — admit the stream (and enforce STREAM_LIMIT)
         // BEFORE charging any connection-level flow-control credit. A
         // peer probing unknown stream IDs above its advertised limit
@@ -1178,6 +1198,8 @@ impl Streams {
         app_error: u64,
         final_size: u64,
     ) -> Result<(), StreamError> {
+        // RFC 9000 §19.4 — likewise, retired or not.
+        self.reject_recv_half_frame_on_local_uni(id)?;
         if !self.ensure_remote_stream_exists(id)? {
             // Retired stream (QUIC-A2): a duplicate or late RESET_STREAM
             // for a stream that already reached a terminal state carries
@@ -1382,7 +1404,15 @@ impl Streams {
     /// the connection-level windows are re-anchored on the CONSUMED
     /// offsets (`recv.read_off` / `conn_consumed`) here. Data merely
     /// received does not generate credit.
+    ///
+    /// A bidi stream of ours can be read after it was retired, which happens
+    /// behind the application's back as acknowledgements arrive: there is
+    /// nothing more to get, and `fin_seen` stays true where the FIN was read
+    /// (for the [`RETIRED_LOCAL_FINS`] streams retired last).
     pub(crate) fn read(&mut self, id: StreamId, into: &mut [u8]) -> Result<(usize, bool), Error> {
+        if id.is_bidi() && self.is_retired_local(id) {
+            return Ok((0, self.retired_local_fins.contains(&id.0)));
+        }
         let stream = self.map.get_mut(&id.0).ok_or(Error::InappropriateState)?;
         let recv = stream.recv.as_mut().ok_or(Error::InappropriateState)?;
         // A read on a reset stream is the application observing the reset
@@ -1811,6 +1841,19 @@ impl Streams {
         Ok(())
     }
 
+    /// The mirror image for frames that carry (or end) the peer's data —
+    /// STREAM and RESET_STREAM. A unidirectional stream of ours has no
+    /// receive half, so the peer may send neither on it: STREAM_STATE_ERROR
+    /// (RFC 9000 §19.4/§19.8), whether it is open, retired or was never
+    /// opened.
+    fn reject_recv_half_frame_on_local_uni(&self, id: u64) -> Result<(), StreamError> {
+        let sid = StreamId(id);
+        if sid.is_uni() && !self.is_peer_initiated(sid) {
+            return Err(StreamError::StreamState);
+        }
+        Ok(())
+    }
+
     /// True if `id` names a stream the PEER opens (as opposed to one we
     /// open ourselves), per the initiator bit of RFC 9000 §2.1.
     fn is_peer_initiated(&self, sid: StreamId) -> bool {
@@ -1818,6 +1861,17 @@ impl Streams {
             Role::Client => sid.is_server_initiated(),
             Role::Server => sid.is_client_initiated(),
         }
+    }
+
+    /// True if `id` names a stream we opened and have since retired
+    /// ([`Self::reap_if_terminal`]).
+    fn is_retired_local(&self, id: StreamId) -> bool {
+        let next_local = if id.is_bidi() {
+            self.next_local_bidi
+        } else {
+            self.next_local_uni
+        };
+        !self.is_peer_initiated(id) && id.0 < next_local && !self.map.contains_key(&id.0)
     }
 
     /// Effective ceiling on live entries in [`Self::map`] (QUIC-A2). The
@@ -1881,27 +1935,22 @@ impl Streams {
 
     /// Retires `id` if both halves have reached a terminal state (QUIC-A2).
     ///
-    /// Peer-opened streams used to live in [`Self::map`] forever, so a peer
-    /// could turn ~3 wire bytes into a permanent per-stream allocation. A
-    /// retired stream is dropped from `map`, `readable`, the ready queue
-    /// and [`Self::stream_high_offset`]; its final size moves to the
-    /// bounded [`Self::retired_final_size`]. Retirement itself needs no
-    /// per-stream record: a peer ordinal below `peer_*_used` that is
+    /// Streams used to live in [`Self::map`] forever, so a peer could turn
+    /// ~3 wire bytes into a permanent per-stream allocation, and every
+    /// stream we opened ourselves pinned up to a stream window of buffer
+    /// capacity. A retired stream is dropped from `map`, `readable`, the
+    /// ready queue and [`Self::stream_high_offset`]; its final size moves
+    /// to the bounded [`Self::retired_final_size`]. Retirement itself needs
+    /// no per-stream record: a peer ordinal below `peer_*_used` that is
     /// neither live nor in [`Self::implicit_open_bidi`] /
-    /// [`Self::implicit_open_uni`] is retired, so a late frame cannot
-    /// resurrect a finished stream and replay its bytes — and, unlike the
-    /// per-stream map this replaced, nothing here grows with the number
-    /// of streams the peer has ever opened.
-    ///
-    /// Only peer-initiated streams are retired: a locally-opened id missing
-    /// from `map` is a STREAM_STATE_ERROR, and we must not turn a late
-    /// retransmit on one of our own finished streams into a
-    /// connection-fatal frame.
+    /// [`Self::implicit_open_uni`] is retired, and so is an id of ours
+    /// below `next_local_*` that is not live. A late frame therefore cannot
+    /// resurrect a finished stream and replay its bytes, nor be taken for
+    /// one on a stream we never opened (a connection error) — and nothing
+    /// here grows with the number of streams either side ever opened.
     fn reap_if_terminal(&mut self, id: u64) {
         let sid = StreamId(id);
-        if !self.is_peer_initiated(sid) {
-            return;
-        }
+        let peer_initiated = self.is_peer_initiated(sid);
         let Some(stream) = self.map.get(&id) else {
             return;
         };
@@ -1914,21 +1963,30 @@ impl Streams {
             return;
         }
         // Final size of the recv half, so a post-retirement retransmit can
-        // still be checked against it (RFC 9000 §4.5).
-        let high = stream
-            .recv
-            .as_ref()
-            .map(|r| r.fin_offset.unwrap_or(r.next_offset))
-            .unwrap_or(0);
-        let high = high.max(self.stream_high_offset.remove(&id).unwrap_or(0));
-        self.retired_final_size.insert(id, high);
-        while self.retired_final_size.len() > RETIRED_FINAL_SIZES {
-            self.retired_final_size.pop_first();
+        // still be checked against it (RFC 9000 §4.5). A send-only stream
+        // has none and needs no record.
+        if let Some(recv) = stream.recv.as_ref() {
+            let high = recv.fin_offset.unwrap_or(recv.next_offset);
+            let high = high.max(self.stream_high_offset.remove(&id).unwrap_or(0));
+            self.retired_final_size.insert(id, high);
+            while self.retired_final_size.len() > RETIRED_FINAL_SIZES {
+                self.retired_final_size.pop_first();
+            }
+            if !peer_initiated && matches!(recv.state, RecvState::DataRead) {
+                if self.retired_local_fins.len() >= RETIRED_LOCAL_FINS {
+                    self.retired_local_fins.pop_front();
+                }
+                self.retired_local_fins.push_back(id);
+            }
         }
         self.map.remove(&id);
         self.readable.remove(&id);
         if self.ready_set.remove(&id) {
             self.ready_to_send.retain(|&q| q != id);
+        }
+        // The MAX_STREAMS credit we grant covers the peer's streams only.
+        if !peer_initiated {
+            return;
         }
         if sid.is_bidi() {
             self.peer_bidi_closed = self.peer_bidi_closed.saturating_add(1);
@@ -1953,6 +2011,9 @@ impl Streams {
         // Streams we initiate can never first appear from the peer.
         // Initiator bit of `id`: 0 = client, 1 = server.
         if !self.is_peer_initiated(sid) {
+            if self.is_retired_local(sid) {
+                return Ok(false);
+            }
             // Peer is referencing a stream we should have opened — but
             // didn't. Per RFC 9000 §19.8 this is STREAM_STATE_ERROR.
             return Err(StreamError::StreamState);
@@ -2526,6 +2587,241 @@ mod tests {
         s.on_chunk_acked(0, 0, 5, true);
         assert!(s.map.is_empty());
         assert_eq!(s.peer_bidi_closed, 1);
+    }
+
+    /// Pops every queued frame and reports the packets that carried them as
+    /// acknowledged.
+    fn deliver_all(s: &mut Streams) {
+        for f in pop_all(s) {
+            match f {
+                PoppedFrame::Stream {
+                    id,
+                    offset,
+                    len,
+                    fin,
+                } => s.on_chunk_acked(id, offset, len, fin),
+                control => s.on_control_acked(control.control_hint().expect("control")),
+            }
+        }
+    }
+
+    /// Streams we open retire like the peer's. They used to stay in the map
+    /// for the life of the connection, each with its high-water entry and
+    /// the peak capacity of its buffers, so a client making many requests —
+    /// or a server the peer can cause to open streams — grew without bound.
+    #[test]
+    fn local_stream_bookkeeping_stays_bounded() {
+        let our = params_with(1 << 16, 1 << 30, 8);
+        let peer = params_with(1 << 16, 1 << 30, 1 << 20);
+        let mut buf = [0u8; 16];
+        let churn = 20_000u64;
+        for role in [Role::Client, Role::Server] {
+            let mut s = Streams::new(role, &our, &peer);
+            let mut last = None;
+            for i in 0..churn {
+                // A request and its response ...
+                let bidi = s.open_bidi().expect("open bidi");
+                assert_eq!(s.write(bidi, b"request").expect("write"), 7);
+                s.finish(bidi).expect("finish");
+                // ... which may be complete before our FIN is acknowledged.
+                let response_first = i % 2 == 0;
+                if !response_first {
+                    deliver_all(&mut s);
+                }
+                s.on_stream(bidi.0, 0, true, b"response").expect("response");
+                assert_eq!(s.read(bidi, &mut buf).expect("read"), (8, true));
+                if response_first {
+                    deliver_all(&mut s);
+                }
+                // A one-way message, every third one given up half way.
+                let uni = s.open_uni().expect("open uni");
+                s.write(uni, b"message").expect("write");
+                if i % 3 == 0 {
+                    s.reset(uni, 1).expect("reset");
+                } else {
+                    s.finish(uni).expect("finish");
+                }
+                deliver_all(&mut s);
+                assert!(s.map.is_empty(), "stream {i} not retired");
+                last = Some((bidi, uni));
+            }
+            assert!(s.stream_high_offset.is_empty());
+            assert!(s.retired_final_size.len() <= RETIRED_FINAL_SIZES);
+            assert!(s.retired_local_fins.len() <= RETIRED_LOCAL_FINS);
+            assert!(s.readable.is_empty() && s.ready_set.is_empty());
+            assert!(s.ready_to_send.is_empty() && !s.has_pending());
+            assert_eq!(s.writable_iter().count(), 0);
+            // Only streams the PEER opens count towards its stream credit.
+            assert_eq!((s.peer_bidi_closed, s.peer_uni_closed), (0, 0));
+            assert_eq!((s.self_max_bidi, s.self_max_uni), (8, 8));
+            assert_eq!(s.conn_consumed, churn * 8);
+
+            // Frames still in flight when a stream retired are ignored: a
+            // response retransmitted, credit, a request to stop.
+            let (bidi, uni) = last.unwrap();
+            let used = s.conn_recv_used;
+            for id in [bidi.0, bidi.0 - 4 * (churn - 1)] {
+                s.on_stream(id, 0, true, b"response").expect("late data");
+                s.on_reset(id, 3, 8).expect("late reset");
+            }
+            for id in [bidi.0, uni.0] {
+                s.on_max_stream_data(id, 1 << 20).expect("late credit");
+                s.on_stop_sending(id, 3).expect("late STOP_SENDING");
+            }
+            assert!(s.map.is_empty(), "retired stream was resurrected");
+            assert!(!s.has_pending());
+            assert_eq!(s.conn_recv_used, used);
+            // The final size of a recently retired one still holds.
+            assert_eq!(
+                s.on_stream(bidi.0, 8, false, b"!"),
+                Err(StreamError::FinalSize)
+            );
+        }
+    }
+
+    /// When a stream of ours retires depends on acknowledgements the
+    /// application does not see, so calls that were fine on a complete
+    /// stream stay fine: reading on finds nothing, aborting does nothing.
+    /// The end of a stream is reported again only where it was reached.
+    #[test]
+    fn retired_local_streams_still_answer_the_application() {
+        let our = params_with(1 << 16, 1 << 20, 4);
+        let peer = params_with(1 << 16, 1 << 20, 1 << 20);
+        let mut s = Streams::new(Role::Client, &our, &peer);
+        let mut buf = [0u8; 16];
+        let (read, reset) = (s.open_bidi().unwrap(), s.open_bidi().unwrap());
+        let (stopped, uni) = (s.open_bidi().unwrap(), s.open_uni().unwrap());
+        for id in [read, reset, stopped, uni] {
+            s.finish(id).expect("finish");
+        }
+        s.on_stream(read.0, 0, true, b"all").expect("data");
+        assert_eq!(s.read(read, &mut buf).expect("read"), (3, true));
+        s.on_stream(reset.0, 0, false, b"some").expect("data");
+        s.on_reset(reset.0, 1, 9).expect("reset");
+        assert_eq!(s.read(reset, &mut buf).expect("read"), (0, false));
+        s.stop_sending(stopped, 1).expect("stop");
+        s.on_stream(stopped.0, 0, true, b"late").expect("data");
+
+        for retired in [false, true] {
+            assert_eq!(s.map.is_empty(), retired);
+            assert_eq!(s.read(read, &mut buf).expect("read"), (0, true));
+            assert_eq!(s.read(reset, &mut buf).expect("read"), (0, false));
+            assert_eq!(s.read(stopped, &mut buf).expect("read"), (0, false));
+            assert!(s.read(uni, &mut buf).is_err());
+            assert!(s.write(read, b"x").is_err());
+            assert!(s.send_capacity(read).is_err());
+            deliver_all(&mut s);
+        }
+        for id in [read, reset, stopped, uni] {
+            s.reset(id, 1).expect("reset");
+        }
+        s.stop_sending(read, 1).expect("stop");
+        assert!(s.stop_sending(uni, 1).is_err());
+        assert!(s.map.is_empty() && !s.has_pending());
+        // A stream we never opened is still unknown.
+        let next = StreamId(s.next_local_bidi);
+        assert!(s.read(next, &mut buf).is_err());
+        assert!(s.reset(next, 1).is_err());
+        assert!(s.stop_sending(next, 1).is_err());
+
+        // What is remembered is bounded; a stream it has forgotten is not
+        // claimed to have ended cleanly.
+        for _ in 0..=RETIRED_LOCAL_FINS {
+            let id = s.open_bidi().expect("open");
+            s.finish(id).expect("finish");
+            s.on_stream(id.0, 0, true, b"").expect("FIN");
+            assert_eq!(s.read(id, &mut buf).expect("read"), (0, true));
+            deliver_all(&mut s);
+            assert_eq!(s.read(id, &mut buf).expect("read"), (0, true));
+        }
+        assert!(s.map.is_empty());
+        assert_eq!(s.retired_local_fins.len(), RETIRED_LOCAL_FINS);
+        assert_eq!(s.read(read, &mut buf).expect("read"), (0, false));
+    }
+
+    /// A frame for a stream of ours is ignored once that stream is retired,
+    /// but stays a STREAM_STATE_ERROR when we never opened it — or when it
+    /// carries the peer's data on a stream only we send on, retired or not
+    /// (RFC 9000 §19.4, §19.5, §19.8, §19.10).
+    #[test]
+    fn frames_for_local_streams_never_opened_are_rejected() {
+        let our = params_with(1 << 16, 1 << 20, 8);
+        let peer = params_with(1 << 16, 1 << 20, 8);
+        for role in [Role::Client, Role::Server] {
+            let mut s = Streams::new(role, &our, &peer);
+            // One stream of each kind still open, one retired.
+            let (uni_open, uni_done) = (s.open_uni().unwrap(), s.open_uni().unwrap());
+            let (_, bidi_done) = (s.open_bidi().unwrap(), s.open_bidi().unwrap());
+            s.finish(uni_done).expect("finish");
+            s.finish(bidi_done).expect("finish");
+            s.on_stream(bidi_done.0, 0, true, b"").expect("FIN");
+            s.read(bidi_done, &mut [0u8; 1]).expect("read");
+            deliver_all(&mut s);
+            assert_eq!(s.map.len(), 2);
+
+            let bad = Err(StreamError::StreamState);
+            for id in [s.next_local_bidi, s.next_local_uni, s.next_local_bidi + 40] {
+                assert_eq!(s.on_stream(id, 0, false, b"x"), bad);
+                assert_eq!(s.on_reset(id, 0, 1), bad);
+                assert_eq!(s.on_stop_sending(id, 0), bad);
+                assert_eq!(s.on_max_stream_data(id, 1), bad);
+            }
+            for id in [uni_open.0, uni_done.0] {
+                assert_eq!(s.on_stream(id, 0, false, b"x"), bad);
+                assert_eq!(s.on_reset(id, 0, 1), bad);
+            }
+            assert_eq!(s.map.len(), 2);
+            assert_eq!(s.conn_recv_used, 0);
+            assert!(s.stream_high_offset.is_empty());
+        }
+    }
+
+    /// A half that reached its end gives its buffers' peak capacity back
+    /// even while the other half keeps the stream alive.
+    #[test]
+    fn finished_halves_release_their_buffers() {
+        let our = params_with(1 << 16, 1 << 20, 4);
+        let peer = params_with(1 << 16, 1 << 20, 4);
+        fn held(s: &Streams, id: StreamId) -> (usize, usize) {
+            let st = &s.map[&id.0];
+            let (send, recv) = (st.send.as_ref().unwrap(), st.recv.as_ref().unwrap());
+            (
+                send.write_buf.capacity() + send.sent_chunks.capacity() + send.rtx_queue.capacity(),
+                recv.delivered.capacity() + recv.pending.len(),
+            )
+        }
+        let data = [0u8; 50_000];
+        let mut buf = [0u8; 50_000];
+
+        // Receive half: read to the end, reset, stopped.
+        let mut s = Streams::new(Role::Client, &our, &peer);
+        let ids: [StreamId; 3] = core::array::from_fn(|_| s.open_bidi().expect("open"));
+        for id in ids {
+            s.on_stream(id.0, 0, false, &data[..40_000]).expect("data");
+            assert!(held(&s, id).1 >= 40_000);
+        }
+        s.on_stream(ids[0].0, 40_000, true, &data[40_000..])
+            .expect("FIN");
+        assert_eq!(s.read(ids[0], &mut buf).expect("read"), (50_000, true));
+        s.on_reset(ids[1].0, 1, 40_000).expect("reset");
+        s.stop_sending(ids[2], 1).expect("stop");
+        s.on_stream(ids[2].0, 40_000, true, b"").expect("FIN");
+        for id in ids {
+            assert_eq!(held(&s, id).1, 0, "stream {}", id.0);
+        }
+
+        // Send half: everything acknowledged, reset.
+        for id in &ids[..2] {
+            s.write(*id, &data).expect("write");
+            assert!(held(&s, *id).0 >= 50_000);
+        }
+        s.reset(ids[1], 1).expect("reset");
+        assert_eq!(held(&s, ids[1]).0, 0, "reset");
+        let open = s.open_bidi().expect("open");
+        s.write(open, &data).expect("write");
+        s.finish(open).expect("finish");
+        deliver_all(&mut s);
+        assert_eq!(held(&s, open).0, 0, "finished");
     }
 
     #[test]
