@@ -257,7 +257,18 @@ impl Sct {
     ///   opaque ct_extensions<0..2^16-1>             // echo of self.extensions
     /// }
     /// ```
+    ///
+    /// A `tbs_der` of 2^24 bytes or more does not fit the structure, so no
+    /// log can have signed it: the result is then empty.
     pub fn signed_data_for_precert(&self, issuer_spki_der: &[u8], tbs_der: &[u8]) -> Vec<u8> {
+        self.precert_signed_data(issuer_spki_der, tbs_der)
+            .unwrap_or_default()
+    }
+
+    /// [`signed_data_for_precert`](Self::signed_data_for_precert), or `None`
+    /// when `tbs_der` is too long for the signed structure.
+    fn precert_signed_data(&self, issuer_spki_der: &[u8], tbs_der: &[u8]) -> Option<Vec<u8>> {
+        let tbs_len = u24_len(tbs_der)?;
         let issuer_key_hash = Sha256::digest(issuer_spki_der);
         let mut out = Vec::with_capacity(64 + tbs_der.len());
         out.push(0); // version v1
@@ -265,9 +276,10 @@ impl Sct {
         out.extend_from_slice(&self.timestamp.to_be_bytes());
         out.extend_from_slice(&[0x00, 0x01]); // entry_type = precert_entry (1)
         out.extend_from_slice(&issuer_key_hash);
-        push_u24_vec(&mut out, tbs_der);
+        out.extend_from_slice(&tbs_len);
+        out.extend_from_slice(tbs_der);
         push_u16_vec(&mut out, &self.extensions);
-        out
+        Some(out)
     }
 
     /// Reconstructs the bytes a log signs for an **X.509-cert** SCT (the
@@ -284,15 +296,26 @@ impl Sct {
     ///   opaque ct_extensions<0..2^16-1>
     /// }
     /// ```
+    ///
+    /// A `cert_der` of 2^24 bytes or more does not fit the structure, so no
+    /// log can have signed it: the result is then empty.
     pub fn signed_data_for_x509(&self, cert_der: &[u8]) -> Vec<u8> {
+        self.x509_signed_data(cert_der).unwrap_or_default()
+    }
+
+    /// [`signed_data_for_x509`](Self::signed_data_for_x509), or `None` when
+    /// `cert_der` is too long for the signed structure.
+    fn x509_signed_data(&self, cert_der: &[u8]) -> Option<Vec<u8>> {
+        let cert_len = u24_len(cert_der)?;
         let mut out = Vec::with_capacity(16 + cert_der.len());
         out.push(0);
         out.push(0);
         out.extend_from_slice(&self.timestamp.to_be_bytes());
         out.extend_from_slice(&[0x00, 0x00]); // entry_type = x509_entry (0)
-        push_u24_vec(&mut out, cert_der);
+        out.extend_from_slice(&cert_len);
+        out.extend_from_slice(cert_der);
         push_u16_vec(&mut out, &self.extensions);
-        out
+        Some(out)
     }
 
     /// Verifies this SCT's signature over `signed_data` against `log`'s public
@@ -354,29 +377,24 @@ pub fn serialize_sct_list(scts: &[Sct]) -> Vec<u8> {
     out
 }
 
-/// Appends `data` to `out` with a 3-byte big-endian length prefix
-/// (`opaque<1..2^24-1>`).
+/// The 3-byte big-endian length prefix of an `opaque<1..2^24-1>` holding
+/// `data`, or `None` when its length needs more than 24 bits.
 ///
-/// `data.len()` must fit in 24 bits. A longer slice would have its length
-/// silently reduced modulo 2^24 while the full body is still appended,
-/// producing a corrupt (but internally length-mismatched, hence
-/// verification-failing) encoding. Every caller feeds a DER certificate or
-/// TBS body, so the bound is structural rather than checked at runtime; the
-/// `debug_assert!` documents and tests it.
-fn push_u24_vec(out: &mut Vec<u8>, data: &[u8]) {
-    let n = data.len();
-    debug_assert!(n < (1 << 24), "opaque<1..2^24-1> body too long: {n}");
-    out.push((n >> 16) as u8);
-    out.push((n >> 8) as u8);
-    out.push(n as u8);
-    out.extend_from_slice(data);
+/// The body is a certificate or `TBSCertificate`, whose size nothing else
+/// bounds ([`Certificate::from_der`] takes any length), so the limit is
+/// checked here rather than assumed.
+fn u24_len(data: &[u8]) -> Option<[u8; 3]> {
+    let n = u32::try_from(data.len()).ok()?;
+    match n.to_be_bytes() {
+        [0, a, b, c] => Some([a, b, c]),
+        _ => None,
+    }
 }
 
 /// Appends `data` to `out` with a 2-byte big-endian length prefix.
 ///
-/// `data.len()` must fit in 16 bits, for the same reason as
-/// [`push_u24_vec`]: an oversized slice would be written with a
-/// length-prefix reduced modulo 2^16.
+/// `data.len()` must fit in 16 bits: an oversized slice would be written
+/// with a length prefix reduced modulo 2^16.
 fn push_u16_vec(out: &mut Vec<u8>, data: &[u8]) {
     let n = data.len();
     debug_assert!(n < (1 << 16), "opaque<..2^16-1> body too long: {n}");
@@ -547,7 +565,9 @@ fn verify_one(
     let Some(log) = find_trusted_log(logs, &sct.log_id) else {
         return SctVerification::UnknownLog;
     };
-    let signed = sct.signed_data_for_precert(issuer_spki, tbs);
+    let Some(signed) = sct.precert_signed_data(issuer_spki, tbs) else {
+        return SctVerification::BadSignature;
+    };
     if sct.verify_signature(log, &signed) {
         SctVerification::Valid
     } else {
@@ -574,7 +594,9 @@ pub fn verify_standalone_sct(
     let Some(log) = find_trusted_log(logs, &sct.log_id) else {
         return SctVerification::UnknownLog;
     };
-    let signed = sct.signed_data_for_x509(leaf_cert_der);
+    let Some(signed) = sct.x509_signed_data(leaf_cert_der) else {
+        return SctVerification::BadSignature;
+    };
     if sct.verify_signature(log, &signed) {
         SctVerification::Valid
     } else {
@@ -743,6 +765,45 @@ mod tests {
             verify_standalone_sct(&sct, &leaf_der, core::slice::from_ref(&log.log), ts - 1),
             SctVerification::FutureTimestamp
         );
+    }
+
+    /// The signed structure holds at most 2^24 - 1 bytes of certificate, and
+    /// nothing bounds the certificate being checked: an oversized one is a
+    /// failed verification, in debug builds too, not an assertion failure.
+    #[test]
+    fn oversized_certificate_fails_cleanly() {
+        let log = make_test_log(b"oversized");
+        let logs = core::slice::from_ref(&log.log);
+        let ts = 1_700_000_000_000u64;
+        // An SCT naming the trusted log, so the signed data is really built.
+        // Its signature is good over the empty string: an oversized body must
+        // be refused as such, not verified as an empty message.
+        let sct = sign_sct(&log, ts, b"");
+        let issuer_spki = &log.log.spki_der;
+
+        let too_long = vec![0u8; 1 << 24];
+        assert_eq!(
+            verify_standalone_sct(&sct, &too_long, logs, ts),
+            SctVerification::BadSignature
+        );
+        assert_eq!(
+            verify_one(&sct, issuer_spki, &too_long, logs, ts),
+            SctVerification::BadSignature
+        );
+        assert!(sct.signed_data_for_x509(&too_long).is_empty());
+        assert!(
+            sct.signed_data_for_precert(issuer_spki, &too_long)
+                .is_empty()
+        );
+
+        // One byte less is the longest body the length prefix can express.
+        let longest = &too_long[1..];
+        let signed = sct.signed_data_for_x509(longest);
+        assert_eq!(signed[12..15], [0xff; 3]);
+        assert_eq!(signed.len(), 12 + 3 + longest.len() + 2);
+        let signed = sct.signed_data_for_precert(issuer_spki, longest);
+        assert_eq!(signed[44..47], [0xff; 3]);
+        assert_eq!(signed.len(), 44 + 3 + longest.len() + 2);
     }
 
     /// MEDIUM: `verify_embedded_scts` must report DISTINCT logs, not valid
