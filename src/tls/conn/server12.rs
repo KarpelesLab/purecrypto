@@ -88,6 +88,7 @@ use crate::tls::pki::RootCertStore;
 use crate::tls::reneg::RenegState;
 use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion};
 use crate::x509::AnyPublicKey;
+use crate::zeroize::Zeroize;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -823,10 +824,14 @@ pub struct ServerConnection12<R: RngCore> {
 // ratchets forward), the TLS 1.2 master secret lives for the whole
 // connection — it feeds tickets, exporters and Finished verification.
 // Scrub it on drop so it does not linger in freed memory (the crate's
-// volatile `zeroize` stores).
+// volatile `zeroize` stores). The same goes for received application data.
 impl<R: RngCore> Drop for ServerConnection12<R> {
     fn drop(&mut self) {
-        super::wipe(&mut self.app_in);
+        // Whole allocations: plaintext also lingers in the part of `app_in`
+        // the application has drained, and in `inbuf` where a record was
+        // decrypted but not delivered.
+        self.app_in.zeroize();
+        self.inbuf.zeroize();
         if let Some(m) = self.master.as_mut() {
             super::wipe(m);
         }
@@ -1305,7 +1310,7 @@ impl<R: RngCore> ServerConnection12<R> {
     /// Drops every received byte not yet handed to the state machine (see
     /// [`Self::process_new_packets`]).
     fn discard_input(&mut self) {
-        self.inbuf.clear();
+        core::mem::take(&mut self.inbuf).zeroize();
         self.in_off = 0;
         self.hs_pending.clear();
     }
@@ -1627,8 +1632,17 @@ impl<R: RngCore> ServerConnection12<R> {
                     if !self.app_data_readable() {
                         return Err(Error::UnexpectedMessage);
                     }
-                    self.app_in
-                        .extend_from_slice(&self.inbuf[frag.start + r.start..frag.start + r.end]);
+                    let plain = &mut self.inbuf[frag.start + r.start..frag.start + r.end];
+                    self.app_in.extend_from_slice(plain);
+                    // `app_in` holds the application's copy; the one the
+                    // record was decrypted to must not outlive it in
+                    // `inbuf`, which compaction never scrubs. A plain fill:
+                    // on this bulk path `zeroize`'s word-by-word stores cost
+                    // several times as much, and the buffer stays live, so
+                    // these are no dead stores. The drop wipes the whole
+                    // allocation for good.
+                    plain.fill(0);
+                    core::hint::black_box(plain);
                     return Ok(Some(Incoming::ApplicationData));
                 }
                 ContentType::Alert => {
@@ -5392,6 +5406,46 @@ mod tests {
             ));
             assert!(peer_uncompressed_point(curve, &[]).is_err());
         }
+    }
+
+    /// Application data is decrypted in place inside `inbuf`, then copied to
+    /// `app_in`. The `inbuf` copy is wiped there and then: compaction only
+    /// moves the tail down, leaving whatever it passed over in the
+    /// allocation.
+    #[test]
+    fn server12_wipes_delivered_plaintext_from_the_record_buffer() {
+        let mut config = crate::tls::conn::ClientConfig12::new(RootCertStore::new());
+        config.verify_certificates = false;
+        let mut crng = HmacDrbg::<Sha256>::new(b"s12-inbuf-c", b"nonce", &[]);
+        let mut client =
+            crate::tls::conn::ClientConnection12::new(config, "test.example", &mut crng).unwrap();
+        let mut server = ServerConnection12::new(
+            test_rsa_server_config(),
+            HmacDrbg::<Sha256>::new(b"s12-inbuf-s", b"nonce", &[]),
+        );
+        while server.is_handshaking() {
+            server.read_tls(&client.write_tls());
+            server.process_new_packets().unwrap();
+            client.read_tls(&server.write_tls());
+            client.process_new_packets().unwrap();
+        }
+
+        let secret = b"the application's secret request";
+        client.send_application_data(secret).unwrap();
+        server.read_tls(&client.write_tls());
+        // One step of the record loop, before `inbuf` is compacted.
+        assert!(matches!(
+            server.next_message(),
+            Ok(Some(Incoming::ApplicationData))
+        ));
+        assert_eq!(server.app_in, secret);
+        // Header, explicit nonce, plaintext, tag.
+        assert_eq!(server.inbuf.len(), 5 + 8 + secret.len() + 16);
+        assert!(
+            server.inbuf[5 + 8..][..secret.len()]
+                .iter()
+                .all(|&b| b == 0)
+        );
     }
 
     /// RFC 5246 §7.4.1.2: `SessionID<0..32>`. A longer one is rejected with

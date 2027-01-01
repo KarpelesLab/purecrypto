@@ -92,6 +92,7 @@ use crate::tls::pki::{CrlStore, RootCertStore, verify_chain_with_crls, verify_ho
 use crate::tls::reneg::RenegState;
 use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion};
 use crate::x509::{AnyPublicKey, Certificate, Time};
+use crate::zeroize::Zeroize;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -991,10 +992,14 @@ pub struct ClientConnection12 {
 // ratchets forward), the TLS 1.2 master secret lives for the whole
 // connection — it feeds resumption, exporters and Finished verification.
 // Scrub it on drop so it does not linger in freed memory (the crate's
-// volatile `zeroize` stores).
+// volatile `zeroize` stores). The same goes for received application data.
 impl Drop for ClientConnection12 {
     fn drop(&mut self) {
-        super::wipe(&mut self.app_in);
+        // Whole allocations: plaintext also lingers in the part of `app_in`
+        // the application has drained, and in `inbuf` where a record was
+        // decrypted but not delivered.
+        self.app_in.zeroize();
+        self.inbuf.zeroize();
         if let Some(m) = self.master.as_mut() {
             super::wipe(m);
         }
@@ -1973,7 +1978,7 @@ impl ClientConnection12 {
     /// Drops every received byte not yet handed to the state machine (see
     /// [`Self::process_new_packets`]).
     fn discard_input(&mut self) {
-        self.inbuf.clear();
+        core::mem::take(&mut self.inbuf).zeroize();
         self.in_off = 0;
         self.hs_pending.clear();
     }
@@ -2256,8 +2261,17 @@ impl ClientConnection12 {
                     if !self.app_data_readable() {
                         return Err(Error::UnexpectedMessage);
                     }
-                    self.app_in
-                        .extend_from_slice(&self.inbuf[frag.start + r.start..frag.start + r.end]);
+                    let plain = &mut self.inbuf[frag.start + r.start..frag.start + r.end];
+                    self.app_in.extend_from_slice(plain);
+                    // `app_in` holds the application's copy; the one the
+                    // record was decrypted to must not outlive it in
+                    // `inbuf`, which compaction never scrubs. A plain fill:
+                    // on this bulk path `zeroize`'s word-by-word stores cost
+                    // several times as much, and the buffer stays live, so
+                    // these are no dead stores. The drop wipes the whole
+                    // allocation for good.
+                    plain.fill(0);
+                    core::hint::black_box(plain);
                     return Ok(Some(Incoming::ApplicationData));
                 }
                 ContentType::Alert => {

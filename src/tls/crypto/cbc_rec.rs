@@ -827,7 +827,8 @@ impl CbcRecordCrypter {
 
         // For TLS 1.0, the next IV is this record's last ciphertext block.
         let next_chain = ciphertext[total - bs..].to_vec();
-        let mut buf = ciphertext.to_vec();
+        // Holds the plaintext from here on: wiped on every way out.
+        let mut buf = Zeroizing::new(ciphertext.to_vec());
         self.cipher.cbc_decrypt(&iv, &mut buf);
         if !self.explicit_iv {
             self.chain.zeroize();

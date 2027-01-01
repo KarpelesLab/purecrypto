@@ -105,6 +105,7 @@ impl RecordProtection {
             #[cfg(feature = "tls-legacy")]
             RecordProtection::Cbc(_) => {
                 let (ct, plain) = self.decrypt(record_header, fragment)?;
+                let plain = crate::zeroize::Zeroizing::new(plain);
                 fragment[..plain.len()].copy_from_slice(&plain);
                 Ok((ct, 0..plain.len()))
             }
