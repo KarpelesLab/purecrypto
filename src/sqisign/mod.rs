@@ -107,6 +107,11 @@
 //! which would add yet another way to re-encode a signature. Every honestly
 //! generated key and signature is unaffected.
 //!
+//! The torsion-basis hint searches stop after a fixed number of candidates
+//! and verification then rejects; the reference's are unbounded, and some
+//! curve coefficients make them run forever. An honest key or signature
+//! needs more candidates only with negligible probability.
+//!
 //! Private keys are checked for structural validity on import (see
 //! [`SqisignL1PrivateKey::from_bytes`]), and the randomised searches of
 //! signing are capped, so a corrupted private key makes signing return

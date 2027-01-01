@@ -712,72 +712,79 @@ fn clear_cofactor_for_maximal_even_order(p: &mut EcPoint, curve: &mut EcCurve, f
     }
 }
 
-fn find_nqr_factor(curve: &EcCurve, start: u8) -> (EcPoint, u8) {
-    let mut found;
-    let mut n: u16 = start as u16;
-    let mut qr_b = true;
-    let mut z;
-    loop {
-        while qr_b {
-            let tmp = Fp::set_small((n as u32 * n as u32 + 1) as u64);
-            qr_b = tmp.is_square() != 0;
-            n = n.wrapping_add(1);
+/// First candidate the verifier tries when the hint says that none of the
+/// first 127 worked.
+const HINT_FALLBACK_START: u16 = 128;
+
+/// End (exclusive) of both candidate searches, which the reference leaves
+/// unbounded: 256 candidates past [`HINT_FALLBACK_START`].
+///
+/// The verifier runs them on a curve and a hint chosen by the sender. For a
+/// coefficient with `Re(A²) = 2` every value [`find_nqr_factor`] tests lies
+/// in `GF(p)` and is a square in `GF(p²)`, so no candidate ever succeeds. An
+/// honest curve gets here with probability about 2^−64 (half of the
+/// candidates are non-squares `1 + i·n`, and half of those succeed) and runs
+/// out of candidates with probability about 2^−128 on top. Signer and
+/// verifier stop at the same candidate, so both find the same one or none.
+const HINT_SEARCH_END: u16 = HINT_FALLBACK_START + 256;
+
+fn find_nqr_factor(curve: &EcCurve, start: u16) -> Option<(EcPoint, u8)> {
+    for n in start..HINT_SEARCH_END {
+        let tmp = Fp::set_small((n as u32 * n as u32 + 1) as u64);
+        if tmp.is_square() != 0 {
+            continue;
         }
-        let b = Fp::set_small(n.wrapping_sub(1) as u64);
+        let b = Fp::set_small(n as u64);
         let mut t0 = Fp2::ZERO;
-        z = Fp2::ONE;
+        let mut z = Fp2::ONE;
         z.im = b;
         t0.im = b;
         let t1 = curve.a.sqr();
         let t0 = t0.mul(&t1);
         let t1 = z.sqr();
         let t0 = t0.sub(&t1);
-        found = t0.is_square() == 0;
-        qr_b = true;
-        if found {
-            break;
+        if t0.is_square() == 0 {
+            let p = EcPoint {
+                x: curve.a.neg(),
+                z,
+            };
+            let hint = if n < 128 { n as u8 } else { 0 };
+            return Some((p, hint));
         }
     }
-    let p = EcPoint {
-        x: curve.a.neg(),
-        z,
-    };
-    let hint = if n <= 128 { (n - 1) as u8 } else { 0 };
-    (p, hint)
+    None
 }
 
-fn pq_from_nqr(curve: &EcCurve, start: u8) -> (EcPoint, EcPoint, u8) {
-    let (p, hint) = find_nqr_factor(curve, start);
+fn pq_from_nqr(curve: &EcCurve, start: u16) -> Option<(EcPoint, EcPoint, u8)> {
+    let (p, hint) = find_nqr_factor(curve, start)?;
     let qx = curve.a.mul(&p.z).add(&p.x).neg();
-    (p, EcPoint { x: qx, z: p.z }, hint)
+    Some((p, EcPoint { x: qx, z: p.z }, hint))
 }
 
-fn find_na_x_coord(curve: &EcCurve, start: u8) -> (Fp2, u8) {
-    let mut n = start;
-    let mut x = if n == 1 {
+fn find_na_x_coord(curve: &EcCurve, start: u16) -> Option<(Fp2, u8)> {
+    let mut x = if start == 1 {
         curve.a
     } else {
-        curve.a.mul_small(n as u32)
+        curve.a.mul_small(start as u32)
     };
-    loop {
+    for n in start..HINT_SEARCH_END {
         if is_on_curve(&x, curve) != 0 {
-            break;
+            let hint = if n < 128 { n as u8 } else { 0 };
+            return Some((x, hint));
         }
         x = x.add(&curve.a);
-        n = n.wrapping_add(1);
     }
-    let hint = if n < 128 { n } else { 0 };
-    (x, hint)
+    None
 }
 
-fn pq_from_qr(curve: &EcCurve, start: u8) -> (EcPoint, EcPoint, u8) {
-    let (px, hint) = find_na_x_coord(curve, start);
+fn pq_from_qr(curve: &EcCurve, start: u16) -> Option<(EcPoint, EcPoint, u8)> {
+    let (px, hint) = find_na_x_coord(curve, start)?;
     let p = EcPoint { x: px, z: Fp2::ONE };
     let q = EcPoint {
         x: curve.a.add(&p.x).neg(),
         z: Fp2::ONE,
     };
-    (p, q, hint)
+    Some((p, q, hint))
 }
 
 fn ec_basis_e0_2f(curve: &EcCurve, f: usize) -> EcBasis {
@@ -798,20 +805,22 @@ fn ec_basis_e0_2f(curve: &EcCurve, f: usize) -> EcBasis {
 }
 
 /// Canonical basis of `E[2^f]` with `Q` above `(0, 0)`, returning the hint.
+/// `None` if the search runs out of candidates (see [`HINT_SEARCH_END`]; the
+/// verifier could not recompute the basis either).
 pub(crate) fn ec_curve_to_basis_2f_to_hint(
     curve: &mut EcCurve,
     f: usize,
     e: usize,
-) -> (EcBasis, u8) {
+) -> Option<(EcBasis, u8)> {
     ec_normalize_curve_and_a24(curve);
     if curve.a.is_zero() != 0 {
-        return (ec_basis_e0_2f(curve, f), 0);
+        return Some((ec_basis_e0_2f(curve, f), 0));
     }
     let hint_a = curve.a.is_square() != 0;
     let (mut p, mut q, hint) = if !hint_a {
-        pq_from_qr(curve, 1)
+        pq_from_qr(curve, 1)?
     } else {
-        pq_from_nqr(curve, 1)
+        pq_from_nqr(curve, 1)?
     };
     clear_cofactor_for_maximal_even_order(&mut p, curve, f);
     clear_cofactor_for_maximal_even_order(&mut q, curve, f);
@@ -834,10 +843,11 @@ pub(crate) fn ec_curve_to_basis_2f_to_hint(
         let t1 = t0.sqr().sqrt();
         pq2.q.x = Fp2::select(&pq2.q.x, &p.x, t0.is_equal(&t1));
     }
-    (pq2, (hint << 1) | hint_a as u8)
+    Some((pq2, (hint << 1) | hint_a as u8))
 }
 
-/// Recomputes the canonical basis of `E[2^f]` from its hint.
+/// Recomputes the canonical basis of `E[2^f]` from its hint; `None` if the
+/// hint asks for a search that finds nothing (see [`HINT_SEARCH_END`]).
 pub(crate) fn ec_curve_to_basis_2f_from_hint(
     curve: &mut EcCurve,
     f: usize,
@@ -852,9 +862,9 @@ pub(crate) fn ec_curve_to_basis_2f_from_hint(
     let (mut p, mut q);
     if hint_p == 0 {
         let r = if !hint_a {
-            pq_from_qr(curve, 128)
+            pq_from_qr(curve, HINT_FALLBACK_START)?
         } else {
-            pq_from_nqr(curve, 128)
+            pq_from_nqr(curve, HINT_FALLBACK_START)?
         };
         p = r.0;
         q = r.1;

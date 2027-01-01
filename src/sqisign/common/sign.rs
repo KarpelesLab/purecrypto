@@ -155,7 +155,7 @@ pub(crate) fn secret_key_from_bytes(enc: &[u8]) -> Option<(SecretKey, PublicKey)
 pub(crate) fn keygen(seed: &[u8; PRNG_SEED_BYTES], pk_out: &mut [u8], sk_out: &mut [u8]) -> bool {
     let mut prng = Prng::new(seed);
     let mut keygen_domain = prng.domain(DS_KEYGEN_DOMAIN);
-    let (mut secret_ideal, b_0_two, mut curve);
+    let (mut secret_ideal, b_0_two, mut curve, canonical_basis, hint_pk);
     loop {
         let ideal = quat_random_ideal_o0_given_prime_norm(
             &mut prng.default,
@@ -172,19 +172,25 @@ pub(crate) fn keygen(seed: &[u8; PRNG_SEED_BYTES], pk_out: &mut [u8], sk_out: &m
         if !found {
             continue;
         }
-        if let Some((b, c)) = dim2id2iso_arbitrary_isogeny_evaluation(&mut prng.default, &ideal) {
+        let Some((b, mut c)) = dim2id2iso_arbitrary_isogeny_evaluation(&mut prng.default, &ideal)
+        else {
+            continue;
+        };
+        // `c` is E_pk: its normalised A is the public key. Declassifying it
+        // here makes the torsion-basis hint search below (whose loop count is
+        // the published `hint_pk`) a computation on public data.
+        ec_normalize_published_curve(&mut c);
+        if let Some((basis, hint)) =
+            ec_curve_to_basis_2f_to_hint(&mut c, CHALLENGE_BITS + EC_EXTRA_TORSION, 0)
+        {
             secret_ideal = ideal;
             b_0_two = b;
             curve = c;
+            canonical_basis = basis;
+            hint_pk = hint;
             break;
         }
     }
-    // `curve` is E_pk: its normalised A is the public key. Declassifying it
-    // here makes the torsion-basis hint search below (whose loop count is
-    // the published `hint_pk`) a computation on public data.
-    ec_normalize_published_curve(&mut curve);
-    let (canonical_basis, hint_pk) =
-        ec_curve_to_basis_2f_to_hint(&mut curve, CHALLENGE_BITS + EC_EXTRA_TORSION, 0);
     let mut mat = id2iso_change_of_basis_matrix_tate(
         &canonical_basis,
         &b_0_two,
@@ -289,6 +295,8 @@ struct ThetaCoupleCurveWithBasis {
     b2: EcBasis,
 }
 
+/// `false` if a torsion-basis hint search finds nothing (see
+/// [`ec_curve_to_basis_2f_to_hint`]).
 fn compute_and_set_basis_change_matrix(
     sig: &mut Signature,
     b_aux_2: &EcBasis,
@@ -296,7 +304,7 @@ fn compute_and_set_basis_change_matrix(
     e_aux_2: &mut EcCurve,
     e_chall: &mut EcCurve,
     f: usize,
-) {
+) -> bool {
     // E_chall is recomputed by the verifier from the public key and the
     // signature's challenge; E_aux's normalised A is the signature's
     // `e_aux_a`. Both are public, so the hint searches (whose loop counts
@@ -304,9 +312,17 @@ fn compute_and_set_basis_change_matrix(
     // data.
     ec_normalize_published_curve(e_chall);
     ec_normalize_published_curve(e_aux_2);
-    let (b_can_chall, hint_chall) = ec_curve_to_basis_2f_to_hint(e_chall, TORSION_EVEN_POWER, f);
+    let Some((b_can_chall, hint_chall)) =
+        ec_curve_to_basis_2f_to_hint(e_chall, TORSION_EVEN_POWER, f)
+    else {
+        return false;
+    };
     sig.hint_chall = hint_chall;
-    let (b_aux_2_can, hint_aux) = ec_curve_to_basis_2f_to_hint(e_aux_2, TORSION_EVEN_POWER, f);
+    let Some((b_aux_2_can, hint_aux)) =
+        ec_curve_to_basis_2f_to_hint(e_aux_2, TORSION_EVEN_POWER, f)
+    else {
+        return false;
+    };
     sig.hint_aux = hint_aux;
     let mut mat_aux = id2iso_change_of_basis_matrix_tate_invert(&b_aux_2_can, b_aux_2, e_aux_2, f);
     id2iso_matrix_application_even_basis(b_chall_2, e_chall, &mut mat_aux, f, true);
@@ -317,6 +333,7 @@ fn compute_and_set_basis_change_matrix(
             mat.m[i][j].to_digit_array(&mut sig.mat_bchall_can_to_b_chall[i][j]);
         }
     }
+    true
 }
 
 /// `protocols_sign` from the 48-byte `prng_seed()` draw.
@@ -465,14 +482,16 @@ pub(crate) fn sign(
     ec_normalize_curve(&mut eaux2_echall2.e1);
     sig.e_aux_a = eaux2_echall2.e1.a;
     let b_aux_2 = eaux2_echall2.b1;
-    compute_and_set_basis_change_matrix(
+    if !compute_and_set_basis_change_matrix(
         &mut sig,
         &b_aux_2,
         &mut eaux2_echall2.b2,
         &mut eaux2_echall2.e1,
         &mut eaux2_echall2.e2,
         reduced_order,
-    );
+    ) {
+        return false;
+    }
     signature_to_bytes(&mut sig_out[..SIGNATURE_BYTES], &sig);
     let _ = FP2_ENCODED_BYTES;
     true

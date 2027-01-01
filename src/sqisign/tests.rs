@@ -256,6 +256,76 @@ fn rejects_bad_lengths_and_noncanonical() {
     assert_eq!(sk.public_key(), pk);
 }
 
+/// Runs `f` on its own thread and fails if it takes longer than a minute
+/// (a hostile input must not keep the verifier busy; without the limit a
+/// regression would hang the whole suite instead of failing).
+#[cfg(feature = "std")]
+fn within_a_minute<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{what}: {e}"))
+}
+
+/// A curve coefficient with `Re(A²) = 2` makes every candidate of the
+/// torsion-basis hint search a square, and the hint byte `0x01` starts that
+/// search: verification must give up and reject, for the signature's
+/// auxiliary curve as for the public key. `A = √2 = 2^((p+1)/4) mod p` is
+/// canonical and not `±2`, so nothing rejects it earlier.
+#[cfg(feature = "std")]
+macro_rules! hint_search_terminates_test {
+    ($name:ident, $lvl:ident, $kat:expr, $pk:ident) => {
+        #[test]
+        fn $name() {
+            use $lvl::fp::Fp;
+            use $lvl::params::{FP_ENCODED_BYTES, FP2_ENCODED_BYTES};
+            let rec = parse_kat($kat).swap_remove(0);
+            let root = Fp::set_small(2).sqrt();
+            assert_ne!(root.sqr().is_equal(&Fp::set_small(2)), 0);
+            let mut a = [0u8; FP2_ENCODED_BYTES];
+            root.encode(&mut a[..FP_ENCODED_BYTES]);
+
+            let pk = $pk::from_bytes(&rec.sk[..$pk::LEN]).unwrap();
+            let mut sig = rec.sig.clone();
+            sig[..FP2_ENCODED_BYTES].copy_from_slice(&a);
+            sig[$pk::SIGNATURE_LEN - 2] = 0x01;
+            assert!(!within_a_minute("hostile E_aux", move || pk.verify(b"m", &sig)));
+
+            let mut pkb = [0u8; $pk::LEN];
+            pkb[..FP2_ENCODED_BYTES].copy_from_slice(&a);
+            pkb[FP2_ENCODED_BYTES] = 0x01;
+            let pk = $pk::from_bytes(&pkb).unwrap();
+            let sig = rec.sig.clone();
+            assert!(!within_a_minute("hostile public key", move || pk.verify(b"m", &sig)));
+        }
+    };
+}
+
+#[cfg(feature = "std")]
+hint_search_terminates_test!(hint_search_terminates_lvl1, lvl1, KAT1, SqisignL1PublicKey);
+#[cfg(all(feature = "std", feature = "cipher"))]
+hint_search_terminates_test!(hint_search_terminates_lvl3, lvl3, KAT3, SqisignL3PublicKey);
+#[cfg(all(feature = "std", feature = "cipher"))]
+hint_search_terminates_test!(hint_search_terminates_lvl5, lvl5, KAT5, SqisignL5PublicKey);
+
+/// The exact level-I encodings of the hostile auxiliary curve, so that the
+/// test above does not rest on the field code alone.
+#[cfg(feature = "std")]
+#[test]
+fn hint_search_terminates_lvl1_bytes() {
+    const SQRT2: &str =
+        "b852d6a4b2a807efe7b9cd802e594e3dd348ca25ff61d22b2c1a42cfb936227bf8b5d6ca3aa4a6da05";
+    let rec = parse_kat(KAT1).swap_remove(0);
+    let pk = SqisignL1PublicKey::from_bytes(&rec.sk[..SqisignL1PublicKey::LEN]).unwrap();
+    let mut sig = rec.sig.clone();
+    sig[..41].copy_from_slice(&unhex(SQRT2));
+    sig[41..82].fill(0);
+    sig[198] = 0x01;
+    assert!(!within_a_minute("hostile E_aux", move || pk.verify(b"m", &sig)));
+}
+
 /// Documents a known property, not a bug to be "fixed" silently: SQIsign
 /// signatures are **not strongly unforgeable**. In each basis-change matrix
 /// entry the top bit (`2^(f−1)`, `f = RESPONSE_BITS + HD_EXTRA_TORSION`) is

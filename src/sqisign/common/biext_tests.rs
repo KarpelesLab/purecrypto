@@ -108,7 +108,7 @@ fn biext_matches_reference_digest() {
         for &e in es.iter() {
             let mut ec = EcCurve::INIT;
             ec.a = *a;
-            let (pq, _) = ec_curve_to_basis_2f_to_hint(&mut ec, f, 0);
+            let (pq, _) = ec_curve_to_basis_2f_to_hint(&mut ec, f, 0).unwrap();
             let sa = rand_scalar(&mut x);
             let sb = rand_scalar(&mut x);
             let sc = rand_scalar(&mut x);
