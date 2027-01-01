@@ -561,6 +561,7 @@ impl<const ITER: usize> UmacInner<ITER> {
         let mut pdf_key = [0u8; 16];
         kdf(&master, 0, &mut pdf_key);
         let pdf_aes = Aes128::new(&pdf_key);
+        pdf_key.zeroize();
 
         // L1-Key: 1024 + (ITER-1)*16 bytes
         let l1_len = L1_KEY_LEN + (ITER - 1) * 16;
@@ -584,6 +585,7 @@ impl<const ITER: usize> UmacInner<ITER> {
             l2_k64[i] = u64::from_be_bytes(k64_bytes) & MASK64;
             l2_k128[i] = u128::from_be_bytes(k128_bytes) & MASK128;
         }
+        l2_buf.zeroize();
 
         // L3-Key1: 64·ITER bytes; 8 64-bit words per iteration, pre-reduced.
         let mut l3k1_buf = [0u8; 64 * MAX_ITER];
@@ -598,6 +600,7 @@ impl<const ITER: usize> UmacInner<ITER> {
                 *slot = reduce_p36(u64::from_be_bytes(raw));
             }
         }
+        l3k1_buf.zeroize();
 
         // L3-Key2: 4·ITER bytes; one 32-bit word per iteration.
         let mut l3k2_buf = [0u8; 4 * MAX_ITER];
@@ -606,6 +609,7 @@ impl<const ITER: usize> UmacInner<ITER> {
         for i in 0..ITER {
             l3_k2[i].copy_from_slice(&l3k2_buf[i * 4..i * 4 + 4]);
         }
+        l3k2_buf.zeroize();
 
         Self {
             pdf_aes,
