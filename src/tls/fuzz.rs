@@ -279,8 +279,9 @@ pub fn certificate_request(body: &[u8]) -> Result<(), Error> {
 }
 
 /// Runs the client's real `CertificateVerify` handler on `body` (scheme +
-/// signature parse and the scheme-policy checks; there is no peer key on a
-/// fresh client, so it stops before any verification).
+/// signature parse and the scheme-policy checks; a fresh client holds no
+/// peer certificate, so a message that passes those ends in
+/// `BadCertificate` before any verification).
 pub fn certificate_verify(body: &[u8]) -> Result<(), Error> {
     let raw = frame(hs_type::CERTIFICATE_VERIFY, body);
     fresh_client().on_certificate_verify(hs_type::CERTIFICATE_VERIFY, body, &raw)
@@ -492,6 +493,15 @@ mod tests {
             certificate_verify(&[0x04, 0x01, 0, 0]),
             Err(Error::IllegalParameter)
         ));
+        // Every scheme the client offers gets past that check, and then
+        // stops at the certificate the fresh client does not have.
+        for scheme in ext::offered_signature_schemes() {
+            let [hi, lo] = scheme.0.to_be_bytes();
+            assert!(matches!(
+                certificate_verify(&[hi, lo, 0, 0]),
+                Err(Error::BadCertificate)
+            ));
+        }
         // CompressedCertificate: truncated framing and an unknown
         // algorithm are both refused.
         #[cfg(feature = "cert-compression")]

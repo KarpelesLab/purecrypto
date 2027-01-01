@@ -4486,8 +4486,8 @@ impl ClientConnection {
         }
 
         // Always reject a malformed leaf certificate, regardless of policy.
-        let leaf =
-            Certificate::from_der(self.cert_chain[0].clone()).map_err(|_| Error::BadCertificate)?;
+        let leaf = self.cert_chain.first().ok_or(Error::BadCertificate)?;
+        let leaf = Certificate::from_der(leaf.clone()).map_err(|_| Error::BadCertificate)?;
         leaf.check_well_formed()
             .map_err(|_| Error::BadCertificate)?;
 
