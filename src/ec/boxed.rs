@@ -300,10 +300,13 @@ mod fixed {
     pub(super) fn p256_public_key(d: &BoxedUint) -> (BoxedUint, BoxedUint) {
         let c = P256::new();
         let mut k = to_fe(d);
-        let (x, y) = c
-            .to_affine(&c.mul_generator(&k))
-            .expect("d in [1,n-1] so d*G is not the identity");
+        // The projective d*G says something about `d`; only the affine point
+        // is public.
+        let mut dg = c.mul_generator(&k);
+        let affine = c.to_affine(&dg);
+        dg.zeroize();
         k.zeroize();
+        let (x, y) = affine.expect("d in [1,n-1] so d*G is not the identity");
         public_point(from_fe(&x), from_fe(&y))
     }
 
@@ -345,7 +348,11 @@ mod fixed {
         let mut d = to_fe(d);
         let z = reduce_256(&bits2int(prehash), &n);
         let mut k = generate_k::<D>(&d, prehash, &n);
-        let out = match c.to_affine(&c.mul_generator(&k)) {
+        // The projective k*G says something about the nonce: wipe it.
+        let mut kg = c.mul_generator(&k);
+        let affine = c.to_affine(&kg);
+        kg.zeroize();
+        let out = match affine {
             None => Err(Error::InvalidInput),
             Some((x, y)) => {
                 let r = reduce_256(&x, &n);
@@ -537,9 +544,12 @@ fn derive_public_key(curve: &BoxedCurve, d: &BoxedUint) -> BoxedEcdsaPublicKey {
 /// [`derive_public_key`] on the generic arithmetic.
 fn derive_public_key_generic(curve: &BoxedCurve, d: &BoxedUint) -> BoxedEcdsaPublicKey {
     let c = curve.curve();
-    let (x, y) = c
-        .to_affine(&c.mul_generator(d))
-        .expect("d in [1,n-1] so d*G is not the identity");
+    // The projective d*G says something about `d`; only the affine point is
+    // public.
+    let mut dg = c.mul_generator(d);
+    let affine = c.to_affine(&dg);
+    dg.zeroize();
+    let (x, y) = affine.expect("d in [1,n-1] so d*G is not the identity");
     // The public key is public (its encoders scan it for its width).
     crate::ct::declassify_val(x.as_limbs());
     crate::ct::declassify_val(y.as_limbs());
@@ -855,7 +865,10 @@ impl BoxedEcdsaPrivateKey {
         let z = reduce_once(&bits2int(prehash, n.bit_len()), &n);
         let mut k = generate_k::<D>(&self.d, prehash, &n, order_len, n.bit_len());
 
-        let affine = c.to_affine(&c.mul_generator(&k));
+        // The projective k*G says something about the nonce: wipe it.
+        let mut kg = c.mul_generator(&k);
+        let affine = c.to_affine(&kg);
+        kg.zeroize();
         let Some((full_x, full_y)) = affine else {
             k.zeroize();
             return Err(Error::InvalidInput);

@@ -95,9 +95,12 @@ impl EcdsaPrivateKey {
     /// Derives the public key `d * G`.
     pub fn public_key(&self) -> EcdsaPublicKey {
         let curve = P256::new();
-        let (x, y) = curve
-            .to_affine(&curve.mul_generator(&self.d))
-            .expect("d in [1,n-1] so d*G is not the identity");
+        // The projective d*G says something about `d`; only the affine point
+        // is public.
+        let mut dg = curve.mul_generator(&self.d);
+        let affine = curve.to_affine(&dg);
+        dg.zeroize();
+        let (x, y) = affine.expect("d in [1,n-1] so d*G is not the identity");
         EcdsaPublicKey { x, y }
     }
 
@@ -124,9 +127,16 @@ impl EcdsaPrivateKey {
         let z = reduce_256(&bits2int(prehash), &n);
         let mut k = generate_k::<D>(&self.d, prehash, &n);
 
+        // `k*G` is published through `r`, but its projective representative
+        // says something about the low digits of `k` (Naccache–Smart–Stern,
+        // "Projective coordinates leak"): wipe it once it is normalized.
+        let mut kg = curve.mul_generator(&k);
+        let affine = curve.to_affine(&kg);
+        kg.zeroize();
+
         // Single exit so the nonce and its derivatives are wiped on every
         // path, including the two `r == 0` / `s == 0` rejections.
-        let out = match curve.to_affine(&curve.mul_generator(&k)) {
+        let out = match affine {
             None => Err(Error::InvalidInput),
             Some((x, _)) => {
                 // r = (k*G).x mod n

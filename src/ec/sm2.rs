@@ -25,6 +25,7 @@ use crate::bignum::BoxedUint;
 use crate::ct::{Choice, ConstantTimeEq};
 use crate::hash::{Digest, Sm3};
 use crate::rng::{CryptoRng, RngCore};
+use crate::zeroize::Zeroize;
 #[cfg(feature = "der")]
 use crate::zeroize::Zeroizing;
 use alloc::vec;
@@ -370,15 +371,19 @@ impl Sm2PublicKey {
             // A broken RNG that never yields an in-range scalar fails here
             // rather than spinning forever.
             let mut k = random_scalar(&n, rng).ok_or(Error::InvalidInput)?;
-            // C1 = [k]G (uncompressed point).
-            let (x1, y1) = c
-                .to_affine(&c.mul_generator(&k))
-                .ok_or(Error::InvalidInput)?;
+            // C1 = [k]G (uncompressed point). C1 is public, but its projective
+            // representative says something about `k`: wipe it.
+            let mut kg = c.mul_generator(&k);
+            let c1 = c.to_affine(&kg);
+            kg.zeroize();
+            let (x1, y1) = c1.ok_or(Error::InvalidInput)?;
             // [k]PA = (x2, y2). PA has order n (cofactor 1), so this is never
-            // the identity for k in [1, n-1].
-            let (mut x2, mut y2) = c
-                .to_affine(&c.scalar_mul(&k, &point))
-                .ok_or(Error::InvalidInput)?;
+            // the identity for k in [1, n-1]. It is the shared secret, in
+            // either form.
+            let mut shared = c.scalar_mul(&k, &point);
+            let affine = c.to_affine(&shared);
+            shared.zeroize();
+            let (mut x2, mut y2) = affine.ok_or(Error::InvalidInput)?;
             // `k` has done its work; the shared point (x2, y2) is what the
             // rest of the encryption derives from.
             k.zeroize();
@@ -473,9 +478,12 @@ impl Sm2PrivateKey {
     /// Wraps an in-range scalar, deriving its public key once.
     fn from_scalar(d: BoxedUint) -> Self {
         let c = CURVE.curve();
-        let (x, y) = c
-            .to_affine(&c.mul_generator(&d))
-            .expect("d in [1,n-2] so d*G is not the identity");
+        // The projective [d]G says something about `d`; only the affine point
+        // is public.
+        let mut dg = c.mul_generator(&d);
+        let affine = c.to_affine(&dg);
+        dg.zeroize();
+        let (x, y) = affine.expect("d in [1,n-2] so d*G is not the identity");
         // The public key is public (its encoders scan it for its width).
         crate::ct::declassify_val(x.as_limbs());
         crate::ct::declassify_val(y.as_limbs());
@@ -598,8 +606,12 @@ impl Sm2PrivateKey {
         }
 
         // (x1, _) = [k]G. k ∈ [1, n-1] and G has prime order n, so this is
-        // never the identity; treat it as retryable regardless.
-        let (x1, _) = c.to_affine(&c.mul_generator(k)).ok_or(SignFailure::Retry)?;
+        // never the identity; treat it as retryable regardless. The
+        // projective [k]G says something about the nonce: wipe it.
+        let mut kg = c.mul_generator(k);
+        let affine = c.to_affine(&kg);
+        kg.zeroize();
+        let (x1, _) = affine.ok_or(SignFailure::Retry)?;
         // r = (e + x1) mod n; reject r == 0 or r + k == n.
         let r = c.add_mod_n(e, &reduce_once(&x1, &n));
         // `r + k` involves the nonce: no early-exit zero test on it, and one
@@ -658,10 +670,12 @@ impl Sm2PrivateKey {
         let c1 = c.lift_affine(&x1, &y1);
         // [dB]C1 = (x2, y2). With cofactor 1 and C1 on the curve, the only way
         // this is the identity is C1 = identity (already rejected by the SEC1
-        // 0x04 parse) — guard anyway.
-        let (mut x2, mut y2) = c
-            .to_affine(&c.scalar_mul(&self.d, &c1))
-            .ok_or(Error::InvalidInput)?;
+        // 0x04 parse) — guard anyway. The projective form is the shared
+        // secret as much as the affine one: wipe it.
+        let mut shared = c.scalar_mul(&self.d, &c1);
+        let affine = c.to_affine(&shared);
+        shared.zeroize();
+        let (mut x2, mut y2) = affine.ok_or(Error::InvalidInput)?;
 
         // t = KDF(x2 ‖ y2, |C2|); M = C2 ⊕ t.
         let mut z = shared_z(&x2, &y2);

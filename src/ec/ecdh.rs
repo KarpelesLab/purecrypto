@@ -71,9 +71,12 @@ impl EcdhPrivateKey {
     /// The public key `d * G` to send to the peer.
     pub fn public_key(&self) -> EcdsaPublicKey {
         let curve = P256::new();
-        let (x, y) = curve
-            .to_affine(&curve.mul_generator(&self.d))
-            .expect("d in [1,n-1] so d*G is not the identity");
+        // The projective d*G says something about `d`; only the affine point
+        // is public.
+        let mut dg = curve.mul_generator(&self.d);
+        let affine = curve.to_affine(&dg);
+        dg.zeroize();
+        let (x, y) = affine.expect("d in [1,n-1] so d*G is not the identity");
         EcdsaPublicKey::from_coordinates(x, y)
     }
 
