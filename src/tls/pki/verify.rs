@@ -1845,9 +1845,17 @@ fn names_differ(cert: &Certificate, issuer: &Certificate) -> Result<bool, Error>
 /// only when the certificate carries **no subjectAltName extension at all**
 /// (see `Certificate::has_subject_alt_name`).
 ///
+/// `host` must be ASCII: an internationalized name has to be passed in its
+/// A-label (`xn--`) form, and a non-ASCII `host` matches no certificate.
+///
 /// This checks only the reference name. It does not verify the chain,
 /// certificate validity or key usage. IP literals must match an IP SAN.
 pub fn verify_hostname(cert: &Certificate, host: &str) -> Result<(), Error> {
+    // dNSName is an IA5String and RFC 6125 §6.4.2 compares A-labels, so no
+    // certificate can legitimately name a non-ASCII host.
+    if !host.is_ascii() {
+        return Err(Error::BadCertificate);
+    }
     // If the caller asked for an IP-literal host, the only spec-correct
     // SAN slot that can authorise it is iPAddress ([7]). Dispatch
     // accordingly; dNSName entries and the CN fallback are not consulted
@@ -1871,7 +1879,9 @@ pub fn verify_hostname(cert: &Certificate, host: &str) -> Result<(), Error> {
     // only iPAddress / rfc822Name / uniformResourceIdentifier entries is
     // still SAN-bearing, so its CN must be ignored — otherwise a legitimately
     // issued IP-only certificate carrying a misleading
-    // `CN=login.bank.example` would authenticate that hostname.
+    // `CN=login.bank.example` would authenticate that hostname. The CN must
+    // also be one the dNSName constraints of the issuing CAs were applied to
+    // (`enforce_constraints_on_cert` uses the same predicate).
     let matched = if cert
         .has_subject_alt_name()
         .map_err(|_| Error::BadCertificate)?
@@ -1885,8 +1895,7 @@ pub fn verify_hostname(cert: &Certificate, host: &str) -> Result<(), Error> {
             .map_err(|_| Error::BadCertificate)?
             .common_name
             .as_deref()
-            .map(|cn| dns_name_matches(cn, host))
-            .unwrap_or(false)
+            .is_some_and(|cn| cn_is_plausible_dns_name(cn) && dns_name_matches(cn, host))
     };
     if matched {
         Ok(())
@@ -2063,8 +2072,9 @@ fn dns_name_matches(pattern: &str, host: &str) -> bool {
 /// to SAN dNSName entries: non-empty, printable ASCII only (`0x20..=0x7E` — no
 /// control characters, NUL, or DEL), not an IP literal in disguise, and no
 /// empty label (such a CN matches no host either, [`dns_name_matches`]). Only
-/// such CNs take part in the dNSName name-constraint evaluation (the
-/// CN-fallback path of [`enforce_constraints_on_cert`]).
+/// such CNs are matched as host names ([`verify_hostname`]) and take part in
+/// the dNSName name-constraint evaluation (the CN-fallback path of
+/// [`enforce_constraints_on_cert`]).
 fn cn_is_plausible_dns_name(cn: &str) -> bool {
     !cn.is_empty()
         && cn.bytes().all(|b| (0x20..=0x7E).contains(&b))
@@ -4728,6 +4738,37 @@ mod tests {
             ),
             Err(Error::BadCertificate)
         ));
+    }
+
+    /// Regression: the CN fallback matched any CN byte for byte, while the
+    /// dNSName constraints are applied to ASCII CNs only, so a CA excluded
+    /// from `victim.example` could issue a SAN-less certificate that matched
+    /// the host name `bücher.victim.example`. Neither side accepts a
+    /// non-ASCII name now, with or without a constraint.
+    #[test]
+    fn non_ascii_common_name_and_host_never_match() {
+        use crate::x509::GeneralName;
+        let nc = crate::x509::extension::name_constraints(
+            &[],
+            &[GeneralName::Dns("victim.example".into())],
+        );
+        for (cn, host) in [
+            ("bücher.victim.example", "bücher.victim.example"),
+            ("*.münchen.victim.example", "a.münchen.victim.example"),
+            ("bücher.other.example", "bücher.other.example"),
+        ] {
+            let (_, _, leaf) = build_chain_with_nc(nc.clone(), cn, &[]);
+            assert!(dns_name_matches(cn, host), "{cn}");
+            assert!(
+                matches!(verify_hostname(&leaf, host), Err(Error::BadCertificate)),
+                "{cn}"
+            );
+        }
+        // The A-label form is an ordinary host name and still matches.
+        let a_label = "xn--bcher-kva.other.example";
+        let (_, _, leaf) = build_chain_with_nc(nc, a_label, &[]);
+        verify_hostname(&leaf, a_label).unwrap();
+        assert!(verify_hostname(&leaf, "bücher.other.example").is_err());
     }
 
     #[test]
