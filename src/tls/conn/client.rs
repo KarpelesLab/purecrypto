@@ -4495,21 +4495,23 @@ impl ClientConnection {
         // unless the configuration disables certificate verification. The
         // signature policy applies to every chain signature.
         let leaf_key = if self.config.verify_certificates {
-            let now = self.config.verification_time.clone().or_else(system_now);
-            // no_std has no clock (`system_now` is `None`): without a
-            // configured `verification_time`, chain validation would run with
-            // no reference time and silently skip every notBefore / notAfter
-            // (and OCSP freshness) check. Fail closed instead.
-            #[cfg(not(feature = "std"))]
-            if now.is_none() {
-                return Err(Error::BadCertificate);
-            }
+            // Without a reference time the chain validation would silently
+            // skip every notBefore / notAfter, CRL window and OCSP freshness
+            // check, so fail closed when there is none: no configured
+            // `verification_time`, and no clock (`no_std`) or one that reads
+            // before the Unix epoch.
+            let now = self
+                .config
+                .verification_time
+                .clone()
+                .or_else(system_now)
+                .ok_or(Error::BadCertificate)?;
             let crls = self.config.crls.merged_with(&self.stapled_crls);
             let key = verify_chain_with_crls(
                 &self.config.roots,
                 &crls,
                 &self.cert_chain,
-                now.as_ref(),
+                Some(&now),
                 &self.config.signature_policy,
             )?;
             // draft-ietf-tls-esni-22 §6.1.6: when the server rejected ECH
@@ -4533,7 +4535,7 @@ impl ClientConnection {
                     &leaf,
                     ocsp,
                     &self.config.signature_policy,
-                    now.as_ref(),
+                    Some(&now),
                 )?;
             }
             key
