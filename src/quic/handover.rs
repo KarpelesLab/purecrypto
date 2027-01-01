@@ -1524,6 +1524,16 @@ impl QuicConnection {
             return Err(Error::IllegalParameter);
         }
 
+        // The blob does not say whether a packet sent in the current key phase
+        // was acknowledged (RFC 9001 §6.1), but when the phase began: a server
+        // sends nothing but 1-RTT packets in this space, `tx_packets` of them
+        // since. An exporter that let it go unacknowledged owes the peer
+        // something to acknowledge, as when following a key update.
+        let phase_start = pn.next_tx.saturating_sub(tx_packets);
+        let phase_acked = pn
+            .largest_acked_tx
+            .is_some_and(|acked| acked >= phase_start);
+
         // ===================================================================
         // Assemble.
         // ===================================================================
@@ -1553,6 +1563,7 @@ impl QuicConnection {
             lk.rx_hp_key_bytes = rx_hp;
             lk.rx_pn_window = window;
             lk.tx_packets = tx_packets;
+            lk.tx_phase_unacked_from = (!phase_acked).then_some(phase_start);
             lk.rx_aead_failures = rx_aead_failures;
         }
         endpoint.crypto.one_rtt_phase = phase;
@@ -1656,7 +1667,7 @@ impl QuicConnection {
             handshake_confirmed: true,
             handshake_done_pending: false,
             handshake_done_acked: true,
-            ping_pending: false,
+            ping_pending: !phase_acked,
             versions: cfg.versions.clone(),
             original_version,
             version,
@@ -2360,6 +2371,30 @@ mod tests {
                 "{what}"
             );
         }
+    }
+
+    /// RFC 9001 §6.1 — an exporter of an earlier release may have followed a
+    /// key update without the peer knowing. The importer finds out first,
+    /// before it goes on to another.
+    #[test]
+    fn unacknowledged_key_phase_is_acknowledged_after_the_import() {
+        let addr = ip4(192, 0, 2, 17, 4433);
+        let (mut c, mut s) = migration_pair(addr);
+        quiesce(&mut c, &mut s, addr);
+        c.initiate_key_update().unwrap();
+        s.feed_datagram_from(addr, &c.pop_datagram()).unwrap();
+        s.ping_pending = false;
+        s.expire_ack_delay();
+        assert!(!s.pop_datagram().is_empty(), "the answer, which is lost");
+        let_time_pass(&mut s);
+        let mut s = import(&s.export_established().expect("quiescent"));
+        assert!(s.key_update_pending());
+        assert_eq!(s.initiate_key_update(), Err(Error::InappropriateState));
+        quiesce(&mut c, &mut s, addr);
+        assert!(!s.key_update_pending());
+        s.initiate_key_update().unwrap();
+        quiesce(&mut c, &mut s, addr);
+        assert_eq!((c.key_phase(), s.key_phase()), (0, 0));
     }
 
     /// A connection that used every packet number cannot go on elsewhere

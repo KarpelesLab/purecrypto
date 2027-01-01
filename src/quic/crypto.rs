@@ -409,6 +409,12 @@ pub(crate) struct LevelKeys {
     /// observed the peer use the new phase (which RFC 9001 §6.1
     /// requires before a second update can start).
     pub(crate) tx_phase_pending_confirm: bool,
+    /// RFC 9001 §6.1 — the packet number from which on packets are sent in
+    /// the current key phase, while none of those has been acknowledged:
+    /// until then no further update may be initiated, whichever side began
+    /// the one that led here. `None` in the initial phase, which needs no
+    /// acknowledgment to be left: the peer holds its keys and the next ones.
+    pub(crate) tx_phase_unacked_from: Option<u64>,
     /// RFC 9001 §6 — the "quic hp" key bytes captured from the very
     /// first 1-RTT tx secret; reused unchanged across all subsequent
     /// key updates. RFC 9001 §6: "The same header protection key is
@@ -457,6 +463,7 @@ impl LevelKeys {
             prev_rx_keys: None,
             prev_rx_pn_window: PnReplayWindow::new(),
             tx_phase_pending_confirm: false,
+            tx_phase_unacked_from: None,
             tx_hp_key_bytes: Zeroizing::default(),
             rx_hp_key_bytes: Zeroizing::default(),
             tx_packets: 0,
@@ -1211,6 +1218,7 @@ mod tests {
             prev_rx_keys: None,
             prev_rx_pn_window: PnReplayWindow::new(),
             tx_phase_pending_confirm: false,
+            tx_phase_unacked_from: None,
             tx_hp_key_bytes: Zeroizing::default(),
             rx_hp_key_bytes: Zeroizing::default(),
             tx_packets: 0,

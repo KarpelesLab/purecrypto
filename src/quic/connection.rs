@@ -3490,15 +3490,14 @@ impl QuicConnection {
         self.endpoint.crypto.one_rtt_phase
     }
 
-    /// True while a key update this endpoint initiated is unconfirmed: no
-    /// packet protected with the new keys has been acknowledged yet (RFC
-    /// 9001 §6.2). Becomes `false` once the peer's ACK arrives, after which
-    /// another update may be initiated.
+    /// True while a key update is unconfirmed: no packet protected with the
+    /// new keys has been acknowledged yet (RFC 9001 §6.1), whether this
+    /// endpoint initiated the update or followed the peer's. Becomes `false`
+    /// once the peer's ACK arrives, after which another update may be
+    /// initiated.
     pub fn key_update_pending(&self) -> bool {
-        self.endpoint
-            .crypto
-            .at(Level::OneRtt)
-            .tx_phase_pending_confirm
+        let lk = self.endpoint.crypto.at(Level::OneRtt);
+        lk.tx_phase_pending_confirm || lk.tx_phase_unacked_from.is_some()
     }
 
     /// Whether the peer's ACK frames have validated that the path preserves
@@ -4578,8 +4577,10 @@ impl QuicConnection {
     ///   has not arrived; on a server, the packet carrying HANDSHAKE_DONE has
     ///   not been acknowledged, so the client may not have confirmed it either
     ///   (see below),
-    /// * a previously-initiated update is still unconfirmed (RFC 9001
-    ///   §6.1 forbids back-to-back updates), or
+    /// * the previous update, whichever side initiated it, is still
+    ///   unconfirmed ([`Self::key_update_pending`]): the peer has not
+    ///   acknowledged a packet sent with the current keys, and RFC 9001 §6.1
+    ///   forbids another update until it has, or
     /// * the connection has been closed.
     ///
     /// Receiver-initiated updates (i.e. observing the peer flip the
@@ -4606,10 +4607,13 @@ impl QuicConnection {
             return Err(Error::InappropriateState);
         }
         let lk = self.endpoint.crypto.at(Level::OneRtt);
-        if lk.tx_phase_pending_confirm {
+        if self.key_update_pending() {
             // RFC 9001 §6.1: an endpoint MUST NOT initiate a subsequent
             // key update until it has received an acknowledgment for a
-            // packet sent at the current key phase.
+            // packet sent at the current key phase. Having seen the peer
+            // use that phase is not enough, nor is it enough that the peer
+            // began it: until it has received a packet from us there, it
+            // cannot open one from the phase after.
             return Err(Error::InappropriateState);
         }
         if lk.tx_by_phase[0].is_none() && lk.tx.is_none() {
@@ -4735,7 +4739,10 @@ impl QuicConnection {
                 Some(next_keys);
             // RFC 9001 §6.6 — per-key tx usage limit is per *key*. The
             // tx key just changed, so reset the counter.
-            self.endpoint.crypto.at_mut(Level::OneRtt).tx_packets = 0;
+            let next_tx = self.endpoint.pn.application.next_tx;
+            let lk = self.endpoint.crypto.at_mut(Level::OneRtt);
+            lk.tx_packets = 0;
+            lk.tx_phase_unacked_from = Some(next_tx);
         }
         self.endpoint.crypto.one_rtt_phase = new_phase;
     }
@@ -4820,8 +4827,11 @@ impl QuicConnection {
             // Receiver-initiated update: also flip tx so the peer sees
             // our reply under the new phase. The local `tx_by_phase`
             // already holds the right keys (pre-derived at install /
-            // a previous flip).
+            // a previous flip). Our next update has to wait until a packet
+            // in this phase is acknowledged (RFC 9001 §6.1), so owe one
+            // that will be: ACKs alone never are.
             self.flip_tx_key_phase(new_phase);
+            self.ping_pending = true;
         } else {
             // tx was already flipped by initiate_key_update — the
             // peer's matching reply confirms our update.
@@ -6981,6 +6991,13 @@ impl QuicConnection {
                         Some(prev) => prev.max(largest),
                         None => largest,
                     });
+                    // RFC 9001 §6.1: the peer has a packet of the current
+                    // key phase, so the next key update may be initiated.
+                    if space_id == PnSpaceId::Application {
+                        let lk = self.endpoint.crypto.at_mut(Level::OneRtt);
+                        lk.tx_phase_unacked_from =
+                            lk.tx_phase_unacked_from.filter(|&from| largest < from);
+                    }
                     // Not ack-eliciting.
                 }
                 Frame::Crypto { offset, data } => {
@@ -7582,13 +7599,13 @@ impl QuicConnection {
         // below is the mandatory backstop, not the intended path (F7). At
         // three quarters of the limit the 1-RTT keys are rotated here, when
         // §6.1 permits it: handshake confirmed (for a server, HANDSHAKE_DONE
-        // acknowledged) and no update of ours still awaiting the peer's
-        // reply. `initiate_key_update` refuses otherwise, the counter keeps
+        // acknowledged) and a packet of the current phase acknowledged.
+        // `initiate_key_update` refuses otherwise, the counter keeps
         // climbing under the current key, and the limit check decides.
         if matches!(level, Level::OneRtt) {
             let lk = self.endpoint.crypto.at(level);
             let limit = lk.effective_usage_limit();
-            if lk.tx_packets >= limit.saturating_sub(limit / 4) && !lk.tx_phase_pending_confirm {
+            if lk.tx_packets >= limit.saturating_sub(limit / 4) {
                 let _ = self.initiate_key_update();
             }
         }
@@ -14788,6 +14805,120 @@ mod tests {
             matches!(r, Err(Error::InappropriateState)),
             "second initiate must fail until confirmed"
         );
+    }
+
+    /// `loopback_pair`, settled: handshake confirmed on both sides and
+    /// nothing left to send.
+    fn key_update_pair() -> (QuicConnection, QuicConnection) {
+        let (mut c, mut s) = loopback_pair();
+        drive_until_complete(&mut c, &mut s, 8);
+        while pump(&mut c, &mut s) {}
+        (c, s)
+    }
+
+    /// Whether data `from` sends still reaches `to`, given every chance loss
+    /// recovery has.
+    fn data_gets_through(from: &mut QuicConnection, to: &mut QuicConnection) -> bool {
+        let id = from.open_bidi().expect("open bidi");
+        from.write(id, b"still there?").expect("write");
+        for _ in 0..8 {
+            while pump(from, to) {}
+            let mut buf = [0u8; 32];
+            if let Ok((n, _)) = to.read(id, &mut buf) {
+                assert_eq!(&buf[..n], b"still there?");
+                return true;
+            }
+            let after_pto = from.now_since_start() + Duration::from_secs(5);
+            from.on_timeout(after_pto);
+        }
+        false
+    }
+
+    /// RFC 9001 §6.1 — an endpoint that answered the peer's key update is in
+    /// a new key phase like any other, and "MUST NOT initiate a subsequent
+    /// key update unless it has received an acknowledgment for a packet that
+    /// was sent protected with keys from the current key phase". It used to:
+    /// with its answer lost, the peer then faced packets two generations
+    /// ahead of its read keys, could open none of them, and the connection
+    /// was dead until the idle timeout.
+    #[test]
+    fn key_update_answer_must_be_acknowledged_before_the_next_update() {
+        let (mut c, mut s) = key_update_pair();
+        c.initiate_key_update().expect("client initiates");
+        for dg in drain_datagrams(&mut c) {
+            s.feed_datagram(&dg).expect("server feed");
+        }
+        assert_eq!(s.key_phase(), 1, "the server followed");
+        s.expire_ack_delay();
+        let answer = drain_datagrams(&mut s);
+        assert!(!answer.is_empty(), "the answer goes out, and is lost");
+        drop(answer);
+
+        let early = s.initiate_key_update();
+        assert!(data_gets_through(&mut s, &mut c), "the two ends are apart");
+        assert!(matches!(early, Err(Error::InappropriateState)));
+        assert!(data_gets_through(&mut c, &mut s));
+        assert_eq!((c.key_phase(), s.key_phase()), (1, 1));
+        assert!(!c.key_update_pending() && !s.key_update_pending());
+
+        // Acknowledged by now, so an update may follow — in either direction,
+        // and again right after the answer's round trip, without any
+        // application data to carry it.
+        for phase in [0, 1, 0, 1] {
+            let (from, to) = match phase {
+                0 => (&mut s, &mut c),
+                _ => (&mut c, &mut s),
+            };
+            from.initiate_key_update().expect("acknowledged");
+            while pump(from, to) {}
+            assert_eq!((from.key_phase(), to.key_phase()), (phase, phase));
+        }
+        assert!(data_gets_through(&mut s, &mut c));
+        assert!(data_gets_through(&mut c, &mut s));
+    }
+
+    /// RFC 9001 §6.1 — when both ends update at once, each sees the other in
+    /// the new phase before its own packets there are known to have arrived.
+    /// Only their acknowledgment allows a further update.
+    #[test]
+    fn simultaneous_key_updates_wait_for_an_acknowledgment() {
+        let (mut c, mut s) = key_update_pair();
+        c.initiate_key_update().expect("client initiates");
+        s.initiate_key_update().expect("server initiates");
+        drop(drain_datagrams(&mut c));
+        for dg in drain_datagrams(&mut s) {
+            c.feed_datagram(&dg).expect("client feed");
+        }
+        let early = c.initiate_key_update();
+        let pending = c.key_update_pending();
+        assert!(data_gets_through(&mut c, &mut s), "the two ends are apart");
+        assert!(matches!(early, Err(Error::InappropriateState)));
+        assert!(pending, "nothing sent in the new phase was acknowledged");
+        assert_eq!((c.key_phase(), s.key_phase()), (1, 1));
+        assert!(!c.key_update_pending() && !s.key_update_pending());
+        c.initiate_key_update().expect("acknowledged");
+    }
+
+    /// RFC 9001 §6.6 — an endpoint that may not update (here: the peer never
+    /// acknowledges the answer to its own update) closes at the
+    /// confidentiality limit rather than updating or going past it.
+    #[test]
+    fn tx_usage_limit_without_an_acknowledged_phase_closes() {
+        let (mut c, mut s) = key_update_pair();
+        c.initiate_key_update().expect("client initiates");
+        for dg in drain_datagrams(&mut c) {
+            s.feed_datagram(&dg).expect("server feed");
+        }
+        assert_eq!(s.key_phase(), 1, "the server followed");
+        let limit = 8;
+        s.endpoint.crypto.at_mut(Level::OneRtt).usage_limit_override = Some(limit);
+        let id = s.open_bidi().expect("open bidi");
+        s.write(id, &[0xCD; 16 * 1024]).expect("write");
+        assert_eq!(drain_datagrams(&mut s).len() as u64, limit);
+        assert_eq!(s.key_phase(), 1, "no update was permitted");
+        assert!(s.is_closing());
+        let info = s.close_info().expect("close info");
+        assert_eq!(info.error_code, ERROR_AEAD_LIMIT_REACHED);
     }
 
     /// RFC 9001 §4.1.2 — the server MUST send HANDSHAKE_DONE as soon as the
