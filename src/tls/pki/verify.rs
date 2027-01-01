@@ -1626,7 +1626,10 @@ fn strict_uri_host(uri: &str) -> UriHost<'_> {
         Some(host)
             if host
                 .bytes()
-                .any(|b| !(b.is_ascii_alphanumeric() || b == b'-' || b == b'.'))
+                // `_` is not a hostname character, but every URI parser reads
+                // it as an ordinary host byte (SPIFFE trust domains use it),
+                // so it is not an ambiguous spelling.
+                .any(|b| !(b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_'))
                 || crate::x509::cert::has_empty_dns_label(host) =>
         {
             UriHost::Unclear
