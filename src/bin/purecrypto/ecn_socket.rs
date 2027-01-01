@@ -8,8 +8,10 @@
 //! `src/rng/linux_getrandom.rs`), this does the same: raw `recvmsg(2)` and
 //! `setsockopt(2)` syscalls via inline asm on x86_64 / aarch64.
 //!
-//! On any other target the helpers are no-ops / plain `recv_from`, so the CLI
-//! still works (just without ECN) everywhere else.
+//! On any other target — including the 32-bit-pointer ABIs of those two
+//! architectures (x32, aarch64 ILP32), whose `msghdr` is laid out differently —
+//! the helpers are no-ops / plain `recv_from`, so the CLI still works (just
+//! without ECN) everywhere else.
 
 #![allow(dead_code)]
 // Raw `recvmsg` / `setsockopt` syscalls — the same unsafe carve-out the
@@ -24,11 +26,12 @@ use std::net::SocketAddr;
 
 #[cfg(all(
     target_os = "linux",
+    target_pointer_width = "64",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod imp {
     use super::*;
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV6};
     use std::os::fd::{AsRawFd, RawFd};
 
     const IPPROTO_IP: i32 = 0;
@@ -59,6 +62,8 @@ mod imp {
         controllen: usize,
         flags: i32,
     }
+    // What `recvmsg` reads and writes: the kernel's 64-bit `user_msghdr`.
+    const _: () = assert!(size_of::<MsgHdr>() == 56);
 
     #[cfg(target_arch = "x86_64")]
     const SYS_RECVMSG: isize = 47;
@@ -158,7 +163,10 @@ mod imp {
         }
     }
 
-    fn parse_addr(stor: &[u8; 128]) -> Option<SocketAddr> {
+    /// Decodes the `sockaddr_in` / `sockaddr_in6` the kernel stored. As in
+    /// std, the IPv6 flow information and scope id are kept as stored: a reply
+    /// to a link-local peer cannot be routed without its scope.
+    pub(super) fn parse_addr(stor: &[u8; 128]) -> Option<SocketAddr> {
         let family = u16::from_ne_bytes([stor[0], stor[1]]);
         match family {
             AF_INET => {
@@ -168,15 +176,18 @@ mod imp {
             }
             AF_INET6 => {
                 let port = u16::from_be_bytes([stor[2], stor[3]]);
+                let flowinfo = u32::from_ne_bytes([stor[4], stor[5], stor[6], stor[7]]);
                 let mut o = [0u8; 16];
                 o.copy_from_slice(&stor[8..24]);
-                Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(o)), port))
+                let scope_id = u32::from_ne_bytes([stor[24], stor[25], stor[26], stor[27]]);
+                let ip = Ipv6Addr::from(o);
+                Some(SocketAddrV6::new(ip, port, flowinfo, scope_id).into())
             }
             _ => None,
         }
     }
 
-    fn parse_ecn(ctrl: &[u8]) -> EcnCodepoint {
+    pub(super) fn parse_ecn(ctrl: &[u8]) -> EcnCodepoint {
         let mut off = 0;
         // Each cmsg: { usize len; i32 level; i32 type; data... } 16-byte aligned.
         while off + 16 <= ctrl.len() {
@@ -189,13 +200,19 @@ mod imp {
             if len < 16 || !in_bounds {
                 break;
             }
-            let is_tos = (level == IPPROTO_IP && ctype == IP_TOS)
-                || (level == IPPROTO_IPV6 && ctype == IPV6_TCLASS);
-            if is_tos && off + 16 < ctrl.len() {
-                // ECN is the low two bits of the TOS/Traffic-Class octet, which
-                // is the first data byte for IPv4 (a byte) and the low byte of
-                // the little-endian int for IPv6 — `data[0]` works for both.
-                return EcnCodepoint::from_bits(ctrl[off + 16]);
+            // ECN is the low two bits of the TOS / Traffic-Class octet: a
+            // single byte of data for IPv4, the low byte of an `int` (in the
+            // machine's byte order) for IPv6.
+            let data = &ctrl[off + 16..off + len];
+            let octet = match (level, ctype) {
+                (IPPROTO_IP, IP_TOS) => data.first().copied(),
+                (IPPROTO_IPV6, IPV6_TCLASS) => data
+                    .first_chunk::<4>()
+                    .map(|class| i32::from_ne_bytes(*class) as u8),
+                _ => None,
+            };
+            if let Some(octet) = octet {
+                return EcnCodepoint::from_bits(octet);
             }
             off += (len + 7) & !7; // CMSG_ALIGN
         }
@@ -252,6 +269,7 @@ mod imp {
 
 #[cfg(not(all(
     target_os = "linux",
+    target_pointer_width = "64",
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
 mod imp {
@@ -284,21 +302,21 @@ mod imp {
 
 pub(crate) use imp::{configure, recv_ecn};
 
-#[cfg(all(
-    test,
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(test)]
 mod tests {
-    use super::*;
-    use std::net::UdpSocket;
-
     /// Round-trips an ECT(0)-marked datagram over loopback: `configure` sets
     /// the egress codepoint and enables IP_RECVTOS, and `recv_ecn` reads it
     /// back out of the control message — validating the raw setsockopt/recvmsg
     /// syscalls and cmsg parsing.
+    #[cfg(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[test]
     fn reads_ect0_codepoint_over_loopback() {
+        use super::{EcnCodepoint, configure, recv_ecn};
+        use std::net::UdpSocket;
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
         configure(&rx);
@@ -310,10 +328,58 @@ mod tests {
         assert_eq!(ecn, EcnCodepoint::Ect0, "received codepoint is ECT(0)");
     }
 
+    /// A link-local peer's `sockaddr_in6` keeps its scope id (the reply
+    /// cannot be routed without it), and the traffic class is read as the
+    /// `int` it is, whatever the byte order.
+    #[cfg(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn ipv6_scope_and_traffic_class_are_decoded() {
+        use super::EcnCodepoint;
+        use super::imp::{parse_addr, parse_ecn};
+        let mut stor = [0u8; 128];
+        stor[..2].copy_from_slice(&10u16.to_ne_bytes()); // AF_INET6
+        stor[2..4].copy_from_slice(&4433u16.to_be_bytes());
+        stor[8..10].copy_from_slice(&[0xfe, 0x80]);
+        stor[23] = 1;
+        stor[24..28].copy_from_slice(&3u32.to_ne_bytes());
+        let Some(std::net::SocketAddr::V6(addr)) = parse_addr(&stor) else {
+            panic!("not an IPv6 address");
+        };
+        assert_eq!(addr.ip().to_string(), "fe80::1");
+        assert_eq!((addr.port(), addr.scope_id()), (4433, 3));
+
+        // struct cmsghdr { len, level, type } and the padded `int`.
+        let mut ctrl = [0u8; 24];
+        ctrl[..8].copy_from_slice(&20usize.to_ne_bytes());
+        ctrl[8..12].copy_from_slice(&41i32.to_ne_bytes()); // IPPROTO_IPV6
+        ctrl[12..16].copy_from_slice(&67i32.to_ne_bytes()); // IPV6_TCLASS
+        ctrl[16..20].copy_from_slice(&0xb9i32.to_ne_bytes()); // EF, ECT(1)
+        assert_eq!(parse_ecn(&ctrl), EcnCodepoint::Ect1);
+        // A traffic class cut short is not read past its end.
+        ctrl[..8].copy_from_slice(&18usize.to_ne_bytes());
+        assert_eq!(parse_ecn(&ctrl), EcnCodepoint::NotEct);
+    }
+
     /// A datagram larger than the receive buffer is dropped (0 bytes), not
-    /// delivered as a truncated prefix.
+    /// delivered as a truncated prefix — and not reported as a socket error
+    /// either, which is how Windows puts it (WSAEMSGSIZE) and which used to
+    /// end the receive loops.
+    #[cfg(any(
+        windows,
+        all(
+            target_os = "linux",
+            target_pointer_width = "64",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
     #[test]
     fn truncated_datagram_is_dropped() {
+        use super::recv_ecn;
+        use std::net::UdpSocket;
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
         tx.send_to(&[0x5a; 200], rx.local_addr().unwrap()).unwrap();
