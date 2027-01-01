@@ -344,8 +344,12 @@ impl SendStream {
 
     /// True if any STREAM frame bytes (fresh `write_buf` bytes, a
     /// FIN-only STREAM frame, or queued retransmissions) are ready for
-    /// the packet packer.
+    /// the packet packer. Never true once the half is reset: RFC 9000 §3.3
+    /// allows no STREAM frame after a RESET_STREAM.
     pub(crate) fn has_outbound(&self) -> bool {
+        if matches!(self.state, SendState::ResetSent | SendState::ResetRecvd) {
+            return false;
+        }
         if !self.rtx_queue.is_empty() {
             return true;
         }
@@ -940,11 +944,19 @@ impl SendStream {
     /// side abandons unsent data (including queued retransmissions —
     /// after RESET_STREAM the sender stops retransmitting stream data),
     /// transitions to ResetSent.
+    ///
+    /// A FIN that was not sent yet is abandoned with the data: the stream
+    /// now ends at the RESET_STREAM's final size. A queued
+    /// STREAM_DATA_BLOCKED is dropped too (RFC 9000 §3.3).
     pub(crate) fn enter_reset(&mut self, code: u64) {
         self.write_buf.clear();
         self.rtx_queue.clear();
         self.sent_chunks.clear();
         self.sent_sorted = true;
+        if !self.fin_sent {
+            self.fin_offset = None;
+        }
+        self.blocked_at = None;
         self.reset_code = Some(code);
         self.reset_pending = true;
         self.state = SendState::ResetSent;

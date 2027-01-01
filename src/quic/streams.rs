@@ -279,31 +279,32 @@ fn pop_stream_frame(stream: &mut Stream, id: u64, budget: usize, out: &mut Vec<u
         let payload_budget = budget.saturating_sub(header_overhead);
         let chunk_size = core::cmp::min(payload_budget, send.write_buf.len());
         if chunk_size == 0 {
-            // FIN-only carve possible? Only if finish() was called and
-            // FIN hasn't been emitted yet.
-            if send.fin_offset.is_some() && !send.fin_sent && send.write_buf.is_empty() {
-                // header_overhead recomputed for length=0.
-                let header0 = 1
-                    + varint::encoded_len(id)
-                    + (if offset > 0 {
-                        varint::encoded_len(offset)
-                    } else {
-                        0
-                    })
-                    + varint::encoded_len(0);
-                if budget >= header0 {
-                    let (off, len, fin) = send.carve_frame(id, 0, out).expect("FIN-only carve");
-                    debug_assert!(fin && len == 0);
-                    return StreamPop::Frame {
-                        frame: PoppedFrame::Stream {
-                            id,
-                            offset: off,
-                            len: 0,
-                            fin,
-                        },
-                        more: false,
-                    };
-                }
+            // The budget has room for a byte, so `write_buf` is empty and a
+            // FIN-only frame is all there can be to carve: finish() was
+            // called, every byte before the FIN is out and the FIN is not.
+            if send.fin_offset != Some(offset) || send.fin_sent {
+                return StreamPop::Idle;
+            }
+            // header_overhead recomputed for length=0.
+            let header0 = 1
+                + varint::encoded_len(id)
+                + (if offset > 0 {
+                    varint::encoded_len(offset)
+                } else {
+                    0
+                })
+                + varint::encoded_len(0);
+            if budget >= header0 {
+                let (off, len, fin) = send.carve_frame(id, 0, out).expect("FIN-only carve");
+                return StreamPop::Frame {
+                    frame: PoppedFrame::Stream {
+                        id,
+                        offset: off,
+                        len: len as u64,
+                        fin,
+                    },
+                    more: false,
+                };
             }
             return StreamPop::NoRoom;
         }
@@ -2465,6 +2466,54 @@ mod tests {
             }
         }
         assert!(saw_reset, "RESET_STREAM must be queued after STOP_SENDING");
+    }
+
+    /// A reset abandons the FIN along with the unsent data. STOP_SENDING
+    /// (or a local reset) arriving after `write` + `finish` used to leave
+    /// the unsent FIN behind: the stream stayed "ready" after its
+    /// RESET_STREAM, the packer went on to emit a zero-length STREAM frame
+    /// without FIN (tripping a debug assertion, i.e. a panic the peer could
+    /// cause), and the stream was never retired. RFC 9000 §3.3: no STREAM or
+    /// STREAM_DATA_BLOCKED frame follows a RESET_STREAM.
+    #[test]
+    fn reset_after_finish_leaves_no_phantom_fin() {
+        for by_peer in [true, false] {
+            let our = params_with(1 << 16, 1 << 20, 4);
+            let peer = params_with(1 << 16, 1 << 20, 4);
+            let mut s = Streams::new(Role::Server, &our, &peer);
+            // A complete request on client bidi stream 0, and a response
+            // larger than what is packetised before the reset, with a
+            // STREAM_DATA_BLOCKED queued as well.
+            s.on_stream(0, 0, true, b"get").expect("request");
+            let mut buf = [0u8; 8];
+            assert_eq!(s.read(StreamId(0), &mut buf).expect("read"), (3, true));
+            s.write(StreamId(0), &[0u8; 100_000]).expect("write");
+            s.finish(StreamId(0)).expect("finish");
+            while !matches!(
+                s.pop_frame(1000).expect("response data"),
+                PoppedFrame::Stream { .. }
+            ) {}
+            s.map.get_mut(&0).unwrap().send.as_mut().unwrap().blocked_at = Some(1 << 16);
+
+            if by_peer {
+                s.on_stop_sending(0, 7).expect("stop sending");
+            } else {
+                s.reset(StreamId(0), 7).expect("reset");
+            }
+            let frames = pop_all(&mut s);
+            assert!(
+                matches!(
+                    frames[..],
+                    [PoppedFrame::ResetStream { id: 0, code: 7, .. }]
+                ),
+                "exactly one RESET_STREAM: {frames:?}"
+            );
+            assert!(!s.has_pending());
+            assert!(s.map.contains_key(&0), "waits for the acknowledgement");
+            s.on_control_acked(ControlHint::ResetStream { id: 0 });
+            assert!(s.map.is_empty(), "reset stream not retired");
+            assert_eq!(s.peer_bidi_closed, 1);
+        }
     }
 
     #[test]
