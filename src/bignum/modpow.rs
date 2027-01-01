@@ -4,6 +4,7 @@ use super::MontModulus;
 use super::Uint;
 use super::uint::Limb;
 use crate::ct::{ConditionallySelectable, ConstantTimeEq};
+use crate::zeroize::Zeroize;
 
 impl<const LIMBS: usize> MontModulus<LIMBS> {
     /// Computes `base^exp mod N` in constant time, for `base < N`.
@@ -45,8 +46,8 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
         const W: usize = 4;
         const TABLE: usize = 1 << W;
 
-        let base_m = self.to_mont(base);
-        let one_m = self.to_mont(&Uint::ONE);
+        let mut base_m = self.to_mont(base);
+        let mut one_m = self.to_mont(&Uint::ONE);
 
         // table[i] = base^i in Montgomery form.
         let mut table = [one_m; TABLE];
@@ -78,7 +79,8 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
             sel
         };
         let mut w = windows - 1;
-        let mut acc = gather(digit(w));
+        let mut sel = gather(digit(w));
+        let mut acc = sel;
         while w > 0 {
             w -= 1;
             let mut k = 0;
@@ -87,10 +89,21 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
                 k += 1;
             }
             // Unconditional: a zero window multiplies by the Montgomery 1.
-            acc = self.mont_mul(&acc, &gather(digit(w)));
+            sel = gather(digit(w));
+            acc = self.mont_mul(&acc, &sel);
         }
 
-        self.from_mont(&acc)
+        let result = self.from_mont(&acc);
+        // The modulus may be a secret prime (RSA CRT), and the Montgomery 1
+        // — `table[0]`, `one_m`, a zero window's `sel` — is then `R mod p`,
+        // i.e. `R − p` for a prime with its top bit set: scrub this frame
+        // once, after the ladder.
+        table.zeroize();
+        sel.zeroize();
+        acc.zeroize();
+        base_m.zeroize();
+        one_m.zeroize();
+        result
     }
 
     /// Computes `a^x · b^y mod N` in constant time, for `a, b < N` and secret
@@ -125,7 +138,7 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
         y: &Uint<LIMBS>,
         bits: usize,
     ) -> Uint<LIMBS> {
-        let one_m = self.to_mont(&Uint::ONE);
+        let mut one_m = self.to_mont(&Uint::ONE);
         let mut table = [one_m; 16];
         table[1] = self.to_mont(a);
         table[4] = self.to_mont(b);
@@ -158,14 +171,22 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
             sel
         };
         let mut w = windows - 1;
-        let mut acc = gather(digit(w));
+        let mut sel = gather(digit(w));
+        let mut acc = sel;
         while w > 0 {
             w -= 1;
             acc = self.mont_sqr(&acc);
             acc = self.mont_sqr(&acc);
-            acc = self.mont_mul(&acc, &gather(digit(w)));
+            sel = gather(digit(w));
+            acc = self.mont_mul(&acc, &sel);
         }
-        self.from_mont(&acc)
+        let result = self.from_mont(&acc);
+        // Scrub the frame once, as in `pow_bits`.
+        table.zeroize();
+        sel.zeroize();
+        acc.zeroize();
+        one_m.zeroize();
+        result
     }
 
     /// Reduces `x` (any `Uint<LIMBS>`) modulo `N`.
