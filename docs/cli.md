@@ -22,7 +22,7 @@ filename that starts with a dash, as in `purecrypto hash sha256 -- -report`.
 - **Secrets on the command line leak** through `/proc/<pid>/cmdline`. Flags
   such as `-key HEX`, `-password STR`, and `-ikm HEX` warn on use; prefer the
   `-keyfile` / `-password-file` forms (`-password-file -` reads stdin).
-- **Use `-` for stdin** with `-in`, `-keyfile`, `-aadfile`,
+- **Use `-` for stdin** with `-in`, `-keyfile`, `-aadfile`, `-verify-file`,
   `-sigfile`, `-inkey`, `-peer`, `-ct`, `-CAfile`, `-CA`, `-CAkey`,
   `-password-file`, `-template-file`, `ca issue -pubkey`, and the positional
   file of `hash` / `mac`. Stateful signing requires a writable key file.
@@ -117,6 +117,8 @@ purecrypto hash sha256 file.txt -verify "$expected"
 purecrypto hash sha256 file.txt -base64
 purecrypto hash sha256 file.txt -base64url -verify "$expected_url"
 purecrypto hash shake256 file.txt -len 64 -binary -out digest.bin
+purecrypto hash shake256 file.txt -len 64 -binary -verify-file digest.bin
+openssl dgst -sha256 -binary file.txt | purecrypto hash sha256 file.txt -binary -verify-file -
 purecrypto hash k12 file.txt -custom 617070 -len 32
 ```
 
@@ -134,11 +136,13 @@ Each line has the canonical name, two spaces and the encoded digest. Duplicate
 algorithms, including alternate spellings of the same digest, are errors.
 Multi-digest output supports `-out` and uses the default 32 bytes for BLAKE3.
 
-For a single digest, `-verify DIGEST` checks the entire result, prints `OK`
-on success and exits nonzero on mismatch. Pass the same text format flag
-for generation and verification. For an XOF, use the same length
-and customization as the original. Verification requires a nonempty result
-and is exclusive with `-binary` and `-out`.
+For a single digest, `-verify DIGEST` checks an inline text value.
+`-verify-file PATH` streams the expected digest from a file or stdin
+(`-`). It accepts raw bytes with `-binary`. Text files use the selected
+encoding and may contain ASCII whitespace, including a final newline.
+Pass the same format, length and customization used for generation.
+Verification requires an exact, nonempty result and excludes `-out`.
+It prints `OK` on success and exits nonzero on mismatch.
 
 `hash -list` includes the fixed-size digests in this build's
 [`HashAlgorithm` registry](../src/hash/algorithm.rs), plus Ascon-Hash256
@@ -210,14 +214,16 @@ purecrypto mac -alg gmac -keyfile aes.key -nonce HEX -in msg.txt
 purecrypto mac -alg kmac128 -keyfile k.bin -custom 617070 -len 32 -in msg.txt
 purecrypto mac -alg blake2s-mac -keyfile k.bin -len 32 -in msg.txt
 purecrypto mac -alg hmac-sha256 -keyfile k.bin -in msg.txt -verify "$tag"
+purecrypto mac -alg hmac-sha256 -keyfile k.bin -in msg.txt -binary -verify-file tag.bin
 ```
 
 `mac` streams the message from `-in FILE`, a positional file, or stdin.
 The key file contains raw bytes. `-out` may not refer to the message or
 key file. `-key HEX` emits a warning because the command line can expose
 secrets. Output defaults to hex and accepts the same `-base64`, `-base64url`
-and `-binary` flags as [`hash`](#hash--dgst). Use the same text format when
-verifying. `-verify TAG` compares the entire configured tag, prints
+and `-binary` flags as [`hash`](#hash--dgst). Use the same format when
+verifying. Choose `-verify TAG` for inline text or `-verify-file PATH`
+for a text or binary file. Verification compares the entire configured tag, prints
 `OK` on success and exits nonzero on mismatch. Supply the same `-len`
 when verifying as when generating a variable-length tag.
 

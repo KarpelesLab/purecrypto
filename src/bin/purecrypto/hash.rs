@@ -1,6 +1,6 @@
 //! `purecrypto hash <algorithm> [file]` — hash a file or stdin.
 
-use crate::codec::OutputFormat;
+use crate::codec::{Expected, OutputFormat};
 use crate::util::{
     Args, die, parse_hex_flag, parse_usize_flag, reject_extra_positionals, stream_input,
     write_output,
@@ -12,6 +12,7 @@ const MAX_XOF_BYTES: usize = 1 << 30;
 const USAGE: &str =
     "usage: purecrypto hash ALGORITHM [FILE] [-binary | -base64 | -base64url] [-out FILE] [-len BYTES] [-custom HEX]
        purecrypto hash ALGORITHM [FILE] -verify DIGEST [-base64 | -base64url] [-len BYTES] [-custom HEX]
+       purecrypto hash ALGORITHM [FILE] -verify-file FILE [-binary | -base64 | -base64url] [-len BYTES] [-custom HEX]
        purecrypto hash ALGORITHM,ALGORITHM,... [FILE] [-base64 | -base64url] [-out FILE]
        purecrypto hash -list";
 
@@ -27,11 +28,11 @@ fn list() {
 
 fn multi(args: &Args, format: OutputFormat, names: &str, input: Option<&str>) {
     if args.flag("-binary")
-        || ["-verify", "-custom", "-len"]
+        || ["-verify", "-verify-file", "-custom", "-len"]
             .iter()
             .any(|flag| args.value(flag).is_some())
     {
-        die("multiple digests require fixed lengths and text output without -verify");
+        die("multiple digests require fixed lengths and text output without verification");
     }
     let mut algs = Vec::new();
     for name in names.split(',') {
@@ -59,15 +60,21 @@ fn multi(args: &Args, format: OutputFormat, names: &str, input: Option<&str>) {
     write_output(args.value("-out"), text.as_bytes());
 }
 
-fn verify(expected: &[u8], actual: &[u8]) {
-    if actual != expected {
+fn verify(matches: bool) {
+    if !matches {
         die("digest mismatch");
     }
     write_output(None, b"OK\n");
 }
 
 /// Absorb the entire input before opening the destination.
-fn xof(args: &Args, format: OutputFormat, alg: &str, input: Option<&str>, expected: Option<&[u8]>) {
+fn xof(
+    args: &Args,
+    format: OutputFormat,
+    alg: &str,
+    input: Option<&str>,
+    expected: Option<Expected>,
+) {
     let default = match alg {
         "blake3" | "k12" => Some(32),
         "m14" => Some(64),
@@ -81,8 +88,10 @@ fn xof(args: &Args, format: OutputFormat, alg: &str, input: Option<&str>, expect
     if len > MAX_XOF_BYTES {
         die(format!("-len {len} exceeds the {MAX_XOF_BYTES}-byte cap"));
     }
-    if expected.is_some_and(|digest| len == 0 || digest.len() != len) {
-        die("-verify needs a nonempty digest matching the requested output length");
+    if expected.is_some() && len == 0
+        || matches!(&expected, Some(Expected::Value(bytes)) if bytes.len() != len)
+    {
+        die("verification requires a nonempty digest matching the requested length");
     }
     let custom = args
         .value("-custom")
@@ -135,19 +144,17 @@ fn emit_xof(
     format: OutputFormat,
     reader: &mut dyn XofReader,
     len: usize,
-    expected: Option<&[u8]>,
+    expected: Option<Expected>,
 ) {
     if let Some(expected) = expected {
-        let mut out = vec![0; len];
-        reader.read(&mut out);
-        return verify(expected, &out);
+        return verify(expected.matches_generated(len, |chunk| reader.read(chunk)));
     }
     format.generate(args.value("-out"), false, len, |buf| reader.read(buf));
 }
 
 pub(crate) fn run(args: Args) {
     let args = args.declare(
-        &["-out", "-len", "-custom", "-verify"],
+        &["-out", "-len", "-custom", "-verify", "-verify-file"],
         &["-binary", "-base64", "-base64url", "-list"],
         USAGE,
     );
@@ -182,7 +189,7 @@ pub(crate) fn run(args: Args) {
             | "m14"
             | "blake3"
     ) {
-        return xof(&args, format, &name, input, expected.as_deref());
+        return xof(&args, format, &name, input, expected);
     }
     if args.value("-len").is_some() || args.value("-custom").is_some() {
         die("-len and -custom require an extendable-output algorithm (see hash -list)");
@@ -199,7 +206,7 @@ pub(crate) fn run(args: Args) {
         die(format!("unknown hash algorithm: {alg}"));
     };
     if let Some(expected) = expected {
-        return verify(&expected, &out);
+        return verify(expected.matches(&out));
     }
     format.write(args.value("-out"), false, &out);
 }

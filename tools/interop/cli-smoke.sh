@@ -110,3 +110,11 @@ printf abc > mac.key
 test "$("$pc" mac -alg hmac-sha256 -keyfile mac.key bytes -base64)" = "$tag"
 "$pc" mac -alg hmac-sha256 -keyfile mac.key bytes -base64 -verify "$tag"
 echo 'Base64 digest and tag match OpenSSL'
+
+openssl dgst -sha256 -hmac abc -binary bytes |
+    "$pc" mac -alg hmac-sha256 -keyfile mac.key bytes -binary -verify-file -
+openssl dgst -shake256 -xoflen 150013 -binary bytes > shake.bin
+"$pc" hash shake256 bytes -len 150013 -binary -verify-file shake.bin
+openssl base64 -in shake.bin |
+    "$pc" hash shake256 bytes -len 150013 -base64 -verify-file -
+echo 'Streamed HMAC and SHAKE256 verification matches OpenSSL'

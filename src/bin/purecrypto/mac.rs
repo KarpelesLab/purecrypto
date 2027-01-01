@@ -6,13 +6,12 @@ use crate::util::{
     stream_input, write_output,
 };
 use purecrypto::cipher::{Aes128, Aes256, AesCmac128, AesCmac256, AesGmac128, AesGmac256};
-use purecrypto::ct::ConstantTimeEq;
 use purecrypto::dispatch_digest;
 use purecrypto::hash::{Blake2bMac, Blake2sMac, HashAlgorithm, Hmac, Kmac128, Kmac256, Mac};
 use purecrypto::zeroize::Zeroizing;
 
 const USAGE: &str =
-    "usage: purecrypto mac -alg ALG -keyfile FILE [-in FILE] [-verify DIGEST | -out FILE] [-binary | -base64 | -base64url]
+    "usage: purecrypto mac -alg ALG -keyfile FILE [-in FILE] [-verify DIGEST | -verify-file FILE | -out FILE] [-binary | -base64 | -base64url]
        purecrypto mac -list";
 
 fn list() {
@@ -135,7 +134,16 @@ fn compute(args: &Args, alg: &str, key: &[u8], input: Option<&str>) -> Vec<u8> {
 pub(crate) fn run(args: Args) {
     let args = args.declare(
         &[
-            "-alg", "-key", "-keyfile", "-nonce", "-in", "-out", "-verify", "-len", "-custom",
+            "-alg",
+            "-key",
+            "-keyfile",
+            "-nonce",
+            "-in",
+            "-out",
+            "-verify",
+            "-verify-file",
+            "-len",
+            "-custom",
         ],
         &["-binary", "-base64", "-base64url", "-list"],
         USAGE,
@@ -172,7 +180,7 @@ pub(crate) fn run(args: Args) {
     // Always use the algorithm's full configured length. A supplied
     // verification tag cannot select a shorter output length.
     if let Some(expected) = expected {
-        if !bool::from(tag.as_slice().ct_eq(&expected)) {
+        if !expected.matches(&tag) {
             die("MAC verification failed");
         }
         write_output(None, b"OK\n");

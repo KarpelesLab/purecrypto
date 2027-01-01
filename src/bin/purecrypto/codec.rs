@@ -5,6 +5,7 @@ use std::io::{self, BufWriter, Read, Write};
 use crate::util::{
     Args, claim_stdin, create_private_file, die, reject_extra_positionals, terminal_safe,
 };
+use purecrypto::ct::{Choice, ConstantTimeEq};
 use purecrypto::der::Base64;
 use purecrypto::zeroize::Zeroizing;
 
@@ -72,6 +73,82 @@ impl Codec {
     }
 }
 
+fn open_input(source: &str) -> Box<dyn Read> {
+    if source == "-" {
+        claim_stdin();
+        Box::new(io::stdin().lock())
+    } else {
+        Box::new(
+            std::fs::File::open(source)
+                .unwrap_or_else(|e| die(format!("cannot read {}: {e}", terminal_safe(source)))),
+        )
+    }
+}
+
+pub(crate) enum Expected {
+    Value(Vec<u8>),
+    File(Box<dyn Read>, OutputFormat),
+}
+
+impl Expected {
+    pub(crate) fn matches(self, mut actual: &[u8]) -> bool {
+        if let Self::Value(expected) = self {
+            return bool::from(actual.ct_eq(&expected));
+        }
+        self.matches_generated(actual.len(), |chunk| {
+            chunk.copy_from_slice(actual.split_off(..chunk.len()).unwrap());
+        })
+    }
+
+    pub(crate) fn matches_generated(self, len: usize, fill: impl FnMut(&mut [u8])) -> bool {
+        let mut check = Compare {
+            fill,
+            scratch: Zeroizing::new(vec![0; len.min(CHUNK)]),
+            left: len,
+            equal: Choice::from(1),
+        };
+        let result = match self {
+            Self::Value(bytes) => check.write_all(&bytes),
+            Self::File(mut input, OutputFormat(Some(codec))) => {
+                convert(&mut input, &mut check, codec, true, true)
+            }
+            Self::File(mut input, OutputFormat(None)) => {
+                io::copy(&mut input, &mut check).map(|_| ())
+            }
+        };
+        result.unwrap_or_else(|e| die(format!("cannot verify expected value: {e}")));
+        check.left == 0 && bool::from(check.equal)
+    }
+}
+
+// Consume the decoded expectation as it arrives. Its length cannot select
+// the configured output length, and a difference never ends a MAC check early.
+struct Compare<F> {
+    fill: F,
+    scratch: Zeroizing<Vec<u8>>,
+    left: usize,
+    equal: Choice,
+}
+
+impl<F: FnMut(&mut [u8])> Write for Compare<F> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() > self.left {
+            return Err(invalid("expected value exceeds the configured length"));
+        }
+        for part in data.chunks(CHUNK) {
+            let actual = &mut self.scratch[..part.len()];
+            (self.fill)(actual);
+            self.equal &= actual.ct_eq(part);
+            self.left -= part.len();
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Output framing for digests, MACs, derived keys and random bytes. A
 /// text result is always one line, even for an empty or very long XOF.
 #[derive(Clone, Copy)]
@@ -94,20 +171,26 @@ impl OutputFormat {
         )
     }
 
-    pub(crate) fn expected(self, args: &Args) -> Option<Vec<u8>> {
-        let text = args.value("-verify")?;
-        if args.values("-verify").len() > 1 {
-            die("specify -verify only once");
+    pub(crate) fn expected(self, args: &Args) -> Option<Expected> {
+        match args.values("-verify").len() + args.values("-verify-file").len() {
+            0 => return None,
+            1 => {}
+            _ => die("specify only one -verify or -verify-file"),
         }
-        if args.flag("-list") || args.value("-out").is_some() || self.0.is_none() {
-            die("-verify cannot be combined with -binary, -list or -out");
+        if args.flag("-list") || args.value("-out").is_some() {
+            die("verification cannot be combined with -list or -out");
         }
-        Some(match self.0 {
+        if let Some(path) = args.value("-verify-file") {
+            return Some(Expected::File(open_input(path), self));
+        }
+        let text = args.value("-verify").unwrap();
+        Some(Expected::Value(match self.0 {
             Some(Codec::Base64(mode)) => mode
                 .decode(text.as_bytes())
                 .unwrap_or_else(|e| die(format!("invalid -verify value: {e}"))),
-            _ => crate::util::parse_hex_flag(text, "-verify"),
-        })
+            Some(Codec::Hex { .. }) => crate::util::parse_hex_flag(text, "-verify"),
+            None => die("use -verify-file for binary verification"),
+        }))
     }
 
     pub(crate) fn text(self, bytes: &[u8]) -> String {
@@ -289,15 +372,7 @@ pub(crate) fn run(args: Args, command: &str) {
         .value("-in")
         .or_else(|| paths.first().copied())
         .unwrap_or("-");
-    let mut input: Box<dyn Read> = if source == "-" {
-        claim_stdin();
-        Box::new(io::stdin().lock())
-    } else {
-        Box::new(
-            std::fs::File::open(source)
-                .unwrap_or_else(|e| die(format!("cannot read {}: {e}", terminal_safe(source)))),
-        )
-    };
+    let mut input = open_input(source);
 
     // A late syntax error must not leave a partial destination on disk.
     let mut run = |w: &mut dyn Write| convert(&mut input, w, codec, decode, single_line);

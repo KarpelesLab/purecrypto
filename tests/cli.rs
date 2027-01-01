@@ -946,6 +946,114 @@ fn hash_and_mac_preserve_inputs_and_key_files() {
 }
 
 #[test]
+fn hash_and_mac_verify_streamed_files_and_stdin() {
+    let dir = std::env::temp_dir().join(format!("pc_verify_file_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let message = dir.join("input");
+    let output = dir.join("expected");
+    let message = message.to_str().unwrap();
+    let output = output.to_str().unwrap();
+    std::fs::write(message, b"message").unwrap();
+    let key = "1234567890abcdef".repeat(4);
+    for base in [
+        vec!["hash", "sha256"],
+        vec!["hash", "shake256", "-len", "150013"],
+        vec!["hash", "blake3", "-len", "98305"],
+        vec!["mac", "-alg", "hmac-sha256", "-key", &key],
+        vec!["mac", "-alg", "kmac128", "-len", "65536", "-key", &key],
+    ] {
+        for mode in [None, Some("-binary"), Some("-base64"), Some("-base64url")] {
+            let mut args = base.clone();
+            args.extend(mode);
+            let mut generate = args.clone();
+            generate.extend([message, "-out", output]);
+            let (_, err, ok) = run_capture(&generate, b"");
+            assert!(ok, "{generate:?}: {err}");
+            let bytes = std::fs::read(output).unwrap();
+            std::fs::remove_file(output).unwrap();
+
+            let mut check = args.clone();
+            check.extend([message, "-verify-file", "-"]);
+            assert_eq!(run(&check, &bytes), ("OK\n".into(), true), "{check:?}");
+
+            args.extend(["-verify-file", output]);
+            let mut from_file = bytes.clone();
+            if mode != Some("-binary") {
+                from_file.splice(1..1, *b" \r\n\t");
+            }
+            std::fs::write(output, from_file).unwrap();
+            assert_eq!(run(&args, b"message"), ("OK\n".into(), true), "{args:?}");
+            assert!(!run(&args, b"changed").1, "{args:?}");
+            std::fs::remove_file(output).unwrap();
+            let mut changed = bytes;
+            let i = changed.len() / 2;
+            changed[i] = if changed[i] == b'1' { b'2' } else { b'1' };
+            assert!(!run(&check, &changed).1);
+        }
+    }
+    let raw = purecrypto::hash::HashAlgorithm::Sha256.digest(b"message");
+    let check = ["hash", "sha256", message, "-binary", "-verify-file", "-"];
+    assert!(!run(&check, &raw.as_slice()[..31]).1);
+    assert!(!run(&check, &[raw.as_slice(), b"x"].concat()).1);
+    for args in [
+        &["hash", "sha256", "-verify-file", "-"][..],
+        &["hash", "sha256", message, "-verify-file", output],
+        &[
+            "hash",
+            "sha256",
+            message,
+            "-verify-file",
+            "-",
+            "-verify",
+            "00",
+        ],
+        &[
+            "hash",
+            "sha256",
+            message,
+            "-verify-file",
+            "-",
+            "-verify-file",
+            "-",
+        ],
+        &[
+            "hash",
+            "sha256",
+            message,
+            "-verify-file",
+            "-",
+            "-out",
+            output,
+        ],
+        &["hash", "sha256,blake3", message, "-verify-file", "-"],
+        &[
+            "hash",
+            "shake256",
+            message,
+            "-len",
+            "0",
+            "-verify-file",
+            "-",
+        ],
+        &[
+            "mac",
+            "-alg",
+            "sha256",
+            "-keyfile",
+            "-",
+            message,
+            "-verify-file",
+            "-",
+        ],
+    ] {
+        let (out, err, ok) = run_capture(args, b"");
+        assert!(!ok && out.is_empty() && !err.is_empty(), "{args:?}");
+    }
+    assert!(!std::path::Path::new(output).exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn result_formats_cover_stream_boundaries_and_verification() {
     use purecrypto::der::Base64;
     use purecrypto::hash::{ExtendableOutput, HashAlgorithm, Shake256};
