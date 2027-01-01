@@ -7,6 +7,281 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.10](https://github.com/KarpelesLab/purecrypto/compare/v0.10.9...v0.10.10) - 2027-01-01
+
+### Added
+
+- *(cli)* print the nextUpdate of every CRL `ca crl` writes
+- *(cli)* warn when the issuing CA certificate is outside or short of validity
+- *(ffi)* verify HMAC, CMAC and GMAC tags in constant time
+- *(ffi)* verify CRL freshness, issuer and cRLSign with pc_crl_verify_at
+- *(tls)* expose accepted 0-RTT data through TlsStream
+- *(tls)* add a handshake deadline to the mio adapter
+- *(jose)* report which JWS signature and key verified
+- *(ffi)* report everything a certificate request asks for
+- *(web)* expose algorithm selection and distinguish key copy and download actions
+- *(web)* add keyboard navigation and keep full filenames visible on mobile
+- *(cli)* verify streamed digest and MAC files in binary or text formats
+- *(web)* run RSA key and request generation in cancellable workers
+- *(web)* verify PEM and DER requests and create CSRs with typed names
+- *(x509)* share typed SAN parsing and expose DER request and SPKI codecs to C
+- *(web)* restore visible certificate fields and inspect PEM bundles, names and pins
+- *(ffi)* export certificate PEM, match names and preserve exact SPKI bytes
+- *(cli)* add Base64 and URL-safe hash, MAC, KDF and random output
+- *(sum)* support tagged and Base64 manifests and partial verification
+- *(cli)* stream Base64, Base64url and hexadecimal file conversions
+- *(web)* validate hash input and compare digests in hex, Base64 or Base64url
+- *(req)* convert and verify DER requests, export SPKI and save reports
+- *(tls)* verify server and client certificate chains offline in Rust and the CLI
+- *(x509)* inspect certificate fields and pins, convert DER and check names and expiry
+- *(web)* select file digests, compare checksums and export JSON locally
+- *(cli)* exercise local CID rotation against quic-go in both roles ([#99](https://github.com/KarpelesLab/purecrypto/pull/99))
+- *(quic)* expose outstanding CID retirements across live handovers ([#99](https://github.com/KarpelesLab/purecrypto/pull/99))
+- *(tokio)* expose buffered TLS reads, negotiated ALPN and KeyUpdate
+- *(hash)* compute multiple digests in one pass and verify CLI digests and XOFs
+- *(cli)* create and check GNU-compatible checksum files with bounded reads
+- *(cli)* export and validate CA templates without a signing key
+- *(cli)* support X25519 and X448 PEM workflows and PKCS#8 ECDH
+- *(cli)* stream digest, MAC and random output and expose XOF and MAC verification
+- *(cli)* validate switches, add command help and version, honor early TLS closure
+- *(cli)* support IPv6 transports and honor the final protocol selector
+- *(quic)* rotate local connection IDs across process handovers ([#99](https://github.com/KarpelesLab/purecrypto/pull/99))
+
+### Fixed
+
+- *(quic)* keep a retired connection ID retired when it is announced again
+- *(quic)* wait for an acknowledgment before initiating another key update
+- *(quic)* refuse an imported connection whose stream state is out of range
+- *(quic)* stop flow-control credit at the largest varint
+- *(dtls)* report a DTLS 1.3 peer identity only once it is proven
+- *(tls)* report the server's certificates only after its CertificateVerify
+- *(tls)* take TLS 1.2 ticket time from the configured clock on wasm32-unknown-unknown
+- *(dtls)* expire DTLS 1.2 session tickets under a pinned verification time
+- *(dtls)* report a DTLS 1.2 peer identity only once it is proven
+- *(tls,dtls)* refuse an over-long server name or ALPN entry in every client
+- *(package)* leave maintainer-only documents out of the published archive
+- *(sdith)* wipe the prover's MUX and check-unitary temporaries
+- *(cli)* say why pkeyutl refuses a tall legacy LMS or HSS key
+- *(cli)* use each Linux architecture's own O_NOFOLLOW value
+- *(ec)* wipe the projective result of secret Ed25519 and Ed448 multiplications
+- *(hash)* wipe the message schedule of the portable compression functions
+- *(sqisign)* wipe the decoded private key and the random-stream buffers
+- *(sqisign)* hedge the signing seed with the key and message
+- *(sqisign)* verify each signature before releasing it and stop ignoring abort verdicts
+- *(sqisign)* bound the torsion-basis hint searches so hostile inputs are rejected
+- *(dtls)* keep an s_server session until its client has met a cookie challenge
+- *(cli)* bound the TCP handshake as a whole, connects and stalled writes
+- *(quic)* serve timers on every turn of the CLI loops and forget ended connections
+- *(quic)* load the q_server identity once instead of for every Initial
+- *(cli)* limit the raw ECN socket code to 64-bit ABIs and keep IPv6 scope ids
+- *(cli)* drop over-long datagrams on Windows instead of ending the UDP servers
+- *(tls)* fail a TLS 1.2 renegotiation that hits the record cap
+- *(tls)* drop the TLS 1.2 ephemeral keys after the key exchange
+- *(tls)* bound the TLS 1.2 fragment size and sequence number themselves
+- *(tls)* refuse server certificates when the TLS 1.2 client has no clock
+- *(tls)* expire TLS 1.2 session tickets under a pinned verification time
+- *(tls)* wipe TLS 1.2 application data from the record buffers
+- *(tls)* release the TLS 1.2 handshake buffers once connected
+- *(tls)* report a TLS 1.2 peer identity only once it is proven
+- *(tls)* refuse the TLS 1.2 exporter until the handshake completes
+- *(quic)* refuse DATAGRAM payloads no packet can hold and bound their queue
+- *(quic)* keep every datagram within its size budget
+- *(quic)* derive tentative Initial keys at most once per datagram
+- *(quic)* wipe traffic secrets and header-protection keys wherever they rest
+- *(quic)* stop ACK frames from walking the lost-packet history
+- *(quic)* keep loss detection inside its range and the dense ACK parser in tests
+- *(snova,cross,mayo,uov,qruov)* wipe the remaining secret temporaries
+- *(faest,sdith,mqom)* wipe stack copies of private keys and hidden seeds
+- *(sdith)* wipe the dropped VOLE rows and MUX intermediates after signing
+- *(dtls)* limit authentication failures per DTLS 1.3 epoch
+- *(dtls)* refuse a server chain when the system clock is unusable
+- *(dtls)* wipe the server configurations' cookie secrets on drop
+- *(dtls)* drop the DTLS 1.3 handshake secrets once the handshake is over
+- *(dtls)* expire handshakes the peer abandons after its first answer
+- *(dtls)* skip the DTLS 1.3 cookie only for resumptions that are not replays
+- *(dtls)* age cookies on a clock all of a listener's connections share
+- *(tls)* fail closed when the system clock reads before 1970
+- *(tls)* report a TLS 1.3 client's certificates only after the handshake completes
+- *(tls)* reject a CertificateVerify without a certificate instead of indexing
+- *(tls)* refuse an over-long server name or ALPN entry instead of panicking
+- *(tls)* wipe key-schedule temporaries and decrypted records from the input buffer
+- *(tls)* drop the key schedule and handshake secrets once the handshake completes
+- *(tls)* continue the outer handshake when an HRR ECH confirmation does not match
+- *(cli)* keep `-out` off the CA's state files and check template names
+- *(cli)* wipe KEM and DH shared secrets and decrypted plaintext after use
+- *(cli)* escape attribute separators inside displayed and recorded names
+- *(cli)* escape template strings in error messages and counters in `ca show`
+- *(cli)* keep the CA ledgers durable and refuse a CRL that un-revokes
+- *(x509)* issue certificates and CRLs under the CA's exact subject bytes
+- *(cli)* refuse options that belong to another `ca` subcommand or `x509` mode
+- *(cli)* apply the 2048-bit RSA floor to RSASSA-PSS keys and to `ca issue`
+- *(cli)* vet a CSR's commonName and emailAddress against the SAN types issued
+- *(quic)* reject an imported connection whose state is inconsistent
+- *(quic)* wipe the buffers an exported connection's blob outgrows
+- *(quic)* send no stateless reset for a handed-over connection's IDs
+- *(quic)* leave a duplicated connection ID routed to its first owner
+- *(quic)* keep the original DCID unique among a QuicServer's connections
+- *(ffi)* keep accepting SHA-512 RSA signatures in the standalone X.509 verifiers
+- *(ffi)* report an empty serial as an error in pc_crl_is_revoked
+- *(ffi)* return only host names from pc_tls_peer_server_name
+- *(ffi)* refuse QUIC datagrams when Retry is required without a peer address
+- *(ffi)* refuse weak signatures in the standalone X.509 verifiers
+- *(ffi)* authenticate the associated data of AES-SIV
+- *(slhdsa,xmss)* wipe the chain and FORS secrets the batched paths left
+- *(xmss)* refuse to sign when the stored root does not match the seeds
+- *(mldsa,mlkem,lms)* leave no unwiped key copy behind in the constructors
+- *(lms)* bound the tree derivation a legacy HSS key file can demand
+- *(kdf)* report an oversized Argon2 matrix before sizing its segments
+- *(hash)* reject HMAC over a digest wider than its block at compile time
+- *(rng)* let best-effort entropy draws fail instead of panicking or blocking
+- *(rng)* check that the cached /dev/urandom descriptor is still the device
+- *(kdf)* do not copy the KBKDF key when keying the CMAC PRFs
+- *(cipher)* wipe per-message tag masks, AEGIS key copies and recomputed tags
+- *(ascon)* wipe the AEAD permutation state once the tag is formed
+- *(mac)* wipe the UMAC pad key and the raw L2/L3 key buffers after setup
+- *(cipher)* keep the aarch64 GCM kernel's lagged GHASH pointer in bounds
+- *(quic)* never address two paths with the same peer connection ID
+- *(quic)* drop Initials when a Retry is required but the peer address is unknown
+- *(quic)* apply the engine's packet acceptance rules when peeking the SNI
+- *(quic)* read the system clock for Retry tokens unless the host supplies one
+- *(quic)* give every accepted connection its own reset token and preferred-address CID
+- *(quic)* return connection send credit for data a stream reset drops
+- *(quic)* retire locally opened streams and release finished buffers
+- *(quic)* keep finished receive halves terminal so stream credit returns
+- *(quic)* abandon an unsent FIN when a stream's send half is reset
+- *(tls)* stop reading from a TlsStream while replies cannot be sent
+- *(tls)* keep a blocked writer registered when a TlsStream reader polls
+- *(tls)* stop exporting and retaining the TLS 1.3 resumption secret
+- *(tls)* declare poll's nfds_t with the width of each unix target
+- *(tls)* refuse out-of-range values when importing an established session
+- *(tls)* bound the ClientHello that peek_client_hello waits for
+- *(csidh)* state the real headroom of the primes and assert it
+- *(csidh)* wipe the ladder, isogeny and exponentiation registers
+- *(mceliece)* wipe the product buffer of the Goppa polynomial search
+- *(bike)* write the error vector into a buffer the KEM wipes
+- *(bike)* wipe the threshold borrow and the moved-from powers of h0
+- *(hqc)* wipe the Reed-Muller codec buffers
+- *(ntruprime)* wipe the re-encryption scratch of decapsulation
+- *(ntru)* wipe the ring product and the shared-secret copies of the KEM
+- *(pkcs12)* charge legacy 3DES bags for all three KDF blocks
+- *(pkcs12)* give the file MAC the same KDF cost as the key bag
+- *(x509)* fail SCT verification cleanly for certificates of 16 MiB or more
+- *(x509)* wipe the decoded PKCS#8 when loading an ML-KEM key from PEM
+- *(x509)* parse a CSR's request info to its end and when verifying it
+- *(x509)* match CRL serials whatever their zero padding
+- *(bls)* wipe the remaining copies of secret scalars
+- *(x25519)* wipe the inverse of the ladder's Z coordinate
+- *(ec)* wipe the Ed448 nonce copy and the edwards25519 scalar product
+- *(secp256k1)* wipe the intermediates of the secret-scalar preparation
+- *(ec)* wipe the projective result of secret scalar multiplications
+- *(sm2)* reject an all-zero key stream and a C3 mismatch with one verdict
+- *(tls)* accept underscores in URI hosts under excluded name constraints
+- *(hpke)* fail the setup when a key derivation step is refused
+- *(rsa)* refuse an OAEP label set together with PKCS#1 v1.5 padding
+- *(jose)* leave no copies of private keys behind when exporting a JWK
+- *(jose)* hold keys converted from crate types to the JWK key policy
+- *(jose)* detect duplicate kids in a JWK Set without a quadratic scan
+- *(jose)* bound the crit and header-overlap checks by the header size
+- *(jose)* hold the shared headers of a multi-recipient JWE only once
+- *(tls)* refuse non-ASCII host names and common names in verify_hostname
+- *(tls)* fail closed on ambiguous URIs under excluded name constraints
+- *(tls)* refuse client chains when the system clock is unusable
+- *(tls)* hold the leaf key to the signature policy in offline verification
+- *(tls)* consult every configured CRL and skip stale ones before the budget
+- *(rsa)* wipe the input copy the blinder derivation hashes
+- *(rsa)* refuse RSA-KEM encapsulation to a modulus without a valid z
+- *(dsa)* reject an overflowing q_len in DsaSignature::from_p1363
+- *(rsa)* refuse PKCS#1 v1.5 and OAEP on a modulus narrower than the key type
+- *(rsa)* derive the implicit-rejection secret independently of how d is stored
+- *(bignum)* wipe the modulus copies and window tables of the exponentiation ladders
+- *(rsa)* stop leaving d, p and q on the heap in RsaPrivateKey::to_boxed
+- *(bignum)* wipe the private-exponent equivalent freed by inv_mod_ct_boxed
+- *(cli)* wipe the server key PEM and AES key wrap output
+- *(cli)* open -keylogfile through the library's hardened keylog sink
+- *(cli)* keep enc and s_client outputs off their own key files
+- *(cli)* do not print an option value that is not valid hex
+- *(cli)* refuse raw public key allowlists that would not be applied
+- *(cli)* refuse options the selected TLS, DTLS or QUIC driver does not implement
+- *(web)* keep the demo key handle until its replacement exists
+- *(web)* draw a fresh nonce for every AEAD demo encryption
+- *(web)* do not retain pasted or exported private keys
+- *(web)* show the names, key and extensions a verified request asks for
+- *(web)* connect demo labels and improve contrast, focus and signature feedback
+- *(web)* preserve buffer byte ranges and batch wasm input and output allocations
+- *(web)* handle clipboard denial and discard stale copy feedback
+- *(cli)* preserve messages and MAC key files when output aliases an input
+- *(cipher)* select the 64-bit Poly1305 state for the x86-64 x32 ABI
+- *(rsa)* support bare-metal targets without atomic read-modify-write operations
+- *(x509)* share certificate bundle parsing and reject unfinished chains
+- *(no_std)* omit SIMD backends on soft-float x86-64 and AArch64 targets
+- *(interop)* create the server log before polling for a listening port
+- *(cli)* report the negotiated QUIC version in both client banners
+- *(x509)* preserve typed subject alternative names during explicit CSR issuance
+- *(cli)* report failed payload writes, flushes and piped reads
+- *(web)* cancel stale file reads and release streaming hash handles
+- *(tls)* preserve queued bytes on Tokio handover and avoid duplicate writes
+- *(mio)* finish the TLS handshake before reading a trailing EOF
+- *(zkp)* compile Pedersen tests with std and no precomputed table
+- *(sqisign)* keep biscalar recoding widths public on AArch64
+- *(quic)* retransmit lost connection ID announcements and retirements
+- *(package)* retain test fixtures when building from a source archive
+- *(cli)* check Windows hard links and recheck paired outputs before writing
+- *(cli)* honor ECDSA digest overrides and reject incompatible key options
+- *(cli)* honor public key input and read stateless signing keys from stdin
+- *(package)* include compile-time test vectors and check the crate archive
+- *(cli)* protect the CA root key from certificate and CRL outputs
+- *(cli)* reject stray inputs and support stdin for PKCS#12 export
+- *(jose)* reject duplicate key operations in the JWK builder
+- *(tokio)* return EOF after draining plaintext on close_notify
+- *(cli)* record the final certificate SAN list in both CA issuance paths
+- *(cli)* reject colliding key and output paths before writing
+- *(cli)* read CA public keys, CSRs and certificate templates from stdin
+- *(no_std)* gate post-quantum DER codecs on alloc
+- *(key)* accept fixed and boxed P-256 peers in ECDH
+
+### Other
+
+- *(quic)* keep packet loss simulations on one monotonic clock
+- *(deps)* update the fuzz lockfile to libfuzzer-sys 0.4.13 and compcol 0.8.4
+- *(deps)* bump the web demo to vue 3.5.49, vite 8, plugin-vue 6 and jsdom 31
+- *(quic)* update keys under loss and switch CIDs in the handover test
+- *(tls,quic,ffi)* say when a peer certificate becomes available
+- *(tls,ffi)* describe the DTLS timers, cookie clock and replay window
+- say that the commonName check looks for a vetted DNS SAN
+- *(cli)* look a CRL serial up through the library
+- align the CSR analysis and URI host expectations with the combined fixes
+- *(sqisign)* record why key norms and the second Qlapoty loop have no extra limit
+- *(fuzz)* cover handover import, text codecs, SAN syntax and composite ML-DSA
+- *(fuzz)* pin the cargo-fuzz version
+- watch the web and fuzz lockfiles and build the site with Node 22
+- *(ct)* fail the native smoke step when the harness does
+- *(interop)* enforce certificate verification by OpenSSL's TLS 1.2 client
+- *(tls)* state what the certificate decompression cap does and does not bound
+- *(ffi)* correct the C header on groups, peer certificates, timers and traps
+- *(kdf)* describe the partitioning oracle left by AES-GCM PBES2 envelopes
+- *(bls)* note that the scalar type's Debug prints the value
+- *(ed25519)* bound verify_libsodium to released libsodium versions
+- *(zkp)* spell out what a range-proof nonce must be unique to
+- *(curve25519)* make the AVX-512 IFMA entry points unsafe
+- *(key)* require stateful signers to persist before releasing a signature
+- *(no_std)* run allocator-free Arm applications under QEMU
+- use portable QUIC and PSS lengths and exercise 32-bit Linux in CI
+- *(ffi)* verify native and wasm exports and run C examples against both link modes
+- *(wasi)* run CLI conversions, checksums and CSR round trips in CI
+- *(web)* stream large files in cancellable workers with bounded progress updates
+- *(web)* stream wasm compilation and allow retries after a failed load
+- *(hex)* share allocation-free codecs and format digests in one write
+- exercise RNG examples with and without std
+- *(der)* add allocation-free Base64 and Base64url and encode PEM directly
+- *(web)* reuse bounded WebAssembly buffers for streaming file digests
+- *(ffi)* recycle delivered TLS buffers and preserve queued retries
+- align CLI and C examples with supported formats and run guides as doctests
+- *(quic)* verify and document live route updates during CID rotation
+- *(cli)* handle a closed stdin pipe on early argument rejection
+- *(cli)* explain key input rules, signing parameters and cookbook byte counts
+- correct feature defaults, TLS usage and key decoding coverage
+- cover minimal feature combinations and fix test dependencies
+
 ## [0.10.9](https://github.com/KarpelesLab/purecrypto/compare/v0.10.8...v0.10.9) - 2026-12-08
 
 ### Added
