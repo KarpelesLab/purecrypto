@@ -238,11 +238,19 @@ pub(crate) struct ServerConfig13Internal {
 
 // The ticket key seals every resumption ticket this server issues: a leak
 // lets an attacker mint tickets and recover their PSKs, so it is scrubbed
-// when the configuration is dropped (as the TLS servers do).
+// when the configuration is dropped (as the TLS servers do). So are the
+// cookie secrets, with which any source address could be "proven".
 impl Drop for ServerConfig13Internal {
     fn drop(&mut self) {
-        if let Some(key) = self.ticket_key.as_mut() {
-            crate::tls::conn::wipe(key);
+        for secret in [
+            &mut self.ticket_key,
+            &mut self.cookie_secret,
+            &mut self.previous_cookie_secret,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            crate::tls::conn::wipe(secret);
         }
     }
 }

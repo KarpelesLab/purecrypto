@@ -164,11 +164,19 @@ pub(crate) struct ServerConfig12Internal {
     pub(crate) ticket_lifetime: u32,
 }
 
-// The ticket key seals every session ticket: scrub it on drop.
+// The ticket key seals every session ticket, and the cookie secrets prove
+// any source address to this listener: scrub them on drop.
 impl Drop for ServerConfig12Internal {
     fn drop(&mut self) {
-        if let Some(k) = self.ticket_key.as_mut() {
-            crate::tls::conn::wipe(k);
+        for secret in [
+            &mut self.ticket_key,
+            &mut self.cookie_secret,
+            &mut self.previous_cookie_secret,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            crate::tls::conn::wipe(secret);
         }
     }
 }
