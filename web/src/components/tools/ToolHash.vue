@@ -1,5 +1,6 @@
 <script setup>
-import { ref, computed, watch } from 'vue';
+import { ref, computed } from 'vue';
+import { useClipboard } from '../../lib/useClipboard.js';
 import { state, pc } from '../../store.js';
 
 const algos = computed(() => (state.status === 'ready' ? pc.supportedHashes() : []));
@@ -52,21 +53,7 @@ const comparison = computed(() => {
   }
 });
 
-const copied = ref(false);
-const copyError = ref('');
-watch(shown, () => { copied.value = false; copyError.value = ''; });
-async function copy() {
-  const value = shown.value;
-  try {
-    await navigator.clipboard.writeText(value);
-    if (value !== shown.value) return;
-    copyError.value = '';
-    copied.value = true;
-    setTimeout(() => (copied.value = false), 1200);
-  } catch {
-    if (value === shown.value) copyError.value = 'Clipboard unavailable. Select the digest to copy it manually.';
-  }
-}
+const { copied, copyError, copy } = useClipboard(shown);
 </script>
 
 <template>
@@ -109,7 +96,7 @@ async function copy() {
         <div class="meta mono">
           <label class="chk" v-if="format === 'hex'"><input type="checkbox" v-model="upper" /> uppercase</label>
           <span v-if="result.digest">{{ result.digest.length * 8 }}-bit</span>
-          <button class="mini" v-if="shown" @click="copy">{{ copied ? '✓' : 'copy' }}</button>
+          <button class="mini" v-if="shown" @click="copy(shown)">{{ copied ? '✓' : 'copy' }}</button>
         </div>
       </div>
       <p v-if="result.error" id="hash-error" role="alert" class="err mono">{{ result.error }}</p>

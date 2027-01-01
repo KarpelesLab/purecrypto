@@ -1,18 +1,12 @@
 <script setup>
-import { ref } from 'vue';
+import { useClipboard } from '../../lib/useClipboard.js';
 const props = defineProps({
   label: String,
   value: String,
   tone: { type: String, default: '' }, // '', 'secret', 'public'
   filename: String,
 });
-const copied = ref(false);
-function copy() {
-  navigator.clipboard?.writeText(props.value).then(() => {
-    copied.value = true;
-    setTimeout(() => (copied.value = false), 1400);
-  });
-}
+const { copied, copyError, copy } = useClipboard(() => props.value);
 function download() {
   const blob = new Blob([props.value], { type: 'text/plain' });
   const a = document.createElement('a');
@@ -28,10 +22,11 @@ function download() {
     <div class="out-head">
       <span class="tag" :class="tone">{{ label }}</span>
       <div class="acts" v-if="value">
-        <button class="mini" @click="copy">{{ copied ? '✓ copied' : 'copy' }}</button>
+        <button class="mini" @click="copy(value)">{{ copied ? '✓ copied' : 'copy' }}</button>
         <button v-if="filename" class="mini" @click="download">download</button>
       </div>
     </div>
+    <p v-if="copyError" role="alert" class="err mono">{{ copyError }}</p>
     <pre class="hex" :class="tone">{{ value || '—' }}</pre>
   </div>
 </template>
@@ -73,6 +68,10 @@ function download() {
 .mini:hover {
   color: var(--paper);
   border-color: var(--teal);
+}
+.err {
+  color: #ff9c9c;
+  font-size: 0.82rem;
 }
 pre {
   margin: 0;

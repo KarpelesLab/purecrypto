@@ -1,26 +1,21 @@
 <script setup>
-import { ref } from 'vue';
+import { useClipboard } from '../../lib/useClipboard.js';
 const props = defineProps({ text: String, prefix: { type: String, default: '$' } });
-const copied = ref(false);
-function copy() {
-  navigator.clipboard?.writeText(props.text).then(() => {
-    copied.value = true;
-    setTimeout(() => (copied.value = false), 1400);
-  });
-}
+const { copied, copyError, copy } = useClipboard(() => props.text);
 </script>
 
 <template>
-  <button class="chip" @click="copy" :title="`Copy: ${text}`">
+  <button class="chip" @click="copy(text)" :title="copyError || `Copy: ${text}`">
     <span class="pfx" v-if="prefix">{{ prefix }}</span>
     <span class="txt">{{ text }}</span>
-    <span class="ind">{{ copied ? '✓ copied' : '⧉' }}</span>
+    <span class="ind" role="status" :class="{ err: copyError }">{{ copyError ? 'copy failed' : copied ? '✓ copied' : '⧉' }}</span>
   </button>
 </template>
 
 <style scoped>
 .chip {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   font-family: var(--font-mono);
@@ -41,6 +36,12 @@ function copy() {
 }
 .pfx {
   color: var(--muted);
+}
+.txt {
+  user-select: text;
+}
+.ind.err {
+  color: #ff9c9c;
 }
 .ind {
   color: var(--teal);

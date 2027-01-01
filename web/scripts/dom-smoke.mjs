@@ -29,6 +29,7 @@ for (const file of readdirSync(path.join(dist, 'assets')).filter((f) => f.endsWi
 // `crypto`/`navigator`; only fill what jsdom needs and leave those alone.
 globalThis.window = window;
 globalThis.document = window.document;
+if (!globalThis.navigator) globalThis.navigator = window.navigator;
 if (!window.crypto) Object.defineProperty(window, 'crypto', { value: webcrypto });
 for (const g of ['MutationObserver', 'HTMLElement', 'Node', 'Element', 'Event', 'CustomEvent',
   'SVGElement', 'Document', 'DocumentFragment', 'Text', 'Comment']) {
@@ -74,6 +75,20 @@ check('hero produced a live digest (hex bytes)', doc.querySelectorAll('.instrume
 check('AEAD demo decrypted round-trip', /decrypt →/.test(text) && !/authentication failed/.test(text));
 check('Ed25519 verified', !!cardBy('D.02') && /signature valid/.test(cardBy('D.02').textContent));
 check('ML-KEM secrets agreed', /shared secrets match/.test(text));
+
+function clipboard(value) {
+  Object.defineProperty(globalThis.navigator, 'clipboard', { configurable: true, value });
+}
+const chip = $('.hero .chip');
+clipboard(undefined);
+chip.click();
+await sleep(0);
+check('missing clipboard reports failure on the install command', chip.textContent.includes('copy failed'));
+let written;
+clipboard({ async writeText(text) { written = text; } });
+chip.click();
+await sleep(0);
+check('retry copies the exact install command', written === 'cargo add purecrypto' && chip.textContent.includes('copied'));
 
 // ML-DSA card: verified + a signature preview that actually changes on re-sign.
 const dsa = cardBy('D.04');
@@ -126,6 +141,19 @@ const urlDigest = digestFor(Buffer.from([251, 255]), 'base64url');
 await setValue('hash-expected', urlDigest);
 check('URL-safe Base64 round trip', textDigest() === urlDigest && $('#hash-comparison').textContent === 'Digest matches.');
 
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((ok, fail) => { resolve = ok; reject = fail; });
+  return { promise, resolve, reject };
+}
+const slowCopy = deferred();
+clipboard({ writeText: () => slowCopy.promise });
+$('#tools .mini').click();
+await setValue('hash-input', 'YQ');
+slowCopy.resolve();
+await sleep(0);
+check('late clipboard success does not mark a new digest as copied', $('#tools .mini').textContent === 'copy');
+
 // Complete a superseded read *after* its replacement. The old reader
 // deliberately ignores cancellation to exercise the component's job guard.
 [...doc.querySelectorAll('#tools .tab')].find((t) => /Hash a file/.test(t.textContent)).click();
@@ -136,8 +164,7 @@ function dropFile(name, reader) {
   $('#tools .drop').dispatchEvent(event);
 }
 function pendingReader() {
-  let resolve, reject;
-  const pending = new Promise((ok, fail) => { resolve = ok; reject = fail; });
+  const { promise: pending, resolve, reject } = deferred();
   return {
     resolve, reject,
     read: () => pending,
@@ -187,6 +214,19 @@ await sleep(0);
 await chooseMode('pair');
 check('pair preset recomputes the selected file', reads === 4
   && [...doc.querySelectorAll('#tools .row .alg')].map((el) => el.textContent).join(',') === 'SHA-256,BLAKE3');
+const previous = deferred();
+const rowButtons = doc.querySelectorAll('#tools .row button');
+clipboard({ writeText: () => previous.promise });
+rowButtons[0].click();
+clipboard({ async writeText(text) { written = text; } });
+rowButtons[1].click();
+await sleep(0);
+previous.reject(new Error('denied'));
+await sleep(0);
+check('late clipboard rejection leaves the latest file row copied', !$('#tools .err')
+  && rowButtons[0].textContent === 'copy' && rowButtons[1].textContent === '✓'
+  && written === doc.querySelectorAll('#tools .row code')[1].textContent);
+
 const sha = createHash('sha256').update('abc').digest('hex');
 check('comparison accepts uppercase hex and highlights the matching row',
   await compareDigest('  ' + sha.toUpperCase() + ' ') === 'Matches SHA-256'
@@ -239,6 +279,19 @@ await sleep(250);
 const toolsText = $('#tools').textContent;
 check('keygen tool produced a private key PEM', /BEGIN PRIVATE KEY/.test(toolsText));
 check('keygen tool produced a public key PEM', /BEGIN PUBLIC KEY/.test(toolsText));
+
+const pub = $('#tools .results .out:last-child');
+const copyPublic = pub.querySelector('.mini');
+clipboard({ async writeText() { throw new Error('denied'); } });
+copyPublic.click();
+await sleep(0);
+check('denied clipboard prompts manual copy without hiding output', pub.querySelector('[role=alert]')?.textContent.includes('manually')
+  && pub.querySelector('pre').textContent.includes('BEGIN PUBLIC KEY') && copyPublic.textContent === 'copy');
+clipboard({ async writeText(text) { written = text; } });
+copyPublic.click();
+await sleep(0);
+check('copying public PEM clears the error', written === pub.querySelector('pre').textContent
+  && !pub.querySelector('[role=alert]') && copyPublic.textContent.includes('copied'));
 
 // Build and verify a CSR with DNS, IP, email and URI entries.
 [...doc.querySelectorAll('#tools .tab')].find((t) => /^CSR|CSR$/.test(t.textContent) || /PKCS#10/.test(t.textContent))?.click();

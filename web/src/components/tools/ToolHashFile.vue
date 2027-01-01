@@ -1,5 +1,6 @@
 <script setup>
 import { ref, computed, shallowRef, onBeforeUnmount, watch } from 'vue';
+import { useClipboard } from '../../lib/useClipboard.js';
 import { state, pc } from '../../store.js';
 
 const dragging = ref(false);
@@ -53,18 +54,13 @@ function cancel() {
 watch(mode, () => {
   if (file.value) hashFile(file.value);
 });
-let copyTimer;
-onBeforeUnmount(() => {
-  clearTimeout(copyTimer);
-  cancel();
-});
+onBeforeUnmount(cancel);
 
 async function hashFile(f) {
   if (state.status !== 'ready' || !f) return;
   cancel();
   const job = {};
   active = job;
-  copiedRow.value = -1;
   error.value = '';
   results.value = [];
   stats.value = null;
@@ -117,19 +113,7 @@ function onPick(e) {
   if (f) hashFile(f);
 }
 
-const copiedRow = ref(-1);
-async function copy(row, i) {
-  try {
-    await navigator.clipboard.writeText(row.hex);
-    if (results.value[i] !== row) return;
-    clearTimeout(copyTimer);
-    error.value = '';
-    copiedRow.value = i;
-    copyTimer = setTimeout(() => (copiedRow.value = -1), 1200);
-  } catch {
-    if (results.value[i] === row) error.value = 'Clipboard unavailable. Select the digest to copy it manually.';
-  }
-}
+const { copied: copiedRow, copyError, copy } = useClipboard(results);
 const pct = computed(() => Math.round(progress.value * 100));
 </script>
 
@@ -177,7 +161,7 @@ const pct = computed(() => Math.round(progress.value * 100));
       <span class="bar-lbl mono">{{ pct }}%</span>
     </div>
 
-    <p v-if="error" role="alert" class="err mono">{{ error }}</p>
+    <p v-if="error || copyError" role="alert" class="err mono">{{ error || copyError }}</p>
     <div v-show="comparison || download" class="summary">
       <span id="file-comparison" role="status" :class="{ err: comparison && !comparison.match }">{{ comparison?.message }}</span>
       <a v-if="download" class="mini export" :href="download" :download="file.name + '.hashes.json'">Save JSON</a>
@@ -187,7 +171,7 @@ const pct = computed(() => Math.round(progress.value * 100));
       <div v-for="(r, i) in results" :key="r.name" class="row" :class="{ matched: comparison?.match === r }">
         <span class="alg mono">{{ r.name }}</span>
         <code class="hex public">{{ r.hex }}</code>
-        <button class="mini" :aria-label="'Copy ' + r.name" @click="copy(r, i)">{{ copiedRow === i ? '✓' : 'copy' }}</button>
+        <button class="mini" :aria-label="'Copy ' + r.name" @click="copy(r.hex, i)">{{ copiedRow === i ? '✓' : 'copy' }}</button>
       </div>
     </div>
   </div>
