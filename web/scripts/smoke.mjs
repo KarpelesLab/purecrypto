@@ -80,6 +80,11 @@ const ctTag = pc.aeadEncrypt(pc.AEAD.AES256_GCM, key, nonce, aad, pt);
 check('AES-256-GCM ct grows by tag', ctTag.length === pt.length + 16);
 const back = pc.aeadDecrypt(pc.AEAD.AES256_GCM, key, nonce, aad, ctTag);
 check('AES-256-GCM round-trip', eq(back, pt));
+const empty = new ArrayBuffer(0);
+const otherNonce = crypto.getRandomValues(new Uint8Array(12));
+const tag = pc.aeadEncrypt(pc.AEAD.AES256_GCM, key.buffer, otherNonce.buffer, empty, empty);
+check('empty AEAD inputs and buffer views', tag.length === 16
+  && !pc.aeadDecrypt(pc.AEAD.AES256_GCM, key, otherNonce, empty, new DataView(tag.buffer)).length);
 // tampering is rejected
 let rejected = false;
 try { const bad = ctTag.slice(); bad[0] ^= 1; pc.aeadDecrypt(pc.AEAD.AES256_GCM, key, nonce, aad, bad); }
@@ -130,6 +135,15 @@ check('streaming multi-hash == one-shot SHA-256("abc")',
 
 const boundary = Uint8Array.from({ length: 2 * 65536 + 33 }, (_, i) => i & 0xff);
 const group = supp.filter((h) => [pc.HASH.SHA256, pc.HASH.BLAKE3].includes(h.id));
+for (const part of [boundary.buffer, new DataView(boundary.buffer, 3, 65539), new Uint16Array(boundary.buffer, 2, 33000)]) {
+  const exact = Buffer.from(part.buffer || part, part.byteOffset || 0, part.byteLength);
+  const hex = createHash('sha256').update(exact).digest('hex');
+  const stream = pc.multiHash(group);
+  stream.updateChunk(part);
+  check(part.constructor.name + ' uses the exact byte range',
+    stream.finish()[0].hex === hex && pc.toHex(pc.digest(pc.HASH.SHA256, part)) === hex
+    && pc.toHex(part) === exact.toString('hex') && pc.toBase64(part) === exact.toString('base64'));
+}
 const left = pc.multiHash(group);
 const right = pc.multiHash(group);
 left.updateChunk(boundary.subarray(0, 17));
@@ -175,6 +189,10 @@ const request = pc.inspectCsr(generated.csr);
 check('worker reuses compiled wasm and the generated CSR matches its private key', downloads === 2
   && request.cn === 'worker.example'
   && eq(request.spki, createPublicKey(generated.priv).export({ type: 'spki', format: 'der' })));
+const manyNames = Array.from({ length: 200 }, (_, i) => 'host-' + i + '.example.com');
+const large = pc.generatePem('ed25519', 0, { cn: 'many.example', sans: manyNames });
+check('growing output buffers preserve a large request', large.csr.length > 4096
+  && pc.inspectCsr(large.csr).pem === large.csr);
 
 // CSR generation for ed25519 / ec, and a load-your-own-key round-trip.
 for (const [kind, param, csr] of [['ed25519', 0, 'ed25519'], ['ecdsa', 2, 'ec']]) {
@@ -187,7 +205,7 @@ for (const [kind, param, csr] of [['ed25519', 0, 'ed25519'], ['ecdsa', 2, 'ec']]
   const expectedKey = createPublicKey(k.publicPem()).export({ type: 'spki', format: 'der' });
   check(kind + ' CSR signature and SPKI', inspected.cn === 'example.com' && eq(inspected.spki, expectedKey)
     && inspected.pin === 'sha256//' + createHash('sha256').update(expectedKey).digest('base64'));
-  check(kind + ' CSR DER round trip', pc.inspectCsr(inspected.der).pem === csrPem);
+  check(kind + ' CSR DER round trip', pc.inspectCsr(inspected.der.buffer).pem === csrPem);
   inspected.der[inspected.der.length - 1] ^= 1;
   let refused = false;
   try { pc.inspectCsr(inspected.der); } catch { refused = true; }
@@ -227,7 +245,7 @@ check('analyze: bundle order and CA flags', bundle.length === 2
   && bundle[0].info.is_ca && bundle[1].info.is_ca === false && bundle[1].info.subject.cn === 'bundle.example');
 check('analyze: exact DER, SPKI and canonical PEM', eq(bundle[0].der, reference.raw)
   && eq(bundle[0].spki, referenceSpki) && bundle[0].pem.trim() === certPem.trim());
-const leaf = pc.analyzeCertificates(bundle[1].der)[0];
+const leaf = pc.analyzeCertificates(new DataView(bundle[1].der.buffer))[0];
 check('analyze: DER file, URI and email names', leaf.info.sans_uri[0] === 'https://bundle.example/profile'
   && leaf.info.sans_email[0] === 'ops@bundle.example');
 check('analyze: DNS, IPv4 and IPv6 reference names', pc.certificateMatchesHost(certPem, 'ANALYZER.example')

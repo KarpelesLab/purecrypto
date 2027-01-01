@@ -46,6 +46,10 @@ export class PcError extends Error {
 const addr = (ptr) => ptr >>> 0;
 
 function malloc(size) {
+  // wasm32 takes a 32-bit size. Never truncate an oversized JS buffer.
+  if (!Number.isSafeInteger(size) || size < 0 || size > 0x7fffffff) {
+    throw new RangeError('Invalid WebAssembly allocation size');
+  }
   const p = wasm.pc_malloc(size || 1);
   if (!p) throw new Error('purecrypto: out of memory');
   return addr(p);
@@ -70,12 +74,52 @@ function freeSecret(ptr, len) {
   free(ptr, len);
 }
 
-// Copy `bytes` into a fresh linear-memory allocation; returns [ptr, len].
-function put(bytes) {
+// DataView and ArrayBuffer have no .length, and wider typed arrays count
+// elements. Always pass the exact byte range to the C ABI.
+function asBytes(input) {
+  if (input instanceof Uint8Array) return input;
+  if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  if (input instanceof ArrayBuffer || Array.isArray(input)) return new Uint8Array(input);
+  throw new TypeError('Expected a byte array, ArrayBuffer or view.');
+}
+
+// Copy bytes into a fresh linear-memory allocation; returns [ptr, len].
+function put(input) {
+  const bytes = asBytes(input);
   const len = bytes.length;
   const ptr = malloc(len);
   u8().set(bytes, ptr);
   return [ptr, len];
+}
+
+// Validate all inputs before allocating. A single block keeps the byte
+// slices disjoint and makes cleanup unconditional if a later step fails.
+// Put sensitive arguments first so a single wipe can cover all of them.
+function withInputs(inputs, call, secretCount = 0) {
+  let len = 0;
+  let secretBytes = 0;
+  for (let i = 0; i < inputs.length; i++) {
+    inputs[i] = asBytes(inputs[i]);
+    len += inputs[i].length;
+    if (i < secretCount) secretBytes = len;
+  }
+  const ptr = malloc(len);
+  try {
+    const memory = u8();
+    const args = new Array(inputs.length * 2);
+    let offset = ptr;
+    for (let i = 0; i < inputs.length; i++) {
+      const bytes = inputs[i];
+      memory.set(bytes, offset);
+      args[2 * i] = offset;
+      args[2 * i + 1] = bytes.length;
+      offset += bytes.length;
+    }
+    return call(...args);
+  } finally {
+    if (secretBytes) wipe(ptr, secretBytes);
+    free(ptr, len);
+  }
 }
 
 // Call an out-buffer entry point following the capacity-in / length-out
@@ -90,10 +134,11 @@ function put(bytes) {
 function withOutput(cap, call, secret = false) {
   for (let attempt = 0; ; attempt++) {
     const capacity = cap;
-    const outPtr = malloc(capacity);
-    let lenPtr;
+    // The leading wasm32 size_t is aligned by pc_malloc. All output
+    // buffers are byte slices, so they can follow it immediately.
+    const lenPtr = malloc(4 + capacity);
+    const outPtr = lenPtr + 4;
     try {
-      lenPtr = malloc(4);
       dv().setUint32(lenPtr, capacity, true);
       const status = call(outPtr, lenPtr);
       const need = dv().getUint32(lenPtr, true);
@@ -107,8 +152,7 @@ function withOutput(cap, call, secret = false) {
       }
     } finally {
       if (secret) wipe(outPtr, capacity);
-      free(outPtr, capacity);
-      if (lenPtr) free(lenPtr, 4);
+      free(lenPtr, 4 + capacity);
     }
   }
 }
@@ -187,7 +231,8 @@ const dec = new TextDecoder();
 export const utf8 = (s) => enc.encode(s);
 export const fromUtf8 = (b) => dec.decode(b);
 const hexByte = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
-export function toHex(bytes) {
+export function toHex(input) {
+  const bytes = asBytes(input);
   if (typeof bytes.toHex === 'function') return bytes.toHex();
   let hex = '';
   for (const b of bytes) hex += hexByte[b];
@@ -206,7 +251,8 @@ export function fromHex(s) {
   return out;
 }
 
-export function toBase64(bytes) {
+export function toBase64(input) {
+  const bytes = asBytes(input);
   if (typeof bytes.toBase64 === 'function') return bytes.toBase64();
   let binary = '';
   for (let i = 0; i < bytes.length; i += 8192) {
@@ -268,27 +314,16 @@ export function digest(alg, data) {
 // ---- AEAD ----------------------------------------------------------------
 
 export function aeadEncrypt(alg, key, nonce, aad, pt) {
-  const [kp, kl] = put(key), [np, nl] = put(nonce), [ap, al] = put(aad), [pp, pl] = put(pt);
-  try {
-    return withOutput(pl + 16, (o, l) =>
-      wasm.pc_aead_encrypt(alg, kp, kl, np, nl, ap, al, pp, pl, o, l));
-  } finally {
-    // The AEAD key and the plaintext are the secrets here; the nonce and AAD
-    // are public, and the output is ciphertext.
-    freeSecret(kp, kl); free(np, nl); free(ap, al); freeSecret(pp, pl);
-  }
+  return withInputs([key, pt, nonce, aad], (kp, kl, pp, pl, np, nl, ap, al) =>
+    withOutput(pl + 16, (o, l) =>
+      wasm.pc_aead_encrypt(alg, kp, kl, np, nl, ap, al, pp, pl, o, l)), 2);
 }
 
 export function aeadDecrypt(alg, key, nonce, aad, ctAndTag) {
-  const [kp, kl] = put(key), [np, nl] = put(nonce), [ap, al] = put(aad), [cp, cl] = put(ctAndTag);
-  try {
-    // The output is recovered plaintext: wipe the linear-memory copy once it
-    // has been handed back as a JS array.
-    return withOutput(Math.max(cl - 16, 1), (o, l) =>
-      wasm.pc_aead_decrypt(alg, kp, kl, np, nl, ap, al, cp, cl, o, l), true);
-  } finally {
-    freeSecret(kp, kl); free(np, nl); free(ap, al); free(cp, cl);
-  }
+  // Both the input key and the recovered plaintext need wiping.
+  return withInputs([key, nonce, aad, ctAndTag], (kp, kl, np, nl, ap, al, cp, cl) =>
+    withOutput(Math.max(cl - 16, 1), (o, l) =>
+      wasm.pc_aead_decrypt(alg, kp, kl, np, nl, ap, al, cp, cl, o, l), true), 1);
 }
 
 // ---- Ed25519 (generate / sign / verify) ----------------------------------
@@ -310,13 +345,8 @@ export function ed25519() {
 }
 
 export function ed25519Verify(publicPem, msg, sig) {
-  const der = pemToDer(publicPem);
-  const [sp, sl] = put(der), [mp, ml] = put(msg), [gp, gl] = put(sig);
-  try {
-    return wasm.pc_ed25519_verify(sp, sl, mp, ml, gp, gl) === OK;
-  } finally {
-    free(sp, sl); free(mp, ml); free(gp, gl);
-  }
+  return withInputs([pemToDer(publicPem), msg, sig], (sp, sl, mp, ml, gp, gl) =>
+    wasm.pc_ed25519_verify(sp, sl, mp, ml, gp, gl) === OK);
 }
 
 // ---- ML-KEM (post-quantum KEM) -------------------------------------------
@@ -329,12 +359,16 @@ export function mlkem(set) {
     // Decapsulate a ciphertext to the 32-byte shared secret.
     decaps(ct) {
       const [cp, cl] = put(ct);
-      const ssPtr = malloc(32);
+      let ssPtr;
       try {
+        ssPtr = malloc(32);
         const st = wasm.pc_mlkem_decaps(h, cp, cl, ssPtr);
         if (st !== OK) throw new PcError(st);
         return u8().slice(ssPtr, ssPtr + 32);
-      } finally { free(cp, cl); freeSecret(ssPtr, 32); }
+      } finally {
+        free(cp, cl);
+        if (ssPtr) freeSecret(ssPtr, 32);
+      }
     },
     free: () => wasm.pc_mlkem_free(h),
   };
@@ -343,12 +377,16 @@ export function mlkem(set) {
 // Encapsulate to a public key (DER); returns { ct, ss } (ss is 32 bytes).
 export function mlkemEncaps(set, ekDer) {
   const [ep, el] = put(ekDer);
-  const ssPtr = malloc(32);
+  let ssPtr;
   try {
+    ssPtr = malloc(32);
     const ct = withOutput(1600, (o, l) => wasm.pc_mlkem_encaps(set, ep, el, o, l, ssPtr));
     const ss = u8().slice(ssPtr, ssPtr + 32);
     return { ct, ss };
-  } finally { free(ep, el); freeSecret(ssPtr, 32); }
+  } finally {
+    free(ep, el);
+    if (ssPtr) freeSecret(ssPtr, 32);
+  }
 }
 
 // ---- ML-DSA (post-quantum signature) -------------------------------------
@@ -369,13 +407,8 @@ export function mldsa(set) {
 }
 
 export function mldsaVerify(set, publicPem, msg, sig) {
-  const der = pemToDer(publicPem);
-  const [sp, sl] = put(der), [mp, ml] = put(msg), [gp, gl] = put(sig);
-  try {
-    return wasm.pc_mldsa_verify(set, sp, sl, mp, ml, gp, gl) === OK;
-  } finally {
-    free(sp, sl); free(mp, ml); free(gp, gl);
-  }
+  return withInputs([pemToDer(publicPem), msg, sig], (sp, sl, mp, ml, gp, gl) =>
+    wasm.pc_mldsa_verify(set, sp, sl, mp, ml, gp, gl) === OK);
 }
 
 // ---- full hash catalogue (mirrors src/ffi/hash.rs `id`) -------------------
@@ -438,9 +471,9 @@ export function multiHash(algs) {
     updateChunk(chunk) {
       if (closed) throw new Error('Hash stream closed');
       try {
-        if (!chunk.length) return;
+        const bytes = asBytes(chunk);
+        if (!bytes.length) return;
         scratch ??= malloc(capacity);
-        const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
         for (let offset = 0; offset < bytes.length; offset += capacity) {
           const part = bytes.length <= capacity ? bytes : bytes.subarray(offset, offset + capacity);
           // A hash update may grow memory and invalidate the previous view.
@@ -547,23 +580,14 @@ const CSR_FN = {
   ed25519: (h, cp, cl, sp, sl, o, ol) => wasm.pc_csr_create_ed25519_pem(h, cp, cl, sp, sl, o, ol),
 };
 export function csrPem(csrType, handle, cn, sans = []) {
-  const [cp, cl] = put(utf8(cn));
-  try {
-    const [sp, sl] = put(utf8(sans.join('\n')));
-    try {
-      return fromUtf8(withOutput(4096, (o, l) => CSR_FN[csrType](handle, cp, cl, sp, sl, o, l)));
-    } finally {
-      free(sp, sl);
-    }
-  } finally {
-    free(cp, cl);
-  }
+  return withInputs([utf8(cn), utf8(sans.join('\n'))], (cp, cl, sp, sl) =>
+    fromUtf8(withOutput(4096, (o, l) => CSR_FN[csrType](handle, cp, cl, sp, sl, o, l))));
 }
 
 // Check proof of possession before exposing any of the request fields.
 // The signature covers the requested names but does not authorize them.
 export function inspectCsr(input) {
-  const bytes = typeof input === 'string' ? utf8(input) : input;
+  const bytes = typeof input === 'string' ? utf8(input) : asBytes(input);
   const [p, l] = put(bytes);
   let request;
   try {
@@ -642,6 +666,7 @@ export function analyzeCert(input) {
 // downloads, even if the input also contains keys or other PEM labels.
 export function analyzeCertificates(input) {
   if (typeof input !== 'string') {
+    input = asBytes(input);
     if (input[0] === 0x30) return [inspectCertificate(input)];
     input = fromUtf8(input);
   }
