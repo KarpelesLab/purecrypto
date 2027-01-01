@@ -228,6 +228,9 @@ jobs:
             args: "--lib --no-default-features --features x509,pkcs12"
           - target: riscv32imc-unknown-none-elf
             args: "--lib --no-default-features --features x509,pkcs12"
+          # x86-64 vector backends with the 32-bit-pointer x32 ABI.
+          - target: x86_64-unknown-linux-gnux32
+            args: "--lib --no-default-features --features cipher"
           - target: wasm32-unknown-unknown
             args: ""
           - target: wasm32-wasip1

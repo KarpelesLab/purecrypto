@@ -10,7 +10,9 @@
 //! On x86_64, long runs of blocks go through a vector kernel instead: AVX-512
 //! IFMA (32 blocks per step, in the same radix 2⁴⁴) or AVX2 (eight blocks per
 //! step, radix 2²⁶), each evaluating the polynomial with precomputed powers
-//! of `r`.
+//! of `r`. The x32 ABI has 32-bit pointers but uses the same 64-bit
+//! registers and vector backends as other x86_64 targets, so it also
+//! uses the 64-bit state layout.
 //!
 //! The (`r`, `s`) key is **single-use**: authenticating two messages under the
 //! same Poly1305 key reveals `r` and breaks the MAC. In ChaCha20-Poly1305 a
@@ -85,7 +87,7 @@ impl Poly1305 {
         // the fold amortise, two (`r²`) over runs of at least four blocks;
         // the odd blocks, if any, and anything shorter go through the
         // single-stripe step.
-        #[cfg(target_pointer_width = "64")]
+        #[cfg(any(target_pointer_width = "64", target_arch = "x86_64"))]
         {
             let quad_len = data.len() & !63;
             if quad_len >= 512 {
@@ -161,7 +163,7 @@ impl Drop for Poly1305 {
 /// lazily reduced — a multiplication leaves `h0 < 2⁴⁴`, `h1 ≤ 2⁴⁴`,
 /// `h2 < 2⁴²`, and adding a message block or a second stripe stays under
 /// 2⁴⁶ — which every product sum (`< 3 · 2⁴⁶ · 2⁴⁹`) fits comfortably.
-#[cfg(target_pointer_width = "64")]
+#[cfg(any(target_pointer_width = "64", target_arch = "x86_64"))]
 mod imp {
     use crate::zeroize::Zeroize;
 
@@ -478,7 +480,7 @@ mod imp {
 /// Radix-2²⁶ polynomial state (poly1305-donna-32): `r` and `h` in five
 /// 26-bit limbs, partial products as `u64`, for targets without a fast
 /// 64×64→128 multiply.
-#[cfg(not(target_pointer_width = "64"))]
+#[cfg(not(any(target_pointer_width = "64", target_arch = "x86_64")))]
 mod imp {
     use crate::zeroize::Zeroize;
 
