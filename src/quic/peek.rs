@@ -19,7 +19,10 @@ use alloc::vec::Vec;
 
 use crate::tls::{ClientHelloInfo, Error};
 
-use super::crypto::{AeadAlg, DirKeys, aead_open, derive_dir_keys, derive_initial_secrets};
+use super::connection::MIN_INITIAL_DATAGRAM;
+use super::crypto::{
+    AeadAlg, DirKeys, PnReplayWindow, aead_open, derive_dir_keys, derive_initial_secrets,
+};
 use super::crypto_buf::CryptoBuf;
 use super::frame::Frame;
 use super::pkt::{LongHeader, LongType, remove_header_protection};
@@ -73,7 +76,8 @@ pub fn peek_destination_cid(datagram: &[u8], short_cid_len: usize) -> Option<&[u
 ///
 /// - `Ok(Some(info))` — the Initial decrypted and a complete ClientHello was
 ///   recovered; `info` carries its SNI and ALPN.
-/// - `Ok(None)` — the datagram is too short to hold the whole packet, or the
+/// - `Ok(None)` — the datagram is too short to hold the whole packet, or is
+///   under the 1200 bytes RFC 9000 §14.1 requires and will be discarded, or the
 ///   ClientHello's CRYPTO stream isn't complete in this datagram. A client's
 ///   first Initial is padded to ≥1200 bytes and a ClientHello with classical
 ///   key shares fits in one datagram — but one carrying an X25519MLKEM768
@@ -91,6 +95,21 @@ pub fn peek_destination_cid(datagram: &[u8], short_cid_len: usize) -> Option<&[u
 /// first Initials (the cert-selection use case); a retransmitted Initial
 /// carrying a large packet number is out of scope for this stateless peek.
 ///
+/// # The result is advisory
+///
+/// Anyone can produce an Initial the peek can read, and the connection reads
+/// the client's packets for itself afterwards. The peek applies the
+/// connection's rules for which packets count — one Destination Connection ID
+/// and version, each packet number once, nothing from an undersized datagram —
+/// so that both reassemble the same ClientHello from the same datagrams. It
+/// cannot vouch for datagrams it was not given: one the connection receives
+/// first, or one lost in between, can still make the two differ. Use the
+/// result to pick a certificate or a config. Before relying on it for a policy
+/// decision (say, a virtual host that demands a client certificate), compare
+/// it with what the finished handshake reports:
+/// [`QuicConnection::peer_server_name`](super::QuicConnection::peer_server_name)
+/// and [`QuicConnection::alpn_protocol`](super::QuicConnection::alpn_protocol).
+///
 /// This decrypts attacker-controlled bytes with publicly-derivable keys, exactly
 /// like the TCP [`peek_client_hello`](crate::tls::peek_client_hello); it touches
 /// no secret material, never panics on malformed input, and bounds CRYPTO
@@ -102,11 +121,15 @@ pub fn peek_initial_sni(datagram: &[u8]) -> Result<Option<ClientHelloInfo>, Erro
 /// [`peek_initial_sni`] over the Initial packets of several datagrams from the
 /// same client, in the order they arrived — for a ClientHello that did not
 /// fit the first one (see there). Each datagram is checked like the single
-/// one: it must start with a readable QUIC v1 or v2 Initial keyed by its own
-/// DCID (all of a client's first Initials share the DCID and version, so the
-/// keys are derived once), and the CRYPTO stream is reassembled across all
-/// of them. Returns
+/// one: it must start with a readable QUIC v1 or v2 Initial, and the CRYPTO
+/// stream is reassembled across all of them. Returns
 /// `Ok(None)` while the ClientHello is still incomplete.
+///
+/// All of a client's first Initials share its chosen DCID and version, so the
+/// first one's apply to the whole call: an Initial that names another is not
+/// part of the same connection attempt and fails with [`Error::Decode`]. A
+/// packet number seen before (a duplicated datagram, or two packets claiming
+/// the same number) is ignored after its first use, as the connection does.
 pub fn peek_initial_sni_datagrams(datagrams: &[&[u8]]) -> Result<Option<ClientHelloInfo>, Error> {
     // The ClientHello's CRYPTO stream can be split across several Initial
     // packets — coalesced into one datagram (ngtcp2/curl do this) or spread
@@ -117,11 +140,15 @@ pub fn peek_initial_sni_datagrams(datagrams: &[&[u8]]) -> Result<Option<ClientHe
     let mut crypto = CryptoBuf::new();
     let mut handshake: Vec<u8> = Vec::new();
     // A client's first Initials share its chosen DCID and version, so the
-    // keys are derived once and re-derived only if a datagram names another.
+    // keys are derived once, from the first one.
     let mut keys: Option<(QuicVersion, Vec<u8>, DirKeys)> = None;
+    // The engine drops an Initial whose packet number it has already
+    // accepted, so its CRYPTO must not count here either.
+    let mut seen = PnReplayWindow::new();
 
     for datagram in datagrams {
-        if let Some(info) = peek_datagram_crypto(datagram, &mut keys, &mut crypto, &mut handshake)?
+        if let Some(info) =
+            peek_datagram_crypto(datagram, &mut keys, &mut seen, &mut crypto, &mut handshake)?
         {
             return Ok(Some(info));
         }
@@ -134,9 +161,16 @@ pub fn peek_initial_sni_datagrams(datagrams: &[&[u8]]) -> Result<Option<ClientHe
 /// Walks the coalesced Initial packets of one datagram, feeding their CRYPTO
 /// frames into the shared reassembly state, and reports the ClientHello as
 /// soon as it is complete.
+///
+/// Which packets count is decided as in the server's packet loop
+/// (`QuicConnection::feed_datagram`): a packet the engine drops but this reads,
+/// or the other way round, lets a client show one ClientHello here and
+/// complete the handshake with another. The one difference is that an Initial
+/// that does not open is an error here, not a packet to step over.
 fn peek_datagram_crypto(
     datagram: &[u8],
     keys: &mut Option<(QuicVersion, Vec<u8>, DirKeys)>,
+    seen: &mut PnReplayWindow,
     crypto: &mut CryptoBuf,
     handshake: &mut Vec<u8>,
 ) -> Result<Option<ClientHelloInfo>, Error> {
@@ -161,12 +195,14 @@ fn peek_datagram_crypto(
             }
             break;
         };
-        if hdr.typ != LongType::Initial {
-            // 0-RTT / Handshake / Retry don't carry the ClientHello, and their
-            // keys aren't derivable here; stop at the first non-Initial.
-            if off == 0 {
-                return Err(Error::Decode);
-            }
+        // 0-RTT / Handshake / Retry don't carry the ClientHello, and their
+        // keys aren't derivable here. A Retry cannot be coalesced (RFC 9000
+        // §12.2) and ends the walk; the others are stepped over below, since
+        // the engine reads the Initials behind them.
+        if hdr.typ != LongType::Initial && off == 0 {
+            return Err(Error::Decode);
+        }
+        if hdr.typ == LongType::Retry {
             break;
         }
 
@@ -182,21 +218,38 @@ fn peek_datagram_crypto(
             }
             break;
         }
+        // RFC 9000 §14.1: the engine discards an Initial in a datagram this
+        // small, whatever it says.
+        if datagram.len() < MIN_INITIAL_DATAGRAM {
+            return Ok(None);
+        }
+        if hdr.typ != LongType::Initial {
+            // The engine gives up on the datagram at a packet of another
+            // version or one too short to sample (RFC 9001 §5.4.2).
+            if keys.as_ref().is_some_and(|(v, ..)| *v != version)
+                || pkt_total < hdr.pn_offset.saturating_add(20)
+            {
+                break;
+            }
+            off += pkt_total;
+            continue;
+        }
 
         // RFC 9001 §5.2: derive the client's Initial read keys from the DCID
-        // (and the version's salt and labels).
-        if keys
-            .as_ref()
-            .is_none_or(|(v, dcid, _)| *v != version || dcid != hdr.dcid)
-        {
+        // (and the version's salt and labels). The engine is keyed by the
+        // first Initial alone, so one that names another DCID or version
+        // belongs to a different connection attempt.
+        let (v, dcid, keys) = keys.get_or_insert_with(|| {
             let (client_secret, _server_secret) = derive_initial_secrets(version, hdr.dcid);
-            *keys = Some((
+            (
                 version,
                 hdr.dcid.to_vec(),
                 derive_dir_keys(version, AeadAlg::Aes128Gcm, &client_secret),
-            ));
+            )
+        });
+        if *v != version || dcid != hdr.dcid {
+            return Err(Error::Decode);
         }
-        let keys = &keys.as_ref().expect("derived above").2;
 
         // Owned copy of this packet — header protection and AEAD mutate it, and
         // we must not touch the caller's `datagram`.
@@ -214,13 +267,18 @@ fn peek_datagram_crypto(
         let mask = keys.hp.mask(&sample)?;
         let pn_len = remove_header_protection(&mut pkt, hdr.pn_offset, &mask, true)?;
 
-        // Recover the (truncated) packet number; decode against a 0 baseline —
-        // a client's first-flight Initials use small PNs.
+        // Recover the (truncated) packet number; decode against the largest
+        // seen so far like the engine, or a 0 baseline for the first — a
+        // client's first-flight Initials use small PNs.
         let mut truncated_pn = 0u64;
         for i in 0..pn_len as usize {
             truncated_pn = (truncated_pn << 8) | pkt[hdr.pn_offset + i] as u64;
         }
-        let pn = decode_packet_number(0, truncated_pn, (pn_len as u32) * 8);
+        let pn = decode_packet_number(
+            seen.largest().unwrap_or(0),
+            truncated_pn,
+            (pn_len as u32) * 8,
+        );
 
         // AEAD: AAD = unprotected header [0 .. pn_offset+pn_len]; ciphertext+tag
         // is the rest, tag = last 16 bytes (RFC 9001 §5.3).
@@ -237,6 +295,14 @@ fn peek_datagram_crypto(
         let payload = &mut ct_with_tag[..tag_start];
         // Tag failure (wrong DCID / tampered / unreadable) surfaces as an error.
         aead_open(keys, pn, &aad, payload, &tag)?;
+
+        // RFC 9000 §12.3: each packet number counts once. Checked after the
+        // tag, like the engine: only then is the number authentic.
+        if !seen.is_fresh(pn) {
+            off += pkt_total;
+            continue;
+        }
+        seen.record(pn);
 
         // Reassemble CRYPTO from this packet's frames (raw TLS handshake bytes,
         // no record framing). PADDING / PING / ACK are irrelevant.
@@ -408,12 +474,11 @@ mod tests {
 
     /// Seal a hand-built Initial payload into a wire packet using v1 Initial
     /// keys derived from `dcid` — lets us drive arbitrary frame layouts.
-    fn seal_initial(dcid: &[u8], plaintext: &mut [u8]) -> Vec<u8> {
+    fn seal_initial(dcid: &[u8], pn: u64, plaintext: &mut [u8]) -> Vec<u8> {
         use super::super::crypto::aead_seal;
         use super::super::pkt::{apply_header_protection, build_long_header};
         let (cs, _ss) = derive_initial_secrets(QuicVersion::V1, dcid);
         let keys = derive_dir_keys(QuicVersion::V1, AeadAlg::Aes128Gcm, &cs);
-        let pn: u64 = 0;
         let pn_len: u8 = 1;
         let payload_len_field = pn_len as u64 + plaintext.len() as u64 + 16;
         let (hdr, pn_offset) = build_long_header(
@@ -434,6 +499,25 @@ mod tests {
         let mask = keys.hp.mask(&sample).unwrap();
         apply_header_protection(&mut pkt, pn_offset, pn_len, &mask, true);
         pkt
+    }
+
+    /// An Initial carrying one CRYPTO frame.
+    fn crypto_initial(dcid: &[u8], pn: u64, offset: usize, data: &[u8]) -> Vec<u8> {
+        let mut pt = Vec::new();
+        Frame::Crypto {
+            offset: offset as u64,
+            data,
+        }
+        .encode(&mut pt);
+        seal_initial(dcid, pn, &mut pt)
+    }
+
+    /// Coalesces `packets` into one datagram of at least 1200 bytes (RFC
+    /// 9000 §14.1), filled up with the zeros that end a packet walk.
+    fn datagram(packets: &[Vec<u8>]) -> Vec<u8> {
+        let mut dg = packets.concat();
+        dg.resize(dg.len().max(MIN_INITIAL_DATAGRAM), 0);
+        dg
     }
 
     fn sample_client_hello(sni: &str) -> Vec<u8> {
@@ -466,7 +550,7 @@ mod tests {
             data: &ch,
         }
         .encode(&mut pt);
-        let dg = seal_initial(&dcid, &mut pt);
+        let dg = datagram(&[seal_initial(&dcid, 0, &mut pt)]);
         let info = peek_initial_sni(&dg).expect("ok").expect("complete CH");
         assert_eq!(info.server_name.as_deref(), Some("curl.example"));
         assert_eq!(info.alpn_protocols, alloc::vec![b"h3".to_vec()]);
@@ -477,24 +561,13 @@ mod tests {
     /// Initial, not just the first.
     #[test]
     fn coalesced_initials_reassemble_split_ch() {
-        use super::super::frame::Frame;
         let ch = sample_client_hello("coalesce.example");
         let dcid = [0x33u8; 8];
         let mid = ch.len() / 2;
-        let mut pt1 = Vec::new();
-        Frame::Crypto {
-            offset: 0,
-            data: &ch[..mid],
-        }
-        .encode(&mut pt1);
-        let mut dg = seal_initial(&dcid, &mut pt1);
-        let mut pt2 = Vec::new();
-        Frame::Crypto {
-            offset: mid as u64,
-            data: &ch[mid..],
-        }
-        .encode(&mut pt2);
-        dg.extend_from_slice(&seal_initial(&dcid, &mut pt2));
+        let dg = datagram(&[
+            crypto_initial(&dcid, 0, 0, &ch[..mid]),
+            crypto_initial(&dcid, 1, mid, &ch[mid..]),
+        ]);
         let info = peek_initial_sni(&dg)
             .expect("ok")
             .expect("complete CH across coalesced Initials");
@@ -522,9 +595,143 @@ mod tests {
             data: &ch[..mid],
         }
         .encode(&mut pt);
-        let dg = seal_initial(&dcid, &mut pt);
+        let dg = datagram(&[seal_initial(&dcid, 0, &mut pt)]);
         let info = peek_initial_sni(&dg).expect("ok").expect("complete CH");
         assert_eq!(info.server_name.as_deref(), Some("split.example"));
+    }
+
+    /// Two ClientHellos that differ only in an SNI of the same length,
+    /// split in front of it: `(shared prefix, rest of a, rest of b)`.
+    fn two_endings() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let a = sample_client_hello("a.example");
+        let b = sample_client_hello("b.example");
+        assert_eq!(a.len(), b.len());
+        let cut = a.iter().zip(&b).position(|(x, y)| x != y).unwrap();
+        (a[..cut].to_vec(), a[cut..].to_vec(), b[cut..].to_vec())
+    }
+
+    fn sni(r: Result<Option<ClientHelloInfo>, Error>) -> Option<alloc::string::String> {
+        r.expect("readable").and_then(|info| info.server_name)
+    }
+
+    /// The engine drops an Initial whose packet number it has seen (RFC 9000
+    /// §12.3). The peek used to read it, so a client could complete the
+    /// ClientHello once for the peek, in a repeated packet number, and once
+    /// more, with another SNI, for the connection.
+    #[test]
+    fn repeated_packet_numbers_do_not_contribute() {
+        let dcid = [0x44u8; 8];
+        let (head, rest_a, rest_b) = two_endings();
+        let p_head = crypto_initial(&dcid, 0, 0, &head);
+        let p_repeat = crypto_initial(&dcid, 0, head.len(), &rest_a);
+        let p_next = crypto_initial(&dcid, 1, head.len(), &rest_b);
+
+        // Coalesced in one datagram, or spread over two.
+        let one = datagram(&[p_head.clone(), p_repeat.clone()]);
+        assert_eq!(sni(peek_initial_sni(&one)), None);
+        let (d1, d2) = (datagram(&[p_head]), datagram(&[p_repeat]));
+        assert_eq!(sni(peek_initial_sni_datagrams(&[&d1, &d2])), None);
+        // What the connection goes on to process is what the peek reports.
+        let d3 = datagram(&[p_next]);
+        let flights: [&[&[u8]]; 3] = [&[&one, &d3], &[&d1, &d2, &d3], &[&d1, &d1, &d3]];
+        for flight in flights {
+            assert_eq!(
+                sni(peek_initial_sni_datagrams(flight)).as_deref(),
+                Some("b.example")
+            );
+        }
+    }
+
+    /// Truncated packet numbers are decoded against the largest one seen
+    /// (RFC 9000 §17.1), so after packet 240 the byte 10 means 266. A packet
+    /// sealed as number 10 does not open for the engine, nor for the peek.
+    #[test]
+    fn packet_numbers_are_decoded_like_the_engine_does() {
+        let dcid = [0x45u8; 8];
+        let (head, rest_a, rest_b) = two_endings();
+        let first = datagram(&[crypto_initial(&dcid, 120, 0, &head)]);
+        let second = datagram(&[crypto_initial(&dcid, 240, 0, &head)]);
+        let low = datagram(&[crypto_initial(&dcid, 10, head.len(), &rest_a)]);
+        assert!(peek_initial_sni_datagrams(&[&first, &second, &low]).is_err());
+        let wrapped = datagram(&[crypto_initial(&dcid, 266, head.len(), &rest_b)]);
+        assert_eq!(
+            sni(peek_initial_sni_datagrams(&[&first, &second, &wrapped])).as_deref(),
+            Some("b.example")
+        );
+    }
+
+    /// The engine's Initial keys come from the first Initial's DCID and
+    /// version; one that names others is not part of the same attempt. The
+    /// peek used to re-key itself for it and mix the two CRYPTO streams.
+    #[test]
+    fn mixed_dcids_and_versions_are_rejected() {
+        let (head, rest_a, _) = two_endings();
+        let p_head = crypto_initial(&[0x46; 8], 0, 0, &head);
+        let p_other = crypto_initial(&[0x47; 8], 1, head.len(), &rest_a);
+        let one = datagram(&[p_head.clone(), p_other.clone()]);
+        assert!(matches!(peek_initial_sni(&one), Err(Error::Decode)));
+        let (d1, d2) = (datagram(&[p_head]), datagram(&[p_other]));
+        assert!(matches!(
+            peek_initial_sni_datagrams(&[&d1, &d2]),
+            Err(Error::Decode)
+        ));
+
+        let v1 = client_initial_datagram("x.example", &[b"h3"]);
+        let mut v2 = v1.clone();
+        v2[1..5].copy_from_slice(&QuicVersion::V2.wire().to_be_bytes());
+        // The v2 type bits for Initial differ (RFC 9369 §3.2).
+        v2[0] = (v2[0] & !0x30) | 0x10;
+        assert!(matches!(
+            peek_initial_sni_datagrams(&[&v1, &v2]),
+            Err(Error::Decode)
+        ));
+    }
+
+    /// RFC 9000 §14.1 — the engine discards an Initial in a datagram under
+    /// 1200 bytes, so its contents say nothing about the connection.
+    #[test]
+    fn undersized_datagrams_do_not_contribute() {
+        let dcid = [0x48u8; 8];
+        let (head, rest_a, rest_b) = two_endings();
+        let d1 = datagram(&[crypto_initial(&dcid, 0, 0, &head)]);
+        let small = crypto_initial(&dcid, 1, head.len(), &rest_a);
+        assert!(small.len() < MIN_INITIAL_DATAGRAM);
+        assert_eq!(sni(peek_initial_sni_datagrams(&[&d1, &small])), None);
+        let d3 = datagram(&[crypto_initial(&dcid, 2, head.len(), &rest_b)]);
+        assert_eq!(
+            sni(peek_initial_sni_datagrams(&[&d1, &small, &d3])).as_deref(),
+            Some("b.example")
+        );
+    }
+
+    /// The engine steps over a coalesced 0-RTT or Handshake packet it cannot
+    /// read and processes the Initial behind it. The peek used to stop
+    /// there, and to take the missing bytes from a later packet instead.
+    #[test]
+    fn initials_behind_other_packets_are_read() {
+        use super::super::pkt::build_long_header;
+        let dcid = [0x49u8; 8];
+        let (head, rest_a, rest_b) = two_endings();
+        // A 0-RTT packet of `len` bytes behind its header.
+        let zero_rtt = |len: usize| {
+            let (typ, v1) = (LongType::ZeroRtt, QuicVersion::V1);
+            let (mut pkt, _) = build_long_header(typ, v1, &dcid, &[], &[], 0, 1, len as u64);
+            pkt.extend(core::iter::repeat_n(0x5a, len - 1));
+            pkt
+        };
+        let flight = |between: Vec<u8>| {
+            let d1 = datagram(&[
+                crypto_initial(&dcid, 0, 0, &head),
+                between,
+                crypto_initial(&dcid, 1, head.len(), &rest_b),
+            ]);
+            let d2 = datagram(&[crypto_initial(&dcid, 2, head.len(), &rest_a)]);
+            sni(peek_initial_sni_datagrams(&[&d1, &d2]))
+        };
+        assert_eq!(flight(zero_rtt(40)).as_deref(), Some("b.example"));
+        // One too short for the header-protection sample makes the engine
+        // drop the rest of the datagram, so there the later packet counts.
+        assert_eq!(flight(zero_rtt(8)).as_deref(), Some("a.example"));
     }
 
     /// QUIC-2 regression: an Initial whose Length field has its high 32 bits
