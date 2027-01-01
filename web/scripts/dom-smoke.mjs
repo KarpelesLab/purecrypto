@@ -37,16 +37,23 @@ for (const g of ['MutationObserver', 'HTMLElement', 'Node', 'Element', 'Event', 
 }
 globalThis.requestAnimationFrame = window.requestAnimationFrame || ((cb) => setTimeout(cb, 16));
 
-// Serve the local wasm for the app's fetch(BASE_URL + 'purecrypto.wasm').
+// First exercise recovery from an unavailable asset. Serve the actual
+// binary with its production content type on the next request.
+let requests = 0;
 globalThis.fetch = async (url) => {
-  if (String(url).endsWith('purecrypto.wasm'))
-    return { arrayBuffer: async () => wasm.buffer.slice(wasm.byteOffset, wasm.byteOffset + wasm.byteLength) };
-  throw new Error('unexpected fetch: ' + url);
+  if (!String(url).endsWith('purecrypto.wasm')) throw new Error('unexpected fetch: ' + url);
+  if (++requests === 1) return new Response(null, { status: 503 });
+  return new Response(wasm, { headers: { 'Content-Type': 'application/wasm' } });
 };
 
 await import(path.join(dist, 'assets', jsFile));
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+await sleep(0);
+const retry = window.document.querySelector('#tools [role=alert] button');
+const loadFailed = window.document.querySelector('#demos [role=alert]')?.textContent.includes('HTTP 503');
+retry?.click();
+retry?.click();
 // Wait for wasm load + reactive effects to settle.
 for (let i = 0; i < 60; i++) {
   await sleep(50);
@@ -69,7 +76,9 @@ check('app mounted (hero headline present)', /live in your browser/i.test(text))
 check('capability matrix rendered', /Post-quantum/.test(text) && /TLS 1\.2 \/ 1\.3/.test(text));
 check('philosophy section rendered', !!$('#philosophy') && /Nothing foreign to trust/.test(text)
   && /No foreign code/.test(text) && /Runs where Rust runs/.test(text));
-check('wasm reached ready state', !!$('.status[data-s="ready"]'));
+check('HTTP failure shows an actionable error', loadFailed && !!retry);
+check('repeated retry shares one load and clears errors', requests === 2 && !!$('.status[data-s="ready"]')
+  && !$('#tools [role=alert]') && !$('#demos [role=alert]'));
 check('hero produced a live digest (hex bytes)', doc.querySelectorAll('.instrument .byte').length >= 16
   && /[0-9a-f]{2}/.test($('.instrument .byte')?.textContent || ''));
 check('AEAD demo decrypted round-trip', /decrypt →/.test(text) && !/authentication failed/.test(text));

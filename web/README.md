@@ -14,6 +14,9 @@ Deployed to GitHub Pages by [`.github/workflows/pages.yml`](../.github/workflows
 - [`src/lib/purecrypto.js`](src/lib/purecrypto.js) is a small, dependency-free
   bridge: it wires `purecrypto.random_get` to `crypto.getRandomValues`, marshals
   bytes through the allocator, and wraps the `pc_*` calls in an ergonomic API.
+- Serve `purecrypto.wasm` as `application/wasm` so the browser can compile
+  it while downloading. Other content types use a buffered load. If the
+  download fails, select **Retry** in either the demos or tools section.
 
 ## Hash text or bytes
 

@@ -12,11 +12,12 @@ const wasmPath = path.join(here, '..', 'public', 'purecrypto.wasm');
 
 // Shim fetch(url) -> the local wasm bytes so lib/purecrypto.js loads unchanged.
 const bytes = readFileSync(wasmPath);
-globalThis.fetch = async () => ({ arrayBuffer: async () => bytes });
+let downloads = 0;
+globalThis.fetch = async () => {
+  if (++downloads === 1) throw new Error('offline');
+  return new Response(bytes, { headers: { 'Content-Type': 'application/octet-stream' } });
+};
 if (!globalThis.atob) globalThis.atob = (b64) => Buffer.from(b64, 'base64').toString('binary');
-
-const pc = await import('../src/lib/purecrypto.js');
-await pc.load('purecrypto.wasm');
 
 let pass = 0, fail = 0;
 const eq = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
@@ -24,6 +25,15 @@ function check(name, cond, detail = '') {
   if (cond) { pass++; console.log(`  ok   ${name}`); }
   else { fail++; console.log(`  FAIL ${name} ${detail}`); }
 }
+
+const pc = await import('../src/lib/purecrypto.js');
+const first = pc.load('purecrypto.wasm');
+check('concurrent callers share the load', first === pc.load('purecrypto.wasm'));
+const failure = await first.catch((e) => e);
+check('fetch failure leaves the bridge uninitialized', failure?.message === 'offline' && !pc.ready());
+await pc.load('purecrypto.wasm');
+await pc.load('purecrypto.wasm');
+check('retry uses buffered fallback and reuses the instance', pc.ready() && downloads === 2);
 
 // Run with and without recent Uint8Array codecs. The browser fallback
 // must accept the same inputs, including optional Base64 padding.

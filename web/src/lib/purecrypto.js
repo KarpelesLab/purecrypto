@@ -149,10 +149,21 @@ export function load(url) {
     },
   };
   loading = fetch(url)
-    .then((r) => r.arrayBuffer())
-    .then((buf) => WebAssembly.instantiate(buf, imports))
+    .then(async (response) => {
+      if (response.ok === false) throw new Error(`Failed to fetch WebAssembly (HTTP ${response.status})`);
+      // Streaming can compile during the download. Other MIME types (e.g.
+      // static hosts serving octet-stream) need the buffered API.
+      if (WebAssembly.instantiateStreaming
+          && response.headers?.get('content-type')?.toLowerCase() === 'application/wasm') {
+        return WebAssembly.instantiateStreaming(response, imports);
+      }
+      return WebAssembly.instantiate(await response.arrayBuffer(), imports);
+    })
     .then((res) => {
       wasm = res.instance.exports;
+    })
+    .finally(() => {
+      loading = null;
     });
   return loading;
 }

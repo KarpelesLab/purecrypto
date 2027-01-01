@@ -1,6 +1,6 @@
 <script setup>
 import { ref } from 'vue';
-import { state } from '../store.js';
+import { state, initCrypto } from '../store.js';
 import ToolHash from './tools/ToolHash.vue';
 import ToolHashFile from './tools/ToolHashFile.vue';
 import ToolKeygen from './tools/ToolKeygen.vue';
@@ -46,8 +46,9 @@ const active = ref('hash');
       </div>
 
       <div class="panel toolwrap">
-        <div v-if="state.status === 'error'" class="notice err">
+        <div v-if="state.status === 'error'" class="notice err" role="alert">
           The WebAssembly module failed to load, so the tools are unavailable.
+          <button class="btn" @click="initCrypto">Retry</button>
         </div>
         <div v-else-if="state.status !== 'ready'" class="notice">
           <span class="spinner"></span> Loading the purecrypto wasm build…
@@ -111,6 +112,7 @@ const active = ref('hash');
 }
 .notice.err {
   color: #ff9c9c;
+  flex-wrap: wrap;
 }
 .spinner {
   width: 14px;

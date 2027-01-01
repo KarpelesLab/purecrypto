@@ -1,5 +1,5 @@
 <script setup>
-import { state } from '../store.js';
+import { state, initCrypto } from '../store.js';
 import DemoAead from './DemoAead.vue';
 import DemoSign from './DemoSign.vue';
 import DemoKem from './DemoKem.vue';
@@ -20,8 +20,9 @@ import DemoDsa from './DemoDsa.vue';
         </p>
       </div>
 
-      <div v-if="state.status === 'error'" class="banner err">
+      <div v-if="state.status === 'error'" class="banner err" role="alert">
         Couldn't load the WebAssembly module: {{ state.error }}
+        <button class="btn" @click="initCrypto">Retry</button>
       </div>
       <div v-else-if="state.status !== 'ready'" class="banner">
         <span class="spinner"></span> Loading the purecrypto wasm build…
@@ -64,6 +65,8 @@ import DemoDsa from './DemoDsa.vue';
 }
 .banner.err {
   color: #ff9c9c;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
   border-color: rgba(255, 90, 90, 0.4);
 }
 .spinner {

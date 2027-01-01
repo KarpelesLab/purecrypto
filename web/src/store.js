@@ -9,6 +9,7 @@ export const state = reactive({
 
 export function initCrypto() {
   if (state.status === 'ready' || state.status === 'loading') return;
+  state.error = null;
   state.status = 'loading';
   const url = `${import.meta.env.BASE_URL}purecrypto.wasm`;
   pc.load(url)
