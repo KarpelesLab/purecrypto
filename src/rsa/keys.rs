@@ -7,11 +7,11 @@
 //! `Uint<LIMBS>`.
 
 use super::random_prime;
+use super::state::Word;
 use crate::bignum::{MontModulus, Uint, inv_mod_ct};
 use crate::ct::{ConstantTimeEq, ConstantTimeLess};
 use crate::hash::{Digest, Sha256};
 use crate::rng::{CryptoRng, RngCore};
-use core::sync::atomic::{AtomicU32, Ordering};
 
 /// An RSA public key `(n, e)`.
 #[derive(Clone, Debug)]
@@ -161,11 +161,9 @@ pub struct RsaPrivateKey<const LIMBS: usize> {
     /// only as the HMAC key — the input is the counter and the ciphertext.
     blinding_seed: [u8; 32],
     /// Per-key operation counter, mixed into every blinder so that repeating a
-    /// ciphertext does not repeat the blinded computation. `AtomicU32` (not
-    /// `u64`) because 64-bit atomics do not exist on the 32-bit bare-metal
-    /// targets this crate builds for; wrapping after 2³² private operations on
-    /// one key instance is acceptable.
-    blind_counter: AtomicU32,
+    /// ciphertext does not repeat the blinded computation. Wraps after
+    /// 2³² private operations on one key instance.
+    blind_counter: Word,
     /// Per-instance blinding salt (see the struct docs): random on any target
     /// with an OS CSPRNG, all-zero on bare-metal `no_std`. Re-drawn on
     /// `Clone` so a cloned key does not replay the original's blinders.
@@ -177,8 +175,7 @@ pub struct RsaPrivateKey<const LIMBS: usize> {
     crt: Option<FixedRsaCrt<LIMBS>>,
 }
 
-// Manual `Clone`: `AtomicU32` is not `Clone`. The clone starts from the
-// original's current counter value.
+// The clone starts from the original's current counter value.
 impl<const LIMBS: usize> Clone for RsaPrivateKey<LIMBS> {
     fn clone(&self) -> Self {
         RsaPrivateKey {
@@ -189,7 +186,7 @@ impl<const LIMBS: usize> Clone for RsaPrivateKey<LIMBS> {
             q: self.q,
             phi_n_minus_1: self.phi_n_minus_1,
             blinding_seed: self.blinding_seed,
-            blind_counter: AtomicU32::new(self.blind_counter.load(Ordering::Relaxed)),
+            blind_counter: Word::new(self.blind_counter.get()),
             // Fresh salt: two clones must not produce the same blinder
             // sequence (the counter alone is copied).
             blind_salt: fresh_blind_salt(),
@@ -716,7 +713,7 @@ impl<const LIMBS: usize> RsaPrivateKey<LIMBS> {
             q: Uint::ZERO,
             phi_n_minus_1,
             blinding_seed,
-            blind_counter: AtomicU32::new(0),
+            blind_counter: Word::new(0),
             blind_salt: fresh_blind_salt(),
             mont,
             crt: None,
@@ -766,7 +763,7 @@ impl<const LIMBS: usize> RsaPrivateKey<LIMBS> {
             q,
             phi_n_minus_1,
             blinding_seed,
-            blind_counter: AtomicU32::new(0),
+            blind_counter: Word::new(0),
             blind_salt: fresh_blind_salt(),
             mont,
             crt,
@@ -867,7 +864,7 @@ impl<const LIMBS: usize> RsaPrivateKey<LIMBS> {
     pub fn raw(&self, c: &Uint<LIMBS>) -> Uint<LIMBS> {
         let modulus = self.mont.as_ref().expect("Montgomery modulus must be odd");
         let nonce = BlindNonce {
-            counter: self.blind_counter.fetch_add(1, Ordering::Relaxed),
+            counter: self.blind_counter.next(),
             salt: per_op_blind_salt(&self.blind_salt),
         };
         let full_width = || {

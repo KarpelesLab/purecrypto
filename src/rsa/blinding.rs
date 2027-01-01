@@ -22,13 +22,13 @@
 //! Every [`REFRESH_INTERVAL`] operations the pair is re-derived from scratch
 //! (a fresh HMAC-derived `x` and its Fermat inverse through the CRT).
 //!
-//! The state is guarded by a try-lock built from atomics (no `unsafe`, no
-//! `std`): an operation that finds the cache busy — another thread is using
-//! the same key — takes the stateless path (fresh blinder, inverse folded
+//! A try-lock guards the cache. On targets without atomic read-modify-write
+//! the key is single-owner (see `super::state`). An operation that finds
+//! the cache busy takes the stateless path (fresh blinder, inverse folded
 //! into the exponentiation) instead of waiting.
 
+use super::state::Word;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::bignum::{BoxedMontModulus, BoxedUint};
 use crate::ct::ConstantTimeEq;
@@ -53,16 +53,15 @@ const SLOTS: usize = 2 + 2 * TABLE;
 /// The cached blinding state of one key instance (see the module docs).
 ///
 /// Values are stored in the Montgomery form of the key's modulus, as
-/// `AtomicU32` halves of each limb — atomics because the cache is mutated
-/// through `&self` from any thread (the try-lock orders the accesses), and
-/// 32-bit ones because 64-bit atomics do not exist on every target.
+/// two words per limb. On targets with atomic support the try-lock
+/// orders all accesses through shared references.
 pub(super) struct BlindingCache {
-    lock: AtomicBool,
+    lock: Word,
     /// Operations left before the next refresh; 0 means "empty".
-    uses_left: AtomicU32,
+    uses_left: Word,
     /// `SLOTS` values of `limbs` limbs: `A = rᵉ`, `B = r⁻¹`, then the
     /// multiplier tables `Xₜ = x^(e·t)` and `Yₜ = x^(−t)`.
-    words: Vec<AtomicU32>,
+    words: Vec<Word>,
     limbs: usize,
 }
 
@@ -70,10 +69,10 @@ impl BlindingCache {
     /// An empty cache for a modulus of `limbs` limbs.
     pub(super) fn new(limbs: usize) -> Self {
         let mut words = Vec::with_capacity(SLOTS * limbs * 2);
-        words.resize_with(SLOTS * limbs * 2, || AtomicU32::new(0));
+        words.resize_with(SLOTS * limbs * 2, || Word::new(0));
         BlindingCache {
-            lock: AtomicBool::new(false),
-            uses_left: AtomicU32::new(0),
+            lock: Word::new(0),
+            uses_left: Word::new(0),
             words,
             limbs,
         }
@@ -84,9 +83,7 @@ impl BlindingCache {
         let w = &self.words[base..base + self.limbs * 2];
         let limbs = w
             .chunks_exact(2)
-            .map(|p| {
-                p[0].load(Ordering::Relaxed) as u64 | ((p[1].load(Ordering::Relaxed) as u64) << 32)
-            })
+            .map(|p| p[0].get() as u64 | ((p[1].get() as u64) << 32))
             .collect();
         BoxedUint::from_limbs(limbs)
     }
@@ -97,8 +94,8 @@ impl BlindingCache {
         let src = v.as_limbs();
         for (j, p) in w.chunks_exact(2).enumerate() {
             let x = src.get(j).copied().unwrap_or(0);
-            p[0].store(x as u32, Ordering::Relaxed);
-            p[1].store((x >> 32) as u32, Ordering::Relaxed);
+            p[0].set(x as u32);
+            p[1].set((x >> 32) as u32);
         }
     }
 
@@ -111,8 +108,7 @@ impl BlindingCache {
             let base = first(i) * self.limbs * 2;
             let w = &self.words[base..base + self.limbs * 2];
             for (a, p) in acc.iter_mut().zip(w.chunks_exact(2)) {
-                let x = p[0].load(Ordering::Relaxed) as u64
-                    | ((p[1].load(Ordering::Relaxed) as u64) << 32);
+                let x = p[0].get() as u64 | ((p[1].get() as u64) << 32);
                 *a |= x & mask;
             }
         }
@@ -137,15 +133,11 @@ impl BlindingCache {
         if mont.limbs() != self.limbs {
             return None;
         }
-        if self
-            .lock
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+        if !self.lock.try_lock() {
             return None;
         }
         let out = self.take_locked(mont, t, refresh);
-        self.lock.store(false, Ordering::Release);
+        self.lock.unlock();
         out
     }
 
@@ -155,7 +147,7 @@ impl BlindingCache {
         t: usize,
         refresh: impl FnOnce() -> Option<(BoxedUint, BoxedUint)>,
     ) -> Option<(BoxedUint, BoxedUint)> {
-        let left = self.uses_left.load(Ordering::Relaxed);
+        let left = self.uses_left.get();
         if left == 0 {
             let (mut xe, mut xi) = refresh()?;
             // X₀ = Y₀ = 1, X₁ = xᵉ, Y₁ = x⁻¹, then powers.
@@ -179,8 +171,7 @@ impl BlindingCache {
             yp.zeroize();
             self.store(SLOT_A, &x1);
             self.store(SLOT_B, &y1);
-            self.uses_left
-                .store(REFRESH_INTERVAL - 1, Ordering::Relaxed);
+            self.uses_left.set(REFRESH_INTERVAL - 1);
             return Some((x1, y1));
         }
         // A ← A²·Xₜ, B ← B²·Yₜ: still a valid pair, since
@@ -198,7 +189,7 @@ impl BlindingCache {
         }
         self.store(SLOT_A, &na);
         self.store(SLOT_B, &nb);
-        self.uses_left.store(left - 1, Ordering::Relaxed);
+        self.uses_left.set(left - 1);
         Some((na, nb))
     }
 }
@@ -208,12 +199,12 @@ impl BlindingCache {
 impl BlindingCache {
     /// Holds (or releases) the try-lock, as a concurrent user would.
     pub(super) fn set_busy(&self, busy: bool) {
-        self.lock.store(busy, Ordering::SeqCst);
+        self.lock.set(u32::from(busy));
     }
 
     /// Operations left before the next refresh (0: empty).
     pub(super) fn uses_left(&self) -> u32 {
-        self.uses_left.load(Ordering::SeqCst)
+        self.uses_left.get()
     }
 }
 

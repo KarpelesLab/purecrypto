@@ -4,9 +4,14 @@
 //! [`rng`](crate::rng) CSPRNG. This module currently provides the
 //! number-theoretic groundwork — primality testing and prime generation; key
 //! types, key generation, and PKCS#1 operations are layered on top.
+//!
+//! On targets without atomic 32-bit read-modify-write operations, private
+//! keys use `Cell` for per-instance state and therefore do not implement
+//! `Sync`. Sharing such a key requires external synchronization.
 
 mod keys;
 mod prime;
+mod state;
 
 #[cfg(feature = "alloc")]
 mod blinding;

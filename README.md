@@ -266,11 +266,18 @@ the large vector files those tests load at runtime.
 
 Requires Rust 1.95 or newer (edition 2024). The MSRV is declared in
 `Cargo.toml` and enforced in CI, which also builds bare-metal
-(`thumbv7em-none-eabi`), 32-bit ARM, RISC-V, wasm32 and WASI targets.
+ARM, RISC-V, x86-64, AArch64, wasm32 and WASI targets. On soft-float
+x86-64 and AArch64, builds omit SIMD code that the target ABI forbids.
+On `thumbv6m-none-eabi` and `riscv32imc-unknown-none-elf`, RSA private
+keys use single-owner state because the targets lack atomic read-modify-write.
+Those keys require external synchronization when shared. TLS needs an
+allocator and pointer-width atomics for `Arc` on all platforms.
 
 For WebAssembly, build the `ffi` feature as a `cdylib` for
 `wasm32-unknown-unknown`; the module imports one host function,
 `purecrypto.random_get`, for entropy. [`web/`](web/) is a complete example.
+For `wasm32-wasip1` or `wasm32-wasip1-threads`, add `wasi-getrandom` to
+use the WASI preview 1 `random_get` import when building the FFI or CLI.
 
 ## Command-line tool
 

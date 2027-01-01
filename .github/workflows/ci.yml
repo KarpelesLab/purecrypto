@@ -222,6 +222,12 @@ jobs:
             args: ""
           - target: riscv64gc-unknown-linux-gnu
             args: ""
+          # Neither target supports atomic read-modify-write. Check
+          # fixed and heap-allocated RSA private-key state together.
+          - target: thumbv6m-none-eabi
+            args: "--lib --no-default-features --features x509,pkcs12"
+          - target: riscv32imc-unknown-none-elf
+            args: "--lib --no-default-features --features x509,pkcs12"
           - target: wasm32-unknown-unknown
             args: ""
           - target: wasm32-wasip1
@@ -241,7 +247,7 @@ jobs:
 
       # `cargo check` only — these targets need no native linker, and the point
       # is to compile the per-target `cfg` arms, not to run them.
-      - name: cargo check (default features)
+      - name: cargo check target features
         run: cargo check --target ${{ matrix.target }} ${{ matrix.args }}
 
   msrv:

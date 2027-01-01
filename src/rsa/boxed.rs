@@ -11,12 +11,12 @@ use alloc::vec::Vec;
 
 use super::blinding::BlindingCache;
 use super::emsa::{self, RawPrivate, RawPublic};
+use super::state::Word;
 use super::{Error, Pkcs1Digest, PssShake};
 use crate::bignum::{BoxedMontModulus, BoxedUint};
 use crate::ct::ConstantTimeEq;
 use crate::hash::{Digest, HmacSha256, Sha256};
 use crate::rng::{CryptoRng, RngCore};
-use core::sync::atomic::{AtomicU32, Ordering};
 
 /// A runtime-sized RSA public key.
 #[derive(Clone, Debug)]
@@ -85,10 +85,9 @@ pub struct BoxedRsaPrivateKey {
     /// HMAC-SHA256 key (derived from `d`) for per-call blinding values.
     blinding_seed: [u8; 32],
     /// Per-key operation counter, mixed into every blinder so that repeating a
-    /// ciphertext does not repeat the blinded computation. `AtomicU32` (not
-    /// `u64`) because 64-bit atomics do not exist on the 32-bit bare-metal
-    /// targets this crate builds for.
-    blind_counter: AtomicU32,
+    /// ciphertext does not repeat the blinded computation. Wraps after
+    /// 2³² private operations on one key instance.
+    blind_counter: Word,
     /// Per-instance blinding salt (see the struct docs): random on any target
     /// with an OS CSPRNG, all-zero on bare-metal `no_std`. Re-drawn on
     /// `Clone`.
@@ -98,8 +97,7 @@ pub struct BoxedRsaPrivateKey {
     blind_cache: BlindingCache,
 }
 
-// Manual `Clone`: `AtomicU32` is not `Clone`. The clone starts from the
-// original's current counter value.
+// The clone starts from the original's current counter value.
 impl Clone for BoxedRsaPrivateKey {
     fn clone(&self) -> Self {
         BoxedRsaPrivateKey {
@@ -114,7 +112,7 @@ impl Clone for BoxedRsaPrivateKey {
             phi_n_minus_1: self.phi_n_minus_1.clone(),
             crt: self.crt.clone(),
             blinding_seed: self.blinding_seed,
-            blind_counter: AtomicU32::new(self.blind_counter.load(Ordering::Relaxed)),
+            blind_counter: Word::new(self.blind_counter.get()),
             // Fresh salt: a clone must not replay the original's blinders.
             blind_salt: super::keys::fresh_blind_salt(),
             // Likewise an empty blinding cache.
@@ -684,7 +682,7 @@ fn raw_private_checked_boxed(key: &BoxedRsaPrivateKey, c: &BoxedUint) -> Option<
     let mont = &key.mont;
     // One counter bump per private operation. `Relaxed` is enough: the value
     // only has to differ between operations, it orders nothing else.
-    let nonce = key.blind_counter.fetch_add(1, Ordering::Relaxed);
+    let nonce = key.blind_counter.next();
     let salt = super::keys::per_op_blind_salt(&key.blind_salt);
     let Some(crt) = key.crt.as_deref() else {
         return Some(raw_private_full_width(key, nonce, &salt, c));
@@ -1202,7 +1200,7 @@ impl BoxedRsaPrivateKey {
             phi_n_minus_1,
             crt: None,
             blinding_seed,
-            blind_counter: AtomicU32::new(0),
+            blind_counter: Word::new(0),
             blind_salt: super::keys::fresh_blind_salt(),
             blind_cache: BlindingCache::new(k.div_ceil(8)),
         }
@@ -1283,7 +1281,7 @@ impl BoxedRsaPrivateKey {
             phi_n_minus_1,
             crt,
             blinding_seed,
-            blind_counter: AtomicU32::new(0),
+            blind_counter: Word::new(0),
             blind_salt: super::keys::fresh_blind_salt(),
             blind_cache: BlindingCache::new(k.div_ceil(8)),
         }
@@ -3496,7 +3494,7 @@ mod tests {
             sk.decrypt_pkcs1v15(&ct).unwrap()
         );
         // The counter advanced across those operations.
-        assert!(sk.blind_counter.load(Ordering::Relaxed) >= 2);
+        assert!(sk.blind_counter.get() >= 2);
     }
 
     // ---- Multi-prime (RFC 8017 §3.2) ----
