@@ -135,7 +135,27 @@ pub(crate) fn run(args: Args) {
     value_flags.extend(crate::ech::CLIENT_VALUE_FLAGS);
     value_flags.extend(tlsinfo::PSK_VALUE_FLAGS);
     value_flags.extend(crate::quic_cli::CLIENT_VALUE_FLAGS);
-    let args = args.declare(&value_flags);
+    let mut switches = crate::net::PROTOCOL_FLAGS.to_vec();
+    switches.extend([
+        "-enable_client_rpk",
+        "-enable_server_rpk",
+        "-insecure",
+        "-key_update",
+        "-quiet",
+        "-rebind",
+        "-reconnect",
+        "-showcerts",
+        "-ech-grease",
+        "-no_cert_comp",
+        "-psk_import",
+        "-datagram",
+        "-early-data",
+        "-key-update",
+        "-migrate",
+        "-switch-cid",
+        "-uni",
+    ]);
+    let args = args.declare(&value_flags, &switches, "usage: purecrypto s_client -connect HOST:PORT [-servername NAME] [-CAfile FILE]\n       purecrypto q_client -connect HOST:PORT -alpn ALPN");
     let Some(version) = net::tls_version(&args) else {
         crate::quic_cli::run_client(args);
         return;
@@ -800,6 +820,19 @@ fn drive_tcp_data(conn: &mut Connection, sock: &mut TcpStream, opts: &TcpOpts<'_
     let pre = conn.recv().unwrap_or_default();
     if !pre.is_empty() {
         crate::util::write_output(None, &pre);
+    }
+
+    // A TLS 1.2 peer may send its complete response and close_notify
+    // in the same flight as Finished. RFC 5246 §7.2.1 requires us to
+    // reply immediately and discard any pending application writes.
+    if conn.received_close_notify() && conn.negotiated_version() == Some(PcVersion::TLSv1_2) {
+        let _ = conn.close();
+        flush_out(conn, sock);
+        if !opts.quiet {
+            eprintln!("peer closed during the final flight, skipping application writes");
+            tlsinfo::report_session_end(conn);
+        }
+        return;
     }
 
     // `-key_update`: rekey before the first byte of application data

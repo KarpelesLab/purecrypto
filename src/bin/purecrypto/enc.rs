@@ -469,9 +469,13 @@ fn kw_unwrap(alg: Algo, kek: &[u8], ciphertext: &[u8]) -> Vec<u8> {
 }
 
 pub(crate) fn run(args: Args) {
-    let args = args.declare(&[
-        "-alg", "-key", "-keyfile", "-in", "-out", "-nonce", "-iv", "-aad", "-aadfile",
-    ]);
+    let args = args.declare(
+        &[
+            "-alg", "-key", "-keyfile", "-in", "-out", "-nonce", "-iv", "-aad", "-aadfile",
+        ],
+        &["-d", "-decrypt"],
+        "usage: purecrypto enc -alg ALG -keyfile FILE [-nonce HEX] [-d] [-in FILE] [-out FILE]",
+    );
     // `enc` takes no positional arguments: the input is `-in` (default
     // stdin). A stray one used to be ignored.
     reject_extra_positionals(&args.positionals(), 0);

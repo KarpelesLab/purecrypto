@@ -183,7 +183,11 @@ fn stateful_key_bytes(algorithm: &str) -> Option<Vec<u8>> {
 }
 
 pub(crate) fn run(args: Args) {
-    let args = args.declare(&["-algorithm", "-out", "-bits", "-curve"]);
+    let args = args.declare(
+        &["-algorithm", "-out", "-bits", "-curve"],
+        &["-allow-weak"],
+        "usage: purecrypto genpkey -algorithm ALG [-bits N | -curve NAME] [-out FILE]",
+    );
     crate::util::reject_extra_positionals(&args.positionals(), 0);
     let algorithm = args
         .value("-algorithm")

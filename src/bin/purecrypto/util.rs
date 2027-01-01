@@ -145,7 +145,7 @@ pub(crate) fn signing_key_from_pem(pem: &str) -> Option<purecrypto::tls::Signing
 /// works off this classification, so a token is exactly one thing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
-    /// A boolean flag (`-text`), declared or not.
+    /// A declared boolean flag (`-text`).
     Flag,
     /// A declared value-taking flag; the next token is its [`Kind::Value`].
     ValueFlag,
@@ -164,7 +164,7 @@ enum Kind {
 /// An argument view over the tokens following the subcommand.
 ///
 /// The view is *value-aware*: a subcommand first [`declare`](Args::declare)s
-/// which of its flags take a value, and the tokens are then classified in a
+/// its boolean and value-taking flags, and the tokens are classified in a
 /// single left-to-right pass. A token consumed as a flag's value is never
 /// matched as a flag, a value flag or a positional. Without that, a wrapper
 /// running `ca issue … -cn "$name"` with `name="-ca"` got both `-cn`'s value
@@ -199,7 +199,7 @@ impl Args {
         Args::new(out)
     }
 
-    /// Declares the complete set of value-taking flags of the subcommand
+    /// Declares the complete set of options of the subcommand
     /// and classifies argv against it. Every subcommand calls this once,
     /// before any accessor: the accessors refuse to work on an undeclared
     /// view, and [`value`](Args::value) refuses a flag that is not in the
@@ -208,15 +208,45 @@ impl Args {
     ///
     /// Dies when a value-taking flag is the last token: it must not fall
     /// back to its default (`enc … -out` used to write to stdout).
-    pub(crate) fn declare(self, value_flags: &[&str]) -> Self {
-        match Self::classify(self.tokens, value_flags) {
-            Ok(args) => args,
-            Err(msg) => die(msg),
+    pub(crate) fn declare(self, value_flags: &[&str], switches: &[&str], usage: &str) -> Self {
+        let args =
+            Self::classify(self.tokens, value_flags, switches).unwrap_or_else(|msg| die(msg));
+        // Inspect the classified tokens so "-cn --help" remains a name.
+        // All commands declare before opening files or reading stdin.
+        if args.flag("-h") || args.flag("-help") {
+            let mut text = format!("{}\n", usage.trim_end());
+            for (label, names) in [
+                ("Options taking a value", value_flags),
+                ("Switches", switches),
+            ] {
+                if !names.is_empty() {
+                    let mut names = names.to_vec();
+                    names.sort_unstable();
+                    names.dedup();
+                    text.push_str(&format!("\n{label}\n    {}\n", names.join(" ")));
+                }
+            }
+            text.push_str(
+                "\nUse -name or --name. Use -- before positional arguments beginning with '-'.\n",
+            );
+            write_output(None, text.as_bytes());
+            std::process::exit(0);
         }
+        args
     }
 
     /// The classification pass behind [`declare`](Args::declare).
-    fn classify(tokens: Vec<String>, value_flags: &[&str]) -> Result<Self, String> {
+    fn classify(
+        tokens: Vec<String>,
+        value_flags: &[&str],
+        switches: &[&str],
+    ) -> Result<Self, String> {
+        let is_switch = |tok: &str| {
+            switches
+                .iter()
+                .chain(&["-h", "-help"])
+                .any(|f| Self::is_flag(tok, f))
+        };
         let is_value_flag = |tok: &str| value_flags.iter().any(|f| Self::is_flag(tok, f));
         let mut kinds = Vec::with_capacity(tokens.len());
         let mut pending: Option<&str> = None; // a value flag awaiting its value
@@ -237,7 +267,16 @@ impl Args {
             } else {
                 match t.find('=') {
                     Some(eq) if is_value_flag(&t[..eq]) => Kind::Inline(eq),
-                    _ => Kind::Flag,
+                    Some(eq) if is_switch(&t[..eq]) => {
+                        return Err(format!("{} takes no value", terminal_safe(&t[..eq])));
+                    }
+                    None if is_switch(t) => Kind::Flag,
+                    _ => {
+                        return Err(format!(
+                            "unknown option '{}' (try --help)",
+                            terminal_safe(t.split('=').next().unwrap_or(t))
+                        ));
+                    }
                 }
             };
             kinds.push(kind);
@@ -260,11 +299,11 @@ impl Args {
     /// ignored `--salt` or `--info` used to derive a *different* key with
     /// exit 0, and `rand … --out FILE` printed the bytes to stdout instead.
     fn is_flag(tok: &str, name: &str) -> bool {
-        tok == name
-            || (tok.starts_with('-')
-                && name.starts_with('-')
-                && tok.trim_start_matches('-') == name.trim_start_matches('-')
-                && !tok.trim_start_matches('-').is_empty())
+        fn spelling(s: &str) -> Option<&str> {
+            let bare = s.strip_prefix("--").or_else(|| s.strip_prefix('-'))?;
+            (!bare.is_empty() && !bare.starts_with('-')).then_some(bare)
+        }
+        spelling(tok).is_some_and(|s| Some(s) == spelling(name))
     }
 
     /// Whether `name` is one of the declared value-taking flags.
@@ -302,19 +341,19 @@ impl Args {
     /// Every value given for flag `name`, in argv order (`-pkeyopt a:b
     /// -pkeyopt c:d`), in either the `-flag VALUE` or `-flag=VALUE` form.
     pub(crate) fn values(&self, name: &str) -> Vec<&str> {
+        self.matching_values(name).collect()
+    }
+
+    fn matching_values(&self, name: &str) -> impl Iterator<Item = &str> {
         self.check(name, true);
-        let mut out = Vec::new();
-        for (i, t) in self.tokens.iter().enumerate() {
+        self.tokens.iter().enumerate().filter_map(move |(i, t)| {
             match self.kinds[i] {
-                Kind::ValueFlag if Self::is_flag(t, name) => {
-                    // `classify` guarantees a value token follows.
-                    out.push(self.tokens[i + 1].as_str());
-                }
-                Kind::Inline(eq) if Self::is_flag(&t[..eq], name) => out.push(&t[eq + 1..]),
-                _ => {}
+                // `classify` guarantees a value token follows.
+                Kind::ValueFlag if Self::is_flag(t, name) => Some(self.tokens[i + 1].as_str()),
+                Kind::Inline(eq) if Self::is_flag(&t[..eq], name) => Some(&t[eq + 1..]),
+                _ => None,
             }
-        }
-        out
+        })
     }
 
     /// The value following flag `name` (e.g. `-in file` → `Some("file")`),
@@ -322,7 +361,7 @@ impl Args {
     /// first occurrence wins. The value is taken verbatim even when it looks
     /// like a flag: `-cn -ca` yields `Some("-ca")` and does *not* set `-ca`.
     pub(crate) fn value(&self, name: &str) -> Option<&str> {
-        self.values(name).first().copied()
+        self.matching_values(name).next()
     }
 
     /// Whether the boolean flag `name` is present — as a flag, not as some
@@ -1243,8 +1282,12 @@ mod tests {
     use super::*;
 
     fn args(tokens: &[&str], value_flags: &[&str]) -> Args {
-        Args::classify(tokens.iter().map(|s| s.to_string()).collect(), value_flags)
-            .unwrap_or_else(|e| panic!("classify failed: {e}"))
+        Args::classify(
+            tokens.iter().map(|s| s.to_string()).collect(),
+            value_flags,
+            &["-binary", "-insecure", "-ca", "-dtls1_2", "-quic", "-text"],
+        )
+        .unwrap_or_else(|e| panic!("classify failed: {e}"))
     }
 
     /// A token in a value position is that flag's value and nothing else:
@@ -1342,28 +1385,22 @@ mod tests {
     #[test]
     fn attached_values() {
         let a = args(
-            &[
-                "-cn=-ca",
-                "--out=a=b",
-                "-text=1",
-                "-pkeyopt",
-                "x:1",
-                "-pkeyopt=y:2",
-            ],
+            &["-cn=-ca", "--out=a=b", "-pkeyopt", "x:1", "-pkeyopt=y:2"],
             &["-cn", "-out", "-pkeyopt"],
         );
         assert_eq!(a.value("-cn"), Some("-ca"));
         assert_eq!(a.value("-out"), Some("a=b"));
         assert_eq!(a.values("-pkeyopt"), ["x:1", "y:2"]);
         assert!(!a.flag("-ca"));
-        // `-text` takes no value, so `-text=1` is some unknown flag, not it.
-        assert!(!a.flag("-text"));
+        for bad in ["-text=1", "--binarry", "---text"] {
+            assert!(Args::classify(vec![bad.into()], &[], &["-text"]).is_err());
+        }
         assert!(a.positionals().is_empty());
     }
 
     #[test]
     fn missing_value_is_an_error() {
-        let r = Args::classify(vec!["4".into(), "--out".into()], &["-out"]);
+        let r = Args::classify(vec!["4".into(), "--out".into()], &["-out"], &[]);
         assert_eq!(r.err().as_deref(), Some("missing value for --out"));
     }
 

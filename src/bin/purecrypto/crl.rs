@@ -235,7 +235,11 @@ pub(crate) fn run(args: Args) {
     // error, an unreadable `-in`, a corrupt CRL — exits 2, never the 1 that
     // means "not revoked".
     set_error_exit_status(EXIT_ERROR);
-    let args = args.declare(&["-in", "-CAfile", "-cafile", "-serial"]);
+    let args = args.declare(
+        &["-in", "-CAfile", "-cafile", "-serial"],
+        &["-is-revoked", "-no_check_time", "-text", "-verify"],
+        USAGE,
+    );
     crate::util::reject_extra_positionals(&args.positionals(), 0);
 
     let want_text = args.flag("-text");

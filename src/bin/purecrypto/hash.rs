@@ -61,7 +61,11 @@ fn xof(alg: &str, data: &[u8], len: usize, custom: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub(crate) fn run(args: Args) {
-    let args = args.declare(&["-out", "-len", "-custom"]);
+    let args = args.declare(
+        &["-out", "-len", "-custom"],
+        &["-binary"],
+        "usage: purecrypto hash ALGORITHM [FILE] [-binary] [-out FILE] [-len BYTES] [-custom HEX]",
+    );
     let pos = args.positionals();
     let Some(&alg) = pos.first() else {
         die("usage: purecrypto hash <algorithm> [file]  (file defaults to stdin)");

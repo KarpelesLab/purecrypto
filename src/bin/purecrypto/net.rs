@@ -23,6 +23,9 @@ impl ProtocolVersion {
     }
 }
 
+pub(crate) const PROTOCOL_FLAGS: [&str; 5] =
+    ["-tls1_2", "-tls1_3", "-dtls1_2", "-dtls1_3", "-quic"];
+
 /// All transport flags participate in the same rightmost-wins selection.
 /// None selects the separate QUIC driver.
 pub(crate) fn tls_version(args: &Args) -> Option<ProtocolVersion> {
@@ -157,8 +160,11 @@ mod tests {
             ("--quic -serverName -tls1_2 -- -dtls1_3", None),
             ("-quic -dtls1_2 -tls1_3", Some(Tls13)),
         ] {
-            let args = Args::new(line.split_whitespace().map(str::to_string).collect())
-                .declare(&["-serverName"]);
+            let args = Args::new(line.split_whitespace().map(str::to_string).collect()).declare(
+                &["-serverName"],
+                &PROTOCOL_FLAGS,
+                "test",
+            );
             assert_eq!(tls_version(&args), want, "{line}");
         }
     }

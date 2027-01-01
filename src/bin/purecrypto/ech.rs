@@ -210,14 +210,18 @@ pub(crate) fn report_server(conn: &purecrypto::tls::Connection, configured: bool
 /// `purecrypto generate-ech` — create an ECH key pair and its `ECHConfig`,
 /// written in the formats `bssl generate-ech` uses.
 pub(crate) fn run_generate(args: Args) {
-    let args = args.declare(&[
-        "-public-name",
-        "-out-ech-config-list",
-        "-out-ech-config",
-        "-out-private-key",
-        "-config-id",
-        "-max-name-length",
-    ]);
+    let args = args.declare(
+        &[
+            "-public-name",
+            "-out-ech-config-list",
+            "-out-ech-config",
+            "-out-private-key",
+            "-config-id",
+            "-max-name-length",
+        ],
+        &[],
+        USAGE,
+    );
     const USAGE: &str = "usage: purecrypto generate-ech -public-name NAME \
         -out-ech-config-list FILE -out-ech-config FILE -out-private-key FILE \
         [-config-id N] [-max-name-length N]";

@@ -434,31 +434,35 @@ Output is hex unless `-binary` is set, written to `-out` (default stdout).
 overwritten, and writing raw bytes to a terminal is refused (use `-out -`).";
 
 pub(crate) fn run(args: Args) {
-    let args = args.declare(&[
-        "-hash",
-        "-salt",
-        "-ikm",
-        "-ikmfile",
-        "-info",
-        "-password",
-        "-password-file",
-        "-iter",
-        "-n",
-        "-r",
-        "-p",
-        "-len",
-        "-variant",
-        "-t-cost",
-        "-m-cost",
-        "-mode",
-        "-prf",
-        "-ki",
-        "-kifile",
-        "-label",
-        "-context",
-        "-iv",
-        "-out",
-    ]);
+    let args = args.declare(
+        &[
+            "-hash",
+            "-salt",
+            "-ikm",
+            "-ikmfile",
+            "-info",
+            "-password",
+            "-password-file",
+            "-iter",
+            "-n",
+            "-r",
+            "-p",
+            "-len",
+            "-variant",
+            "-t-cost",
+            "-m-cost",
+            "-mode",
+            "-prf",
+            "-ki",
+            "-kifile",
+            "-label",
+            "-context",
+            "-iv",
+            "-out",
+        ],
+        &["-binary"],
+        USAGE,
+    );
     // First positional after `kdf` selects the algorithm subcommand.
     let pos = args.positionals();
     let sub = pos.first().copied().unwrap_or("");

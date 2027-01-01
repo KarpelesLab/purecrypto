@@ -6,6 +6,13 @@ one exists. Commands with optional `-in` and `-out` generally default to
 stdin and stdout. Some commands require explicit paths, as shown below.
 Flags accept one or two leading dashes (`-out` and `--out` are the same).
 
+Run `purecrypto --version` to check the installed version.
+`purecrypto help COMMAND` and `purecrypto COMMAND --help` print the
+command's options without opening inputs or generating keys. Unknown
+options and values attached to boolean flags are errors. A value can be
+given as `-out PATH` or `--out=PATH`. Use `--` before a positional
+filename that starts with a dash, as in `purecrypto hash sha256 -- -report`.
+
 ### Files and arguments
 
 - **New private key files** use mode 0600 on Unix and must not already

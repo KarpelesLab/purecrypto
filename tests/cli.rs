@@ -6340,6 +6340,64 @@ fn q_client_q_server_streams_datagrams_and_resumption() {
 }
 
 #[test]
+fn cli_rejects_unknown_options_and_reports_help_before_io() {
+    for args in [
+        &["hash", "sha256", "--binarry"][..],
+        &["hash", "sha256", "-binary=false"],
+        &["mac", "--export"],
+        &["ca", "init", "-unknown"],
+        &["s_client", "-connect", "127.0.0.1:0", "-insecur"],
+        &["q_server", "-unkn0wn"],
+        &["pkey", "-pubuot"],
+    ] {
+        let (out, err, ok) = run_capture(args, b"");
+        assert!(
+            !ok && out.is_empty()
+                && (err.contains("unknown option") || err.contains("takes no value")),
+            "{args:?}: {out} {err}"
+        );
+    }
+    for command in [
+        "hash",
+        "dgst",
+        "mac",
+        "kdf",
+        "enc",
+        "kem",
+        "kex",
+        "pkeyutl",
+        "crl",
+        "rand",
+        "genpkey",
+        "pkey",
+        "pkcs12",
+        "req",
+        "x509",
+        "ca",
+        "generate-ech",
+        "s_client",
+        "s_server",
+        "s_dtls_client",
+        "s_dtls_server",
+        "q_client",
+        "q_server",
+    ] {
+        let (help, err, ok) = run_capture(&[command, "--help"], b"");
+        assert!(
+            ok && help.contains("Options taking a value"),
+            "{command}: {help} {err}"
+        );
+        assert_eq!(run(&["help", command], b""), (help, true));
+    }
+    let (out, ok) = run(&["--version"], b"");
+    assert!(ok && out.trim() == concat!("purecrypto ", env!("CARGO_PKG_VERSION")));
+    let (_, err, ok) = run_capture(&["hash", "sha256", "--", "--binarry"], b"");
+    assert!(!ok && err.contains("cannot read"), "{err}");
+    let (_, err, ok) = run_capture(&["hash", "sha256", "-out", "--help", "--typo"], b"");
+    assert!(!ok && err.contains("--typo"), "{err}");
+}
+
+#[test]
 fn cli_subcommand_table_help() {
     // Every CLI subcommand should print a recognizable usage hint and exit
     // non-zero when invoked with no arguments — locking the public CLI

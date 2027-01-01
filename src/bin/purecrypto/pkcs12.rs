@@ -238,20 +238,20 @@ fn unpack(args: &Args) {
 }
 
 pub(crate) fn run(args: Args) {
-    let args = args.declare(&[
-        "-inkey",
-        "-in",
-        "-out",
-        "-passout",
-        "-certfile",
-        "-name",
-        "-passin",
-    ]);
+    let args = args.declare(
+        &[
+            "-inkey",
+            "-in",
+            "-out",
+            "-passout",
+            "-certfile",
+            "-name",
+            "-passin",
+        ],
+        &["-export", "-info", "-nocerts", "-nokeys"],
+        USAGE,
+    );
     crate::util::reject_extra_positionals(&args.positionals(), 0);
-    if args.flag("-h") || args.flag("--help") {
-        println!("{USAGE}");
-        return;
-    }
     if args.flag("-export") {
         export(&args);
     } else {

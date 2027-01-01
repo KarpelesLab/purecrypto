@@ -88,7 +88,11 @@ fn parse_pkcs8(pem: &str) -> Option<Key> {
 }
 
 pub(crate) fn run(args: Args) {
-    let args = args.declare(&["-in", "-out"]);
+    let args = args.declare(
+        &["-in", "-out"],
+        &["-pubout", "-text"],
+        "usage: purecrypto pkey -in FILE [-pubout | -text] [-out FILE]",
+    );
     crate::util::reject_extra_positionals(&args.positionals(), 0);
     let in_path = args.value("-in").or_else(|| args.value("--in"));
     // `-in` is private-key material: warn if the file is group/world-

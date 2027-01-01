@@ -274,7 +274,7 @@ pub(crate) fn run(args: Args) {
         "-subj",
         "-out",
         "-key",
-    ]);
+    ], &["-allow-cn-hostname", "-ca", "-ext", "-force", "-new", "-req", "-text", "-copy-csr-san", "-allow-csr-san"], "usage: purecrypto x509 -in FILE [-text] [-ext]\n       purecrypto x509 -new -key FILE -subj /CN=NAME [-san NAMES]\n       purecrypto x509 -req -in FILE -CA FILE -CAkey FILE [-san NAMES]");
     crate::util::reject_extra_positionals(&args.positionals(), 0);
     let is_ca = args.flag("--ca") || args.flag("-ca");
 

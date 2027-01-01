@@ -44,30 +44,31 @@ USAGE:
 
 COMMANDS:
     hash <alg> [file]    Hash a file or stdin (sha256, sha3-256, blake3, …)
-    mac                  Compute an HMAC tag
+    mac                  Compute a message authentication code (HMAC, CMAC, …)
     kdf <subcmd>         HKDF / PBKDF2 / scrypt / Argon2 key derivation
     enc                  AEAD encrypt/decrypt + AES-KW/KWP wrap/unwrap
     kem <subcmd>         ML-KEM keygen / encaps / decaps
     kex                  X25519 / X448 / ECDH key exchange (shared secret)
     pkeyutl <subcmd>     Generic asymmetric encrypt/decrypt/sign/verify
     rand <nbytes>        Emit cryptographically secure random bytes
-    genpkey              Generate an RSA or EC private key
+    genpkey              Generate an RSA, EC, EdDSA or post-quantum private key
     pkey                 Inspect or convert a private key
     pkcs12               Build or unpack a PKCS#12 (.p12) key + certificate archive
     req                  Create or inspect a PKCS#10 certificate request
     x509                 Inspect, self-sign, or CA-sign a certificate
     ca                   Manage a development CA on disk (init, issue, crl, ...)
     crl                  Inspect or verify a CRL (-text, -CAfile -verify, -is-revoked)
-    generate-ech         Generate an Encrypted Client Hello key and ECHConfig
-    s_client             Open a TLS 1.3 connection and report the result
-    s_server             Run a one-shot TLS 1.3 echo/-www server
-    s_dtls_client        Open a DTLS 1.2 connection over UDP
-    s_dtls_server        Run a one-shot DTLS 1.2 echo server over UDP
-    q_client             Open a QUIC v1 connection over UDP
-    q_server             Run a one-shot QUIC v1 echo/-www server over UDP
-    help                 Show this help
+    generate-ech         Generate an ECH key and ECHConfig (ech feature)
+    s_client             Open a TLS 1.2 or 1.3 connection and report the result
+    s_server             Run a TLS 1.2 or 1.3 echo/-www server
+    s_dtls_client        Open a DTLS 1.2 or 1.3 connection over UDP
+    s_dtls_server        Run a DTLS 1.2 or 1.3 echo server over UDP
+    q_client             Open a QUIC v1 or v2 connection over UDP
+    q_server             Run a one-shot QUIC v1 or v2 echo/-www server over UDP
+    version              Print the package version
+    help [command]       Show this help or the options for one command
 
-Run a command with no/invalid arguments to see its usage.";
+Use purecrypto <command> --help to see its options.";
 
 fn main() {
     // `std::env::args` panics on an argument that is not valid UTF-8; refuse
@@ -83,8 +84,13 @@ fn main() {
             })
         })
         .collect();
-    let cmd = argv.get(1).map(String::as_str);
-    let rest = Args::new(argv.get(2..).unwrap_or(&[]).to_vec());
+    let (cmd, rest) = match argv.get(1).map(String::as_str) {
+        Some("help") if argv.len() == 3 => {
+            (Some(argv[2].as_str()), Args::new(vec!["--help".into()]))
+        }
+        Some("help") if argv.len() > 3 => die("usage: purecrypto help [command]"),
+        cmd => (cmd, Args::new(argv.get(2..).unwrap_or(&[]).to_vec())),
+    };
 
     match cmd {
         Some("hash") | Some("dgst") => hash::run(rest),
@@ -109,7 +115,13 @@ fn main() {
         Some("s_dtls_server") => s_dtls_server::run(rest),
         Some("q_client") => q_client::run(rest),
         Some("q_server") => q_server::run(rest),
-        Some("help") | Some("-h") | Some("--help") | None => println!("{USAGE}"),
+        Some("version" | "--version" | "-V") => util::write_output(
+            None,
+            concat!("purecrypto ", env!("CARGO_PKG_VERSION"), "\n").as_bytes(),
+        ),
+        Some("help" | "-h" | "--help") | None => {
+            util::write_output(None, format!("{USAGE}\n").as_bytes())
+        }
         Some(other) => die(format!("unknown command '{other}' (try 'purecrypto help')")),
     }
 }

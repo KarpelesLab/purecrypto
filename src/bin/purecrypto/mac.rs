@@ -82,7 +82,7 @@ fn mac_tag(alg: &str, key: &[u8], msg: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub(crate) fn run(args: Args) {
-    let args = args.declare(&["-alg", "-key", "-keyfile", "-nonce", "-in", "-out"]);
+    let args = args.declare(&["-alg", "-key", "-keyfile", "-nonce", "-in", "-out"], &["-binary"], "usage: purecrypto mac -alg ALG -keyfile FILE [-nonce HEX] [-in FILE] [-out FILE] [-binary]");
     let alg = args
         .value("-alg")
         .or_else(|| args.value("--alg"))

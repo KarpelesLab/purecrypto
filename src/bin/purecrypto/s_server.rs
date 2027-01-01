@@ -74,7 +74,24 @@ pub(crate) fn run(args: Args) {
     value_flags.extend(crate::ech::SERVER_VALUE_FLAGS);
     value_flags.extend(tlsinfo::PSK_VALUE_FLAGS);
     value_flags.extend(crate::quic_cli::SERVER_VALUE_FLAGS);
-    let args = args.declare(&value_flags);
+    let mut switches = crate::net::PROTOCOL_FLAGS.to_vec();
+    switches.extend([
+        "-early_data",
+        "-enable_client_rpk",
+        "-enable_server_rpk",
+        "-key_update",
+        "-no_cookie",
+        "-no_ticket",
+        "-quiet",
+        "-www",
+        "-no_cert_comp",
+        "-psk_import",
+        "-early-data",
+        "-key-update",
+        "-retry",
+        "-switch-cid",
+    ]);
+    let args = args.declare(&value_flags, &switches, "usage: purecrypto s_server -accept [HOST:]PORT -cert FILE -key FILE [-www]\n       purecrypto q_server -accept [HOST:]PORT -cert FILE -key FILE -alpn ALPN");
     let Some(version) = net::tls_version(&args) else {
         crate::quic_cli::run_server(args);
         return;

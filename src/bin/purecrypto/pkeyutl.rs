@@ -662,7 +662,11 @@ fn report_verify(ok: bool) {
 }
 
 pub(crate) fn run(args: Args) {
-    let args = args.declare(&["-inkey", "-in", "-out", "-sigfile", "-pkeyopt", "-id"]);
+    let args = args.declare(
+        &["-inkey", "-in", "-out", "-sigfile", "-pkeyopt", "-id"],
+        &["-pubin"],
+        USAGE,
+    );
     let pos = args.positionals();
     let sub = pos.first().copied().unwrap_or("");
     reject_extra_positionals(&pos, 1);

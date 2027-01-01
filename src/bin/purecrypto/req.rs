@@ -26,7 +26,7 @@ pub(crate) fn run(args: Args) {
         "-template",
         "-template-file",
         "-out",
-    ]);
+    ], &["-verify", "-text"], "usage: purecrypto req -key FILE -subj /CN=NAME [-san NAMES] [-out FILE]\n       purecrypto req -in FILE [-text | -verify]");
     crate::util::reject_extra_positionals(&args.positionals(), 0);
     // Inspect mode: -in <csr>.
     if let Some(path) = args.value("-in").or_else(|| args.value("--in")) {

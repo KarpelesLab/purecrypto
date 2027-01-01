@@ -50,7 +50,11 @@ fn curve_from_arcs(arcs: &[u64]) -> Option<CurveId> {
 }
 
 pub(crate) fn run(args: Args) {
-    let args = args.declare(&["-alg", "-key", "-peer", "-out"]);
+    let args = args.declare(
+        &["-alg", "-key", "-peer", "-out"],
+        &[],
+        "usage: purecrypto kex -alg ALG -key FILE -peer FILE -out FILE",
+    );
     reject_extra_positionals(&args.positionals(), 0);
     let alg = args
         .value("-alg")

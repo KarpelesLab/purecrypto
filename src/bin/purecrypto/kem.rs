@@ -178,16 +178,20 @@ fn run_decaps(args: Args) {
 }
 
 pub(crate) fn run(args: Args) {
-    let args = args.declare(&[
-        "-alg",
-        "-out-secret",
-        "-out-public",
-        "-peer",
-        "-out-ct",
-        "-out-ss",
-        "-key",
-        "-ct",
-    ]);
+    let args = args.declare(
+        &[
+            "-alg",
+            "-out-secret",
+            "-out-public",
+            "-peer",
+            "-out-ct",
+            "-out-ss",
+            "-key",
+            "-ct",
+        ],
+        &[],
+        USAGE,
+    );
     let pos = args.positionals();
     let sub = pos.first().copied().unwrap_or("");
     reject_extra_positionals(&pos, 1);

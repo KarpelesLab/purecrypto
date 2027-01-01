@@ -1195,24 +1195,34 @@ NOTES:
 ";
 
 pub(crate) fn run(args: Args) {
-    let args = args.declare(&[
-        "-dir",
-        "-cn",
-        "-algorithm",
-        "-curve",
-        "-days",
-        "-pubkey",
-        "-in",
-        "-out",
-        "-sans",
-        "-addext",
-        "-san",
-        "-subj",
-        "-serial",
-        "-reason",
-        "-template",
-        "-template-file",
-    ]);
+    let args = args.declare(
+        &[
+            "-dir",
+            "-cn",
+            "-algorithm",
+            "-curve",
+            "-days",
+            "-pubkey",
+            "-in",
+            "-out",
+            "-sans",
+            "-addext",
+            "-san",
+            "-subj",
+            "-serial",
+            "-reason",
+            "-template",
+            "-template-file",
+        ],
+        &[
+            "-allow-cn-hostname",
+            "-ca",
+            "-force",
+            "-copy-csr-san",
+            "-allow-csr-san",
+        ],
+        USAGE,
+    );
     let positionals = args.positionals();
     let sub = positionals.first().copied().unwrap_or("");
     crate::util::reject_extra_positionals(&positionals, 1);
