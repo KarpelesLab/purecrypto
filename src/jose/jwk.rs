@@ -979,7 +979,7 @@ impl Jwk {
 
     // ----- export ---------------------------------------------------------
 
-    /// The key as a JSON object.
+    /// The key as a JSON object, private members included.
     pub fn to_object(&self) -> Object {
         let mut o = Object::new();
         let b64 = |v: &[u8]| Value::String(base64url::encode(v));
@@ -1035,39 +1035,51 @@ impl Jwk {
         o
     }
 
-    /// The key as compact JSON.
+    /// The key as compact JSON. For a private or symmetric key the text
+    /// holds the secret; wiping it is up to the caller (for example by
+    /// keeping it in a [`Zeroizing`]).
     pub fn to_json(&self) -> String {
-        self.to_object().to_json()
+        Zeroizing::new(self.to_object()).to_json()
     }
 
     /// The RFC 7638 SHA-256 thumbprint of the key.
     pub fn thumbprint_sha256(&self) -> [u8; 32] {
-        let mut o = Object::new();
-        let b64 = |v: &[u8]| Value::String(base64url::encode(v));
+        let mut hash = Sha256::new();
+        let mut sep = "{\"";
+        // The values are base64url text and registered names, which JSON
+        // writes without escapes. They are hashed piecewise: building the
+        // text would leave copies of an `oct` key's secret on the heap.
+        let mut member = |name: &str, value: &str| {
+            for part in [sep, name, "\":\"", value, "\""] {
+                hash.update(part.as_bytes());
+            }
+            sep = ",\"";
+        };
         // Required members in lexicographic order, no whitespace.
         match &self.key {
             JwkKey::Oct(k) => {
-                let _ = o.insert("k", b64(k));
-                let _ = o.insert_str("kty", "oct");
+                member("k", &Zeroizing::new(base64url::encode(k)));
+                member("kty", "oct");
             }
             JwkKey::Rsa { n, e, .. } => {
-                let _ = o.insert("e", b64(e));
-                let _ = o.insert_str("kty", "RSA");
-                let _ = o.insert("n", b64(n));
+                member("e", &base64url::encode(e));
+                member("kty", "RSA");
+                member("n", &base64url::encode(n));
             }
             JwkKey::Ec { crv, x, y, .. } => {
-                let _ = o.insert_str("crv", crv.name());
-                let _ = o.insert_str("kty", "EC");
-                let _ = o.insert("x", b64(x));
-                let _ = o.insert("y", b64(y));
+                member("crv", crv.name());
+                member("kty", "EC");
+                member("x", &base64url::encode(x));
+                member("y", &base64url::encode(y));
             }
             JwkKey::Okp { crv, x, .. } => {
-                let _ = o.insert_str("crv", crv.name());
-                let _ = o.insert_str("kty", "OKP");
-                let _ = o.insert("x", b64(x));
+                member("crv", crv.name());
+                member("kty", "OKP");
+                member("x", &base64url::encode(x));
             }
         }
-        Sha256::digest(o.to_json().as_bytes())
+        hash.update(b"}");
+        hash.finalize()
     }
 
     // ----- conversions to crate key types ---------------------------------
@@ -1364,9 +1376,10 @@ impl JwkSet {
         o
     }
 
-    /// The set as compact JSON.
+    /// The set as compact JSON. Like [`Jwk::to_json`], the text holds the
+    /// secrets of private and symmetric keys.
     pub fn to_json(&self) -> String {
-        self.to_object().to_json()
+        Zeroizing::new(self.to_object()).to_json()
     }
 }
 
@@ -1511,6 +1524,37 @@ mod tests {
             )
             .unwrap_err(),
             Error::InvalidKey
+        );
+    }
+
+    /// RFC 7638 thumbprints hash exactly the JSON text of the required
+    /// members, in lexicographic order, for every key type.
+    #[test]
+    fn thumbprint_matches_canonical_json() {
+        let digest = |text: &str| Sha256::digest(text.as_bytes());
+        let set = JwkSet::parse(RFC7517_A2).unwrap();
+        for key in set.keys() {
+            let o = key.to_object();
+            let m = |name: &str| String::from(o.require_str(name).unwrap());
+            let text = match key.key() {
+                JwkKey::Ec { .. } => alloc::format!(
+                    r#"{{"crv":"P-256","kty":"EC","x":"{}","y":"{}"}}"#,
+                    m("x"),
+                    m("y")
+                ),
+                _ => alloc::format!(r#"{{"e":"AQAB","kty":"RSA","n":"{}"}}"#, m("n")),
+            };
+            assert_eq!(key.thumbprint_sha256(), digest(&text));
+        }
+        let oct = &JwkSet::parse(RFC7517_A3).unwrap().keys()[0].clone();
+        assert_eq!(
+            oct.thumbprint_sha256(),
+            digest(r#"{"k":"GawgguFyGrWKav7AX4VKUg","kty":"oct"}"#)
+        );
+        // RFC 7638 §3.1's example is the RSA key of RFC 7517 A.1.
+        assert_eq!(
+            base64url::encode(&set.keys()[1].thumbprint_sha256()),
+            "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs"
         );
     }
 

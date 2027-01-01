@@ -20,12 +20,14 @@
 //! [`Value`] and [`Object`] implement [`Zeroize`], the parser's scratch
 //! buffers are wiped when parsing fails part-way, and every string is
 //! decoded into a buffer of its final size so no copy is left behind by
-//! reallocation.
+//! reallocation. For the same reason the serializer measures its output
+//! before it allocates.
 
 use super::Error;
 use crate::zeroize::{Zeroize, Zeroizing};
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::{self, Write};
 
 /// Maximum nesting depth of arrays/objects the parser accepts.
 pub const MAX_DEPTH: usize = 32;
@@ -158,11 +160,10 @@ impl Object {
         self.0.is_empty()
     }
 
-    /// Serializes the object as compact JSON.
+    /// Serializes the object as compact JSON, into a single allocation of
+    /// the exact size.
     pub fn to_json(&self) -> String {
-        let mut out = String::new();
-        write_object(self, &mut out);
-        out
+        serialize(|out| write_object(self, out))
     }
 }
 
@@ -211,11 +212,10 @@ impl Value {
         }
     }
 
-    /// Serializes the value as compact JSON.
+    /// Serializes the value as compact JSON, into a single allocation of
+    /// the exact size.
     pub fn to_json(&self) -> String {
-        let mut out = String::new();
-        write_value(self, &mut out);
-        out
+        serialize(|out| write_value(self, out))
     }
 }
 
@@ -523,55 +523,83 @@ impl Parser<'_> {
     }
 }
 
-fn write_string(s: &str, out: &mut String) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&alloc::format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
+/// A sink that only counts the bytes written to it.
+struct Counter(usize);
+
+impl Write for Counter {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0 += s.len();
+        Ok(())
     }
-    out.push('"');
 }
 
-fn write_object(obj: &Object, out: &mut String) {
-    out.push('{');
+/// Runs `write` twice: into a [`Counter`], then into a string of exactly
+/// that capacity. A string grown by pushes would leave partial copies of
+/// the text, which may hold private key members, in freed buffers.
+fn serialize(write: impl Fn(&mut dyn Write) -> fmt::Result) -> String {
+    // Neither sink ever reports an error.
+    let mut len = Counter(0);
+    let _ = write(&mut len);
+    let mut out = String::with_capacity(len.0);
+    let _ = write(&mut out);
+    out
+}
+
+fn write_string(s: &str, out: &mut dyn Write) -> fmt::Result {
+    out.write_char('"')?;
+    // Everything that needs an escape is a single ASCII byte, so the text
+    // between two of them is copied as is.
+    let mut start = 0;
+    for (i, b) in s.bytes().enumerate() {
+        if b >= 0x20 && b != b'"' && b != b'\\' {
+            continue;
+        }
+        out.write_str(&s[start..i])?;
+        start = i + 1;
+        match b {
+            b'"' => out.write_str("\\\"")?,
+            b'\\' => out.write_str("\\\\")?,
+            b'\n' => out.write_str("\\n")?,
+            b'\r' => out.write_str("\\r")?,
+            b'\t' => out.write_str("\\t")?,
+            0x08 => out.write_str("\\b")?,
+            0x0c => out.write_str("\\f")?,
+            _ => write!(out, "\\u{b:04x}")?,
+        }
+    }
+    out.write_str(&s[start..])?;
+    out.write_char('"')
+}
+
+fn write_object(obj: &Object, out: &mut dyn Write) -> fmt::Result {
+    out.write_char('{')?;
     for (i, (k, v)) in obj.0.iter().enumerate() {
         if i > 0 {
-            out.push(',');
+            out.write_char(',')?;
         }
-        write_string(k, out);
-        out.push(':');
-        write_value(v, out);
+        write_string(k, out)?;
+        out.write_char(':')?;
+        write_value(v, out)?;
     }
-    out.push('}');
+    out.write_char('}')
 }
 
-fn write_value(v: &Value, out: &mut String) {
+fn write_value(v: &Value, out: &mut dyn Write) -> fmt::Result {
     match v {
-        Value::Null => out.push_str("null"),
-        Value::Bool(true) => out.push_str("true"),
-        Value::Bool(false) => out.push_str("false"),
-        Value::Number(n) => out.push_str(&n.0),
+        Value::Null => out.write_str("null"),
+        Value::Bool(true) => out.write_str("true"),
+        Value::Bool(false) => out.write_str("false"),
+        Value::Number(n) => out.write_str(&n.0),
         Value::String(s) => write_string(s, out),
         Value::Array(a) => {
-            out.push('[');
+            out.write_char('[')?;
             for (i, v) in a.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.write_char(',')?;
                 }
-                write_value(v, out);
+                write_value(v, out)?;
             }
-            out.push(']');
+            out.write_char(']')
         }
         Value::Object(o) => write_object(o, out),
     }
@@ -743,6 +771,23 @@ mod tests {
             r#"{"alg":"HS256","kid":"a\"b\n","n":7,"arr":[null,false]}"#
         );
         assert_eq!(parse_object(&text).unwrap(), o);
+    }
+
+    /// The output is measured before it is allocated, escapes included, so
+    /// that no reallocation leaves a partial copy of a secret behind.
+    #[test]
+    fn serializes_without_reallocation() {
+        let mut o = Object::new();
+        let odd = "é\u{1}\"\\\n\r\t\u{8}\u{c}\u{1f}😀";
+        o.insert_str(odd, &odd.repeat(50)).unwrap();
+        o.insert_str("d", &"x".repeat(100)).unwrap();
+        let text = o.to_json();
+        assert_eq!(text.capacity(), text.len());
+        assert!(text.starts_with(r#"{"é\u0001\"\\\n\r\t\b\f\u001f😀":"#));
+        assert_eq!(parse_object(&text).unwrap(), o);
+        let value = Value::Object(o);
+        assert_eq!(value.to_json(), text);
+        assert_eq!(value.to_json().capacity(), text.len());
     }
 
     #[test]
