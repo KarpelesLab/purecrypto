@@ -113,6 +113,25 @@ check('ML-DSA re-sign changes the signature (hedged)', sigBefore && sigAfter && 
 check('tools section present', !!$('#tools') && doc.querySelectorAll('#tools .tab').length >= 4);
 check('hash tool shows a digest', /[0-9a-f]{32}/.test($('#tools .digest')?.textContent || ''));
 
+const tabStops = () => doc.querySelectorAll('#tools [role=tab][tabindex="0"]');
+const panel = $('#tool-panel');
+async function tabKey(key) {
+  doc.activeElement.dispatchEvent(new window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+  await sleep(0);
+  return doc.activeElement.id;
+}
+$('#tool-tab-hash').focus();
+check('tools panel is labelled by the active tab', tabStops().length === 1
+  && panel.getAttribute('aria-labelledby') === tabStops()[0].id && tabStops()[0].getAttribute('aria-controls') === panel.id);
+check('arrow keys wrap and Home/End move focus', await tabKey('ArrowLeft') === 'tool-tab-cert'
+  && await tabKey('ArrowRight') === 'tool-tab-hash' && await tabKey('End') === 'tool-tab-cert'
+  && await tabKey('Home') === 'tool-tab-hash' && await tabKey('ArrowRight') === 'tool-tab-file');
+check('moving focus preserves the current tool', !!$('#hash-input') && !$('#file-algorithms')
+  && tabStops().length === 1 && tabStops()[0] === doc.activeElement);
+panel.focus();
+await sleep(0);
+check('returning to the tab list starts at the selected tab', tabStops()[0].id === 'tool-tab-hash');
+
 async function setValue(id, value) {
   const control = $('#' + id);
   control.value = value;

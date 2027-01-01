@@ -145,7 +145,7 @@ const pct = computed(() => Math.round(progress.value * 100));
     </label>
 
     <div v-if="file" class="filebar mono">
-      <span class="fn">{{ file.name }}</span>
+      <bdi class="fn">{{ file.name }}</bdi>
       <span class="fs">{{ fmtSize(file.size) }}</span>
       <button v-if="busy" class="mini" @click="cancel">Cancel</button>
       <span v-if="stats" class="fr">{{ stats.ms.toFixed(0) }} ms · {{ stats.mbps.toFixed(0) }} MB/s</span>
@@ -241,6 +241,7 @@ const pct = computed(() => Math.round(progress.value * 100));
 }
 .filebar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 14px;
   font-size: 0.8rem;
@@ -251,9 +252,8 @@ const pct = computed(() => Math.round(progress.value * 100));
 }
 .fn {
   color: var(--paper);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 .fs {
   color: var(--muted);
@@ -340,9 +340,6 @@ const pct = computed(() => Math.round(progress.value * 100));
 @media (max-width: 620px) {
   .controls {
     grid-template-columns: 1fr;
-  }
-  .filebar {
-    flex-wrap: wrap;
   }
   .row {
     grid-template-columns: 1fr auto;

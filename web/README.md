@@ -6,6 +6,10 @@ compiled to `wasm32-unknown-unknown`; there are no JavaScript crypto shims.
 
 Deployed to GitHub Pages by [`.github/workflows/pages.yml`](../.github/workflows/pages.yml).
 
+Use the left and right arrow keys, Home or End to move between tool tabs.
+Enter or Space opens the focused tool. Moving focus alone preserves the
+current results. Save generated keys before opening another tool.
+
 ## How it works
 
 - The crate is built as a wasm `cdylib` with the `ffi` feature. It exports the

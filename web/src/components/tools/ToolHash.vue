@@ -147,6 +147,8 @@ const { copied, copyError, copy } = useClipboard(shown);
 .meta {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  white-space: nowrap;
   gap: 14px;
   font-size: 0.74rem;
   color: var(--muted);

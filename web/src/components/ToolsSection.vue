@@ -15,6 +15,30 @@ const tabs = [
   { id: 'cert', label: 'X.509 analyzer', desc: 'Inspect any certificate in detail.', comp: ToolCert },
 ];
 const active = ref('hash');
+const focused = ref(active.value);
+
+// Manual activation keeps files and generated keys intact while exploring
+// the tab names. Enter and Space activate the focused native button.
+function moveFocus(event, index) {
+  if (event.altKey || event.ctrlKey || event.metaKey) return;
+  let next;
+  switch (event.key) {
+    case 'ArrowLeft': next = (index + tabs.length - 1) % tabs.length; break;
+    case 'ArrowRight': next = (index + 1) % tabs.length; break;
+    case 'Home': next = 0; break;
+    case 'End': next = tabs.length - 1; break;
+    default: return;
+  }
+  event.preventDefault();
+  document.getElementById('tool-tab-' + tabs[next].id).focus();
+}
+function activate(id) {
+  active.value = id;
+  focused.value = id;
+}
+function leaveTabs(event) {
+  if (!event.currentTarget.contains(event.relatedTarget)) focused.value = active.value;
+}
 </script>
 
 <template>
@@ -30,22 +54,28 @@ const active = ref('hash');
         </p>
       </div>
 
-      <div class="tabs" role="tablist">
+      <div class="tabs" role="tablist" aria-label="Cryptography tools" @focusout="leaveTabs">
         <button
-          v-for="t in tabs"
+          v-for="(t, index) in tabs"
           :key="t.id"
+          :id="'tool-tab-' + t.id"
           class="tab"
           :class="{ on: active === t.id }"
           role="tab"
+          aria-controls="tool-panel"
+          :tabindex="focused === t.id ? 0 : -1"
           :aria-selected="active === t.id"
-          @click="active = t.id"
+          @focus="focused = t.id"
+          @keydown="moveFocus($event, index)"
+          @click="activate(t.id)"
         >
           <span class="tl">{{ t.label }}</span>
           <span class="td">{{ t.desc }}</span>
         </button>
       </div>
 
-      <div class="panel toolwrap">
+      <div class="panel toolwrap" id="tool-panel" role="tabpanel"
+        :aria-labelledby="'tool-tab-' + active" tabindex="0">
         <div v-if="state.status === 'error'" class="notice err" role="alert">
           The WebAssembly module failed to load, so the tools are unavailable.
           <button class="btn" @click="initCrypto">Retry</button>

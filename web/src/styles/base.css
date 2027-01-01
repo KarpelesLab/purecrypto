@@ -165,7 +165,8 @@ a {
   border-color: transparent;
   filter: brightness(1.06);
 }
-.btn:focus-visible,
+button:focus-visible,
+[role='tabpanel']:focus-visible,
 a:focus-visible,
 input:focus-visible,
 select:focus-visible {
