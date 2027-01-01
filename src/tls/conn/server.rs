@@ -3833,9 +3833,7 @@ impl<R: RngCore> ServerConnection<R> {
         }
         // Bound to this listener's client-auth trust configuration, so the
         // ticket can only be resumed by a listener with the same roots.
-        let key = crate::zeroize::Zeroizing::new(
-            self.ticket_seal_key().ok_or(Error::InappropriateState)?,
-        );
+        let key = self.ticket_seal_key().ok_or(Error::InappropriateState)?;
         // We never issue a ticket we cannot expire (see `ticket_now`).
         let Some(creation) = self.ticket_now() else {
             self.pending_nst = false;
@@ -4328,7 +4326,7 @@ impl<R: RngCore> ServerConnection<R> {
     /// [`QuicHooks::session_context`] — the QUIC version of the connection
     /// (RFC 9369 §5) — so a ticket from a connection of one version does
     /// not open on one of another.
-    fn ticket_seal_key(&self) -> Option<[u8; 32]> {
+    fn ticket_seal_key(&self) -> Option<crate::zeroize::Zeroizing<[u8; 32]>> {
         let key = self.config.ticket_key.as_ref()?;
         let mut mac = Hmac::<Sha256>::new(key);
         mac.update(b"purecrypto tls13 ticket client-auth binding v1");
@@ -4365,9 +4363,10 @@ impl<R: RngCore> ServerConnection<R> {
             mac.update(&(ctx.len() as u32).to_be_bytes());
             mac.update(&ctx);
         }
-        let out = mac.finalize();
-        let mut bound = [0u8; 32];
+        let mut out = mac.finalize();
+        let mut bound = crate::zeroize::Zeroizing::new([0u8; 32]);
         bound.copy_from_slice(out.as_ref());
+        super::wipe(out.as_mut());
         Some(bound)
     }
 
@@ -4446,9 +4445,7 @@ impl<R: RngCore> ServerConnection<R> {
         // handshake). The derived key is wiped on every exit path
         // (including the `?`s below).
         let tickets = match (self.ticket_clock(), self.ticket_seal_key()) {
-            (Some((now, live)), Some(key)) => {
-                Some((now, live, crate::zeroize::Zeroizing::new(key)))
-            }
+            (Some((now, live)), Some(key)) => Some((now, live, key)),
             _ => None,
         };
         let external_psks: &[ExternalPsk] =
@@ -6624,7 +6621,7 @@ mod tests {
 
         // Same trust roots (so the same sealing key), key no longer listed.
         let delisted = ticket_engine(base());
-        assert_eq!(delisted.ticket_seal_key(), Some(seal));
+        assert_eq!(delisted.ticket_seal_key().as_deref(), Some(&*seal));
         assert!(
             delisted.try_accept_psk(&ch, &raw, &[]).unwrap().is_none(),
             "a raw key removed from the allowlist must not be resumed"
@@ -6817,7 +6814,7 @@ mod tests {
             if let Some(store) = store {
                 cfg = cfg.with_crls(store);
             }
-            ServerConnection::new(cfg, HmacDrbg::<Sha256>::new(b"crl-bind-s", b"n", &[]))
+            *ServerConnection::new(cfg, HmacDrbg::<Sha256>::new(b"crl-bind-s", b"n", &[]))
                 .ticket_seal_key()
                 .unwrap()
         };

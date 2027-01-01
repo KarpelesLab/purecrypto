@@ -135,6 +135,11 @@ impl Drop for ConnectionCore {
     fn drop(&mut self) {
         super::wipe(&mut self.app_in);
         super::wipe(&mut self.early_in);
+        // `next_message` wipes every record it decrypts in `inbuf`, so what
+        // is left there is unprocessed input; `hs_pending` can hold part of
+        // a decrypted handshake message.
+        super::wipe(&mut self.inbuf);
+        super::wipe(&mut self.hs_pending);
     }
 }
 
@@ -312,6 +317,7 @@ impl ConnectionCore {
     pub(crate) fn discard_input(&mut self) {
         self.inbuf.clear();
         self.in_off = 0;
+        super::wipe(&mut self.hs_pending);
         self.hs_pending.clear();
     }
 
@@ -636,6 +642,13 @@ impl ConnectionCore {
             // borrowed mutably alongside `self`; nothing below reads it.
             let mut inbuf = core::mem::take(&mut self.inbuf);
             let r = self.process_record(content_type, &mut inbuf[frag_start..frag_end]);
+            // `process_record` copied out whatever it kept. The plaintext
+            // left behind would otherwise outlive the application's own copy
+            // in this buffer (and in the heap once it is freed). This runs
+            // for every record, so at `memset` speed.
+            if content_type == ContentType::ApplicationData {
+                crate::zeroize::zero_bulk(&mut inbuf[frag_start..frag_end]);
+            }
             self.inbuf = inbuf;
             if self.in_off == self.inbuf.len() {
                 self.inbuf.clear();
@@ -1174,6 +1187,42 @@ mod tests {
         core.read_tls(&peer.encrypt(ContentType::Handshake, first).unwrap());
         core.read_tls(&peer.encrypt(ContentType::Handshake, rest).unwrap());
         assert!(matches!(core.next_message(), Ok(Some(Incoming::Handshake(m))) if m == msg));
+    }
+
+    /// Records are decrypted in place in `inbuf`; once one has been
+    /// processed its plaintext is gone from there, and the records behind it
+    /// are untouched.
+    #[test]
+    fn decrypted_records_are_wiped_from_the_input_buffer() {
+        use crate::tls::crypto::{AeadAlg, HashAlg, RecordCrypter, Secret};
+
+        let secret = Secret::new(&[0x33u8; 32]);
+        let crypter = || RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, 16, &secret);
+        let mut peer = crypter();
+        let mut core = ConnectionCore::new();
+        core.set_read(crypter()).unwrap();
+        core.set_app_data_allowed(true);
+        let first = peer
+            .encrypt(ContentType::ApplicationData, b"first secret")
+            .unwrap();
+        let second = peer
+            .encrypt(ContentType::ApplicationData, b"second secret")
+            .unwrap();
+        core.read_tls(&first);
+        core.read_tls(&second);
+
+        assert!(matches!(
+            core.next_message(),
+            Ok(Some(Incoming::ApplicationData(12)))
+        ));
+        assert_eq!(core.in_off, first.len());
+        assert!(core.inbuf[5..first.len()].iter().all(|&b| b == 0));
+        assert_eq!(core.inbuf[first.len()..], second[..]);
+        assert!(matches!(
+            core.next_message(),
+            Ok(Some(Incoming::ApplicationData(13)))
+        ));
+        assert_eq!(core.take_received(), b"first secretsecond secret");
     }
 
     /// Finding: the write side silently dropped records once the per-key

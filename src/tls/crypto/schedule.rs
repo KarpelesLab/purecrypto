@@ -72,9 +72,25 @@ impl Secret {
         }
     }
 
+    /// An all-zero secret of `len` (≤ [`MAX_SECRET`]) bytes. The derivations
+    /// below expand straight into one through [`Self::as_mut_slice`], so the
+    /// result never sits in a scratch array that nothing wipes.
+    fn zeroed(len: usize) -> Self {
+        debug_assert!(len <= MAX_SECRET);
+        Secret {
+            buf: [0u8; MAX_SECRET],
+            len: len as u8,
+        }
+    }
+
     /// The secret as a byte slice.
     pub(crate) fn as_slice(&self) -> &[u8] {
         &self.buf[..self.len as usize]
+    }
+
+    /// The secret as a mutable byte slice, for a derivation to fill.
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.buf[..self.len as usize]
     }
 }
 
@@ -180,6 +196,8 @@ fn expand_label<D: Digest>(
     let n = core::cmp::min(secret.len(), prk_buf.len());
     prk_buf[..n].copy_from_slice(&secret[..n]);
     hkdf_expand::<D>(&prk, &info, out);
+    // The PRK is a copy of the caller's secret.
+    crate::tls::conn::wipe(prk.as_mut());
 }
 
 /// Runtime HKDF-Expand-Label dispatched on the negotiated hash, under the
@@ -218,17 +236,29 @@ pub(crate) fn derive_secret_with(
     label: &[u8],
     transcript_hash: &[u8],
 ) -> Secret {
-    let mut out = [0u8; MAX_SECRET];
-    let n = alg.output_len();
-    expand_label_dyn_with(prefix, alg, secret, label, transcript_hash, &mut out[..n]);
-    Secret::new(&out[..n])
+    let mut out = Secret::zeroed(alg.output_len());
+    expand_label_dyn_with(
+        prefix,
+        alg,
+        secret,
+        label,
+        transcript_hash,
+        out.as_mut_slice(),
+    );
+    out
 }
 
 /// `HKDF-Extract(salt, ikm)` dispatched on the negotiated hash.
 pub(crate) fn extract(alg: HashAlg, salt: &[u8], ikm: &[u8]) -> Secret {
+    fn run<D: Digest>(salt: &[u8], ikm: &[u8]) -> Secret {
+        let mut prk = hkdf_extract::<D>(salt, ikm);
+        let secret = Secret::new(prk.as_ref());
+        crate::tls::conn::wipe(prk.as_mut());
+        secret
+    }
     match alg {
-        HashAlg::Sha256 => Secret::new(hkdf_extract::<Sha256>(salt, ikm).as_ref()),
-        HashAlg::Sha384 => Secret::new(hkdf_extract::<Sha384>(salt, ikm).as_ref()),
+        HashAlg::Sha256 => run::<Sha256>(salt, ikm),
+        HashAlg::Sha384 => run::<Sha384>(salt, ikm),
     }
 }
 
@@ -543,22 +573,21 @@ pub(crate) fn tls_exporter_with(
     }
     let empty_hash = alg.hash(&[]);
     // Secret_export = HKDF-Expand-Label(EMS, label, Hash(""), Hash.length)
-    let mut export = [0u8; MAX_SECRET];
-    let n = alg.output_len();
+    let mut export = Secret::zeroed(alg.output_len());
     expand_label_dyn_with(
         prefix,
         alg,
         exporter_master_secret.as_slice(),
         label,
         empty_hash.as_slice(),
-        &mut export[..n],
+        export.as_mut_slice(),
     );
     // Output = HKDF-Expand-Label(Secret_export, "exporter", Hash(context), L)
     let ctx_hash = alg.hash(context);
     expand_label_dyn_with(
         prefix,
         alg,
-        &export[..n],
+        export.as_slice(),
         b"exporter",
         ctx_hash.as_slice(),
         out,
@@ -575,17 +604,16 @@ pub(crate) fn next_traffic_secret(alg: HashAlg, prev: &Secret) -> Secret {
 
 /// [`next_traffic_secret`] with an explicit label prefix.
 pub(crate) fn next_traffic_secret_with(prefix: LabelPrefix, alg: HashAlg, prev: &Secret) -> Secret {
-    let mut next = [0u8; MAX_SECRET];
-    let n = alg.output_len();
+    let mut next = Secret::zeroed(alg.output_len());
     expand_label_dyn_with(
         prefix,
         alg,
         prev.as_slice(),
         b"traffic upd",
         &[],
-        &mut next[..n],
+        next.as_mut_slice(),
     );
-    Secret::new(&next[..n])
+    next
 }
 
 /// Derives the AEAD write key and IV from a traffic secret (RFC 8446 §7.3).
@@ -612,17 +640,16 @@ pub(crate) fn traffic_key_iv_with(
 
 /// The `finished_key` for a traffic secret (RFC 8446 §4.4.4).
 pub(crate) fn finished_key_with(prefix: LabelPrefix, alg: HashAlg, secret: &Secret) -> Secret {
-    let mut out = [0u8; MAX_SECRET];
-    let n = alg.output_len();
+    let mut out = Secret::zeroed(alg.output_len());
     expand_label_dyn_with(
         prefix,
         alg,
         secret.as_slice(),
         b"finished",
         &[],
-        &mut out[..n],
+        out.as_mut_slice(),
     );
-    Secret::new(&out[..n])
+    out
 }
 
 /// The Finished message `verify_data`:
