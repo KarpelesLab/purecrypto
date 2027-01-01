@@ -284,7 +284,6 @@ fn argon2_impl(
     }
     let q = m_prime / p;
     let seg_len = q / 4;
-    let seg_bytes = seg_len * BLOCK;
 
     // --- Allocate the memory matrix: m' 1024-byte blocks ---
     // Guard the matrix size: on 32-bit targets m' · 1024 can wrap usize for
@@ -300,6 +299,8 @@ fn argon2_impl(
     // process (which `vec![0; n]` does). This happens before H0 is computed,
     // so the error path has no password-derived state to wipe.
     let mem_len = m_prime.checked_mul(BLOCK).ok_or(Error::InvalidParam)?;
+    // m' = 4 · p · seg_len, so this cannot overflow once `mem_len` has not.
+    let seg_bytes = seg_len * BLOCK;
     let mut mem = try_zeroed_vec(mem_len.checked_add(64).ok_or(Error::InvalidParam)?)?;
 
     // --- H0 = BLAKE2b(p ‖ T ‖ m ‖ t ‖ v ‖ y ‖ |P| ‖ P ‖ |S| ‖ S ‖ |K| ‖ K ‖ |X| ‖ X) ---
@@ -1480,13 +1481,22 @@ mod tests {
     #[cfg(target_pointer_width = "32")]
     #[test]
     fn oversized_matrix_is_an_error_on_32_bit() {
-        let params = Argon2Params {
+        let mut params = Argon2Params {
             m_cost_kib: 3 << 20, // 3 GiB
             parallelism: 1,
             ..Argon2Params::recommended()
         };
         let mut out = [0u8; 32];
         assert!(argon2(&params, b"password", b"saltsalt", &[], &[], &mut out).is_err());
+        // From 2^24 KiB per lane on, a single segment's byte length overflows
+        // `usize` as well; that must not panic under overflow checks.
+        for m_cost_kib in [1 << 24, u32::MAX] {
+            params.m_cost_kib = m_cost_kib;
+            assert_eq!(
+                argon2(&params, b"password", b"saltsalt", &[], &[], &mut out),
+                Err(Error::InvalidParam)
+            );
+        }
     }
 
     /// Common RFC 9106 §5 test-vector parameters.
