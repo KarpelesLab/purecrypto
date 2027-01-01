@@ -163,11 +163,18 @@ check('multi-hash reports initialization failures', invalid);
 
 // Key generation across algorithms.
 for (const [kind, param] of [['ed25519', 0], ['ecdsa', 1], ['mldsa', 2], ['slhdsa', 1], ['sm2', 0]]) {
-  const k = pc.generateKey(kind, param);
-  const priv = k.privatePem(), pub = k.publicPem();
+  const { priv, pub } = pc.generatePem(kind, param);
   check(`${kind} keygen -> PEM`, /-----BEGIN .*PRIVATE KEY-----/.test(priv) && /-----BEGIN PUBLIC KEY-----/.test(pub));
-  k.free();
 }
+
+// Exercise a second instance with the compiled module a worker receives.
+const workerPc = await import('../src/lib/purecrypto.js?worker');
+await workerPc.load(structuredClone(pc.compiledModule));
+const generated = workerPc.generatePem('ecdsa', 1, { cn: 'worker.example', sans: ['::1'] });
+const request = pc.inspectCsr(generated.csr);
+check('worker reuses compiled wasm and the generated CSR matches its private key', downloads === 2
+  && request.cn === 'worker.example'
+  && eq(request.spki, createPublicKey(generated.priv).export({ type: 'spki', format: 'der' })));
 
 // CSR generation for ed25519 / ec, and a load-your-own-key round-trip.
 for (const [kind, param, csr] of [['ed25519', 0, 'ed25519'], ['ecdsa', 2, 'ec']]) {

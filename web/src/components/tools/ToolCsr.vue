@@ -1,6 +1,7 @@
 <script setup>
-import { ref, computed, nextTick, onBeforeUnmount } from 'vue';
+import { ref, computed, watch, onBeforeUnmount } from 'vue';
 import { state, pc } from '../../store.js';
+import { useKeyGeneration } from '../../lib/useKeyGeneration.js';
 import OutputBlock from '../ui/OutputBlock.vue';
 
 const inspecting = ref(false);
@@ -36,9 +37,9 @@ const sansRaw = ref('example.com, www.example.com');
 
 // generate mode
 const GEN = [
-  { kind: 'ed25519', csr: 'ed25519', name: 'Ed25519', params: null },
-  { kind: 'ecdsa', csr: 'ec', name: 'ECDSA', params: [[1, 'P-256'], [2, 'P-384'], [3, 'P-521']] },
-  { kind: 'rsa', csr: 'rsa', name: 'RSA', params: [[2048, '2048-bit'], [3072, '3072-bit'], [4096, '4096-bit']], slow: true },
+  { kind: 'ed25519', name: 'Ed25519', params: null },
+  { kind: 'ecdsa', name: 'ECDSA', params: [[1, 'P-256'], [2, 'P-384'], [3, 'P-521']] },
+  { kind: 'rsa', name: 'RSA', params: [[2048, '2048-bit'], [3072, '3072-bit'], [4096, '4096-bit']], slow: true },
 ];
 const genKind = ref('ed25519');
 const genParam = ref(0);
@@ -52,7 +53,8 @@ function pickGen(g) {
 const provType = ref('ec'); // ec | ed25519 | rsa
 const provPem = ref('');
 
-const busy = ref(false);
+const { generate, busy, cancel } = useKeyGeneration();
+watch([inspecting, source, genKind, genParam, cn, sansRaw], cancel);
 const error = ref('');
 const out = ref(null); // { csr, priv? }
 
@@ -66,36 +68,28 @@ async function build() {
     error.value = 'Enter a subject common name (CN).';
     return;
   }
-  busy.value = true;
-  await nextTick();
-  await new Promise((r) => setTimeout(r, 20));
-  let key = null;
+  const request = { cn: cn.value.trim(), sans: sans() };
   try {
-    let csrType, handle, priv;
     if (source.value === 'generate') {
-      const k = pc.generateKey(genKind.value, genParam.value);
-      key = k;
-      csrType = genCur.value.csr;
-      handle = k.handle;
-      priv = k.privatePem();
+      const result = await generate(genKind.value, genParam.value, request);
+      if (result) out.value = { ...pc.inspectCsr(result.csr), priv: result.priv };
     } else {
       if (!/-----BEGIN/.test(provPem.value)) {
         error.value = 'Paste a PEM private key (-----BEGIN … PRIVATE KEY-----).';
         return;
       }
-      key = pc.loadPrivatePem(provType.value, provPem.value.trim());
-      csrType = provType.value;
-      handle = key.handle;
+      const key = pc.loadPrivatePem(provType.value, provPem.value.trim());
+      try {
+        const csr = pc.csrPem(provType.value, key.handle, request.cn, request.sans);
+        out.value = pc.inspectCsr(csr);
+      } finally {
+        key.free();
+      }
     }
-    const csr = pc.csrPem(csrType, handle, cn.value.trim(), sans());
-    out.value = { ...pc.inspectCsr(csr), priv };
   } catch (e) {
     error.value = e.status === -3
       ? 'Check the key encoding, IP addresses and name prefixes.'
       : String(e.message || e);
-  } finally {
-    if (key) key.free();
-    busy.value = false;
   }
 }
 const result = computed(() => inspecting.value ? checked.value : out.value);
@@ -154,12 +148,12 @@ const spkiUrl = computed(() => result.value ? 'data:application/octet-stream;bas
           </button>
         </div>
         <div v-if="genCur.params" class="ctl">
-          <label>Parameters</label>
-          <select v-model.number="genParam">
+          <label for="csr-key-param">Parameters</label>
+          <select id="csr-key-param" v-model.number="genParam">
             <option v-for="p in genCur.params" :key="p[0]" :value="p[0]">{{ p[1] }}</option>
           </select>
         </div>
-        <p v-if="genCur.slow" class="note mono">RSA keygen runs on the main thread and can take a few seconds.</p>
+        <p v-if="genCur.slow" class="note mono">RSA key generation can take several seconds.</p>
       </div>
 
       <div v-else class="keybox">
@@ -179,6 +173,8 @@ const spkiUrl = computed(() => result.value ? 'data:application/octet-stream;bas
         <span v-if="busy" class="spinner"></span>
         {{ busy ? 'Building…' : 'Create CSR' }}
       </button>
+
+      <button v-if="busy" class="btn cancel" @click="cancel">Cancel</button>
 
       <p v-if="error" role="alert" class="err mono">{{ error }}{{ out ? ' The previous result is shown below.' : '' }}</p>
     </template>

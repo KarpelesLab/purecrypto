@@ -42,6 +42,15 @@ without rereading the file. **Save JSON** exports the filename, size in bytes
 and a list of algorithms, digest lengths in bits and lowercase hex values.
 Processing and export happen locally in the browser.
 
+## Generate a keypair
+
+Choose an algorithm and its parameters, then select **Generate keypair**.
+Save the PEM files before clearing the results or leaving the tool.
+In browsers with Web Workers, RSA key generation runs in a separate
+worker that reuses the compiled WebAssembly module. **Cancel**, changing
+parameters or leaving the tool stops the worker. This also applies when
+generating an RSA key for a certificate request.
+
 ## Create or verify a certificate request
 
 The CSR tab accepts DNS names, IPv4 and IPv6 literals, `email:` addresses and

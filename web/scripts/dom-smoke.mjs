@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const dist = path.join(here, '..', 'dist');
-const jsFile = readdirSync(path.join(dist, 'assets')).find((f) => f.endsWith('.js'));
+const jsFile = readdirSync(path.join(dist, 'assets')).find((f) => /^index-.*\.js$/.test(f));
 const wasm = readFileSync(path.join(dist, 'purecrypto.wasm'));
 
 const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></html>', {
@@ -302,9 +302,49 @@ await sleep(0);
 check('copying public PEM clears the error', written === pub.querySelector('pre').textContent
   && !pub.querySelector('[role=alert]') && copyPublic.textContent.includes('copied'));
 
+$('#tools .clear').click();
+await sleep(0);
+check('clearing the generated keys removes both outputs', !$('#tools .results'));
+// Hold RSA completion until after cancellation or navigation. The real
+// second WebAssembly instance is exercised separately in smoke.mjs.
+let worker;
+globalThis.Worker = class {
+  postMessage(data) { worker = this; this.data = data; }
+  terminate() { this.stopped = true; }
+};
+const chooseRsa = async () => {
+  [...doc.querySelectorAll('#tools .algo')].find((b) => b.textContent.trim() === 'RSA').click();
+  await sleep(0);
+};
+await chooseRsa();
+$('#tools .gen').click();
+await sleep(0);
+check('RSA worker receives compiled module and the selected size',
+  worker.data.module instanceof WebAssembly.Module && worker.data.param === 2048 && $('#tools .gen').disabled);
+$('#tools .cancel').click();
+worker.onmessage({ data: { result: { pub: 'late', priv: 'late' } } });
+await sleep(0);
+check('cancel stops the worker and ignores late results', worker.stopped && !$('#tools .gen').disabled
+  && !$('#tools .results'));
+$('#tools .gen').click();
+worker.onerror();
+await sleep(0);
+check('worker failure permits retry', worker.stopped && !$('#tools .gen').disabled && !!$('#tools [role=alert]'));
+$('#tools .gen').click();
+
 // Build and verify a CSR with DNS, IP, email and URI entries.
 [...doc.querySelectorAll('#tools .tab')].find((t) => /^CSR|CSR$/.test(t.textContent) || /PKCS#10/.test(t.textContent))?.click();
 await sleep(60);
+check('leaving the tool terminates key generation', worker.stopped);
+await chooseRsa();
+$('#tools .build').click();
+await sleep(0);
+check('CSR worker receives the requested subject', worker.data.request.cn === 'example.com' && !worker.stopped);
+await setValue('csr-cn', 'new.example');
+check('changing the subject cancels the previous request', worker.stopped && !$('#tools .build').disabled);
+delete globalThis.Worker;
+[...doc.querySelectorAll('#tools .algo')].find((b) => b.textContent.trim() === 'Ed25519').click();
+await setValue('csr-cn', 'example.com');
 await setValue('csr-sans', 'example.com, ::1, IP:192.0.2.1, email:ops@example.com, URI:urn:example:service');
 [...doc.querySelectorAll('#tools button')].find((b) => /Create CSR/.test(b.textContent))?.click();
 await sleep(250);

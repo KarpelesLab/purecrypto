@@ -117,8 +117,27 @@ function withOutput(cap, call, secret = false) {
 
 let loading = null;
 
-/** Fetch, compile and instantiate the wasm module. Idempotent. */
-export function load(url) {
+// Workers can reuse the compiled module. Each gets its own instance and
+// linear memory, and there is no second network request.
+export let compiledModule = null;
+
+async function instantiate(source, imports) {
+  if (source instanceof WebAssembly.Module) {
+    return { module: source, instance: await WebAssembly.instantiate(source, imports) };
+  }
+  const response = await fetch(source);
+  if (response.ok === false) throw new Error(`Failed to fetch WebAssembly (HTTP ${response.status})`);
+  // Streaming can compile during the download. Other MIME types (e.g.
+  // static hosts serving octet-stream) need the buffered API.
+  if (WebAssembly.instantiateStreaming
+      && response.headers?.get('content-type')?.toLowerCase() === 'application/wasm') {
+    return WebAssembly.instantiateStreaming(response, imports);
+  }
+  return WebAssembly.instantiate(await response.arrayBuffer(), imports);
+}
+
+/** Initialize from a URL or a previously compiled WebAssembly.Module. */
+export function load(source) {
   if (wasm) return Promise.resolve();
   if (loading) return loading;
   const imports = {
@@ -148,19 +167,10 @@ export function load(url) {
       },
     },
   };
-  loading = fetch(url)
-    .then(async (response) => {
-      if (response.ok === false) throw new Error(`Failed to fetch WebAssembly (HTTP ${response.status})`);
-      // Streaming can compile during the download. Other MIME types (e.g.
-      // static hosts serving octet-stream) need the buffered API.
-      if (WebAssembly.instantiateStreaming
-          && response.headers?.get('content-type')?.toLowerCase() === 'application/wasm') {
-        return WebAssembly.instantiateStreaming(response, imports);
-      }
-      return WebAssembly.instantiate(await response.arrayBuffer(), imports);
-    })
-    .then((res) => {
-      wasm = res.instance.exports;
+  loading = instantiate(source, imports)
+    .then(({ instance, module }) => {
+      wasm = instance.exports;
+      compiledModule = module;
     })
     .finally(() => {
       loading = null;
@@ -489,6 +499,21 @@ export function generateKey(kind, param = 0) {
     publicPem: () => fromUtf8(withOutput(6144, (o, l) => impl.pu(h, o, l))),
     free: () => impl.fr(h),
   };
+}
+
+// Serialize generated keys before crossing a worker boundary. The handle
+// belongs to this instance and must be released even when an export fails.
+export function generatePem(kind, param, request) {
+  const key = generateKey(kind, param);
+  try {
+    if (request) {
+      const csr = csrPem(key.csrType, key.handle, request.cn, request.sans);
+      return { csr, priv: key.privatePem() };
+    }
+    return { pub: key.publicPem(), priv: key.privatePem() };
+  } finally {
+    key.free();
+  }
 }
 
 // Load a private key PEM into a handle for CSR signing (rsa / ec / ed25519).

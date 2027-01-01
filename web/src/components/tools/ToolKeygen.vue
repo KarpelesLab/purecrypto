@@ -1,6 +1,7 @@
 <script setup>
-import { ref, computed, nextTick } from 'vue';
-import { state, pc } from '../../store.js';
+import { ref, computed, watch } from 'vue';
+import { state } from '../../store.js';
+import { useKeyGeneration } from '../../lib/useKeyGeneration.js';
 import OutputBlock from '../ui/OutputBlock.vue';
 
 const ALGOS = [
@@ -15,7 +16,7 @@ const ALGOS = [
 
 const kind = ref('ed25519');
 const param = ref(0);
-const busy = ref(false);
+const { generate, busy, cancel } = useKeyGeneration();
 const out = ref(null); // { priv, pub, label }
 const error = ref('');
 
@@ -27,25 +28,20 @@ function pickAlgo(a) {
 const label = computed(() => {
   const a = current.value;
   if (!a.params) return a.name;
-  return a.params.find((p) => p[0] === param.value)?.[1] || a.name;
+  const parameter = a.params.find((p) => p[0] === param.value)?.[1];
+  return a.kind === 'rsa' ? `RSA-${param.value}` : parameter || a.name;
 });
 
-async function generate() {
-  if (state.status !== 'ready') return;
+watch([kind, param], cancel);
+async function createKey() {
+  if (busy.value || state.status !== 'ready') return;
   error.value = '';
-  busy.value = true;
-  // Let the spinner paint before a potentially slow (RSA) blocking keygen.
-  await nextTick();
-  await new Promise((r) => setTimeout(r, 20));
   try {
-    const k = pc.generateKey(kind.value, param.value);
-    out.value = { priv: k.privatePem(), pub: k.publicPem(), label: label.value };
-    k.free();
+    const name = label.value;
+    const pair = await generate(kind.value, param.value);
+    if (pair) out.value = { ...pair, label: name };
   } catch (e) {
     error.value = String(e.message || e);
-    out.value = null;
-  } finally {
-    busy.value = false;
   }
 }
 </script>
@@ -67,24 +63,28 @@ async function generate() {
 
     <div class="run">
       <div v-if="current.params" class="ctl">
-        <label>Parameters</label>
-        <select v-model.number="param">
+        <label for="key-param">Parameters</label>
+        <select id="key-param" v-model.number="param">
           <option v-for="p in current.params" :key="p[0]" :value="p[0]">{{ p[1] }}</option>
         </select>
       </div>
-      <button class="btn btn-primary gen" :disabled="busy" @click="generate">
+      <button class="btn btn-primary gen" :disabled="busy" @click="createKey">
         <span v-if="busy" class="spinner"></span>
         {{ busy ? 'Generating…' : 'Generate keypair' }}
       </button>
+      <button v-if="busy" class="btn cancel" @click="cancel">Cancel</button>
     </div>
 
     <p v-if="current.slow" class="note mono">
-      RSA key generation runs in wasm on the main thread — it can take several
-      seconds and will briefly freeze this tab. Ed25519 and ECDSA are instant.
+      RSA key generation can take several seconds.
     </p>
-    <p v-if="error" class="err mono">{{ error }}</p>
+    <p v-if="error" role="alert" class="err mono">{{ error }}{{ out ? ' The previous keypair is shown below.' : '' }}</p>
 
     <div v-if="out" class="results">
+      <div class="run">
+        <strong>{{ out.label }} keypair</strong>
+        <button class="btn clear" @click="out = null">Clear keys</button>
+      </div>
       <OutputBlock label="private key" tone="secret" :value="out.priv" :filename="`${out.label}-private.pem`" />
       <OutputBlock label="public key" tone="public" :value="out.pub" :filename="`${out.label}-public.pem`" />
     </div>
