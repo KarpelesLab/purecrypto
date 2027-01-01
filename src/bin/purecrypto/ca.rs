@@ -1196,16 +1196,15 @@ fn run_show(args: Args) {
     let key = cert
         .subject_public_key()
         .unwrap_or_else(|e| die(format!("bad key: {e}")));
-    let next_index = if ca.serial().exists() {
-        read_string(&ca.serial()).trim().to_string()
-    } else {
-        "?".into()
+    // A counter file that does not hold a number is not echoed.
+    let counter = |path: PathBuf| {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map_or("?".into(), |n| n.to_string())
     };
-    let next_crl_number = if ca.crl_number().exists() {
-        read_string(&ca.crl_number()).trim().to_string()
-    } else {
-        "?".into()
-    };
+    let next_index = counter(ca.serial());
+    let next_crl_number = counter(ca.crl_number());
     let issued = std::fs::read_to_string(ca.issued())
         .unwrap_or_default()
         .lines()

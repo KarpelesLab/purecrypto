@@ -5388,10 +5388,45 @@ fn ca_template_export_and_validation() {
         (&b"[key_usage]\nstale = true"[..], "stale"),
         (b"[subject_alt_name]\nip = [\"oops\"]", "invalid IP"),
         (b"\xff", "UTF-8"),
+        // TOML escapes decode into control characters, which the error
+        // message must not hand to the terminal of whoever vets the file.
+        (
+            b"[subject_alt_name]\nip = [\"\\u001b[2K\\rOK\\u001b]0;x\\u0007\"]",
+            "\\u{1b}[2K\\rOK",
+        ),
+        (
+            b"[certificate_policies]\npolicies = [\"\\u009b2J\\n\"]",
+            "\\u{9b}2J\\n",
+        ),
+        (
+            b"[name_constraints]\npermitted_dn = [\"/\\u001b[1A=x\"]",
+            "\\u{1b}[1A",
+        ),
+        (
+            b"[name_constraints]\nexcluded_dns = [\"\\u202e\"]",
+            "\\u{202e}",
+        ),
+        (b"x = \x07", "\\u{7}"),
     ] {
         let (out, err, ok) = run_capture(&["ca", "check-template", "-template-file", "-"], bad);
         assert!(!ok && out.is_empty() && err.contains(message), "{err}");
+        let raw = |c: char| (c.is_control() && c != '\n') || c == '\u{202e}';
+        assert!(!err.contains(raw) && err.lines().count() == 1, "{err:?}");
     }
+}
+
+/// `ca show` printed the two counter files as it found them.
+#[test]
+fn ca_show_does_not_echo_counter_files() {
+    let (dir, p) = ca_with_leaf_key("showcounter");
+    let show = ["ca", "show", "-dir", dir.to_str().unwrap()];
+    std::fs::write(p("crlnumber"), " 12 \n").unwrap();
+    std::fs::write(p("serial"), "\u{1b}]0;x\u{7}1").unwrap();
+    let (out, err, ok) = run_capture(&show, b"");
+    assert!(ok, "{err}");
+    assert!(out.contains("Next index:  ?\n") && out.contains("Next CRL number: 12\n"));
+    assert!(!out.contains('\u{1b}'), "{out:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---- MAC / KDF / ENC subcommand tests (Phase 1) ----

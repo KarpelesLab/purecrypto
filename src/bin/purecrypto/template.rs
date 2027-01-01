@@ -20,6 +20,7 @@
 use std::fmt;
 
 use crate::toml::{self, TomlError, TomlTable, TomlValue};
+use crate::util::terminal_safe;
 use purecrypto::x509::extension::{
     Extension, GeneralName, KeyUsageBits, authority_key_identifier, basic_constraints,
     certificate_policies, crl_distribution_points, extended_key_usage, key_usage, name_constraints,
@@ -67,15 +68,20 @@ pub(crate) enum TemplateError {
     Io(String),
 }
 
+/// Terminal-safe: `field` and `reason` quote strings out of the template, and
+/// TOML escapes (`\u001b`) put control characters into those. A template from
+/// someone else, which `ca check-template` exists to vet, must not drive the
+/// terminal through its own error message.
 impl fmt::Display for TemplateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TemplateError::Toml(e) => write!(f, "{e}"),
             TemplateError::BadValue { field, reason } => {
+                let (field, reason) = (terminal_safe(field), terminal_safe(reason));
                 write!(f, "template error in `{field}`: {reason}")
             }
             TemplateError::UnknownBuiltin(name) => {
-                write!(f, "unknown built-in template `{name}`")
+                write!(f, "unknown built-in template `{}`", terminal_safe(name))
             }
             TemplateError::Io(s) => write!(f, "{s}"),
         }

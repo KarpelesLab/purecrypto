@@ -46,6 +46,12 @@ impl fmt::Display for TomlError {
     }
 }
 
+/// The offending byte of the document, for a diagnostic. It may be a control
+/// character, which comes out escaped.
+fn shown(byte: u8) -> String {
+    crate::util::terminal_safe((byte as char).encode_utf8(&mut [0; 2]))
+}
+
 impl std::error::Error for TomlError {}
 
 /// Parses a TOML document into a top-level [`TomlTable`].
@@ -256,7 +262,7 @@ impl<'a> Parser<'a> {
             Some(b'{') => self.err("inline tables are not supported"),
             Some(c) => self.err(format!(
                 "unexpected character '{}' starting value",
-                c as char
+                shown(c)
             )),
             None => self.err("unexpected end of input"),
         }
@@ -331,7 +337,7 @@ impl<'a> Parser<'a> {
                             out.push(c);
                         }
                         Some(other) => {
-                            return self.err(format!("unknown escape '\\{}'", other as char));
+                            return self.err(format!("unknown escape '\\{}'", shown(other)));
                         }
                     }
                 }
@@ -538,7 +544,7 @@ impl<'a> Parser<'a> {
                 }
                 Ok(())
             }
-            Some(c) => self.err(format!("trailing content after value: '{}'", c as char)),
+            Some(c) => self.err(format!("trailing content after value: '{}'", shown(c))),
         }
     }
 }
