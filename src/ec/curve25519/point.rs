@@ -605,7 +605,9 @@ impl Field {
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if super::ifma::supported() {
             let mut digits = radix16_signed(scalar);
-            let out = super::ifma::scalar_mult(&digits, p);
+            // SAFETY: `supported()` just reported AVX-512 F, VL and IFMA.
+            #[allow(unsafe_code)]
+            let out = unsafe { super::ifma::scalar_mult(&digits, p) };
             digits.zeroize();
             return out;
         }
@@ -724,7 +726,9 @@ impl Field {
         let mut digits = radix16_signed(scalar);
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if super::ifma::supported() {
-            let out = super::ifma::mul_base(&digits);
+            // SAFETY: `supported()` just reported AVX-512 F, VL and IFMA.
+            #[allow(unsafe_code)]
+            let out = unsafe { super::ifma::mul_base(&digits) };
             digits.zeroize();
             return out;
         }
@@ -829,7 +833,11 @@ impl Field {
             let base = ();
             #[cfg(not(feature = "ed25519-table"))]
             let base = self.base();
-            return super::ifma::double_scalar_mult_vartime(&naf_a, p, &naf_b, top, &base);
+            // SAFETY: `supported()` just reported AVX-512 F, VL and IFMA.
+            #[allow(unsafe_code)]
+            let out =
+                unsafe { super::ifma::double_scalar_mult_vartime(&naf_a, p, &naf_b, top, &base) };
+            return out;
         }
         self.double_scalar_mult_vartime_portable(&naf_a, p, &naf_b, top)
     }
@@ -1340,6 +1348,7 @@ mod tests {
     /// directly, on edge digits and random scalars over several points).
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     #[test]
+    #[allow(unsafe_code)] // calls the `unsafe` IFMA backend directly
     fn ifma_scalar_mult_matches_portable() {
         use crate::hash::Sha256;
         use crate::rng::{HmacDrbg, RngCore};
@@ -1373,7 +1382,8 @@ mod tests {
         for p in &points {
             for s in &scalars {
                 let mut digits = radix16_signed(s);
-                let v = super::super::ifma::scalar_mult(&digits, p);
+                // SAFETY: the test returned above unless `supported()`.
+                let v = unsafe { super::super::ifma::scalar_mult(&digits, p) };
                 digits.zeroize();
                 let w = f.scalar_mult_portable(s, p);
                 assert!(bool::from(f.point_ct_eq(&v, &w)), "ifma/portable mismatch");
@@ -1398,13 +1408,16 @@ mod tests {
                 #[cfg(feature = "ed25519-table")]
                 {
                     let mut digits = radix16_signed(s);
-                    let v = super::super::ifma::mul_base(&digits);
+                    // SAFETY: as above.
+                    let v = unsafe { super::super::ifma::mul_base(&digits) };
                     let w = Field::mul_base_portable(&digits);
                     digits.zeroize();
                     assert_eq!(f.encode(&v), f.encode(&w), "comb ifma/portable");
                 }
-                let v =
-                    super::super::ifma::double_scalar_mult_vartime(&naf_a, p, &naf_b, top, &base);
+                // SAFETY: as above.
+                let v = unsafe {
+                    super::super::ifma::double_scalar_mult_vartime(&naf_a, p, &naf_b, top, &base)
+                };
                 let w = f.double_scalar_mult_vartime_portable(&naf_a, p, &naf_b, top);
                 assert!(bool::from(f.point_ct_eq(&v, &w)), "vartime ifma/portable");
                 assert_eq!(f.encode(&v), f.encode(&w));

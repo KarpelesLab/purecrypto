@@ -59,7 +59,7 @@ pub(crate) fn supported() -> bool {
 }
 
 /// The CPU features the `target_feature` kernels below need — the safety
-/// precondition of the safe wrappers, debug-asserted in each. (Unlike
+/// precondition of the `unsafe` entry points, debug-asserted in each. (Unlike
 /// [`supported`], this ignores the force-portable switch, which is a policy
 /// choice and not a soundness requirement.)
 #[inline]
@@ -215,9 +215,13 @@ unsafe fn splat_lanes(v: [&Fe; 4]) -> F4 {
 /// The Montgomery ladder over bits 254..0 of the clamped scalar `k` from
 /// the u-coordinate `x1` (limbs `< 2^51`), returning `(x₂, z₂)` — the same
 /// projective result as the scalar ladder in `x25519`. The caller wipes `k`.
-pub(crate) fn ladder(k: &[u8; 32], x1: &Fe) -> (Fe, Fe) {
+///
+/// # Safety
+/// The CPU must support AVX-512 F, VL and IFMA: call it only after
+/// [`supported`] returned `true`.
+pub(crate) unsafe fn ladder(k: &[u8; 32], x1: &Fe) -> (Fe, Fe) {
     debug_assert!(cpu_has_ifma(), "IFMA kernel called without AVX-512 IFMA/VL");
-    // SAFETY: the caller checked `supported()` (AVX-512 IFMA + VL).
+    // SAFETY: this function's own precondition (AVX-512 IFMA + VL).
     unsafe { ladder_ifma(k, x1) }
 }
 
@@ -462,7 +466,11 @@ mod edwards {
     /// odd multiples of `B` without the table), `top` being the highest
     /// nonzero position. Branches and table indices follow the scalars:
     /// **public inputs only**.
-    pub(crate) fn double_scalar_mult_vartime(
+    ///
+    /// # Safety
+    /// The CPU must support AVX-512 F, VL and IFMA: call it only after
+    /// [`supported`](super::supported) returned `true`.
+    pub(crate) unsafe fn double_scalar_mult_vartime(
         naf_a: &[i8; 264],
         p: &Point,
         naf_b: &[i8; 264],
@@ -470,7 +478,7 @@ mod edwards {
         base: &Base,
     ) -> Point {
         debug_assert!(cpu_has_ifma(), "IFMA kernel called without AVX-512 IFMA/VL");
-        // SAFETY: the caller checked `supported()` (AVX-512 IFMA + VL).
+        // SAFETY: this function's own precondition (AVX-512 IFMA + VL).
         unsafe { double_scalar_mult_vartime_ifma(naf_a, p, naf_b, top, base) }
     }
 
@@ -539,10 +547,14 @@ mod edwards {
     /// masked scan over all 8 stored points (one barriered equality mask
     /// each) and a masked negation, with the carry digit selecting
     /// `[2^256]B` or the identity. `digits` are secret; the caller wipes them.
+    ///
+    /// # Safety
+    /// The CPU must support AVX-512 F, VL and IFMA: call it only after
+    /// [`supported`](super::supported) returned `true`.
     #[cfg(feature = "ed25519-table")]
-    pub(crate) fn mul_base(digits: &[i8; 65]) -> Point {
+    pub(crate) unsafe fn mul_base(digits: &[i8; 65]) -> Point {
         debug_assert!(cpu_has_ifma(), "IFMA kernel called without AVX-512 IFMA/VL");
-        // SAFETY: the caller checked `supported()` (AVX-512 IFMA + VL).
+        // SAFETY: this function's own precondition (AVX-512 IFMA + VL).
         unsafe { mul_base_ifma(digits) }
     }
 
@@ -588,15 +600,19 @@ mod edwards {
     /// masked scan over the 8 cached multiples and the same masked negation,
     /// with each doubling and addition being two 4-way multiplications.
     /// `digits` are the 65 recoded digits (secret; the caller wipes them).
+    ///
+    /// # Safety
+    /// The CPU must support AVX-512 F, VL and IFMA: call it only after
+    /// [`supported`](super::supported) returned `true`.
     #[cfg(any(
         test,
         feature = "hazmat-edwards25519",
         feature = "ristretto255",
         not(feature = "ed25519-table")
     ))]
-    pub(crate) fn scalar_mult(digits: &[i8; 65], p: &Point) -> Point {
+    pub(crate) unsafe fn scalar_mult(digits: &[i8; 65], p: &Point) -> Point {
         debug_assert!(cpu_has_ifma(), "IFMA kernel called without AVX-512 IFMA/VL");
-        // SAFETY: the caller checked `supported()` (AVX-512 IFMA + VL).
+        // SAFETY: this function's own precondition (AVX-512 IFMA + VL).
         unsafe { scalar_mult_ifma(digits, p) }
     }
 

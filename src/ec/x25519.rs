@@ -65,8 +65,10 @@ pub fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] {
     let x1 = Fe::from_bytes(&ub);
 
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[allow(unsafe_code)] // calls the `unsafe` IFMA backend directly
     let (mut x2, mut z2) = if crate::ec::curve25519::ifma::supported() {
-        crate::ec::curve25519::ifma::ladder(&k, &x1)
+        // SAFETY: `supported()` just reported AVX-512 F, VL and IFMA.
+        unsafe { crate::ec::curve25519::ifma::ladder(&k, &x1) }
     } else {
         ladder(&k, &x1)
     };
@@ -373,6 +375,7 @@ mod tests {
     /// u values, and random ones.
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     #[test]
+    #[allow(unsafe_code)] // calls the `unsafe` IFMA backend directly
     fn ifma_ladder_matches_portable() {
         use crate::ec::curve25519::ifma;
         use crate::rng::RngCore;
@@ -412,7 +415,8 @@ mod tests {
                 kc[31] &= 127;
                 kc[31] |= 64;
                 let (x2, z2) = ladder(&kc, &x1);
-                let (vx2, vz2) = ifma::ladder(&kc, &x1);
+                // SAFETY: the test returned above unless `supported()`.
+                let (vx2, vz2) = unsafe { ifma::ladder(&kc, &x1) };
                 assert_eq!(x2.to_bytes(), vx2.to_bytes(), "x2 for u={u:02x?}");
                 assert_eq!(z2.to_bytes(), vz2.to_bytes(), "z2 for u={u:02x?}");
             }
