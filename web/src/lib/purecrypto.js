@@ -584,6 +584,19 @@ export function csrPem(csrType, handle, cn, sans = []) {
     fromUtf8(withOutput(4096, (o, l) => CSR_FN[csrType](handle, cp, cl, sp, sl, o, l))));
 }
 
+// Everything the request asks for, as JSON (see pc_csr_analyze). A request
+// that cannot be reported in full is refused: what this leaves out is what
+// the person checking the request would never know about.
+function analyzeCsr(request) {
+  try {
+    return JSON.parse(fromUtf8(withOutput(4096, (o, l) => wasm.pc_csr_analyze(request, o, l))));
+  } catch (e) {
+    if (e.status === -3) throw new Error('Could not decode the subject or the requested extensions.');
+    if (e.status === -5) throw new Error('The request asks for a type of alternative name that cannot be shown here.');
+    throw e;
+  }
+}
+
 // Check proof of possession before exposing any of the request fields.
 // The signature covers the requested names but does not authorize them.
 export function inspectCsr(input) {
@@ -597,19 +610,16 @@ export function inspectCsr(input) {
   }
   if (!request) throw new Error('Could not parse a PKCS#10 request.');
   try {
+    // Decode first: the signature check needs the subject to decode too, and
+    // would report a broken one as a bad signature.
+    const info = analyzeCsr(request);
     if (wasm.pc_csr_verify_self_signed(request) !== OK) {
       throw new Error('Could not verify the request signature.');
-    }
-    let cn = '';
-    try {
-      cn = fromUtf8(withOutput(128, (o, l) => wasm.pc_csr_subject_cn(request, o, l)));
-    } catch (e) {
-      if (e.status !== -3) throw e; // A common name is optional.
     }
     const der = withOutput(2048, (o, l) => wasm.pc_csr_to_der(request, o, l));
     const pem = fromUtf8(withOutput(3072, (o, l) => wasm.pc_csr_to_pem(request, o, l)));
     const spki = withOutput(1024, (o, l) => wasm.pc_csr_public_key_spki(request, o, l));
-    return { cn, der, pem, spki, pin: publicKeyPin(spki) };
+    return { info, der, pem, spki };
   } finally {
     wasm.pc_csr_free(request);
   }

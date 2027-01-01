@@ -64,8 +64,11 @@ supply a private key. Save any generated private key before leaving the tab.
 
 To check a request without a private key, choose **Verify a request** and
 paste the PEM or select a PEM or DER file. The tool verifies the signature
-and shows the common name and SHA-256 public-key pin. Save the request or
-its public key as DER. A valid signature does not authorize the names.
+and shows what the request asks for: every subject attribute, every alternative
+name, the other extensions, whether it asks for a CA certificate, the key type
+and the SHA-256 public-key pin. It refuses a request it cannot show in full,
+such as one with an `otherName`. Save the request or its public key as DER. A
+valid signature does not authorize the names.
 
 ## Inspect a certificate
 

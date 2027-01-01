@@ -93,6 +93,35 @@ async function build() {
   }
 }
 const result = computed(() => inspecting.value ? checked.value : out.value);
+
+// Lay out everything the request asks for. The names a CA certifies are the
+// alternative names, which need not resemble the common name.
+const KINDS = { dns: 'DNS', ip: 'IP', email: 'Email', uri: 'URI', dirname: 'Directory' };
+const dn = (d) => [['CN', d.cn], ['O', d.o], ['OU', d.ou], ['C', d.c], ['email', d.email]]
+  .filter(([, v]) => v !== null).map(([k, v]) => `${k}=${v}`).join(', ');
+const label = ({ oid, name }) => name || oid;
+const keyLabel = ({ algorithm, curve, bits }) => [algorithm, curve || (bits && `${bits}-bit`)].filter(Boolean).join(' · ');
+function extensionLabel(e) {
+  // The names and the CA flag have rows of their own. Show the rest as DER.
+  const decoded = ['2.5.29.17', '2.5.29.19'].includes(e.oid);
+  return [label(e), e.critical && 'critical', !decoded && e.value].filter(Boolean).join(' · ');
+}
+const rows = computed(() => {
+  const info = result.value?.info;
+  if (!info) return [];
+  const list = [
+    { title: 'Subject', values: info.subject_attributes.map((a) => `${label(a)}=${a.value}`) },
+    { title: 'Requested alternative names', values: info.sans.map(({ type, value }) => `${KINDS[type] || type}: ${type === 'dirname' ? dn(value) : value}`) },
+    { title: 'Public key', values: info.key ? [keyLabel(info.key)] : [] },
+  ];
+  if (info.is_ca) {
+    const limit = info.path_len === null ? 'unlimited' : info.path_len;
+    list.push({ title: 'Certificate authority', values: [`CA certificate requested · path length ${limit}`], warn: true });
+  }
+  if (info.extensions.length) list.push({ title: 'Requested extensions', values: info.extensions.map(extensionLabel) });
+  if (info.other_attributes.length) list.push({ title: 'Other attributes (not decoded)', values: info.other_attributes.map(label) });
+  return list;
+});
 const derUrl = computed(() => result.value ? 'data:application/pkcs10;base64,' + pc.toBase64(result.value.der) : '');
 const spkiUrl = computed(() => result.value ? 'data:application/octet-stream;base64,' + pc.toBase64(result.value.spki) : '');
 </script>
@@ -182,9 +211,19 @@ const spkiUrl = computed(() => result.value ? 'data:application/octet-stream;bas
 
     <div v-if="result" class="results">
       <div class="summary">
-        <strong>Signature verified</strong> · {{ result.cn || '(no common name)' }}
+        <strong>Signature verified</strong>
         <p class="hint">The signature proves possession of the key. It does not establish ownership of the requested names.</p>
-        <code class="hex public">{{ result.pin }}</code>
+        <dl>
+          <template v-for="row in rows" :key="row.title">
+            <dt>{{ row.title }}</dt>
+            <dd :class="{ warn: row.warn }">
+              <span v-for="(value, i) in row.values" :key="i" class="chip">{{ value }}</span>
+              <template v-if="!row.values.length">none</template>
+            </dd>
+          </template>
+          <dt>Public key pin</dt>
+          <dd><code class="hex public">{{ result.info.spki_pin }}</code></dd>
+        </dl>
       </div>
       <div class="exports">
         <a class="btn" :href="derUrl" download="request.der">Save DER</a>
@@ -301,6 +340,37 @@ const spkiUrl = computed(() => result.value ? 'data:application/octet-stream;bas
   color: var(--dim);
   font-size: 0.85rem;
   margin: 4px 0;
+}
+dl {
+  margin: 14px 0 0;
+}
+dt {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+dd {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin: 6px 0 14px;
+  font-size: 0.85rem;
+}
+.chip {
+  /* Keep right-to-left text in one value from reordering its neighbours. */
+  unicode-bidi: isolate;
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line-soft);
+  background: var(--ink-2);
+}
+.warn .chip {
+  color: var(--amber);
+  border-color: rgba(255, 180, 84, 0.3);
 }
 .exports {
   display: flex;

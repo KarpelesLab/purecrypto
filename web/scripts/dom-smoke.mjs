@@ -409,6 +409,9 @@ check('CSR tool produced a certificate request', /BEGIN CERTIFICATE REQUEST/.tes
 
 const signedRequest = $('#tools .results pre').textContent;
 const requestPin = $('#tools .summary code').textContent;
+// The value(s) under a heading of the request summary.
+const asked = (title) => [...doc.querySelectorAll('#tools .summary dt')]
+  .find((el) => el.textContent === title)?.nextElementSibling.textContent;
 check('CSR reports verified signature and public key pin', $('#tools .summary').textContent.includes('Signature verified')
   && requestPin.startsWith('sha256//'));
 [...doc.querySelectorAll('#tools button')].find((b) => b.textContent.trim() === 'Verify a request').click();
@@ -424,6 +427,17 @@ await setValue('csr-text', 'malformed CSR');
 $('#tools .build').click();
 await sleep(0);
 check('invalid CSR clears verification and exports', !!$('#tools .err') && !$('#tools .summary') && !$('#tools .exports'));
+await setValue('csr-text', readFileSync(path.join(here, 'testcsr.pem'), 'utf8'));
+$('#tools .build').click();
+await sleep(0);
+check('verification lists requested names that differ from the common name',
+  asked('Subject') === 'C=JPL=TokyoO=Example <b>Corp</b>CN=intranet.example'
+  && asked('Requested alternative names') === 'DNS: login.victim.exampleDNS: *.victim.exampleIP: 192.0.2.1'
+  && !$('#tools .summary b'));
+check('verification shows key type, CA request and extensions', asked('Public key') === 'ECDSA · P-256'
+  && asked('Certificate authority') === 'CA certificate requested · path length 0'
+  && asked('Requested extensions') === 'subjectAltNamebasicConstraints · criticalkeyUsage · critical · 03020204'
+  && asked('Other attributes (not decoded)') === 'challengePassword');
 
 // Switch to the X.509 analyzer, load the example, verify the report renders.
 check('tools now has 5 tabs', doc.querySelectorAll('#tools .tab').length === 5);

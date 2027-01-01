@@ -194,7 +194,7 @@ await workerPc.load(structuredClone(pc.compiledModule));
 const generated = workerPc.generatePem('ecdsa', 1, { cn: 'worker.example', sans: ['::1'] });
 const request = pc.inspectCsr(generated.csr);
 check('worker reuses compiled wasm and the generated CSR matches its private key', downloads === 2
-  && request.cn === 'worker.example'
+  && request.info.subject.cn === 'worker.example'
   && eq(request.spki, createPublicKey(generated.priv).export({ type: 'spki', format: 'der' })));
 const manyNames = Array.from({ length: 200 }, (_, i) => 'host-' + i + '.example.com');
 const large = pc.generatePem('ed25519', 0, { cn: 'many.example', sans: manyNames });
@@ -210,8 +210,8 @@ for (const [kind, param, csr] of [['ed25519', 0, 'ed25519'], ['ecdsa', 2, 'ec']]
   check(`${kind} CSR PEM`, /-----BEGIN CERTIFICATE REQUEST-----/.test(csrPem));
   const inspected = pc.inspectCsr(csrPem);
   const expectedKey = createPublicKey(k.publicPem()).export({ type: 'spki', format: 'der' });
-  check(kind + ' CSR signature and SPKI', inspected.cn === 'example.com' && eq(inspected.spki, expectedKey)
-    && inspected.pin === 'sha256//' + createHash('sha256').update(expectedKey).digest('base64'));
+  check(kind + ' CSR signature and SPKI', inspected.info.subject.cn === 'example.com' && eq(inspected.spki, expectedKey)
+    && inspected.info.spki_pin === 'sha256//' + createHash('sha256').update(expectedKey).digest('base64'));
   check(kind + ' CSR DER round trip', pc.inspectCsr(inspected.der.buffer).pem === csrPem);
   inspected.der[inspected.der.length - 1] ^= 1;
   let refused = false;
@@ -226,6 +226,38 @@ for (const [kind, param, csr] of [['ed25519', 0, 'ed25519'], ['ecdsa', 2, 'ec']]
   check(`${kind} CSR from reloaded key`, /-----BEGIN CERTIFICATE REQUEST-----/.test(csr2));
   reloaded.free();
   k.free();
+}
+
+// The names a request asks for are its alternative names, whatever the
+// common name suggests. Everything it asks for has to be reported.
+const mismatch = pc.inspectCsr(pc.generatePem('ecdsa', 1, {
+  cn: 'a.example', sans: ['b.example', 'IP:192.0.2.1', 'email:ops@b.example', 'URI:urn:b'],
+}).csr);
+check('CSR names that differ from the common name are listed', mismatch.info.subject.cn === 'a.example'
+  && JSON.stringify(mismatch.info.sans) === JSON.stringify([
+    { type: 'dns', value: 'b.example' }, { type: 'ip', value: '192.0.2.1' },
+    { type: 'email', value: 'ops@b.example' }, { type: 'uri', value: 'urn:b' },
+  ]));
+check('CSR key type', mismatch.info.key.algorithm === 'ECDSA' && mismatch.info.key.curve === 'P-256');
+// An openssl-generated request for a CA certificate.
+const asked = pc.inspectCsr(readFileSync(path.join(here, 'testcsr.pem'), 'utf8')).info;
+check('CSR subject attributes in order', asked.subject_attributes.map((a) => `${a.name}=${a.value}`).join()
+  === 'C=JP,L=Tokyo,O=Example <b>Corp</b>,CN=intranet.example');
+check('CSR alternative names, CA flag and path length', asked.is_ca === true && asked.path_len === 0
+  && asked.sans.map((n) => n.value).join() === 'login.victim.example,*.victim.example,192.0.2.1');
+check('CSR extensions and other attributes', asked.extensions.map((e) => `${e.name}:${e.critical}`).join()
+  === 'subjectAltName:false,basicConstraints:true,keyUsage:true'
+  && asked.other_attributes.map((a) => a.name).join() === 'challengePassword');
+// A subject or a name that cannot be reported must not pass for an absent one.
+for (const [label, text, tag, message] of [
+  ['an undecodable subject', 'a.example', 0x04, 'Could not decode the subject'],
+  ['an unsupported name type', 'urn:b', 0xa0, 'type of alternative name'],
+]) {
+  const der = Buffer.from(mismatch.der);
+  der[der.indexOf(text) - 2] = tag; // the tag precedes a one-byte length
+  let error = '';
+  try { pc.inspectCsr(der); } catch (e) { error = e.message; }
+  check('CSR with ' + label + ' is refused', error.includes(message), error);
 }
 
 // X.509 analyzer: parse a real (openssl-generated) cert fixture, inspect it.
