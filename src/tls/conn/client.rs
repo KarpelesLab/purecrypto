@@ -1312,10 +1312,20 @@ impl ClientConnection {
         self.suite.map(|_| "TLSv1.3")
     }
 
-    /// The peer's certificate chain in wire order (DER), leaf first. Empty until
-    /// the server's `Certificate` message has been received.
+    /// The server's certificate chain in wire order (DER), leaf first — or
+    /// its bare `SubjectPublicKeyInfo` when raw public keys were negotiated
+    /// (RFC 7250). Empty until the server has proven, with the signature of
+    /// its `CertificateVerify`, that it holds the leaf's key: a chain that
+    /// merely validates is public data. Also empty on a resumed handshake,
+    /// which carries no certificate, and after a handshake that failed.
     pub fn peer_certificates(&self) -> &[Vec<u8>] {
-        &self.cert_chain
+        // `peer_signature_scheme` is set by the signature that verified.
+        let proven = self.peer_signature_scheme.is_some() && self.state != State::Closed;
+        if proven || self.handshake_completed {
+            &self.cert_chain
+        } else {
+            &[]
+        }
     }
 
     /// The IANA `SignatureScheme` code point of the peer's verified

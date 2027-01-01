@@ -3074,6 +3074,112 @@ mod loopback_tests {
         }
     }
 
+    /// The client reports the server's chain only once its CertificateVerify
+    /// has verified: a chain that validates is public data. A handshake that
+    /// then fails on the Finished, or is refused by the application, reports
+    /// none. An application can inspect the chain while it is asked for the
+    /// signature of its own CertificateVerify, and a connection that was
+    /// established keeps reporting it after it closes.
+    #[test]
+    fn client_hides_server_chain_until_it_is_proven() {
+        use crate::tls::codec::{SignatureScheme, read_record};
+        use crate::tls::{AlertDescription, ClientCertConfig};
+
+        for case in ["tampered", "refused", "accepted"] {
+            let (server_config, server_der) = rsa_server();
+            let mut krng = HmacDrbg::<Sha256>::new(b"hide-server-key", b"nonce", &[]);
+            let client_key = Ed25519PrivateKey::generate(&mut krng);
+            let client_der = Certificate::self_signed_general(
+                &CertSigner::Ed25519(&client_key),
+                &DistinguishedName::common_name("mtls-client"),
+                &Validity::new(
+                    Time::utc(2024, 1, 1, 0, 0, 0),
+                    Time::utc(2034, 1, 1, 0, 0, 0),
+                ),
+                1,
+                false,
+                &["mtls-client"],
+            )
+            .unwrap()
+            .to_der()
+            .to_vec();
+            let mut client_roots = RootCertStore::new();
+            client_roots.add_der(client_der.clone()).unwrap();
+            let mut roots = RootCertStore::new();
+            roots.add_der(server_der.clone()).unwrap();
+            let cc = ClientCertConfig::with_external(
+                alloc::vec![client_der],
+                alloc::vec![SignatureScheme::ED25519.0],
+            );
+            let mut crng = HmacDrbg::<Sha256>::new(b"hide-server-c", b"nonce", &[]);
+            let mut client = ClientConnection::new(
+                client_config(roots).with_client_cert(cc),
+                "loopback.example",
+                &mut crng,
+            )
+            .unwrap();
+            let mut server = ServerConnection::new(
+                server_config
+                    .with_client_auth(client_roots, true)
+                    .with_verification_time(fixture_time()),
+                HmacDrbg::<Sha256>::new(b"hide-server-s", b"nonce", &[]),
+            );
+
+            server.read_tls(&client.write_tls());
+            server.process_new_packets().unwrap();
+            // ServerHello, ChangeCipherSpec, EncryptedExtensions,
+            // CertificateRequest, Certificate, CertificateVerify and
+            // Finished, a record each.
+            let mut flight = server.write_tls();
+            if case == "tampered" {
+                *flight.last_mut().unwrap() ^= 1;
+            }
+            let mut off = 0;
+            let mut ends = Vec::new();
+            while let Some(rec) = read_record(&flight[off..]).unwrap() {
+                off += rec.len;
+                ends.push(off);
+            }
+            assert_eq!(ends.len(), 7);
+            let mut start = 0;
+            for (i, &end) in ends[..6].iter().enumerate() {
+                client.read_tls(&flight[start..end]);
+                client.process_new_packets().unwrap();
+                assert_eq!(client.peer_certificates().len(), usize::from(i >= 5), "{i}");
+                start = end;
+            }
+            client.read_tls(&flight[start..]);
+            let res = client.process_new_packets();
+            if case == "tampered" {
+                assert!(res.is_err());
+                assert!(client.peer_certificates().is_empty(), "handshake failed");
+                continue;
+            }
+            res.unwrap();
+
+            // Suspended for our signature, over a chain that is proven.
+            let (_, content) = client.pending_signature().expect("a signature is wanted");
+            assert!(!client.is_handshake_complete());
+            assert_eq!(client.peer_certificates(), &[server_der.clone()][..]);
+            if case == "refused" {
+                client.abort(AlertDescription::UNKNOWN_CA);
+                assert!(client.peer_certificates().is_empty(), "handshake refused");
+                continue;
+            }
+            client
+                .provide_signature(client_key.sign(&content).to_bytes().to_vec())
+                .unwrap();
+            server.read_tls(&client.write_tls());
+            server.process_new_packets().unwrap();
+            assert!(client.is_handshake_complete() && server.is_handshake_complete());
+            server.send_close_notify();
+            client.read_tls(&server.write_tls());
+            client.process_new_packets().unwrap();
+            assert!(client.received_close_notify());
+            assert_eq!(client.peer_certificates(), &[server_der][..]);
+        }
+    }
+
     /// mTLS with Ed448 on BOTH ends: an Ed448 server cert and an Ed448 client
     /// cert. Exercises the Ed448 CertificateVerify (0x0808) on both the server
     /// and client roles; a completed handshake proves both signatures were
