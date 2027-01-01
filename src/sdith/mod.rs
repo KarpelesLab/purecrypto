@@ -290,9 +290,9 @@ impl PrivateKey {
         if !rsd::check_private_key(p, seed_pk, wit, y) {
             return Err(Error::InvalidKey);
         }
-        let mut b = [0u8; MAX_SK];
+        let mut b = crate::zeroize::Zeroizing::new([0u8; MAX_SK]);
         b[..bytes.len()].copy_from_slice(bytes);
-        Ok(PrivateKey { set, bytes: b })
+        Ok(PrivateKey { set, bytes: *b })
     }
 
     /// The encoded private key.

@@ -281,6 +281,7 @@ impl PrivateKey {
         bytes[inp..inp + lb].copy_from_slice(&key[..lb]);
         crate::zeroize::Zeroize::zeroize(&mut key);
         let sk = Self::from_parts(set, bytes);
+        crate::zeroize::Zeroize::zeroize(&mut bytes);
         let pk = sk.public_key();
         (sk, pk)
     }

@@ -332,6 +332,8 @@ fn commit_one(p: &Params, salt: &[u8], e: usize, seed: &[u8], out: &mut [u8]) {
     let keys = LeafKeys::new(p, salt, e);
     let mut tmp = [0u8; MAX_LDA];
     seed_commit(p, &keys, &seed[..p.lda], out, &mut tmp);
+    // `tmp` and the published commitment together give the hidden seed.
+    crate::zeroize::Zeroize::zeroize(&mut tmp);
 }
 
 /// `BLC.Open(key, i*, α1)`: writes the opening (`opening_size` bytes).
