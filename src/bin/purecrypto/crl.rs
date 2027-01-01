@@ -40,7 +40,7 @@ fn load_crl(path: Option<&str>) -> CertificateRevocationList {
 /// The magnitude of a big-endian serial: every leading zero octet dropped
 /// (one is kept for the value zero). Both the `-serial` argument and the
 /// CRL's entries are reduced to this before they are compared or printed.
-fn magnitude(bytes: &[u8]) -> &[u8] {
+pub(crate) fn magnitude(bytes: &[u8]) -> &[u8] {
     let first = bytes
         .iter()
         .position(|b| *b != 0)
@@ -51,7 +51,7 @@ fn magnitude(bytes: &[u8]) -> &[u8] {
 /// A serial as `-text` prints it and `-serial` reads it back: `0x` plus the
 /// hex magnitude. The prefix is what makes it unambiguous — an unprefixed
 /// all-digit `-serial` is decimal.
-fn serial_display(serial: &[u8]) -> String {
+pub(crate) fn serial_display(serial: &[u8]) -> String {
     format!("0x{}", purecrypto::hex::encode(magnitude(serial)))
 }
 

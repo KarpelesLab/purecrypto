@@ -772,10 +772,19 @@ Issued and revoked certificates are appended to JSON-lines ledgers in `DIR`
 (opened without following symlinks). For both `ca issue` and `ca sign-csr`,
 the `sans` array in `issued.jsonl` records the final certificate names in
 order, including names added by the template. IP addresses use canonical
-text without an `IP:` prefix. Existing rows are unchanged.
-`ca crl` emits a CRL carrying a
-monotonic `cRLNumber` from `DIR/crlnumber`. The same CA-certificate and key
-checks as `x509 -req` apply.
+text without an `IP:` prefix. Existing rows are unchanged. Each new row is
+flushed to disk before the command reports success.
+
+The ledgers are the only record of what the CA issued and revoked, so the
+commands stop rather than guess when one is damaged: a last row without its
+newline is refused before anything is signed, `ca crl` and `ca revoke`
+require `revoked.jsonl` once the CA has issued a certificate or published a
+CRL, and `ca crl` refuses to sign a list that lacks a serial the current
+`DIR/crl.pem` revokes. Restore the file from a backup, or record the serial
+again with `ca revoke -serial N -force`.
+
+`ca crl` emits a CRL carrying a monotonic `cRLNumber` from `DIR/crlnumber`.
+The same CA-certificate and key checks as `x509 -req` apply.
 
 `ca sign-csr` applies the same subject and SAN vetting as
 [`x509 -req`](#subject-and-san-vetting-on--req): the request's

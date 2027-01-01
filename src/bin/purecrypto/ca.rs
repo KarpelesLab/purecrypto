@@ -128,18 +128,75 @@ fn replace_state_file(path: &Path, data: &str) {
 /// appenders; `writeln!` issues two writes, so a concurrent appender could
 /// land between the row and its `\n` and merge two rows). Callers also hold
 /// the CA lock ([`ca_lock`]) around every ledger append.
+///
+/// The row is on disk when this returns. `ca revoke` reports success on the
+/// strength of it, and a revocation lost to a power failure leaves a ledger
+/// that is still well-formed, so nothing would notice the next CRL omitting
+/// it. A ledger whose last row was cut short is refused: the new row would
+/// land on the same line and never be seen by the readers.
 fn append_line(path: &Path, line: &str) {
     use std::io::Write;
-    if !path.exists() {
+    let created = !path.exists();
+    if created {
         write_new_file(path, b"", CA_STATE_MODE);
     }
     let mut opts = std::fs::OpenOptions::new();
-    opts.append(true);
+    opts.read(true).append(true);
     let mut f = open_nofollow(&mut opts, path)
         .unwrap_or_else(|e| die(format!("cannot open {}: {e}", path.display())));
+    require_complete_last_row(&mut f, path);
     let row = format!("{line}\n");
     f.write_all(row.as_bytes())
         .unwrap_or_else(|e| die(format!("cannot write {}: {e}", path.display())));
+    f.sync_all()
+        .unwrap_or_else(|e| die(format!("cannot fsync {}: {e}", path.display())));
+    // A new file is only as durable as its directory entry. Elsewhere std
+    // cannot fsync a directory (see `atomic_overwrite`).
+    #[cfg(unix)]
+    if created {
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+        let dir = dir.unwrap_or(Path::new("."));
+        std::fs::File::open(dir)
+            .and_then(|d| d.sync_all())
+            .unwrap_or_else(|e| die(format!("cannot fsync directory {}: {e}", dir.display())));
+    }
+}
+
+/// Dies unless the ledger `f` is empty or ends in a newline. Anything else is
+/// a row that a crash or a full disk cut short.
+fn require_complete_last_row(f: &mut std::fs::File, path: &Path) {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut last = *b"\n";
+    f.metadata()
+        .and_then(|md| {
+            if md.len() > 0 {
+                f.seek(SeekFrom::End(-1))?;
+                f.read_exact(&mut last)?;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| die(format!("cannot read {}: {e}", path.display())));
+    if last != *b"\n" {
+        die(format!(
+            "the last row of {} is incomplete (no newline at the end, as a crash or a full \
+             disk leaves it); repair or remove that row before recording another one",
+            path.display()
+        ));
+    }
+}
+
+/// Checks the issuance ledger before anything is signed: [`append_line`]
+/// refuses a torn one too, but only once the certificate has been delivered.
+/// Under the CA lock, so that a row another process is writing is not taken
+/// for a torn one. A missing or irregular file is `append_line`'s business.
+fn require_recordable_issuance(ca: &CaDir) {
+    let _lock = ca_lock(ca);
+    let path = ca.issued();
+    if std::fs::symlink_metadata(&path).is_ok_and(|md| md.is_file()) {
+        let mut f = std::fs::File::open(&path)
+            .unwrap_or_else(|e| die(format!("cannot open {}: {e}", path.display())));
+        require_complete_last_row(&mut f, &path);
+    }
 }
 
 /// Records a certificate that has ALREADY been delivered: allocates its
@@ -609,6 +666,8 @@ fn run_issue(args: Args) {
         .subject_der()
         .unwrap_or_else(|e| die(format!("bad CA subject: {e}")));
 
+    require_recordable_issuance(&ca);
+
     // Validate the request-derived inputs BEFORE touching CA state: a refused
     // `-days` must not consume an audit index (see `run_sign_csr`).
     let validity = validity_days(days_n);
@@ -669,6 +728,8 @@ fn run_sign_csr(args: Args) {
     let issuer = root_cert
         .subject_der()
         .unwrap_or_else(|e| die(format!("bad CA subject: {e}")));
+
+    require_recordable_issuance(&ca);
 
     // The CSR's self-signature MUST verify before we trust its subject/key,
     // and the request must clear the issuance policy (no SHA-1/MD5 signature,
@@ -846,23 +907,29 @@ struct RevokedRow {
 /// it must fail closed: treating an unreadable, non-UTF-8, or malformed
 /// ledger as "no revocations" would make `ca crl` sign a perfectly valid,
 /// newer CRL with zero entries — silently un-revoking every certificate.
-/// Any read error other than "file not found" dies. A missing ledger is only
-/// accepted for a CA that has never published a CRL (no `crl.pem`, and a
-/// `crlnumber` still at its initial 1); otherwise the ledger was deleted
-/// or moved and the operator must restore it.
+/// Any read error other than "file not found" dies. `ca init` creates the
+/// ledger, so a missing one is only accepted for a CA that has neither issued
+/// a certificate (an empty `issued.jsonl`) nor published a CRL (no `crl.pem`,
+/// and a `crlnumber` still at its initial 1); otherwise it was deleted or
+/// moved and the operator must restore it.
 fn load_revoked_ledger(ca: &CaDir) -> Vec<RevokedRow> {
     let path = ca.revoked();
     let raw = match std::fs::read(&path) {
         Ok(raw) => raw,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if ca_has_published_crl(ca) {
-                die(format!(
-                    "{} is missing but this CA has already published a CRL — refusing to \
-                     treat a lost revocation ledger as \"no revocations\" (restore the file)",
-                    path.display()
-                ));
-            }
-            return Vec::new();
+            let history = if ca_has_published_crl(ca) {
+                "published a CRL"
+            } else if std::fs::metadata(ca.issued()).is_ok_and(|md| md.len() > 0) {
+                "issued certificates"
+            } else {
+                return Vec::new();
+            };
+            die(format!(
+                "{} is missing but this CA has already {history} — refusing to treat a lost \
+                 revocation ledger as \"no revocations\" (restore the file, or create it \
+                 empty if nothing was ever revoked)",
+                path.display()
+            ));
         }
         Err(e) => die(format!("cannot read {}: {e}", path.display())),
     };
@@ -887,6 +954,52 @@ fn ca_has_published_crl(ca: &CaDir) -> bool {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => die(format!("cannot read {}: {e}", path.display())),
+    }
+}
+
+/// Dies if the CRL this CA published last (`crl.pem`) revokes a serial that
+/// `rows` lacks. Entries are never removed from a CRL here, so the ledger was
+/// truncated or restored from an older backup, and signing from it would
+/// publish a newer list that un-revokes those certificates.
+fn require_previous_crl_covered(ca: &CaDir, rows: &[RevokedRow]) {
+    use crate::crl::{magnitude, serial_display};
+    let path = ca.crl_pem();
+    let (path, ledger) = (path.display(), ca.revoked());
+    let pem = match std::fs::read(ca.crl_pem()) {
+        Ok(pem) => pem,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => die(format!("cannot read {path}: {e}")),
+    };
+    let entries = core::str::from_utf8(&pem)
+        .ok()
+        .and_then(|pem| CertificateRevocationList::from_pem(pem).ok())
+        .and_then(|crl| crl.entries().ok())
+        .unwrap_or_else(|| {
+            die(format!(
+                "cannot parse {path}, the CRL this CA published last, to check that {} still \
+                 has every serial it revoked; restore the file",
+                ledger.display()
+            ))
+        });
+    let recorded: std::collections::HashSet<Vec<u8>> =
+        rows.iter().map(|r| serial_to_be_bytes(r.serial)).collect();
+    let lost: Vec<String> = entries
+        .iter()
+        .filter(|e| !recorded.contains(magnitude(&e.serial)))
+        .map(|e| serial_display(&e.serial))
+        .collect();
+    if !lost.is_empty() {
+        let more = match lost.len() {
+            0..=10 => String::new(),
+            n => format!(" and {} more", n - 10),
+        };
+        die(format!(
+            "{} no longer lists {}{more}, revoked by the CRL in {path} — refusing to sign a CRL \
+             that un-revokes them (restore the ledger, or record each one again with \
+             `ca revoke -serial N -force`)",
+            ledger.display(),
+            lost[..lost.len().min(10)].join(", ")
+        ));
     }
 }
 
@@ -1025,6 +1138,7 @@ fn run_crl(args: Args) {
     // numbers are handed out in publication order.
     let _lock = ca_lock(&ca);
     let rows = load_revoked_ledger(&ca);
+    require_previous_crl_covered(&ca, &rows);
     let mut seen: Vec<u64> = Vec::with_capacity(rows.len());
     let mut emitted = 0usize;
     for r in &rows {

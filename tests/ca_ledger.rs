@@ -192,3 +192,108 @@ fn public_outputs_cannot_overwrite_the_ca_key() {
         assert!(ca.read("issued.jsonl").is_empty());
     }
 }
+
+/// A row cut short by a crash used to swallow the next one: the append landed
+/// on the same line, where no reader looks for a second serial. Issuance must
+/// notice before it delivers a certificate.
+#[test]
+fn a_torn_ledger_row_stops_the_next_record() {
+    let ca = Ca::new("torn");
+    let issue = &[
+        "issue", "-pubkey", "leaf.pub", "-cn", "Test", "-out", "a.crt",
+    ][..];
+    let sign = &[
+        "sign-csr",
+        "-in",
+        "leaf.csr",
+        "-san",
+        "a.example",
+        "-out",
+        "a.crt",
+    ][..];
+    ca.run(issue, "");
+    fs::remove_file(ca.0.join("a.crt")).unwrap();
+    let (good, index) = (ca.read("issued.jsonl"), ca.read("serial"));
+    let torn = format!("{good}{}", &good[..good.len() / 2]);
+    fs::write(ca.0.join("issued.jsonl"), &torn).unwrap();
+    for args in [issue, sign] {
+        let out = ca.output(args, "");
+        assert!(!out.status.success(), "{args:?} recorded onto a torn row");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("issued.jsonl is incomplete"), "{err}");
+        assert!(!err.contains("was issued and delivered"), "{err}");
+        assert!(!ca.0.join("a.crt").exists() && !ca.0.join("serial.lock").exists());
+        assert_eq!(
+            (ca.read("issued.jsonl"), ca.read("serial")),
+            (torn.clone(), index.clone())
+        );
+    }
+    fs::write(ca.0.join("issued.jsonl"), &good).unwrap();
+    ca.run(issue, "");
+    assert_eq!(ca.read("issued.jsonl").lines().count(), 2);
+
+    // Complete but for its newline: still one row, and not to be extended.
+    let row = r#"{"serial":5,"revoked_at":1,"reason":"Superseded"}"#;
+    fs::write(ca.0.join("revoked.jsonl"), row).unwrap();
+    let out = ca.output(&["revoke", "-serial", "6", "-force"], "");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("revoked.jsonl is incomplete"));
+    assert_eq!(ca.read("revoked.jsonl"), row);
+}
+
+/// A truncated ledger, or one restored from an old backup, is still
+/// well-formed. Signing from it would publish a newer CRL that un-revokes
+/// what the previous one revoked.
+#[test]
+fn crl_never_drops_a_published_revocation() {
+    let ca = Ca::new("superset");
+    // The second serial needs a DER sign octet.
+    for serial in ["5", "0xfedcba9876543210"] {
+        ca.run(&["revoke", "-serial", serial, "-force"], "");
+    }
+    ca.run(&["crl"], "");
+    let (ledger, crl, number) = (
+        ca.read("revoked.jsonl"),
+        ca.read("crl.pem"),
+        ca.read("crlnumber"),
+    );
+    let first = format!("{}\n", ledger.lines().next().unwrap());
+    for (damaged, lost) in [
+        ("", "0x05, 0xfedcba9876543210,"),
+        (&first, "0xfedcba9876543210,"),
+    ] {
+        fs::write(ca.0.join("revoked.jsonl"), damaged).unwrap();
+        let out = ca.output(&["crl"], "");
+        assert!(!out.status.success(), "signed a CRL without {lost}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(&format!("no longer lists {lost}")), "{err}");
+        assert_eq!(
+            (ca.read("crl.pem"), ca.read("crlnumber")),
+            (crl.clone(), number.clone())
+        );
+    }
+    ca.run(&["revoke", "-serial", "0xfedcba9876543210", "-force"], "");
+    assert!(ca.run(&["crl"], "").contains("2 revocations"));
+
+    fs::write(ca.0.join("crl.pem"), "not a CRL").unwrap();
+    let out = ca.output(&["crl"], "");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot parse"));
+}
+
+/// `ca init` creates `revoked.jsonl`, so once certificates exist a missing
+/// one was lost, whether or not a CRL has been published yet.
+#[test]
+fn a_ca_with_certificates_needs_its_revocation_ledger() {
+    let ca = Ca::new("lost");
+    ca.run(&["issue", "-pubkey", "leaf.pub", "-cn", "Test"], "");
+    fs::remove_file(ca.0.join("revoked.jsonl")).unwrap();
+    for args in [&["crl"][..], &["revoke", "-serial", "5", "-force"]] {
+        let out = ca.output(args, "");
+        assert!(!out.status.success(), "{args:?} ignored the lost ledger");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("revoked.jsonl is missing"));
+        assert!(!ca.0.join("crl.pem").exists() && !ca.0.join("revoked.jsonl").exists());
+    }
+    fs::write(ca.0.join("revoked.jsonl"), "").unwrap();
+    assert!(ca.run(&["crl"], "").contains("0 revocations"));
+}
