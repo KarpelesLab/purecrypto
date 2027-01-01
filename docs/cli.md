@@ -513,9 +513,12 @@ RFC 5077 tickets supported; RSA, ECDSA, Ed25519 and Ed448 certificates —
 an EdDSA one goes with the `ECDHE-ECDSA` suites per RFC 8422, an ML-DSA
 one is refused, nothing specifies it for TLS 1.2). The same two commands
 drive DTLS and QUIC through version flags, described below.
+When multiple version flags are present, the last one wins, including
+`-tls1_3` and `-quic`. For IPv6, use `-connect [::1]:4433` or
+`-accept [::1]:4433`. A bare IPv6 address in `-connect` uses port 443.
 
 ```text
-purecrypto s_client -connect host:port [-tls1_2 | -dtls1_2 | -dtls1_3] [-min_protocol TLSv1.2]
+purecrypto s_client -connect host:port [-tls1_2 | -tls1_3 | -dtls1_2 | -dtls1_3] [-min_protocol TLSv1.2]
                     [-servername name] [-CAfile bundle.pem] [-insecure] [-showcerts]
                     [-alpn h2,http/1.1] [-cert client.pem -key client.key] [-mtu N]
                     [-groups x25519:secp256r1] [-key-shares x25519,...]
@@ -525,7 +528,7 @@ purecrypto s_client -connect host:port [-tls1_2 | -dtls1_2 | -dtls1_3] [-min_pro
                     [-resend N] [-keylogfile keys.log] [-quiet]
                     [-psk_modes psk_dhe_ke:psk_ke] [-psk_identity NAME (-psk HEX | -psk_file FILE) [-psk_hash sha384] [-psk_import [-psk_context STR]]]
                     [-ech-config-list list [-ech-retry-configs-out FILE] | -ech-grease]
-purecrypto s_server -cert cert.pem -key key.pem -accept PORT [-tls1_2 | -dtls1_2 | -dtls1_3]
+purecrypto s_server -cert cert.pem -key key.pem -accept [host:]PORT [-tls1_2 | -tls1_3 | -dtls1_2 | -dtls1_3]
                     [-min_protocol TLSv1.2] [-Verify ca.pem] [-alpn h2,http/1.1] [-www]
                     [-naccept N] [-mtu N] [-no_cookie] [-groups x25519:secp256r1]
                     [-prefer-group NAME] [-ciphersuites TLS_AES_128_GCM_SHA256:...]
@@ -695,8 +698,8 @@ Behaviour worth knowing:
   peer's `close_notify` and reports whether it came.
 - `s_server` is a one-shot test server: it accepts one connection, exchanges
   data, and exits (over TCP it also gives up after 60 s without a client).
-  `-accept` takes a bare port, which binds `127.0.0.1`; the DTLS and QUIC
-  servers accept `host:port` as well.
+  TLS, DTLS and QUIC servers all accept `-accept host:port`. A bare port
+  binds `127.0.0.1`.
 - `-accept 0` (or `host:0`) lets the kernel pick a free port. All three
   servers print the address they actually bound in their `listening on …`
   stderr banner, so a harness can start the server first and read the port

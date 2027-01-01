@@ -247,11 +247,8 @@ struct ClientIo {
 }
 
 impl ClientIo {
-    fn connect(host: &str, port: u16, epoch: Instant) -> Self {
-        let sock = UdpSocket::bind("0.0.0.0:0")
-            .unwrap_or_else(|e| die(format!("cannot bind local UDP socket: {e}")));
-        sock.connect((host, port))
-            .unwrap_or_else(|e| die(format!("UDP connect to {host}:{port} failed: {e}")));
+    fn connect(peer: impl std::net::ToSocketAddrs, epoch: Instant) -> Self {
+        let sock = crate::net::connect_udp(peer);
         // Mark egress ECT(0) and request the ECN codepoint on receive so the
         // engine's ECN support (RFC 9000 §13.4) works over the real socket;
         // Linux-only, a no-op elsewhere.
@@ -645,14 +642,7 @@ pub(crate) fn run_client(args: Args) {
                  [-idle-timeout ms] [-linger ms] [-timeout secs]",
             )
         });
-    let (host, port) = match connect.rsplit_once(':') {
-        Some((h, p)) => (
-            h,
-            p.parse::<u16>()
-                .unwrap_or_else(|_| die(format!("invalid port: {p}"))),
-        ),
-        None => (connect, 443),
-    };
+    let (host, port) = crate::net::connect_target(connect);
     let server_name = args.value("-servername").unwrap_or(host);
     let insecure = args.flag("-insecure");
     let quiet = args.flag("-quiet");
@@ -731,7 +721,7 @@ pub(crate) fn run_client(args: Args) {
         // report a time that jumped back to zero, delaying PTO / loss
         // detection by the handshake duration.
         let epoch = Instant::now();
-        let mut io = ClientIo::connect(host, port, epoch);
+        let mut io = ClientIo::connect((host, port), epoch);
         let start = Instant::now();
 
         // 0-RTT: the first exchange is started before the handshake so its
@@ -809,7 +799,7 @@ pub(crate) fn run_client(args: Args) {
                     }
                 }
                 if migrate {
-                    io = ClientIo::connect(host, port, epoch);
+                    io = ClientIo::connect(io.peer, epoch);
                     match qc.send_path_challenge() {
                         Ok(_) => {
                             if !quiet {
@@ -1049,13 +1039,7 @@ pub(crate) fn run_server(args: Args) {
         }
     };
 
-    // `-accept` accepts either `PORT` or `host:port` to match s_server.
-    let accept_arg = args.value("-accept").unwrap_or("127.0.0.1:4433");
-    let bind_addr = if accept_arg.contains(':') {
-        accept_arg.to_string()
-    } else {
-        format!("127.0.0.1:{accept_arg}")
-    };
+    let bind_addr = crate::net::bind_target(&args, 4433);
 
     // One ticket key for the process, so a session issued on one connection
     // resumes on the next (`q_client -reconnect`). Fresh per run: tickets

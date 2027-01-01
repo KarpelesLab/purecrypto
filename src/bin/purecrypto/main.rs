@@ -14,6 +14,7 @@ mod kdf;
 mod kem;
 mod kex;
 mod mac;
+mod net;
 mod pkcs12;
 mod pkey;
 mod pkeyutl;

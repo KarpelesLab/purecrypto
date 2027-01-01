@@ -16,10 +16,11 @@
 //! around `s_client -dtls1_2`.
 
 use std::io::{IsTerminal, Read, Write};
-use std::net::{TcpStream, UdpSocket};
+use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use crate::dtls_io::{self, Clock, Link, Step};
+use crate::net::{self, ProtocolVersion};
 use crate::pki::display_dn;
 use crate::tlsinfo::{self, Role};
 use crate::util::{Args, die, load_cert_chain, open_keylog, parse_alpn};
@@ -45,78 +46,6 @@ struct TcpOpts<'a> {
     /// zero waits for the server to end the stream.
     read_timeout: Duration,
     ech: &'a crate::ech::ClientEch,
-}
-
-/// Which protocol/transport combination the CLI should drive.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ProtocolVersion {
-    Tls12,
-    Tls13,
-    Dtls12,
-    Dtls13,
-}
-
-impl ProtocolVersion {
-    fn to_pc_version(self) -> PcVersion {
-        match self {
-            ProtocolVersion::Tls12 => PcVersion::TLSv1_2,
-            ProtocolVersion::Tls13 => PcVersion::TLSv1_3,
-            ProtocolVersion::Dtls12 => PcVersion::DTLSv1_2,
-            ProtocolVersion::Dtls13 => PcVersion::DTLSv1_3,
-        }
-    }
-}
-
-/// Resolves the requested protocol from CLI flags. The rightmost protocol
-/// flag wins (matches openssl behaviour); if none are given, defaults to
-/// TLS 1.3.
-fn resolve_version(args: &Args) -> ProtocolVersion {
-    let candidates = [
-        (args.last_pos("-tls1_2"), ProtocolVersion::Tls12),
-        (args.last_pos("--tls1_2"), ProtocolVersion::Tls12),
-        (args.last_pos("-dtls1_2"), ProtocolVersion::Dtls12),
-        (args.last_pos("--dtls1_2"), ProtocolVersion::Dtls12),
-        (args.last_pos("-dtls1_3"), ProtocolVersion::Dtls13),
-        (args.last_pos("--dtls1_3"), ProtocolVersion::Dtls13),
-    ];
-    let mut best: Option<(usize, ProtocolVersion)> = None;
-    for (pos, v) in candidates {
-        if let Some(p) = pos {
-            match best {
-                Some((bp, _)) if bp >= p => {}
-                _ => best = Some((p, v)),
-            }
-        }
-    }
-    best.map(|(_, v)| v).unwrap_or(ProtocolVersion::Tls13)
-}
-
-/// `true` iff the rightmost protocol flag on the command line is `-quic`
-/// (or `--quic`). Used to decide whether to dispatch to the QUIC driver
-/// instead of the TLS / DTLS code path below. Mirrors the right-most-wins
-/// semantics of [`resolve_version`].
-fn has_latest_quic(args: &Args) -> bool {
-    let quic_pos = args.last_pos("-quic").max(args.last_pos("--quic"));
-    let Some(qp) = quic_pos else {
-        return false;
-    };
-    for name in [
-        "-tls1_2",
-        "--tls1_2",
-        "-tls1_3",
-        "--tls1_3",
-        "-dtls1_2",
-        "--dtls1_2",
-        "-dtls1_3",
-        "--dtls1_3",
-    ] {
-        if let Some(op) = args.last_pos(name)
-            && op > qp
-        {
-            return false;
-        }
-    }
-    true
 }
 
 /// Loads trust roots: from `ca_file` if given, else the embedded `cacrt`
@@ -207,31 +136,19 @@ pub(crate) fn run(args: Args) {
     value_flags.extend(tlsinfo::PSK_VALUE_FLAGS);
     value_flags.extend(crate::quic_cli::CLIENT_VALUE_FLAGS);
     let args = args.declare(&value_flags);
-    // -quic dispatches to the QUIC-specific UDP driver. We treat -quic
-    // as the highest-priority protocol flag — if any other version flag
-    // appears later on the command line it takes precedence (right-most
-    // wins), so `q_client -tls1_3 ...` still demotes to TLS-over-TCP.
-    if has_latest_quic(&args) {
+    let Some(version) = net::tls_version(&args) else {
         crate::quic_cli::run_client(args);
         return;
-    }
-    let version = resolve_version(&args);
+    };
     let connect = args
         .value("-connect")
         .or_else(|| args.positionals().first().copied())
         .unwrap_or_else(|| {
             die(
-                "usage: purecrypto s_client -connect host:port [-tls1_2 | -dtls1_2 | -dtls1_3] [-min_protocol TLSv1.2] [-servername name] [-CAfile bundle.pem] [-insecure] [-showcerts] [-alpn h2,http/1.1] [-cert client.pem -key client.key] [-mtu N] [-key-shares x25519,...] [-groups x25519:secp256r1] [-ciphersuites TLS_AES_128_GCM_SHA256:...] [-reconnect [-early_data FILE]] [-key_update] [-enable_server_rpk -rpk_peer_key pub.pem] [-enable_client_rpk] [-record_size_limit N] [-no_cert_comp | -cert_comp LIST [-cert_comp_own LIST]] [-read_timeout SECS] [-resend N] [-cid HEX | -cid_len N] [-rebind] [-keylogfile keys.log] [-ech-config-list list.bin [-ech-retry-configs-out FILE] | -ech-grease] [-psk_modes psk_dhe_ke:psk_ke] [-psk_identity NAME (-psk HEX | -psk_file FILE) [-psk_hash sha384] [-psk_import [-psk_context STR]]]",
+                "usage: purecrypto s_client -connect host:port [-tls1_2 | -tls1_3 | -dtls1_2 | -dtls1_3] [-min_protocol TLSv1.2] [-servername name] [-CAfile bundle.pem] [-insecure] [-showcerts] [-alpn h2,http/1.1] [-cert client.pem -key client.key] [-mtu N] [-key-shares x25519,...] [-groups x25519:secp256r1] [-ciphersuites TLS_AES_128_GCM_SHA256:...] [-reconnect [-early_data FILE]] [-key_update] [-enable_server_rpk -rpk_peer_key pub.pem] [-enable_client_rpk] [-record_size_limit N] [-no_cert_comp | -cert_comp LIST [-cert_comp_own LIST]] [-read_timeout SECS] [-resend N] [-cid HEX | -cid_len N] [-rebind] [-keylogfile keys.log] [-ech-config-list list.bin [-ech-retry-configs-out FILE] | -ech-grease] [-psk_modes psk_dhe_ke:psk_ke] [-psk_identity NAME (-psk HEX | -psk_file FILE) [-psk_hash sha384] [-psk_import [-psk_context STR]]]",
             )
         });
-    let (host, port) = match connect.rsplit_once(':') {
-        Some((h, p)) => (
-            h,
-            p.parse::<u16>()
-                .unwrap_or_else(|_| die(format!("invalid port: {p}"))),
-        ),
-        None => (connect, 443),
-    };
+    let (host, port) = net::connect_target(connect);
     let server_name = args.value("-servername").unwrap_or(host);
     let insecure = args.flag("-insecure") || args.flag("--insecure");
     let showcerts = args.flag("-showcerts") || args.flag("--showcerts");
@@ -454,11 +371,7 @@ pub(crate) fn run(args: Args) {
             run_tcp(&mut conn, &mut sock, &opts);
         }
         ProtocolVersion::Dtls12 | ProtocolVersion::Dtls13 => {
-            let socket = UdpSocket::bind("0.0.0.0:0")
-                .unwrap_or_else(|e| die(format!("cannot bind local UDP socket: {e}")));
-            socket
-                .connect((host, port))
-                .unwrap_or_else(|e| die(format!("UDP connect to {host}:{port} failed: {e}")));
+            let socket = net::connect_udp((host, port));
             let peer = socket
                 .peer_addr()
                 .unwrap_or_else(|e| die(format!("UDP peer address: {e}")));
@@ -1120,11 +1033,7 @@ fn rebind(conn: &mut Connection, link: &mut Link, clock: &Clock, buf: &mut [u8],
             die("the server issued no connection ID to move to");
         }
     }
-    let socket = UdpSocket::bind("0.0.0.0:0")
-        .unwrap_or_else(|e| die(format!("cannot bind a new local UDP socket: {e}")));
-    socket
-        .connect(opts.peer)
-        .unwrap_or_else(|e| die(format!("UDP connect to {} failed: {e}", opts.peer)));
+    let socket = net::connect_udp(opts.peer);
     let new = socket.local_addr().ok();
     link.replace_socket(socket);
     if conn.spare_connection_ids() > 0 {

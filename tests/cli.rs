@@ -8790,6 +8790,72 @@ fn write_dtls_identity(dir: &std::path::Path) -> (String, String) {
     )
 }
 
+#[test]
+fn ipv6_loopback_and_last_protocol_flag() {
+    // IPv6 may be disabled in a container or on the CI runner.
+    if std::net::TcpListener::bind("[::1]:0").is_err()
+        || std::net::UdpSocket::bind("[::1]:0").is_err()
+    {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("pc_ipv6_{}", std::process::id()));
+    let (cert, key) = write_dtls_identity(&dir);
+    for (protocol, server_opts, client_opts, report, replies) in [
+        (
+            "--tls1_3",
+            &[][..],
+            &["-read_timeout", "1"][..],
+            "connected: TLSv1.3",
+            1,
+        ),
+        (
+            "-dtls1_3",
+            &["-cid_len", "4"][..],
+            &["-cid_len", "4", "-rebind", "-read_timeout", "1"][..],
+            "rebind: [::1]:",
+            2,
+        ),
+        (
+            "-quic",
+            &[][..],
+            &["-exchanges", "2", "-migrate"][..],
+            "migrated: now sending from [::1]:",
+            2,
+        ),
+    ] {
+        let mut server = vec![
+            "s_server", "-tls1_2", protocol, "-accept", "[::1]:0", "-cert", &cert, "-key", &key,
+            "-alpn", "h3",
+        ];
+        server.extend(server_opts);
+        let peer = spawn_server_wait_listening(&server);
+        let target = format!("[::1]:{}", peer.port);
+        let mut client = vec![
+            "s_client",
+            "-tls1_2",
+            protocol,
+            "-connect",
+            &target,
+            "-alpn",
+            "h3",
+            "-insecure",
+        ];
+        client.extend(client_opts);
+        let (out, err, ok) = run_capture(&client, b"ping\n");
+        let server_log = peer.finish_with_stderr();
+        assert!(
+            ok && err.contains(report),
+            "{protocol}: {err}\n{server_log}"
+        );
+        assert_eq!(
+            out,
+            "ping\n".repeat(replies),
+            "{protocol}: {err}\n{server_log}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// RFC 8879 in both directions over the CLI: with mTLS (`-Verify`), the
 /// server compresses its certificate for the client and the client its
 /// certificate for the server, each with the first of its own algorithms

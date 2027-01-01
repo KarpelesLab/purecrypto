@@ -16,6 +16,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
 use crate::dtls_io::{self, Clock, Link, Step};
+use crate::net::{self, ProtocolVersion};
 use crate::tlsinfo::{self, Role};
 use crate::util::{Args, die, load_cert_chain, open_keylog, parse_alpn, zero_buf};
 use purecrypto::rng::OsRng;
@@ -23,76 +24,6 @@ use purecrypto::tls::{
     ClientAuth, Config, Connection, HandshakeStatus, ProtocolVersion as PcVersion, RootCertStore,
     SigningKey,
 };
-
-/// Which protocol/transport combination the CLI should drive.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ProtocolVersion {
-    Tls12,
-    Tls13,
-    Dtls12,
-    Dtls13,
-}
-
-impl ProtocolVersion {
-    fn to_pc_version(self) -> PcVersion {
-        match self {
-            ProtocolVersion::Tls12 => PcVersion::TLSv1_2,
-            ProtocolVersion::Tls13 => PcVersion::TLSv1_3,
-            ProtocolVersion::Dtls12 => PcVersion::DTLSv1_2,
-            ProtocolVersion::Dtls13 => PcVersion::DTLSv1_3,
-        }
-    }
-}
-
-/// Resolves the requested protocol from CLI flags. Right-most wins.
-fn resolve_version(args: &Args) -> ProtocolVersion {
-    let candidates = [
-        (args.last_pos("-tls1_2"), ProtocolVersion::Tls12),
-        (args.last_pos("--tls1_2"), ProtocolVersion::Tls12),
-        (args.last_pos("-dtls1_2"), ProtocolVersion::Dtls12),
-        (args.last_pos("--dtls1_2"), ProtocolVersion::Dtls12),
-        (args.last_pos("-dtls1_3"), ProtocolVersion::Dtls13),
-        (args.last_pos("--dtls1_3"), ProtocolVersion::Dtls13),
-    ];
-    let mut best: Option<(usize, ProtocolVersion)> = None;
-    for (pos, v) in candidates {
-        if let Some(p) = pos {
-            match best {
-                Some((bp, _)) if bp >= p => {}
-                _ => best = Some((p, v)),
-            }
-        }
-    }
-    best.map(|(_, v)| v).unwrap_or(ProtocolVersion::Tls13)
-}
-
-/// `true` iff the rightmost protocol flag on the command line is `-quic`
-/// (or `--quic`). Used to decide whether to dispatch to the QUIC driver
-/// instead of the TLS / DTLS code path below. Mirrors the right-most-wins
-/// semantics of [`resolve_version`].
-fn has_latest_quic(args: &Args) -> bool {
-    let quic_pos = args.last_pos("-quic").max(args.last_pos("--quic"));
-    let Some(qp) = quic_pos else {
-        return false;
-    };
-    for name in [
-        "-tls1_2",
-        "--tls1_2",
-        "-tls1_3",
-        "--tls1_3",
-        "-dtls1_2",
-        "--dtls1_2",
-        "-dtls1_3",
-        "--dtls1_3",
-    ] {
-        if let Some(op) = args.last_pos(name)
-            && op > qp
-        {
-            return false;
-        }
-    }
-    true
-}
 
 /// Loads a PEM CA bundle into a RootCertStore.
 fn load_roots_file(path: &str) -> RootCertStore {
@@ -144,13 +75,10 @@ pub(crate) fn run(args: Args) {
     value_flags.extend(tlsinfo::PSK_VALUE_FLAGS);
     value_flags.extend(crate::quic_cli::SERVER_VALUE_FLAGS);
     let args = args.declare(&value_flags);
-    // -quic dispatches to the QUIC-specific UDP driver. Right-most
-    // wins between -quic / -tls1_* / -dtls1_*.
-    if has_latest_quic(&args) {
+    let Some(version) = net::tls_version(&args) else {
         crate::quic_cli::run_server(args);
         return;
-    }
-    let version = resolve_version(&args);
+    };
     // A server that only serves an external PSK (RFC 8446 §2.2: a PSK
     // handshake sends no certificate) needs no `-cert` / `-key`.
     let psk_only = tlsinfo::has_psk(&args) && args.value("-cert").is_none();
@@ -158,8 +86,8 @@ pub(crate) fn run(args: Args) {
         (Some(c), Some(k)) => Some((c, k)),
         (None, None) if psk_only => None,
         _ => die(
-            "usage: purecrypto s_server -cert cert.pem -key key.pem -accept PORT \
-             [-tls1_2 | -dtls1_2 | -dtls1_3] [-min_protocol TLSv1.2] [-Verify ca.pem] \
+            "usage: purecrypto s_server -cert cert.pem -key key.pem -accept [host:]PORT \
+             [-tls1_2 | -tls1_3 | -dtls1_2 | -dtls1_3] [-min_protocol TLSv1.2] [-Verify ca.pem] \
              [-alpn h2,http/1.1] [-www] [-naccept N] [-mtu N] [-no_cookie] \
              [-groups x25519:secp256r1] [-prefer-group NAME] \
              [-ciphersuites TLS_AES_128_GCM_SHA256:...] [-no_ticket] \
@@ -378,13 +306,9 @@ pub(crate) fn run(args: Args) {
             // read the port back from it instead of probing for a free one
             // itself (a probe-then-release port can be taken by another
             // process before the server binds it).
-            let port: u16 = args
-                .value("-accept")
-                .unwrap_or("4433")
-                .parse()
-                .unwrap_or_else(|_| die("-accept expects a port number"));
-            let listener = TcpListener::bind(("127.0.0.1", port))
-                .unwrap_or_else(|e| die(format!("cannot bind 127.0.0.1:{port}: {e}")));
+            let accept = net::bind_target(&args, 4433);
+            let listener = TcpListener::bind(&accept)
+                .unwrap_or_else(|e| die(format!("cannot bind TCP {accept}: {e}")));
             let bound = listener
                 .local_addr()
                 .unwrap_or_else(|e| die(format!("cannot read the bound address: {e}")));
@@ -414,15 +338,7 @@ pub(crate) fn run(args: Args) {
             }
         }
         ProtocolVersion::Dtls12 | ProtocolVersion::Dtls13 => {
-            let accept = args.value("-accept").unwrap_or("127.0.0.1:4434");
-            // `-accept` takes `host:port` or a bare `PORT` (including `0` for
-            // a kernel-chosen one), matching the TCP and QUIC servers; a bare
-            // port binds 127.0.0.1.
-            let accept = if accept.contains(':') {
-                accept.to_string()
-            } else {
-                format!("127.0.0.1:{accept}")
-            };
+            let accept = net::bind_target(&args, 4434);
             run_udp(
                 &cfg,
                 &accept,
