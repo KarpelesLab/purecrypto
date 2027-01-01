@@ -578,9 +578,10 @@ impl Ed25519PublicKey {
         }
     }
 
-    /// Verifies `signature` over `message` with exactly libsodium's
-    /// (≥ 1.0.16, default build) `crypto_sign_verify_detached` rules, for
-    /// callers that must agree with libsodium on every edge case:
+    /// Verifies `signature` over `message` with exactly the rules of released
+    /// libsodium's `crypto_sign_verify_detached` (1.0.16 through 1.0.23,
+    /// default build), for callers that must agree with libsodium on every
+    /// edge case:
     ///
     /// * `S` must be canonical (`S < L`);
     /// * `R` must not be a small-order encoding, and `A` must be neither a
@@ -597,6 +598,11 @@ impl Ed25519PublicKey {
     /// cofactored equation (mixed-order `A` or `R`). On the 12 edge-case
     /// vectors of Chalkias et al., *Taming the many EdDSAs* (SSR 2020), it
     /// accepts only case 3, matching the published libsodium column.
+    ///
+    /// The claim stops at those releases. libsodium's development branch has
+    /// since moved to a *cofactored* equation (`R` is decoded, and accepted
+    /// when it differs from `[S]B − [k]A` by a small-order point), so a later
+    /// release may accept signatures this function rejects.
     ///
     /// Returns [`Error::Verification`] on any failure. Like
     /// [`verify`](Self::verify), every input is public and the group
