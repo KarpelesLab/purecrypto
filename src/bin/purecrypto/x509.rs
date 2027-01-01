@@ -6,7 +6,7 @@ use crate::pki::{
     Form, Profile, default_extensions, describe_key, display_dn, display_list_item, form,
     input_form, load_csr, load_key, parse_sans, parse_subject, random_serial, reject_inapplicable,
     require_ca_issuer, require_key_matches_cert, screen_requester_subject, validity_days,
-    verify_and_screen_csr, write_der_or_pem,
+    verify_and_screen_csr, warn_issuer_validity, write_der_or_pem,
 };
 use crate::util::{Args, die, read_input, terminal_safe, write_output};
 use purecrypto::x509::extension::{Extension, GeneralName};
@@ -602,12 +602,14 @@ pub(crate) fn run(args: Args) {
             );
         }
         let exts = default_extensions(profile, &sans);
+        let validity = validity_days(days(&args));
+        warn_issuer_validity(&ca, &format!("-CA {ca_path}"), Some(&validity));
         let cert = Certificate::issue_with_issuer_der(
             &cakey.signer(),
             issuer,
             &subject,
             &subject_key,
-            &validity_days(days(&args)),
+            &validity,
             serial(&args),
             &exts,
         )

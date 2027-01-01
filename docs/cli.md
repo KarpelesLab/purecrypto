@@ -551,7 +551,7 @@ custom extension template; see `ca list-templates`.
 
 ```sh
 # Build a self-signed CA cert
-purecrypto x509 -new -ca -key ca.pem -subj "/CN=Internal CA" -out ca.crt
+purecrypto x509 -new -ca -days 3650 -key ca.pem -subj "/CN=Internal CA" -out ca.crt
 
 # Issue a leaf certificate from a CSR. A CSR's requested subjectAltName is
 # NOT certified by default (it is the requester's claim); name the SANs with
@@ -609,7 +609,9 @@ TLS chain, use [`verify`](#verify).
 is present, keyCertSign) and `-CAkey` must be its key; a mismatched key is
 always an error, and `-force` signs under a non-CA certificate anyway. `-ca`
 on `-req` emits a pathLen:0 sub-CA. Serial numbers are drawn from the OS
-CSPRNG for every certificate.
+CSPRNG for every certificate. A CA certificate that has expired or is not
+valid yet still signs, with a warning, and so does one that expires before
+the certificate it signs (shorten `-days` to avoid that).
 
 ### Subject and SAN vetting on `-req`
 
@@ -1321,7 +1323,7 @@ are exercised against quic-go by `tools/quic-interop/run.sh` (see
 
 ```sh
 purecrypto genpkey -algorithm EC -curve P-384 -out ca.pem
-purecrypto x509 -new -ca -key ca.pem -subj "/CN=My CA" -out ca.crt
+purecrypto x509 -new -ca -days 3650 -key ca.pem -subj "/CN=My CA" -out ca.crt
 
 purecrypto genpkey -algorithm EC -curve P-384 -out leaf.pem
 purecrypto req -key leaf.pem -subj "/CN=leaf.example" \
@@ -1352,7 +1354,7 @@ the leaf stays P-384, so any TLS 1.3 peer that trusts the root can use it.
 
 ```sh
 purecrypto genpkey -algorithm MLDSA65-ECDSA-P384 -out ca.pem
-purecrypto x509 -new -ca -key ca.pem -subj "/CN=Composite Root" -out ca.crt
+purecrypto x509 -new -ca -days 3650 -key ca.pem -subj "/CN=Composite Root" -out ca.crt
 
 purecrypto genpkey -algorithm EC -curve P-384 -out leaf.pem
 purecrypto req -key leaf.pem -subj "/CN=127.0.0.1" \
@@ -1379,7 +1381,7 @@ purecrypto pkeyutl verify -inkey mldsa.pub.pem -pubin -sigfile msg.sig -in msg
 ```sh
 # CA + server cert + client cert, all ML-DSA-65
 purecrypto genpkey -algorithm ML-DSA-65 -out ca.pem
-purecrypto x509 -new -ca -key ca.pem -subj "/CN=Local CA" -out ca.crt
+purecrypto x509 -new -ca -days 3650 -key ca.pem -subj "/CN=Local CA" -out ca.crt
 purecrypto genpkey -algorithm ML-DSA-65 -out server.pem
 purecrypto req -key server.pem -subj "/CN=127.0.0.1" \
                -addext "subjectAltName=IP:127.0.0.1" -out server.csr

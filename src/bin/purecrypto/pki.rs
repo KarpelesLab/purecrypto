@@ -245,6 +245,54 @@ pub(crate) fn require_key_matches_cert(
     }
 }
 
+/// Warns on stderr when `issuer` cannot vouch for what it is about to sign
+/// over the whole of `leaf`'s validity: relying parties reject anything
+/// signed by a certificate outside its own validity period. Only a warning,
+/// because an operator may be renewing that very certificate with the same
+/// key. `leaf` is `None` for a CRL.
+pub(crate) fn warn_issuer_validity(issuer: &Certificate, label: &str, leaf: Option<&Validity>) {
+    let period = issuer
+        .validity()
+        .unwrap_or_else(|e| die(format!("{label}: bad validity: {e}")));
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if let Some(problem) = issuer_validity_problem(&period, now, leaf) {
+        eprintln!("purecrypto: warning: {label} {problem}");
+    }
+}
+
+fn issuer_validity_problem(issuer: &Validity, now: u64, leaf: Option<&Validity>) -> Option<String> {
+    let shown = |t: &Time| crate::util::terminal_safe(t.as_str());
+    let (Some(from), Some(until)) = (
+        issuer.not_before.to_unix_checked(),
+        issuer.not_after.to_unix_checked(),
+    ) else {
+        return Some("has an unreadable validity period".into());
+    };
+    if now > until {
+        return Some(format!(
+            "expired at {}; what it signs now will not validate",
+            shown(&issuer.not_after)
+        ));
+    }
+    if now < from {
+        return Some(format!(
+            "is not valid before {}; what it signs will not validate until then",
+            shown(&issuer.not_before)
+        ));
+    }
+    let leaf = &leaf?.not_after;
+    (leaf.to_unix_checked()? > until).then(|| {
+        format!(
+            "expires at {}, before the certificate it is signing ({}), which will stop \
+             validating with it",
+            shown(&issuer.not_after),
+            shown(leaf)
+        )
+    })
+}
+
 /// Loads a private key from `path` (`-` for stdin), dying on any error.
 pub(crate) fn load_key(path: &str) -> PrivateKey {
     // Plaintext private key: wiped when it goes out of scope.
@@ -909,6 +957,26 @@ mod tests {
 
         let sans = [GeneralName::Dns("a, IP:192.0.2.1".into())];
         assert_eq!(display_sans(&sans), r"a\, IP:192.0.2.1");
+    }
+
+    #[test]
+    fn issuer_validity_problems() {
+        let period = |from, until| Validity::new(Time::from_unix(from), Time::from_unix(until));
+        let ca = period(1_000, 5_000);
+        let problem = |now, leaf: Option<&Validity>| issuer_validity_problem(&ca, now, leaf);
+        for now in [1_000, 3_000, 5_000] {
+            assert_eq!(problem(now, None), None);
+            assert_eq!(problem(now, Some(&period(now, 5_000))), None);
+            let long = problem(now, Some(&period(now, 5_001))).unwrap();
+            assert!(
+                long.starts_with("expires at 700101012320Z, before"),
+                "{long}"
+            );
+        }
+        for leaf in [None, Some(&period(1, 9_000))] {
+            assert!(problem(999, leaf).unwrap().contains("is not valid before"));
+            assert!(problem(5_001, leaf).unwrap().starts_with("expired at"));
+        }
     }
 
     /// The `validity_days` notAfter arithmetic (`now + days * 86_400`) must

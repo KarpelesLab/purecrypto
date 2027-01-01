@@ -11576,6 +11576,73 @@ fn ca_sign_csr_ca_flag_with_leaf_template_keeps_the_cn_guard() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An issuer outside its validity period, or one that expires before the
+/// certificate it signs, used to go unmentioned. It still signs.
+#[test]
+fn ca_and_x509_warn_about_the_issuer_validity() {
+    use purecrypto::ec::Ed25519PrivateKey;
+    use purecrypto::x509::extension::{KeyUsageBits, basic_constraints, key_usage};
+    use purecrypto::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
+    let (dir, p) = ca_with_leaf_key("issuervalidity");
+    let d = dir.to_str().unwrap().to_string();
+    let (pubkey, root, root_key) = (p("leaf.pub"), p("root.crt"), p("root.key"));
+    let (key, csr) = (p("leaf.key"), p("leaf.csr"));
+    assert!(
+        run(
+            &["req", "-key", &key, "-subj", "/CN=Leaf One", "-out", &csr],
+            b""
+        )
+        .1
+    );
+
+    let ca_key = Ed25519PrivateKey::generate(&mut purecrypto::rng::OsRng);
+    std::fs::write(&root_key, ca_key.to_pkcs8_pem()).unwrap();
+    let year = |y| Time::utc(y, 1, 1, 0, 0, 0);
+    for (from, until, leaf_warning, crl_warning) in [
+        (2020, 2021, "expired at 210101000000Z", true),
+        (2200, 2300, "is not valid before 22000101000000Z", true),
+        (2020, 2100, "expires at 21000101000000Z, before", false),
+        (2020, 9000, "", false),
+    ] {
+        let exts = [
+            basic_constraints(true, None),
+            key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
+        ];
+        let cert = Certificate::self_signed_with_extensions(
+            &CertSigner::Ed25519(&ca_key),
+            &DistinguishedName::common_name("Dated CA"),
+            &Validity::new(year(from), year(until)),
+            1,
+            &exts,
+        );
+        std::fs::write(&root, cert.unwrap().to_pem()).unwrap();
+        let days = ["-days", "365000"];
+        for argv in [
+            [
+                &["ca", "issue", "-dir", &d, "-pubkey", &pubkey, "-cn", "x"][..],
+                &days,
+            ]
+            .concat(),
+            [&["ca", "sign-csr", "-dir", &d, "-in", &csr][..], &days].concat(),
+            [
+                &[
+                    "x509", "-req", "-in", &csr, "-CA", &root, "-CAkey", &root_key,
+                ][..],
+                &days,
+            ]
+            .concat(),
+            vec!["ca", "crl", "-dir", &d],
+        ] {
+            let (_o, err, ok) = run_capture(&argv, b"");
+            assert!(ok, "{argv:?}: {err}");
+            let expected = !leaf_warning.is_empty() && (argv[1] != "crl" || crl_warning);
+            assert_eq!(err.contains("warning"), expected, "{argv:?}: {err}");
+            assert!(!expected || err.contains(leaf_warning), "{argv:?}: {err}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Names out of a request were joined with `, ` unescaped, so one commonName
 /// could show up as several attributes, on screen and in `issued.jsonl`.
 #[test]

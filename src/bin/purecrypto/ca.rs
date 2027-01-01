@@ -31,7 +31,7 @@ use crate::pki::{
     MAX_X509_UNIX_TIME, Profile, default_extensions, describe_key, display_dn, format_dn,
     issuer_ski_bytes, json_escape, parse_sans, parse_subject, random_serial, reject_inapplicable,
     require_ca_issuer, require_key_matches_cert, screen_requester_subject, screen_subject_key,
-    spki_bit_string_contents, validity_days, verify_and_screen_csr,
+    spki_bit_string_contents, validity_days, verify_and_screen_csr, warn_issuer_validity,
 };
 use crate::template::{CertTemplate, TemplateError, builtin_names, builtin_source};
 use crate::util::{
@@ -64,6 +64,9 @@ impl CaDir {
     }
     fn root_crt(&self) -> PathBuf {
         self.dir.join("root.crt")
+    }
+    fn root_crt_label(&self) -> String {
+        self.root_crt().display().to_string()
     }
     fn serial(&self) -> PathBuf {
         self.dir.join("serial")
@@ -696,6 +699,7 @@ fn run_issue(args: Args) {
     // Validate the request-derived inputs BEFORE touching CA state: a refused
     // `-days` must not consume an audit index (see `run_sign_csr`).
     let validity = validity_days(days_n);
+    warn_issuer_validity(&root_cert, &ca.root_crt_label(), Some(&validity));
     // The certificate serial is a fresh 64-bit CSPRNG draw (BR §7.1); the
     // on-disk counter is only the audit index recorded in `issued.jsonl`,
     // and is allocated once the certificate has been delivered.
@@ -813,6 +817,7 @@ fn run_sign_csr(args: Args) {
     // Validate `-days` before touching CA state; the audit index is
     // allocated only once the certificate has been delivered.
     let validity = validity_days(days_n);
+    warn_issuer_validity(&root_cert, &ca.root_crt_label(), Some(&validity));
     let serial = random_serial();
 
     let cert = Certificate::issue_with_issuer_der(
@@ -1133,6 +1138,8 @@ fn run_crl(args: Args) {
     let issuer = root_cert
         .subject_der()
         .unwrap_or_else(|e| die(format!("bad CA subject: {e}")));
+
+    warn_issuer_validity(&root_cert, &ca.root_crt_label(), None);
 
     let this_update = Time::from_unix(now);
     // `days_n` is user-supplied (`-days N`); guard the * 86_400 + now
