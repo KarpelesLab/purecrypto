@@ -1271,30 +1271,20 @@ pub(crate) fn identity_error(cert_path: &str, key_path: &str, e: purecrypto::tls
 /// `0o600`, append-only — multiple connections in the same process append to
 /// the same file. Shared by the TLS and QUIC drivers.
 ///
-/// The file receives every traffic secret of the session, so it is opened
-/// without following symlinks (see [`open_nofollow`]) and, on Unix, a
-/// pre-existing file that is group- or world-accessible is refused rather
-/// than silently appended to — `mode(0o600)` only governs *creation*, and a
-/// permissive file someone else planted would hand them the secrets.
+/// The file receives every traffic secret of the session, so the opening is
+/// left to the library's [`purecrypto::tls::file_keylog`]: no symlink is
+/// followed, only a regular file will do, and on Unix a pre-existing one must
+/// belong to this user and have no second hard link — whoever owns a planted
+/// file can read it whatever its mode. The library then tightens the mode of
+/// a group- or world-accessible file; this tool keeps refusing such a file,
+/// since somebody may already hold it open.
 pub(crate) fn open_keylog(path: &str) -> std::sync::Arc<dyn purecrypto::tls::KeyLog> {
-    use std::fs::OpenOptions;
     #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    let f = open_nofollow(&mut opts, std::path::Path::new(path))
-        .unwrap_or_else(|e| die(format!("cannot open keylog {path}: {e}")));
-    #[cfg(unix)]
+    if let Ok(md) = std::fs::symlink_metadata(path)
+        && md.is_file()
     {
         use std::os::unix::fs::MetadataExt;
-        let mode = f
-            .metadata()
-            .unwrap_or_else(|e| die(format!("cannot stat keylog {path}: {e}")))
-            .mode()
-            & 0o777;
+        let mode = md.mode() & 0o777;
         if mode & 0o077 != 0 {
             die(format!(
                 "refusing to write TLS secrets to {path}: it is group/other-accessible \
@@ -1302,7 +1292,8 @@ pub(crate) fn open_keylog(path: &str) -> std::sync::Arc<dyn purecrypto::tls::Key
             ));
         }
     }
-    std::sync::Arc::new(purecrypto::tls::WriterKeyLog::new(f))
+    purecrypto::tls::file_keylog(Path::new(path))
+        .unwrap_or_else(|e| die(format!("cannot open keylog {path}: {e}")))
 }
 
 /// Parses a TLS named-group name as `-prefer-group` / `-key-shares` take

@@ -3663,6 +3663,44 @@ fn s_client_refuses_world_readable_keylog() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A keylog path that already exists under a second name hands the secrets
+/// to whoever holds the other one. The CLI checked neither that nor the
+/// file's owner; it now opens the file through the library's `file_keylog`,
+/// which does both (the owner check needs root to exercise, so it is tested
+/// there).
+#[cfg(unix)]
+#[test]
+fn keylog_with_a_second_hard_link_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("pc_cli_keylog_link_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("keys.log").to_str().unwrap().to_string();
+    std::fs::write(&log, "kept\n").unwrap();
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let client = |command: &str| {
+        let args = [command, "-connect", "127.0.0.1:1", "-insecure"];
+        let args = [&args[..], &["-alpn", "h3", "-keylogfile", &log]].concat();
+        let (_out, err, ok) = run_capture(&args, b"");
+        assert!(!ok, "nothing listens there: {err}");
+        err
+    };
+    // Our own single-link file is fine: the connection is attempted.
+    let err = client("s_client");
+    assert!(err.contains("TCP connect"), "{err}");
+
+    std::fs::hard_link(&log, dir.join("second-name.log")).unwrap();
+    for command in ["s_client", "q_client"] {
+        let err = client(command);
+        assert!(
+            err.contains("cannot open keylog") && err.contains("hard link"),
+            "{command}: {err}"
+        );
+    }
+    assert_eq!(std::fs::read(&log).unwrap(), b"kept\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// FC-4: the `issued.jsonl` ledger is opened in append mode, the one open
 /// that follows symlinks. A link planted at the path after `ca init` must
 /// be refused (kernel `O_NOFOLLOW` + regular-file check on the opened

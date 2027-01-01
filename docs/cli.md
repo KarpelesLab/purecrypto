@@ -1031,7 +1031,8 @@ Behaviour worth knowing:
   TCP: the DTLS server sends a `CertificateRequest`, verifies the client's
   chain against the CA file and reports it as `peer certificate: X.509`.
 - `-keylogfile` is opened without following symlinks and refused if the
-  file is readable by others.
+  file is readable by others, belongs to another user or has a second hard
+  link (the last three on Unix).
 
 ## Encrypted Client Hello: `generate-ech`, `-ech-*`
 
