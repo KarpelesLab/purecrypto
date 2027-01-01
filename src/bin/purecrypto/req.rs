@@ -1,14 +1,12 @@
 //! `purecrypto req` — create or inspect a PKCS#10 certificate request.
 
-use crate::pki::{
-    describe_key, display_dn, dns_general_names, load_key, parse_sans, parse_subject,
-};
+use crate::pki::{describe_key, display_dn, load_key, parse_sans, parse_subject};
 use crate::template::CertTemplate;
 use crate::util::{Args, die, read_input, write_output};
 use purecrypto::x509::CertificationRequest;
 use purecrypto::x509::extension::{Extension, GeneralName, subject_alt_name};
 
-fn sans_from_args(args: &Args) -> Vec<String> {
+fn sans_from_args(args: &Args) -> Vec<GeneralName> {
     if let Some(ext) = args.value("-addext").or_else(|| args.value("--addext")) {
         parse_sans(ext)
     } else if let Some(list) = args.value("-san").or_else(|| args.value("--san")) {
@@ -51,14 +49,16 @@ pub(crate) fn run(args: Args) {
         let key = csr
             .public_key()
             .unwrap_or_else(|e| die(format!("bad key: {e}")));
-        let sans = csr.subject_alt_names().unwrap_or_default();
+        let sans = csr
+            .subject_alt_general_names()
+            .unwrap_or_else(|e| die(format!("cannot display requested subjectAltName: {e}")));
         println!("Certificate Request:");
         println!("    Subject: {}", display_dn(&subject));
         println!("    Public Key: {}", describe_key(&key));
         if !sans.is_empty() {
             println!(
                 "    Subject Alternative Names: {}",
-                crate::util::terminal_safe(&sans.join(", "))
+                crate::pki::display_sans(&sans)
             );
         }
         return;
@@ -89,11 +89,10 @@ pub(crate) fn run(args: Args) {
         // is right here even though no built-in profile copies SANs off a
         // submitted CSR at signing time (see `CertTemplate::allowing_csr_sans`).
         let tmpl = tmpl.allowing_csr_sans();
-        let csr_sans: Vec<GeneralName> = dns_general_names(&sans);
         // For a CSR there's no issuer SKI / subject SPKI binding needed yet:
         // the template's extensions() builder will skip SKI/AKI when those
         // inputs are empty.
-        let exts: Vec<Extension> = tmpl.extensions(Some(&csr_sans), &[], &[]);
+        let exts: Vec<Extension> = tmpl.extensions(Some(&sans), &[], &[]);
         CertificationRequest::create_with_extensions(&key.signer(), &subject, &exts)
             .unwrap_or_else(|e| die(format!("cannot create CSR: {e}")))
     } else {
@@ -102,7 +101,7 @@ pub(crate) fn run(args: Args) {
         let exts: Vec<Extension> = if sans.is_empty() {
             Vec::new()
         } else {
-            vec![subject_alt_name(&dns_general_names(&sans))]
+            vec![subject_alt_name(&sans)]
         };
         CertificationRequest::create_with_extensions(&key.signer(), &subject, &exts)
             .unwrap_or_else(|e| die(format!("cannot create CSR: {e}")))

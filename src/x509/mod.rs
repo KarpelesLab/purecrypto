@@ -245,6 +245,8 @@ pub enum Error {
     Rsa(crate::rsa::Error),
     /// The certificate uses an algorithm this implementation does not support.
     UnsupportedAlgorithm,
+    /// A GeneralName with this DER tag cannot be represented losslessly.
+    UnsupportedGeneralName(u8),
     /// A structural problem in the certificate.
     Malformed,
     /// A signature failed verification.
@@ -277,6 +279,9 @@ impl core::fmt::Display for Error {
             Error::Der(e) => write!(f, "X.509 DER error: {e}"),
             Error::Rsa(e) => write!(f, "X.509 RSA error: {e}"),
             Error::UnsupportedAlgorithm => f.write_str("unsupported X.509 algorithm"),
+            Error::UnsupportedGeneralName(tag) => {
+                write!(f, "unsupported GeneralName (tag {tag:#04x})")
+            }
             Error::Malformed => f.write_str("malformed X.509 certificate"),
             Error::Verification => f.write_str("X.509 signature verification failed"),
             Error::Expired => f.write_str("X.509 certificate outside its validity period"),

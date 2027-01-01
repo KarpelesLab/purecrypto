@@ -243,6 +243,22 @@ impl CertificationRequest {
         Ok(names)
     }
 
+    /// All subject alternative names in wire order, preserving their types.
+    /// Returns an empty list when absent. Unlike [`Self::subject_alt_names`],
+    /// this never filters out non-DNS entries. Returns
+    /// [`Error::UnsupportedGeneralName`] for names that cannot be represented
+    /// losslessly by [`GeneralName`].
+    pub fn subject_alt_general_names(&self) -> Result<Vec<GeneralName>, Error> {
+        let mut names = Vec::new();
+        self.walk_extension_requests(|id, _, value| {
+            if id == oid::SUBJECT_ALT_NAME {
+                super::cert::parse_general_names(value, &mut names)?;
+            }
+            Ok(())
+        })?;
+        Ok(names)
+    }
+
     /// Returns every v3 extension this CSR requests via its
     /// `extensionRequest` PKCS#9 attribute, in order. An empty list if the
     /// CSR has no extension request.
@@ -402,6 +418,38 @@ mod tests {
         der[idx] ^= 1;
         let bad = CertificationRequest::from_der(der).unwrap();
         assert!(bad.verify_self_signed().is_err());
+    }
+
+    #[test]
+    fn typed_subject_alt_names_preserve_order_and_types() {
+        let key = ec_signer_key();
+        let signer = CertSigner::Ecdsa(&key);
+        let subject = DistinguishedName::common_name("test");
+        let names = [
+            GeneralName::IpV4([192, 0, 2, 1]),
+            GeneralName::Dns("test.example".into()),
+            GeneralName::Email("me@example.com".into()),
+            GeneralName::IpV6(core::net::Ipv6Addr::LOCALHOST.octets()),
+            GeneralName::Uri("https://example.com/".into()),
+            GeneralName::DirectoryName(subject.clone()),
+        ];
+        let mut ext = extension::subject_alt_name(&names);
+        let request =
+            |e| CertificationRequest::create_with_extensions(&signer, &subject, &[e]).unwrap();
+        let csr = request(ext.clone());
+        assert_eq!(csr.subject_alt_names().unwrap(), ["test.example"]);
+        assert_eq!(csr.subject_alt_general_names().unwrap(), names);
+        // A registeredID cannot be represented by the GeneralName builder.
+        ext.value = encode_sequence(&encode_tlv(0x88, &[42, 3]));
+        assert!(matches!(
+            request(ext.clone()).subject_alt_general_names(),
+            Err(Error::UnsupportedGeneralName(0x88))
+        ));
+        ext.value = encode_sequence(&encode_tlv(0x87, &[192, 0, 2]));
+        assert!(matches!(
+            request(ext).subject_alt_general_names(),
+            Err(Error::Malformed)
+        ));
     }
 
     #[test]

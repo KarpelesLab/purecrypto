@@ -1,12 +1,12 @@
 //! `purecrypto x509` — inspect, self-sign, or CA-sign certificates.
 
 use crate::pki::{
-    Profile, default_extensions, describe_key, display_dn, dns_general_names,
-    guard_requester_chosen_cn, load_key, parse_sans, parse_subject, random_serial,
-    require_ca_issuer, require_key_matches_cert, validity_days, verify_and_screen_csr,
+    Profile, default_extensions, describe_key, display_dn, guard_requester_chosen_cn, load_key,
+    parse_sans, parse_subject, random_serial, require_ca_issuer, require_key_matches_cert,
+    validity_days, verify_and_screen_csr,
 };
 use crate::util::{Args, die, read_input, terminal_safe, write_output};
-use purecrypto::x509::extension::Extension;
+use purecrypto::x509::extension::{Extension, GeneralName};
 use purecrypto::x509::{Certificate, CertificationRequest, oid};
 
 fn days(args: &Args) -> u64 {
@@ -27,48 +27,12 @@ fn serial(args: &Args) -> u64 {
         .unwrap_or_else(random_serial)
 }
 
-fn sans_from_args(args: &Args) -> Vec<String> {
+fn sans_from_args(args: &Args) -> Vec<GeneralName> {
     args.value("-addext")
         .or_else(|| args.value("--addext"))
         .or_else(|| args.value("-san"))
         .map(parse_sans)
         .unwrap_or_default()
-}
-
-/// The subjectAltName list `x509 -req` will certify.
-///
-/// A CSR's requested `subjectAltName` is the requester's claim, not a
-/// verified fact: copying it verbatim (which is what
-/// `Certificate::issue_from_csr` does) turns a request for
-/// `DNS:www.google.com` into a chain-valid certificate for that name. So the
-/// operator's own `-san`/`-addext` wins, the request's list is used only
-/// behind `-copy-csr-san`, and a loud warning names every copied entry.
-fn resolve_req_sans(args: &Args, csr: &CertificationRequest) -> Vec<String> {
-    let explicit = sans_from_args(args);
-    if !explicit.is_empty() {
-        return explicit;
-    }
-    let requested = csr.subject_alt_names().unwrap_or_default();
-    if requested.is_empty() {
-        return Vec::new();
-    }
-    if args.flag("-copy-csr-san") || args.flag("--copy-csr-san") || args.flag("-allow-csr-san") {
-        eprintln!(
-            "purecrypto: WARNING: -copy-csr-san given — certifying {} subjectAltName(s) \
-             claimed by the request without any verification: {}",
-            requested.len(),
-            terminal_safe(&requested.join(", "))
-        );
-        return requested;
-    }
-    eprintln!(
-        "purecrypto: note: ignoring {} subjectAltName(s) requested by the CSR ({}); \
-         pass -san NAME[,NAME] to certify names you have verified, or -copy-csr-san \
-         to take the request's list as-is",
-        requested.len(),
-        terminal_safe(&requested.join(", "))
-    );
-    Vec::new()
 }
 
 /// Prints a human-readable certificate summary. When `with_ext` is true,
@@ -87,7 +51,10 @@ fn dump(cert: &Certificate, with_ext: bool) {
     let key = cert
         .subject_public_key()
         .unwrap_or_else(|e| die(format!("bad key: {e}")));
-    let sans = cert.subject_alt_names().unwrap_or_default();
+    let sans = cert.subject_alt_general_names().unwrap_or_else(|e| {
+        eprintln!("purecrypto: cannot display subjectAltName: {e}");
+        Vec::new()
+    });
     println!("Certificate:");
     // Everything below is read out of the certificate: attacker-controlled
     // when the file is someone else's, so it is printed terminal-safe.
@@ -105,7 +72,7 @@ fn dump(cert: &Certificate, with_ext: bool) {
     if !sans.is_empty() {
         println!(
             "    Subject Alternative Names: {}",
-            terminal_safe(&sans.join(", "))
+            crate::pki::display_sans(&sans)
         );
     }
     if with_ext {
@@ -375,7 +342,7 @@ pub(crate) fn run(args: Args) {
         //     request only behind `-copy-csr-san` (with a stderr warning);
         //   * `default_extensions` pins pathLen 0 + keyCertSign/cRLSign for
         //     `-ca`, and keyUsage + EKU for a leaf.
-        let sans = resolve_req_sans(&args, &csr);
+        let sans = crate::pki::resolve_csr_sans(&args, &csr, sans_from_args(&args));
         let profile = if is_ca { Profile::SubCa } else { Profile::Leaf };
         // With no vetted SAN the leaf carries no subjectAltName extension at
         // all — the one condition under which hostname verification falls
@@ -389,7 +356,7 @@ pub(crate) fn run(args: Args) {
                 "x509 -req",
             );
         }
-        let exts = default_extensions(profile, &dns_general_names(&sans));
+        let exts = default_extensions(profile, &sans);
         let cert = Certificate::issue_with_extensions(
             &cakey.signer(),
             &issuer,
@@ -423,7 +390,7 @@ pub(crate) fn run(args: Args) {
         } else {
             Profile::Leaf
         };
-        let exts = default_extensions(profile, &dns_general_names(&sans));
+        let exts = default_extensions(profile, &sans);
         let cert = Certificate::self_signed_with_extensions(
             &key.signer(),
             &subject,

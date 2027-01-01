@@ -371,6 +371,17 @@ CSPRNG for every certificate.
 
 ### Subject and SAN vetting on `-req`
 
+`req`, `x509` and `ca` accept comma-separated DNS names, IPv4 and IPv6
+addresses, `email:` addresses and `URI:` values. For example,
+`-san leaf.example,192.0.2.1,::1,email:me@example.com,URI:https://leaf.example/`
+requests five distinct names. The `DNS:` and `IP:` prefixes are optional.
+
+Both `x509 -req` and `ca sign-csr` preserve name types when copying.
+They also accept directory names that the X.509 builder can reproduce
+exactly. If a requested name cannot be represented, copying fails. Use
+`-san` to supply an approved list instead. Explicit names take precedence
+even when `-copy-csr-san` is present.
+
 | Flag | Effect |
 | --- | --- |
 | `-san a,b` | Certify exactly these SANs — the operator's list, not the request's. |

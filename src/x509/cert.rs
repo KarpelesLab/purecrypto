@@ -411,6 +411,11 @@ impl Certificate {
     /// The CSR's self-signature is checked first; the new certificate takes its
     /// subject, public key, and `subjectAltName` dNSNames from the request, and
     /// is signed by `signer` under `issuer`.
+    ///
+    /// This legacy helper copies only DNS names. To issue other name types,
+    /// inspect [`CertificationRequest::subject_alt_general_names`], authorize
+    /// each name and pass the approved extensions to [`Self::issue_with_extensions`].
+    /// A valid CSR signature alone does not establish control of a name.
     pub fn issue_from_csr(
         signer: &CertSigner,
         issuer: &DistinguishedName,
@@ -827,6 +832,22 @@ impl Certificate {
         self.walk_extensions(|id, _critical, value| {
             if id == oid::SUBJECT_ALT_NAME {
                 parse_dns_names(value, &mut names)?;
+            }
+            Ok(())
+        })?;
+        Ok(names)
+    }
+
+    /// All subject alternative names in wire order, preserving their types.
+    /// Returns an empty list when absent. Unlike [`Self::subject_alt_names`],
+    /// this never filters out non-DNS entries. Returns
+    /// [`Error::UnsupportedGeneralName`] for names that cannot be represented
+    /// losslessly by [`GeneralName`].
+    pub fn subject_alt_general_names(&self) -> Result<Vec<GeneralName>, Error> {
+        let mut names = Vec::new();
+        self.walk_extensions(|id, _, value| {
+            if id == oid::SUBJECT_ALT_NAME {
+                super::cert::parse_general_names(value, &mut names)?;
             }
             Ok(())
         })?;
@@ -1538,12 +1559,44 @@ impl Certificate {
 pub(super) fn parse_dns_names(der: &[u8], out: &mut Vec<String>) -> Result<(), Error> {
     walk_general_names(der, |t, value| {
         if t == 0x82 {
-            let s = ia5_san_name(value)?;
-            if looks_like_ip_literal(s) || has_empty_dns_label(s) {
-                return Err(Error::Malformed);
-            }
-            out.push(String::from(s));
+            out.push(dns_san_name(value)?);
         }
+        Ok(())
+    })
+}
+
+fn dns_san_name(value: &[u8]) -> Result<String, Error> {
+    let s = ia5_san_name(value)?;
+    if looks_like_ip_literal(s) || has_empty_dns_label(s) {
+        return Err(Error::Malformed);
+    }
+    Ok(String::from(s))
+}
+
+/// Typed, lossless decoding shared by certificate and request inspection.
+pub(super) fn parse_general_names(der: &[u8], out: &mut Vec<GeneralName>) -> Result<(), Error> {
+    walk_general_names(der, |t, value| {
+        out.push(match t {
+            0x81 => GeneralName::Email(ia5_san_name(value)?.into()),
+            0x82 => GeneralName::Dns(dns_san_name(value)?),
+            0x86 => GeneralName::Uri(ia5_san_name(value)?.into()),
+            0x87 => match ip_san(value)? {
+                SanIp::V4(ip) => GeneralName::IpV4(ip),
+                SanIp::V6(ip) => GeneralName::IpV6(ip),
+            },
+            0xa4 => {
+                let mut r = Reader::new(value);
+                let dn = DistinguishedName::decode(&mut r)?;
+                r.finish()?;
+                // DistinguishedName models a subset of X.501. Never
+                // silently discard attributes or reorder an RDN sequence.
+                if dn.to_der() != value {
+                    return Err(Error::UnsupportedGeneralName(t));
+                }
+                GeneralName::DirectoryName(dn)
+            }
+            _ => return Err(Error::UnsupportedGeneralName(t)),
+        });
         Ok(())
     })
 }
@@ -1598,43 +1651,24 @@ pub enum SanIp {
 /// as `V6`, with IPv4-mapped-IPv6 (`::ffff:0.0.0.0/96`) rejected as
 /// Malformed.
 fn parse_ip_addresses(der: &[u8], out: &mut Vec<SanIp>) -> Result<(), Error> {
-    let mut reader = Reader::new(der);
-    let mut seq = reader.read_sequence()?;
-    // `GeneralNames ::= SEQUENCE SIZE (1..MAX)` (parity with `parse_dns_names`).
-    if seq.is_empty() {
+    walk_general_names(der, |t, value| {
+        if t == 0x87 {
+            out.push(ip_san(value)?);
+        }
+        Ok(())
+    })
+}
+
+fn ip_san(value: &[u8]) -> Result<SanIp, Error> {
+    if let Ok(v4) = <[u8; 4]>::try_from(value) {
+        return Ok(SanIp::V4(v4));
+    }
+    let v6 = <[u8; 16]>::try_from(value).map_err(|_| Error::Malformed)?;
+    // Preserve the existing rejection of IPv4-mapped IPv6 addresses.
+    if core::net::Ipv6Addr::from(v6).to_ipv4_mapped().is_some() {
         return Err(Error::Malformed);
     }
-    while !seq.is_empty() {
-        let (t, value) = seq.read_any()?;
-        if t == 0x87 {
-            match value.len() {
-                4 => {
-                    let mut v = [0u8; 4];
-                    v.copy_from_slice(value);
-                    out.push(SanIp::V4(v));
-                }
-                16 => {
-                    // RFC 4291 §2.5.5.2 IPv4-mapped-IPv6 form
-                    // `::ffff:0.0.0.0/96`: first 10 bytes zero, bytes
-                    // 10..12 = 0xff 0xff. The host stack treats it as
-                    // the IPv4 in bytes 12..16, but a 16-byte
-                    // comparator does not — so we refuse to surface it.
-                    if value[..10].iter().all(|&b| b == 0) && value[10] == 0xff && value[11] == 0xff
-                    {
-                        return Err(Error::Malformed);
-                    }
-                    let mut v = [0u8; 16];
-                    v.copy_from_slice(value);
-                    out.push(SanIp::V6(v));
-                }
-                _ => return Err(Error::Malformed),
-            }
-        }
-    }
-    // No trailing bytes after the SEQUENCE inside extnValue (parity with
-    // `parse_dns_names`).
-    reader.finish()?;
-    Ok(())
+    Ok(SanIp::V6(v6))
 }
 
 /// True if `s` is shaped like an IP literal: any string containing a colon

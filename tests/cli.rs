@@ -31,16 +31,7 @@ fn stdout_failure_is_reported() {
     let (cert, key) = write_dtls_identity(&dir);
     for (server, client) in [("s_server", "s_client"), ("q_server", "q_client")] {
         let mut peer = spawn_server_wait_listening(&[
-            server,
-            "-accept",
-            "0",
-            "-cert",
-            &cert,
-            "-key",
-            &key,
-            "-alpn",
-            "h3",
-            "-www",
+            server, "-accept", "0", "-cert", &cert, "-key", &key, "-alpn", "h3", "-www",
         ]);
         check(&[
             client,
@@ -979,6 +970,75 @@ fn ca_with_impersonating_csr(tag: &str) -> (std::path::PathBuf, impl Fn(&str) ->
     let (csr_text, ok) = run(&["req", "-in", &p("evil.csr")], b"");
     assert!(ok && csr_text.contains("www.google.com"), "{csr_text}");
     (dir, p)
+}
+
+#[test]
+fn mixed_subject_alt_names_survive_explicit_copy() {
+    use purecrypto::x509::{Certificate, CertificationRequest, extension::GeneralName};
+    let (dir, p) = ca_with_impersonating_csr("typed_sans");
+    let (csr, key, ca, ca_key) = (p("mixed.csr"), p("leaf.key"), p("root.crt"), p("root.key"));
+    let (_, err, ok) = run_capture(
+        &[
+            "req",
+            "-key",
+            &key,
+            "-subj",
+            "/CN=leaf.example",
+            "-addext",
+            "subjectAltName=DNS:leaf.example,IP:192.0.2.1,IP:::1,email:me@example.com,URI:https://leaf.example/",
+            "-out",
+            &csr,
+        ],
+        b"",
+    );
+    assert!(ok, "{err}");
+    let want = [
+        GeneralName::Dns("leaf.example".into()),
+        GeneralName::IpV4([192, 0, 2, 1]),
+        GeneralName::IpV6(std::net::Ipv6Addr::LOCALHOST.octets()),
+        GeneralName::Email("me@example.com".into()),
+        GeneralName::Uri("https://leaf.example/".into()),
+    ];
+    let request = CertificationRequest::from_pem(&std::fs::read_to_string(&csr).unwrap()).unwrap();
+    assert_eq!(request.subject_alt_general_names().unwrap(), want);
+    let (text, ok) = run(&["req", "-in", &csr], b"");
+    assert!(ok && text.contains("IP:192.0.2.1, IP:::1"), "{text}");
+    for (i, mut args) in [
+        vec!["ca", "sign-csr", "-dir", dir.to_str().unwrap()],
+        vec![
+            "ca",
+            "sign-csr",
+            "-dir",
+            dir.to_str().unwrap(),
+            "-template",
+            "tls-server",
+        ],
+        vec!["x509", "-req", "-CA", &ca, "-CAkey", &ca_key],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = p(&format!("issued-{i}.crt"));
+        args.extend(["-copy-csr-san", "-in", &csr, "-out", &path]);
+        let (_, err, ok) = run_capture(&args, b"");
+        assert!(
+            ok && err.contains("5 subjectAltName") && err.contains("IP:::1"),
+            "{err}"
+        );
+        let cert = Certificate::from_pem(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(cert.subject_alt_general_names().unwrap(), want);
+        let (text, ok) = run(&["x509", "-in", &path, "-text"], b"");
+        assert!(
+            ok && text.contains("email:me@example.com") && text.contains("IP:::1"),
+            "{text}"
+        );
+    }
+    let ledger = std::fs::read_to_string(p("issued.jsonl")).unwrap();
+    assert!(
+        ledger.contains("192.0.2.1") && ledger.contains("::1"),
+        "{ledger}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// C-2: a CSR-requested `subjectAltName` must NOT be certified. Signing a

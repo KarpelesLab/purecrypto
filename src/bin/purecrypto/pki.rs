@@ -503,24 +503,61 @@ pub(crate) fn default_extensions(profile: Profile, sans: &[GeneralName]) -> Vec<
     out
 }
 
-/// Maps `-san` / `-addext` entries to [`GeneralName`]s for
-/// [`default_extensions`]: an IPv4 or IPv6 literal becomes an `iPAddress`
-/// (RFC 5280 §4.2.1.6 requires the binary form there — a dotted-quad inside
-/// a dNSName is malformed, and this crate's own TLS clients reject such a
-/// leaf as `BadCertificate` before the trust check even runs); anything else
-/// is a dNSName. An explicit `IP:` prefix is accepted as well.
-pub(crate) fn dns_general_names(names: &[String]) -> Vec<GeneralName> {
-    names
+/// Display the names in wire order, escaping the entire result for the terminal.
+pub(crate) fn display_sans(names: &[GeneralName]) -> String {
+    let list = names
         .iter()
-        .map(|s| {
-            let literal = s.strip_prefix("IP:").unwrap_or(s);
-            match literal.parse::<std::net::IpAddr>() {
-                Ok(std::net::IpAddr::V4(v4)) => GeneralName::IpV4(v4.octets()),
-                Ok(std::net::IpAddr::V6(v6)) => GeneralName::IpV6(v6.octets()),
-                Err(_) => GeneralName::Dns(s.clone()),
-            }
+        .map(|name| match name {
+            GeneralName::Dns(s) => s.clone(),
+            GeneralName::IpV4(ip) => format!("IP:{}", std::net::Ipv4Addr::from(*ip)),
+            GeneralName::IpV6(ip) => format!("IP:{}", std::net::Ipv6Addr::from(*ip)),
+            GeneralName::Email(s) => format!("email:{s}"),
+            GeneralName::Uri(s) => format!("URI:{s}"),
+            GeneralName::DirectoryName(dn) => format!("dirName:{}", format_dn(dn)),
         })
-        .collect()
+        .collect::<Vec<_>>()
+        .join(", ");
+    crate::util::terminal_safe(&list)
+}
+
+/// Operator-provided names always win. The requester cannot authorize
+/// their own names, so both issuance commands require an explicit opt-in.
+pub(crate) fn resolve_csr_sans(
+    args: &crate::util::Args,
+    csr: &CertificationRequest,
+    explicit: Vec<GeneralName>,
+) -> Vec<GeneralName> {
+    if !explicit.is_empty() {
+        return explicit;
+    }
+    let copy =
+        args.flag("-copy-csr-san") || args.flag("--copy-csr-san") || args.flag("-allow-csr-san");
+    let requested = match csr.subject_alt_general_names() {
+        Ok(names) if names.is_empty() => return names,
+        Ok(names) => names,
+        Err(e) if copy => die(format!("cannot copy CSR subjectAltName: {e}")),
+        Err(e) => {
+            eprintln!("purecrypto: ignoring unreadable subjectAltName in CSR: {e}");
+            return Vec::new();
+        }
+    };
+    if copy {
+        eprintln!(
+            "purecrypto: WARNING: -copy-csr-san given — certifying {} subjectAltName(s) \
+             claimed by the request without any verification: {}",
+            requested.len(),
+            display_sans(&requested)
+        );
+        return requested;
+    }
+    eprintln!(
+        "purecrypto: note: ignoring {} subjectAltName(s) requested by the CSR ({}); \
+         pass -san NAME[,NAME] to certify names you have verified, or -copy-csr-san \
+         to take the request's list as-is",
+        requested.len(),
+        display_sans(&requested)
+    );
+    Vec::new()
 }
 
 /// Extracts the `BIT STRING` *contents* of an `AnyPublicKey`'s SPKI — the
@@ -557,23 +594,39 @@ pub(crate) fn issuer_ski_bytes(cert: &Certificate) -> Vec<u8> {
     Vec::new()
 }
 
-/// Parses subjectAltName entries from `-addext "subjectAltName=DNS:a,IP:b"`
-/// or a plain comma list (`a,b`). `DNS:` prefixes are stripped; `IP:`
-/// prefixes are kept so [`dns_general_names`] routes the entry to an
-/// `iPAddress` (a bare IP literal is routed the same way by shape).
-pub(crate) fn parse_sans(spec: &str) -> Vec<String> {
+/// Parse a comma list of SANs. Bare IP literals use the binary iPAddress
+/// form. Preserve the existing shorthand for unprefixed hostnames.
+pub(crate) fn parse_sans(spec: &str) -> Vec<GeneralName> {
     let list = spec.strip_prefix("subjectAltName=").unwrap_or(spec);
     list.split(',')
-        .map(|e| e.trim())
+        .map(str::trim)
         .filter(|e| !e.is_empty())
         .map(|e| {
-            // `parse_subject` screens control characters; a SAN carrying a
-            // newline or NUL is just as malformed (and unusable by every
-            // relying party), so refuse it rather than certify it.
             if e.bytes().any(|b| b < 0x20 || b == 0x7f) {
                 die("subjectAltName entry contains a control character");
             }
-            e.strip_prefix("DNS:").unwrap_or(e).to_string()
+            let name = |s: &str| {
+                if s.is_empty() || !s.is_ascii() {
+                    die("subjectAltName entries must be non-empty ASCII");
+                }
+                s.to_owned()
+            };
+            if let Some(uri) = e.strip_prefix("URI:") {
+                return GeneralName::Uri(name(uri));
+            }
+            if let Some(email) = e.strip_prefix("email:") {
+                return GeneralName::Email(name(email));
+            }
+            let s = e.strip_prefix("DNS:").unwrap_or(e);
+            let literal = s.strip_prefix("IP:").unwrap_or(s);
+            match literal.parse::<std::net::IpAddr>() {
+                Ok(std::net::IpAddr::V4(v4)) => GeneralName::IpV4(v4.octets()),
+                Ok(std::net::IpAddr::V6(v6)) if v6.to_ipv4_mapped().is_none() => {
+                    GeneralName::IpV6(v6.octets())
+                }
+                Err(_) if !s.starts_with("IP:") && !s.contains(':') => GeneralName::Dns(name(s)),
+                _ => die("invalid IP address or unsupported subjectAltName prefix"),
+            }
         })
         .collect()
 }
@@ -813,7 +866,7 @@ mod tests {
     /// SANs handed to the default profile land in a subjectAltName extension.
     #[test]
     fn default_extensions_carry_sans() {
-        let names = dns_general_names(&["a.example".to_string(), "b.example".to_string()]);
+        let names = parse_sans("a.example,b.example");
         let exts = default_extensions(Profile::Leaf, &names);
         assert!(exts.iter().any(|e| e.oid == oid::SUBJECT_ALT_NAME));
     }

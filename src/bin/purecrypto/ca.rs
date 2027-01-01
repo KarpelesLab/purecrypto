@@ -27,8 +27,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::pki::{
-    MAX_X509_UNIX_TIME, Profile, default_extensions, describe_key, display_dn, dns_general_names,
-    format_dn, guard_requester_chosen_cn, issuer_ski_bytes, json_escape, parse_sans, parse_subject,
+    MAX_X509_UNIX_TIME, Profile, default_extensions, describe_key, display_dn, format_dn,
+    guard_requester_chosen_cn, issuer_ski_bytes, json_escape, parse_sans, parse_subject,
     random_serial, require_ca_issuer, require_key_matches_cert, spki_bit_string_contents,
     validity_days, verify_and_screen_csr,
 };
@@ -522,7 +522,7 @@ fn run_init(args: Args) {
 // ---------------------------------------------------------------------------
 // issue — sign a bare public key (no CSR roundtrip).
 
-fn parse_sans_arg(args: &Args) -> Vec<String> {
+fn parse_sans_arg(args: &Args) -> Vec<GeneralName> {
     if let Some(ext) = args.value("-addext").or_else(|| args.value("-san")) {
         parse_sans(ext)
     } else if let Some(sans) = args.value("-sans") {
@@ -537,11 +537,10 @@ fn parse_sans_arg(args: &Args) -> Vec<String> {
 fn issuance_extensions(
     template: Option<CertTemplate>,
     is_ca: bool,
-    names: &[String],
+    sans: Vec<GeneralName>,
     root: &Certificate,
     subject_key: &AnyPublicKey,
 ) -> (Vec<Extension>, Vec<GeneralName>) {
-    let sans = dns_general_names(names);
     if let Some(tmpl) = template {
         tmpl.allowing_csr_sans().extensions_and_sans(
             Some(&sans),
@@ -614,7 +613,7 @@ fn run_issue(args: Args) {
     let serial = random_serial();
 
     let (exts, issued_sans) =
-        issuance_extensions(template, is_ca_flag, &sans, &root_cert, &subject_key);
+        issuance_extensions(template, is_ca_flag, sans, &root_cert, &subject_key);
     let cert = Certificate::issue_with_extensions(
         &root_key.signer(),
         &issuer_dn,
@@ -694,7 +693,7 @@ fn run_sign_csr(args: Args) {
     // it is used only behind the explicit `-copy-csr-san` opt-in. Otherwise
     // the operator names the SANs with `-san`/`-sans`/`-addext`, or the
     // template lists them.
-    let sans = resolve_sign_csr_sans(&args, &csr);
+    let sans = crate::pki::resolve_csr_sans(&args, &csr, parse_sans_arg(&args));
 
     // ...and the subject `commonName` is the requester's claim too. With no
     // vetted SAN list at all the issued leaf carries NO subjectAltName, and
@@ -728,7 +727,7 @@ fn run_sign_csr(args: Args) {
     let serial = random_serial();
 
     let (exts, issued_sans) =
-        issuance_extensions(template, is_ca_flag, &sans, &root_cert, &subject_key);
+        issuance_extensions(template, is_ca_flag, sans, &root_cert, &subject_key);
     let cert = Certificate::issue_with_extensions(
         &root_key.signer(),
         &issuer_dn,
@@ -743,42 +742,6 @@ fn run_sign_csr(args: Args) {
     // Deliver first so a failed write cannot consume an index or leave a ledger row.
     write_output(args.value("-out"), cert.to_pem().as_bytes());
     record_issued(&ca, serial, &subject_from_csr, &validity, issued_sans);
-}
-
-/// The subjectAltName list `ca sign-csr` will certify.
-///
-/// Operator-supplied names (`-san` / `-sans` / `-addext`) always win. The
-/// CSR's own requested names are used only when `-copy-csr-san` is given, and
-/// then with a loud stderr warning naming every copied entry — the operator
-/// is asserting they checked that the requester controls those names. With
-/// neither, the request's names are dropped (and it is worth saying so, since
-/// pre-0.9 they were silently certified).
-fn resolve_sign_csr_sans(args: &Args, csr: &CertificationRequest) -> Vec<String> {
-    let explicit = parse_sans_arg(args);
-    if !explicit.is_empty() {
-        return explicit;
-    }
-    let requested = csr.subject_alt_names().unwrap_or_default();
-    if requested.is_empty() {
-        return Vec::new();
-    }
-    if args.flag("-copy-csr-san") || args.flag("--copy-csr-san") || args.flag("-allow-csr-san") {
-        eprintln!(
-            "purecrypto: WARNING: -copy-csr-san given — certifying {} subjectAltName(s) \
-             claimed by the request without any verification: {}",
-            requested.len(),
-            crate::util::terminal_safe(&requested.join(", "))
-        );
-        return requested;
-    }
-    eprintln!(
-        "purecrypto: note: ignoring {} subjectAltName(s) requested by the CSR ({}); \
-         pass -san NAME[,NAME] to certify names you have verified, or -copy-csr-san \
-         to take the request's list as-is",
-        requested.len(),
-        crate::util::terminal_safe(&requested.join(", "))
-    );
-    Vec::new()
 }
 
 // ---------------------------------------------------------------------------
