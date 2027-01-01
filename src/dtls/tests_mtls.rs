@@ -1158,6 +1158,96 @@ mod resumption {
         assert_eq!(s.peer_certificates(), &[ccert][..]);
     }
 
+    /// A pinned verification time does not freeze ticket expiry where there
+    /// is a system clock: a ticket issued and presented under the same
+    /// pinned time still dies of old age. The client leaf it records is
+    /// judged at the pinned time, as in a full handshake: this one expired
+    /// in 2021 by the system clock.
+    #[cfg(feature = "std")]
+    #[test]
+    fn dtls12_ticket_expires_under_a_pinned_verification_time() {
+        const LIFETIME: u32 = 3600;
+        let pinned = Time::utc(2020, 6, 1, 0, 0, 0);
+        let (skey, scert) = identity(b"mtls-pinned-server", "dtls.example", expired());
+        let (ckey, ccert) = identity(b"mtls-pinned-client", "client.example", expired());
+        let pair = |session: Option<StoredSession12>| {
+            let mut ccfg = PcClientConfig12::new(roots(&scert), "dtls.example")
+                .with_verification_time(pinned.clone())
+                .with_client_cert(ClientCertConfig::with_ecdsa(
+                    alloc::vec![ccert.clone()],
+                    ckey.clone(),
+                ));
+            ccfg.session = session;
+            let mut crng = HmacDrbg::<Sha256>::new(b"mtls12-pinned-c", b"nonce", &[]);
+            let client = DtlsClientConnection12::new(ccfg, b"peer".to_vec(), &mut crng);
+            let mut scfg = PcServerConfig12::with_ecdsa(alloc::vec![scert.clone()], skey.clone())
+                .with_ticket_key(TICKET_KEY)
+                .require_cookie_exchange(false)
+                .with_client_auth(roots(&ccert), true)
+                .with_verification_time(pinned.clone());
+            scfg.ticket_lifetime = LIFETIME;
+            let srng = HmacDrbg::<Sha256>::new(b"mtls12-pinned-s", b"nonce", &[]);
+            let server = DtlsServerConnection12::new(Arc::new(scfg), b"peer".to_vec(), srng);
+            (client, server)
+        };
+
+        // Issued by the system clock.
+        let issued = crate::dtls::system_now()
+            .unwrap()
+            .to_unix_checked()
+            .unwrap();
+        let (mut c, mut s) = pair(None);
+        pump12(&mut c, &mut s).unwrap();
+        assert!(s.is_handshake_complete());
+        let session = c.take_session().expect("a ticket");
+
+        // (The margins allow for the test itself taking a while.)
+        for (age, resumes) in [
+            (0, true),
+            (u64::from(LIFETIME) / 2, true),
+            (2 * u64::from(LIFETIME), false),
+        ] {
+            let (mut c, mut s) = pair(Some(session.clone()));
+            s.set_ticket_clock_for_test(issued + age);
+            pump12(&mut c, &mut s).unwrap();
+            assert!(s.is_handshake_complete());
+            assert_eq!(s.did_resume(), resumes, "{age} s old");
+            assert_eq!(c.did_resume(), resumes, "{age} s old");
+            assert_eq!(s.peer_certificates(), core::slice::from_ref(&ccert));
+        }
+        // And by the engine's own clock.
+        let (mut c, mut s) = pair(Some(session));
+        pump12(&mut c, &mut s).unwrap();
+        assert!(s.did_resume());
+    }
+
+    /// Whatever the ticket clock, a ticket is refused past its lifetime, and
+    /// when it seems to come from the future.
+    #[test]
+    fn dtls12_ticket_expiry_is_enforced() {
+        let policy: Policy = None;
+        let issued = now().to_unix_checked().unwrap();
+        let mut c = client12(false, None);
+        let mut s = server12(&policy, b"mtls12-expiry-s1");
+        s.set_ticket_clock_for_test(issued);
+        pump12(&mut c, &mut s).unwrap();
+        let session = c.take_session().expect("a ticket");
+        // 7200 s is the default lifetime.
+        for (at, resumes) in [
+            (issued, true),
+            (issued + 7200, true),
+            (issued + 7201, false),
+            (issued - 3600, false),
+        ] {
+            let mut c = client12(false, Some(session.clone()));
+            let mut s = server12(&policy, b"mtls12-expiry-s2");
+            s.set_ticket_clock_for_test(at);
+            pump12(&mut c, &mut s).unwrap();
+            assert!(s.is_handshake_complete());
+            assert_eq!(s.did_resume(), resumes, "at {at}");
+        }
+    }
+
     /// A ticket is as public as a chain: anyone who saw the ClientHello that
     /// resumes with it can send a copy. The server answers that copy with
     /// its own Finished, and must not report the recorded identity, or a

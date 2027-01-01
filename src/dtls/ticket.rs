@@ -117,11 +117,12 @@ pub(crate) fn seal_key(
 }
 
 /// The clock a DTLS engine uses for session tickets: the configured
-/// verification time when set, else the system clock. `None` when neither
-/// is available (a `no_std` build without an explicit time) — tickets are
-/// then neither issued nor accepted rather than minted with a
-/// `creation_time` of 0, which could never expire and would turn every
-/// ticket into a permanent bearer token.
+/// verification time when set, else the system clock. (The DTLS 1.2 server
+/// passes the configured time only where there is no system clock; see its
+/// own `ticket_now`.) `None` when neither is available (a `no_std` build
+/// without an explicit time) — tickets are then neither issued nor accepted
+/// rather than minted with a `creation_time` of 0, which could never expire
+/// and would turn every ticket into a permanent bearer token.
 ///
 /// Callers that treat the reading as *advancing* time — the 0-RTT
 /// anti-replay logic — must use [`ticket_clock`] instead, which also says

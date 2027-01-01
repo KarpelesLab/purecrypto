@@ -139,11 +139,15 @@ pub(crate) struct ServerConfig12Internal {
     /// CRLs consulted while validating a client's chain. Forwarded from
     /// [`crate::tls::Config::crls`].
     pub(crate) crls: CrlStore,
-    /// Clock for the client chain's validity period and for session
-    /// tickets. `None` uses the system clock under `std`; on `no_std` a
-    /// client chain is then refused (see
-    /// [`crate::tls::pki::verify_client_chain`]) and no ticket is issued or
-    /// accepted. Forwarded from [`crate::tls::Config::verification_time`].
+    /// Clock for the client chain's validity period. `None` uses the system
+    /// clock under `std`; on `no_std` a client chain is then refused (see
+    /// [`crate::tls::pki::verify_client_chain`]). Forwarded from
+    /// [`crate::tls::Config::verification_time`].
+    ///
+    /// Session tickets are aged by the system clock under `std`, whatever is
+    /// set here. On `no_std` this constant is the only clock there is, and
+    /// ticket expiry is frozen at it; without it no ticket is issued or
+    /// accepted.
     pub(crate) verification_time: Option<Time>,
     /// Optional [`KeyLog`] sink (NSS `SSLKEYLOGFILE` format).
     pub(crate) key_log: Option<Arc<dyn KeyLog>>,
@@ -256,7 +260,7 @@ impl ServerConfig12Internal {
         self
     }
 
-    /// Sets the ticket clock (see [`Self::verification_time`]).
+    /// Sets the verification clock (see [`Self::verification_time`]).
     pub fn with_verification_time(mut self, t: Time) -> Self {
         self.verification_time = Some(t);
         self
@@ -488,6 +492,9 @@ pub struct DtlsServerConnection12<R: RngCore> {
     /// Overrides the cookie clock (see [`Self::cookie_now_minutes`]).
     #[cfg(test)]
     cookie_minutes_for_test: Option<u32>,
+    /// Overrides the ticket clock (see [`Self::ticket_now`]).
+    #[cfg(test)]
+    ticket_clock_for_test: Option<u64>,
 
     /// RFC 7627 §5.1 — set when the client offered `extended_master_secret`
     /// and we echoed it. Drives the master-secret derivation choice.
@@ -603,6 +610,8 @@ impl<R: RngCore> DtlsServerConnection12<R> {
             last_now: Duration::from_secs(0),
             #[cfg(test)]
             cookie_minutes_for_test: None,
+            #[cfg(test)]
+            ticket_clock_for_test: None,
             ems_negotiated: false,
             alpn_negotiated: None,
             negotiated_group: None,
@@ -627,9 +636,36 @@ impl<R: RngCore> DtlsServerConnection12<R> {
         self.handshake_completed && self.resumed
     }
 
-    /// The ticket clock (see `ticket::ticket_now`).
+    /// The clock this engine ages session tickets by: the system clock
+    /// wherever there is one, whether or not a
+    /// [`verification_time`](ServerConfig12Internal::verification_time) is
+    /// pinned. A pinned time never advances, so a ticket stamped with it and
+    /// checked against it would stay within its lifetime for as long as the
+    /// ticket key is in use.
+    ///
+    /// Without a system clock — `no_std`, `wasm32-unknown-unknown` (where
+    /// `SystemTime::now` panics) — the pinned time is all there is, and that
+    /// is exactly what happens: only rebuilding the configuration with a
+    /// current time, or rotating the ticket key, ages tickets out.
+    ///
+    /// `None` without a usable clock: see `ticket::ticket_now`.
     fn ticket_now(&self) -> Option<u64> {
-        ticket_now(self.config.verification_time.as_ref())
+        #[cfg(test)]
+        if let Some(now) = self.ticket_clock_for_test {
+            return Some(now);
+        }
+        let system_clock = cfg!(all(
+            feature = "std",
+            not(all(target_arch = "wasm32", target_os = "unknown"))
+        ));
+        let pinned = self.config.verification_time.as_ref();
+        ticket_now(pinned.filter(|_| !system_clock))
+    }
+
+    /// Test-only: sets the ticket clock to unix time `now`.
+    #[cfg(test)]
+    pub(crate) fn set_ticket_clock_for_test(&mut self, now: u64) {
+        self.ticket_clock_for_test = Some(now);
     }
 
     /// Tickets need a key and a clock (a ticket that cannot expire is a
@@ -673,16 +709,19 @@ impl<R: RngCore> DtlsServerConnection12<R> {
         // listener that requires a client certificate ignores a ticket
         // without one (the full handshake then demands it), and a recorded
         // identity must still be acceptable now — an X.509 leaf inside its
-        // validity period — as the TLS 1.2 server checks.
+        // validity period — as the TLS 1.2 server checks. "Now" is the
+        // verification time there, as for the chain in a full handshake, not
+        // the ticket clock.
         if self.config.client_auth.as_ref().is_some_and(|p| p.required)
             && parsed.client_leaf.is_none()
         {
             return None;
         }
-        if let Some(leaf) = parsed.client_leaf.as_ref()
-            && !resumable_client_leaf(leaf, now, &[])
-        {
-            return None;
+        if let Some(leaf) = parsed.client_leaf.as_ref() {
+            let cert_now = ticket_now(self.config.verification_time.as_ref())?;
+            if !resumable_client_leaf(leaf, cert_now, &[]) {
+                return None;
+            }
         }
         let suite_code = CipherSuite(parsed.cipher_suite);
         if !offered.contains(&suite_code)
