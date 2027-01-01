@@ -63,12 +63,23 @@
 //! directions: a hard cap [`MAX_UNCOMPRESSED_BYTES`] on the
 //! `uncompressed_length` field itself — the size of the largest
 //! uncompressed `Certificate` body the handshake reassembly would accept
-//! — checked before anything is allocated or decoded; a streaming-decode
-//! budget equal to the declared length, so the decoder stops mid-stream
-//! instead of expanding a bomb; and an exact-length check on the result
+//! — checked before anything is allocated or decoded; an output budget
+//! equal to the declared length, so the decode fails as soon as the
+//! decoder would deliver more; and an exact-length check on the result
 //! (RFC 8879 §4: "If, after decompression, the specified length does not
 //! match the actual length, the party receiving the invalid message MUST
 //! abort the connection with the 'bad_certificate' alert").
+//!
+//! The budget bounds the output *delivered* by the decoder, not the memory
+//! it uses to produce that output. zlib and zstd deliver as they go, out of
+//! a bounded working set (zstd reserves up to 2 MiB of history). brotli
+//! does not: compcol expands a whole meta-block internally before it
+//! delivers any of it, and a meta-block may declare up to 2^24 bytes
+//! (RFC 7932 §9.2). A brotli stream of a few bytes can therefore make the
+//! decoder allocate and fill up to 16 MiB before the budget rejects it,
+//! whatever `uncompressed_length` says. The message arrives before the peer
+//! is authenticated; an endpoint that cannot afford that per handshake
+//! should leave brotli out of its `cert_compression_algorithms`.
 
 use crate::tls::Error;
 use crate::tls::codec::hs_type;
@@ -81,8 +92,9 @@ use alloc::vec::Vec;
 /// `MAX_HANDSHAKE_REASSEMBLY`, 128 KiB, less the 4-byte handshake header).
 /// RFC 8879 §5 demands "the same limit as if no compression were used", so
 /// that compression is never a way to get a larger chain parsed than the
-/// plain path allows. Real-world chains never come close; rejecting
-/// before decoding is the classic decompression-bomb defence.
+/// plain path allows. Real-world chains never come close. This bounds the
+/// declared length, and through it the decoded output; it does not bound
+/// the brotli decoder's internal buffering (see the module docs).
 #[doc(hidden)]
 pub const MAX_UNCOMPRESSED_BYTES: u32 = (crate::tls::conn::MAX_HANDSHAKE_REASSEMBLY - 4) as u32;
 
@@ -407,8 +419,8 @@ fn compress(algorithm: u16, input: &[u8]) -> Result<Vec<u8>, Error> {
     out.map_err(|_| Error::IllegalParameter)
 }
 
-/// Streaming decompression of `input` under `algorithm` with an output
-/// budget of `cap` bytes; see [`decode_capped`].
+/// Streaming decompression of `input` under `algorithm`, delivering at
+/// most `cap` bytes; see [`decode_capped`] for what that does not bound.
 fn decompress_capped(algorithm: u16, input: &[u8], cap: usize) -> Result<Vec<u8>, Error> {
     match algorithm {
         algorithm::ZLIB => decode_capped(compcol::zlib::Decoder::new(), input, cap),
@@ -421,17 +433,21 @@ fn decompress_capped(algorithm: u16, input: &[u8], cap: usize) -> Result<Vec<u8>
 
 /// Run `inner` over `input` with an explicit output budget. The decoder
 /// is wrapped in compcol's `LimitedDecoder` with the budget set to `cap`
-/// bytes — it aborts mid-stream with `OutputLimitExceeded` if the payload
-/// would emit beyond `cap`, which we convert to
+/// bytes — it aborts with `OutputLimitExceeded` if the decoder would
+/// deliver more than `cap`, which we convert to
 /// [`Error::CertDecompressionFailed`]. The same loop serves every
-/// algorithm, so the bomb limits cannot differ between them.
+/// algorithm, so the limit on the delivered output cannot differ between
+/// them.
 ///
 /// Allocates one output buffer of size `cap`; the caller has already
-/// bounded `cap` against [`MAX_UNCOMPRESSED_BYTES`]. The stream's end
-/// marker must be reached within `input`; bytes after it are ignored,
-/// as zlib's `uncompress` (and so BoringSSL) ignores them — the length
-/// and content of the output are what the caller checks, and compcol's
-/// DEFLATE bit reader over-reads past the end marker, so exact
+/// bounded `cap` against [`MAX_UNCOMPRESSED_BYTES`]. What `inner` buffers
+/// for itself is not counted against the budget: compcol's brotli decoder
+/// holds up to one whole meta-block (16 MiB) before it delivers a byte.
+///
+/// The stream's end marker must be reached within `input`; bytes after it
+/// are ignored, as zlib's `uncompress` (and so BoringSSL) ignores them —
+/// the length and content of the output are what the caller checks, and
+/// compcol's DEFLATE bit reader over-reads past the end marker, so exact
 /// consumption cannot be told from its progress counts anyway.
 ///
 /// Termination: every iteration either consumes input, writes output,
