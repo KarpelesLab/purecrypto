@@ -17,6 +17,7 @@ use super::ibz::{Ibz, ct_mask};
 use super::lll::quat_lll_dim2_sumofsquares;
 use super::params::QUAT_PRIMALITY_NUM_ITER;
 use crate::sqisign::prng::PrngDomain;
+use crate::zeroize::Zeroize;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct IbzVec2 {
@@ -58,6 +59,20 @@ pub(crate) struct QuatIdeal {
     pub(crate) x: Ibz,
     pub(crate) y: Ibz,
     pub(crate) norm: Ibz,
+}
+
+impl Zeroize for IbzMat2x2 {
+    fn zeroize(&mut self) {
+        self.m.zeroize();
+    }
+}
+
+impl Zeroize for QuatIdeal {
+    fn zeroize(&mut self) {
+        self.x.zeroize();
+        self.y.zeroize();
+        self.norm.zeroize();
+    }
 }
 
 // ---------------------------------------------------------------------------

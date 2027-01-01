@@ -103,8 +103,9 @@
 //!   primitives and tested against the reference's routines.
 //! * Verification handles only public data.
 //!
-//! Private-key bytes and the drawn seeds are zeroized; intermediate values
-//! on the stack of the (large, fixed-size) big-integer computations are not.
+//! The private key (encoded and decoded), the seeds and the buffers of the
+//! random streams are zeroized; intermediate values on the stack of the
+//! (large, fixed-size) big-integer computations are not.
 //!
 //! # Deviations from the reference
 //!
@@ -308,10 +309,12 @@ macro_rules! sqisign_level {
             /// reference draws in `prng_seed()` (this reproduces the official
             /// KATs). Use [`Self::generate`] unless you need that.
             pub fn from_seed(seed: &[u8; SEED_SIZE]) -> ($sk, $pk) {
-                let mut sk = [0u8; $lvl::params::SECRETKEY_BYTES];
-                let mut pk = [0u8; $lvl::params::PUBLICKEY_BYTES];
-                $lvl::sign::keygen(seed, &mut pk, &mut sk);
-                ($sk(sk), $pk(pk))
+                // Written in place: a copy made into the wiping type would
+                // leave the original behind.
+                let mut sk = $sk([0u8; $lvl::params::SECRETKEY_BYTES]);
+                let mut pk = $pk([0u8; $lvl::params::PUBLICKEY_BYTES]);
+                $lvl::sign::keygen(seed, &mut pk.0, &mut sk.0);
+                (sk, pk)
             }
 
             /// Generates a fresh key pair. The RNG must be a cryptographically
@@ -388,10 +391,11 @@ macro_rules! sqisign_level {
                 if bytes.len() != Self::LEN {
                     return Err(Error::InvalidLength);
                 }
-                $lvl::sign::secret_key_from_bytes(bytes).ok_or(Error::Malformed)?;
-                let mut b = [0u8; $lvl::params::SECRETKEY_BYTES];
-                b.copy_from_slice(bytes);
-                Ok($sk(b))
+                let mut decoded = $lvl::sign::SecretKey::empty();
+                $lvl::sign::secret_key_from_bytes(bytes, &mut decoded).ok_or(Error::Malformed)?;
+                let mut sk = $sk([0u8; $lvl::params::SECRETKEY_BYTES]);
+                sk.0.copy_from_slice(bytes);
+                Ok(sk)
             }
         }
 

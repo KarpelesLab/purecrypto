@@ -121,17 +121,19 @@ impl PrngDomain {
         let d = len.wrapping_sub(min_len);
         // Shift the valid prefix of the window left by the secret `d`.
         let lo = self.lo;
+        let mut src = [0u8; WIN];
         let mut b = 0;
         while (1usize << b) <= range {
             let step = 1usize << b;
             let m = bit_mask8(d, b);
-            let src = self.win;
+            src[..lo].copy_from_slice(&self.win[..lo]);
             for i in 0..lo {
                 let next = if i + step < lo { src[i + step] } else { 0 };
                 self.win[i] = src[i] ^ (m & (src[i] ^ next));
             }
             b += 1;
         }
+        src[..lo].zeroize();
         self.lo = lo - range;
         self.off += d;
         self.spread += range;
@@ -160,6 +162,7 @@ impl PrngDomain {
         // bytes `[r, r + CHUNK)`, i.e. output chunk `b − 1 − q`.
         let mut pair = [0u8; 2 * CHUNK];
         let mut comb = [0u8; 2 * CHUNK];
+        let mut src = [0u8; 2 * CHUNK];
         ahead.read(&mut pair[CHUNK..]);
         for blk in 1..=(self.spread >> CHUNK_BITS) + NOUT {
             pair.copy_within(CHUNK.., 0);
@@ -168,7 +171,7 @@ impl PrngDomain {
             for b in 0..CHUNK_BITS {
                 let step = 1usize << b;
                 let m = bit_mask8(r, b);
-                let src = comb;
+                src = comb;
                 for i in 0..2 * CHUNK - step {
                     comb[i] = src[i] ^ (m & (src[i] ^ src[i + step]));
                 }
@@ -188,6 +191,7 @@ impl PrngDomain {
         win.zeroize();
         pair.zeroize();
         comb.zeroize();
+        src.zeroize();
         sink.zeroize();
     }
 }

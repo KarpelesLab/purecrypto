@@ -38,11 +38,30 @@ use crate::sqisign::prng::{
 };
 use crate::zeroize::Zeroize;
 
-/// Decoded secret key (reference `secret_key_t`).
+/// Decoded secret key (reference `secret_key_t`); wiped on drop. It is built
+/// in place ([`SecretKey::empty`], then filled through a reference), as moving
+/// it would leave a copy behind.
 pub(crate) struct SecretKey {
     pub(crate) curve: EcCurve,
     pub(crate) secret_ideal: QuatIdeal,
     pub(crate) mat_bacan_to_ba0_two: IbzMat2x2,
+}
+
+impl SecretKey {
+    pub(crate) fn empty() -> SecretKey {
+        SecretKey {
+            curve: EcCurve::INIT,
+            secret_ideal: QuatIdeal::new(),
+            mat_bacan_to_ba0_two: IbzMat2x2::new(),
+        }
+    }
+}
+
+impl Drop for SecretKey {
+    fn drop(&mut self) {
+        self.secret_ideal.zeroize();
+        self.mat_bacan_to_ba0_two.zeroize();
+    }
 }
 
 fn sig_ibz_to_bytes(enc: &mut [u8], x: &Ibz, nbytes: usize) {
@@ -51,6 +70,7 @@ fn sig_ibz_to_bytes(enc: &mut [u8], x: &Ibz, nbytes: usize) {
     for i in 0..nbytes {
         enc[i] = (d[i / 8] >> ((i % 8) * 8)) as u8;
     }
+    d.zeroize();
 }
 
 fn sig_ibz_from_bytes(enc: &[u8], nbytes: usize) -> Ibz {
@@ -59,7 +79,9 @@ fn sig_ibz_from_bytes(enc: &[u8], nbytes: usize) -> Ibz {
     for i in 0..nbytes {
         d[i / 8] |= (enc[i] as u64) << ((i % 8) * 8);
     }
-    Ibz::copy_digits(&d, ndigits)
+    let x = Ibz::copy_digits(&d, ndigits);
+    d.zeroize();
+    x
 }
 
 /// `secret_key_to_bytes`.
@@ -119,36 +141,23 @@ fn secret_key_is_well_formed(sk: &SecretKey) -> bool {
     crate::ct::declassify_value(ok) != 0
 }
 
-/// `secret_key_from_bytes`; `None` if the embedded public key is malformed
-/// or the secret part fails [`secret_key_is_well_formed`].
-pub(crate) fn secret_key_from_bytes(enc: &[u8]) -> Option<(SecretKey, PublicKey)> {
+/// `secret_key_from_bytes`, into `sk`; returns the embedded public key.
+/// `None` if that is malformed or the secret part fails
+/// [`secret_key_is_well_formed`].
+pub(crate) fn secret_key_from_bytes(enc: &[u8], sk: &mut SecretKey) -> Option<PublicKey> {
     let pk = public_key_from_bytes(&enc[..PUBLICKEY_BYTES])?;
+    sk.curve = pk.curve;
     let mut off = PUBLICKEY_BYTES;
-    let mut v = [Ibz::new(); 3];
-    for x in v.iter_mut() {
+    let id = &mut sk.secret_ideal;
+    for x in [&mut id.norm, &mut id.x, &mut id.y] {
         *x = sig_ibz_from_bytes(&enc[off..], FP_ENCODED_BYTES);
         off += FP_ENCODED_BYTES;
     }
-    let mut m = [Ibz::new(); 4];
-    for x in m.iter_mut() {
+    for x in sk.mat_bacan_to_ba0_two.m.iter_mut().flatten() {
         *x = sig_ibz_from_bytes(&enc[off..], CHALLENGE_BYTES);
         off += CHALLENGE_BYTES;
     }
-    let sk = SecretKey {
-        curve: pk.curve,
-        secret_ideal: QuatIdeal {
-            norm: v[0],
-            x: v[1],
-            y: v[2],
-        },
-        mat_bacan_to_ba0_two: IbzMat2x2 {
-            m: [[m[0], m[1]], [m[2], m[3]]],
-        },
-    };
-    if !secret_key_is_well_formed(&sk) {
-        return None;
-    }
-    Some((sk, pk))
+    secret_key_is_well_formed(sk).then_some(pk)
 }
 
 /// `protocols_keygen` from the 48-byte `prng_seed()` draw; writes the
@@ -156,14 +165,15 @@ pub(crate) fn secret_key_from_bytes(enc: &[u8]) -> Option<(SecretKey, PublicKey)
 pub(crate) fn keygen(seed: &[u8; PRNG_SEED_BYTES], pk_out: &mut [u8], sk_out: &mut [u8]) -> bool {
     let mut prng = Prng::new(seed);
     let mut keygen_domain = prng.domain(DS_KEYGEN_DOMAIN);
-    let (mut secret_ideal, mut mat, curve, hint_pk);
+    let mut sk = SecretKey::empty();
+    let hint_pk;
     loop {
         let ideal = quat_random_ideal_o0_given_prime_norm(
             &mut prng.default,
             &SEC_DEGREE,
             &mut keygen_domain,
         );
-        let (found, _, ideal) = quat_ideal_small_equivalent_coprime(
+        let (found, _, mut ideal) = quat_ideal_small_equivalent_coprime(
             &mut prng.default,
             false,
             &ideal,
@@ -187,39 +197,38 @@ pub(crate) fn keygen(seed: &[u8; PRNG_SEED_BYTES], pk_out: &mut [u8], sk_out: &m
         else {
             continue;
         };
-        if let Some(m) = id2iso_change_of_basis_matrix_tate(
+        if let Some(mut m) = id2iso_change_of_basis_matrix_tate(
             &canonical_basis,
             &b_0_two,
             &mut c,
             CHALLENGE_BITS + EC_EXTRA_TORSION,
         ) {
-            secret_ideal = ideal;
-            mat = m;
-            curve = c;
+            sk.curve = c;
+            sk.secret_ideal = ideal;
+            sk.mat_bacan_to_ba0_two = m;
+            ideal.zeroize();
+            m.zeroize();
             hint_pk = hint;
             break;
         }
     }
+    let mat = &mut sk.mat_bacan_to_ba0_two;
     for i in 0..2 {
         for j in 0..2 {
             mat.m[i][j] = mat.m[i][j].mod2exp(CHALLENGE_BITS as u32);
         }
     }
-    ibz_mat_2x2_normalize(&mut mat, CHALLENGE_BITS as i32);
-    let mut pk_curve = curve;
+    ibz_mat_2x2_normalize(mat, CHALLENGE_BITS as i32);
+    let mut pk_curve = sk.curve;
     pk_curve.is_a24_computed_and_normalized = false;
     let pk = PublicKey {
         curve: pk_curve,
         hint_pk,
     };
-    secret_ideal.norm.set_bound(8 * FP_ENCODED_BYTES as i32 + 1);
-    secret_ideal.x.set_bound(8 * FP_ENCODED_BYTES as i32 + 1);
-    secret_ideal.y.set_bound(8 * FP_ENCODED_BYTES as i32 + 1);
-    let sk = SecretKey {
-        curve,
-        secret_ideal,
-        mat_bacan_to_ba0_two: mat,
-    };
+    let id = &mut sk.secret_ideal;
+    for x in [&mut id.norm, &mut id.x, &mut id.y] {
+        x.set_bound(8 * FP_ENCODED_BYTES as i32 + 1);
+    }
     secret_key_to_bytes(sk_out, &sk, &pk);
     public_key_to_bytes(pk_out, &pk);
     true
@@ -390,8 +399,9 @@ fn sign_unverified(
     m: &[u8],
     sig_out: &mut [u8],
 ) -> bool {
-    let (sk, pk) = match secret_key_from_bytes(sk_bytes) {
-        Some(x) => x,
+    let mut sk = SecretKey::empty();
+    let pk = match secret_key_from_bytes(sk_bytes, &mut sk) {
+        Some(pk) => pk,
         None => return false,
     };
     let mut prng = Prng::new(seed);

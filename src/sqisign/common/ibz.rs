@@ -33,6 +33,7 @@
 
 use super::params::IBZ_NLIMBS;
 use crate::sqisign::prng::{MAX_SECRET_READ, PrngDomain};
+use crate::zeroize::Zeroize;
 
 const NB: i32 = 64;
 const MAXB: i32 = IBZ_NLIMBS as i32 * NB;
@@ -47,6 +48,13 @@ const fn nlimbs(bits: i32) -> usize {
 pub(crate) struct Ibz {
     pub(crate) bitlen: i32,
     pub(crate) limbs: [u64; IBZ_NLIMBS],
+}
+
+/// Wipes the value to zero; the (public) bound stays.
+impl Zeroize for Ibz {
+    fn zeroize(&mut self) {
+        self.limbs.zeroize();
+    }
 }
 
 impl core::fmt::Debug for Ibz {
@@ -1532,6 +1540,7 @@ impl Ibz {
             w.copy_from_slice(&bytes[8 * i..8 * i + 8]);
             t.limbs[i] = u64::from_le_bytes(w);
         }
+        bytes[..numbytes].zeroize();
         t.limbs[numwords - 1] &= (1u64 << padlen).wrapping_sub(1);
         t.bitlen = numbits + 1;
         t = t.add(&bma);
@@ -1584,6 +1593,8 @@ impl Ibz {
             let part = (1u64 << (d & 63)).wrapping_sub(1);
             t.limbs[i] = u64::from_le_bytes(w) & (full | (part & pos));
         }
+        // The bytes past the draw's (secret) length are the next draw's.
+        bytes[..max_bytes].zeroize();
         t.bitlen = max_bits + 1;
         let t = Ibz::modulo(&t.add(&bma), &bma);
         let mut r = a.add(&t);
