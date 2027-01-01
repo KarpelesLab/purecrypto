@@ -38,8 +38,8 @@ fn load_crl(path: Option<&str>) -> CertificateRevocationList {
 }
 
 /// The magnitude of a big-endian serial: every leading zero octet dropped
-/// (one is kept for the value zero). Both the `-serial` argument and the
-/// CRL's entries are reduced to this before they are compared or printed.
+/// (one is kept for the value zero). This is the form `-serial` is parsed to
+/// and the CRL's entries are printed in.
 pub(crate) fn magnitude(bytes: &[u8]) -> &[u8] {
     let first = bytes
         .iter()
@@ -220,16 +220,6 @@ fn check_time(crl: &CertificateRevocationList, now: u64) {
     }
 }
 
-/// Whether `serial` (a [`magnitude`]) is on the list. Compared here rather
-/// than through `CertificateRevocationList::is_revoked`, which strips only a
-/// single leading zero octet from either side.
-fn is_revoked(crl: &CertificateRevocationList, serial: &[u8]) -> bool {
-    crl.entries()
-        .unwrap_or_else(|e| die(format!("CRL parse error: {e}")))
-        .iter()
-        .any(|e| magnitude(&e.serial) == serial)
-}
-
 pub(crate) fn run(args: Args) {
     // Before anything that can fail: from here on every `die` — a usage
     // error, an unreadable `-in`, a corrupt CRL — exits 2, never the 1 that
@@ -284,7 +274,10 @@ pub(crate) fn run(args: Args) {
         text(&crl);
     }
     if let Some(serial) = serial {
-        if is_revoked(&crl, &serial) {
+        let revoked = crl
+            .is_revoked(&serial)
+            .unwrap_or_else(|e| die(format!("CRL parse error: {e}")));
+        if revoked {
             println!("revoked");
         } else {
             println!("not revoked");
