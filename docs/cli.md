@@ -671,8 +671,9 @@ an IP literal. For mutual TLS, `-purpose sslclient` checks client key
 usage without a hostname. Applications must separately authorize the
 client identity and check possession of its private key.
 
-The verifier applies the TLS engine's modern signature policy and checks
-the path at the current time. Use `-attime UNIX_SECONDS` for a specific
+The verifier applies the TLS engine's modern signature policy, to the
+leaf's own key as well as to the chain signatures, and checks the path at
+the current time. Use `-attime UNIX_SECONDS` for a specific
 time. This accepts nonnegative seconds through the end of year 9999.
 Exit 0 prints `FILE: OK`. Exit 1 indicates verification failed. Exit 2
 indicates invalid arguments or an input or output error.

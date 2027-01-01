@@ -33,7 +33,7 @@
 
 use super::crls::CrlStore;
 use super::store::{RootCertStore, TrustAnchor};
-use crate::signature_registry::SignaturePolicy;
+use crate::signature_registry::{ALGORITHMS, SignaturePolicy};
 use crate::tls::Error;
 use crate::x509::{AnyPublicKey, Certificate, CertificateRevocationList, Time, Validity, oid};
 use alloc::vec::Vec;
@@ -447,6 +447,11 @@ impl RootCertStore {
     ///
     /// Uses the TLS engine's default modern signature policy, validity,
     /// constraints and server key usage checks, followed by [`verify_hostname`].
+    /// The policy covers every chain signature and also the leaf's own key,
+    /// which a handshake would hold to it when checking the peer's signature:
+    /// a leaf with an RSA key under 2048 bits, an EC key on a curve under
+    /// 256 bits, or a key no permitted signature algorithm can use (X25519,
+    /// for example) is refused with [`Error::BadCertificate`].
     /// Supply each intermediate after the certificate it issued. The path
     /// ends at the first matching trust anchor in this store. There is no
     /// network access, revocation check or proof of private key possession.
@@ -490,17 +495,43 @@ impl RootCertStore {
         now: &Time,
         purpose: ChainPurpose,
     ) -> Result<AnyPublicKey, Error> {
-        verify_parsed_chain(
+        let policy = SignaturePolicy::modern();
+        let key = verify_parsed_chain(
             self,
             &CrlStore::new(),
             chain,
             Some(now),
-            &SignaturePolicy::modern(),
+            &policy,
             purpose,
             &super::PolicyOptions::none(),
-        )
-        .map(|verified| verified.leaf_key)
+        )?
+        .leaf_key;
+        // In a handshake the peer's `CertificateVerify` (or TLS 1.2
+        // `ServerKeyExchange`) is verified under `policy` with this key.
+        // There is no such step here, so judge the key itself.
+        if !policy_permits_key(&policy, &key) {
+            return Err(Error::BadCertificate);
+        }
+        Ok(key)
     }
+}
+
+/// Whether a signature made with `key` could be accepted under `policy`:
+/// some whitelisted registry entry takes a key of this type, and the key
+/// meets the policy's size floors.
+fn policy_permits_key(policy: &SignaturePolicy, key: &AnyPublicKey) -> bool {
+    let spki = key.to_spki_der();
+    ALGORITHMS.iter().any(|algo| {
+        // `permits` applies the floors but says nothing about a key of
+        // another type. `verify_key` reports exactly that (and a PSS
+        // restriction the entry cannot satisfy) as `UnsupportedAlgorithm`;
+        // the empty signature fails in some other way when the key fits.
+        policy.permits(*algo, &spki)
+            && !matches!(
+                algo.verify_key(key, &[], &[]),
+                Err(crate::x509::Error::UnsupportedAlgorithm)
+            )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2777,6 +2808,84 @@ mod tests {
             ));
             verify_chain(&store, &chain, None, &policy().with_min_ec_bits(160)).unwrap();
         }
+    }
+
+    /// Regression: the offline API returned the leaf key without holding it
+    /// to the signature policy, which a handshake does when it verifies the
+    /// peer's `CertificateVerify`. A root-issued leaf with an RSA-1024 or
+    /// P-224 key, or with a key that cannot sign at all, was accepted.
+    #[test]
+    fn offline_api_holds_the_leaf_key_to_the_signature_policy() {
+        use crate::ec::{BoxedEcdsaPrivateKey, CurveId, Ed25519PrivateKey, X25519PublicKey};
+        use crate::rng::HmacDrbg;
+        use crate::x509::CertSigner;
+        let root_key = rsa_test_key_a().to_boxed();
+        let signer = CertSigner::Rsa(&root_key);
+        let root_name = DistinguishedName::common_name("Offline Root");
+        let root = Certificate::self_signed_general(&signer, &root_name, &validity(), 1, true, &[])
+            .unwrap();
+        let mut store = RootCertStore::new();
+        store.add_der(root.to_der().to_vec()).unwrap();
+        let now = Time::utc(2026, 1, 1, 0, 0, 0);
+        // Both entry points must agree; the key comes back when accepted.
+        let accepts = |key: &AnyPublicKey| {
+            let leaf = Certificate::issue_general(
+                &signer,
+                &root_name,
+                &DistinguishedName::common_name("leaf.example"),
+                key,
+                &validity(),
+                2,
+                false,
+                &["leaf.example"],
+            )
+            .unwrap();
+            let chain = [leaf];
+            let server = store.verify_server_chain(&chain, "leaf.example", &now);
+            let client = store.verify_client_chain(&chain, &now);
+            for result in [&server, &client] {
+                match result {
+                    Ok(k) => assert_eq!(k.to_spki_der(), key.to_spki_der()),
+                    Err(e) => assert!(matches!(e, Error::BadCertificate), "{e:?}"),
+                }
+            }
+            assert_eq!(server.is_ok(), client.is_ok());
+            server.is_ok()
+        };
+
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"offline-leaf", b"n", &[]);
+        let mut ec = |curve| {
+            AnyPublicKey::Ecdsa(BoxedEcdsaPrivateKey::generate(curve, &mut rng).public_key())
+        };
+        assert!(accepts(&AnyPublicKey::Rsa(
+            rsa_test_key_b().to_boxed().public_key()
+        )));
+        for curve in [CurveId::P256, CurveId::P384, CurveId::Secp256k1] {
+            assert!(accepts(&ec(curve)), "{curve:?}");
+        }
+        assert!(accepts(&AnyPublicKey::Ed25519(
+            Ed25519PrivateKey::from_bytes([7; 32]).public_key()
+        )));
+        #[cfg(feature = "mldsa")]
+        {
+            let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"offline-mldsa", b"n", &[]);
+            let (_, pk) = crate::mldsa::MlDsa65PrivateKey::generate(&mut rng);
+            assert!(accepts(&AnyPublicKey::MlDsa65(pk)));
+        }
+
+        // The RFC 8448 server certificate carries an RSA-1024 key.
+        let flight = from_hex_vec(include_str!(
+            "../../../testdata/rfc8448_server_flight_payload.hex"
+        ));
+        let rsa1024 = Certificate::from_der(flight[51..483].to_vec())
+            .unwrap()
+            .subject_public_key()
+            .unwrap();
+        assert!(!accepts(&rsa1024));
+        assert!(!accepts(&ec(CurveId::P224)));
+        assert!(!accepts(&AnyPublicKey::X25519(
+            X25519PublicKey::from_bytes([9; 32])
+        )));
     }
 
     /// A self-signed SLH-DSA-SHA2-128f cert validates only under a policy
