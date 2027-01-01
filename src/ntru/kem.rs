@@ -62,9 +62,7 @@ fn sha3_256(parts: &[&[u8]]) -> [u8; 32] {
     for p in parts {
         h.update(p);
     }
-    let mut out = [0u8; 32];
-    out.copy_from_slice(h.finalize().as_ref());
-    out
+    h.finalize()
 }
 
 /// Sample `(f, g)` from `seed` (reference `sample_fg`).
@@ -198,6 +196,8 @@ pub(crate) fn encaps<const N: usize, const LOGQ: u32, const HPS: bool>(
     }
     poly::sq_tobytes::<N, LOGQ>(ct, &c);
 
+    // `c` carries bits above `q` that the ciphertext does not.
+    c.zeroize();
     r.zeroize();
     m.zeroize();
     rm.zeroize();
@@ -290,8 +290,8 @@ pub(crate) fn decaps<const N: usize, const LOGQ: u32, const HPS: bool>(
     poly::s3_tobytes(&mut rm[..tb], &m);
 
     // --- kem ---
-    let k = sha3_256(&[&rm[..2 * tb]]);
-    let k_bar = sha3_256(&[&sk[owcpa_sk_bytes(N, LOGQ)..], ct]);
+    let mut k = sha3_256(&[&rm[..2 * tb]]);
+    let mut k_bar = sha3_256(&[&sk[owcpa_sk_bytes(N, LOGQ)..], ct]);
     let mut out = k;
     out.conditional_assign(&k_bar, Choice::from(fail as u8));
 
@@ -301,8 +301,6 @@ pub(crate) fn decaps<const N: usize, const LOGQ: u32, const HPS: bool>(
     m.zeroize();
     cf.zeroize();
     rm.zeroize();
-    let mut k = k;
-    let mut k_bar = k_bar;
     k.zeroize();
     k_bar.zeroize();
     out

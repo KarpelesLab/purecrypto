@@ -75,6 +75,9 @@ pub(crate) fn rq_mul<const N: usize>(r: &mut [u16; N], a: &[u16; N], b: &[u16; N
         }
     }
     *r = acc;
+    // Callers wipe `r`; `acc` is the same product (`r*h` of an encapsulation
+    // gives the message, `b/h` of a decapsulation is `r` itself).
+    crate::zeroize::Zeroize::zeroize(&mut acc);
 }
 
 /// Reduce modulo `(q, Phi_N)`: subtract `r[N-1]` from every coefficient.
