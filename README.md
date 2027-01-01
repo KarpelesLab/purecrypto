@@ -202,8 +202,8 @@ known limitations for each row live in [docs/validation.md](docs/validation.md).
 | `pkcs12` | PKCS#12 / PFX archives, both directions |
 | `tls` | TLS 1.2 and 1.3, client and server, sans-I/O; mTLS, ALPN, resumption, 0-RTT, KeyUpdate, exporters, raw public keys, the RFC 10024 ML-KEM hybrids |
 | `dtls` | DTLS 1.2 and 1.3 (RFC 6347 / RFC 9147): cookies, fragmentation, replay windows, ACK-driven retransmission, KeyUpdate |
-| `quic` | QUIC v1 (RFC 9000/9001/9002) plus DATAGRAM (RFC 9221), sans-I/O |
-| `ech` | Encrypted Client Hello (draft-ietf-tls-esni-22), client and server |
+| `quic` | QUIC v1 (RFC 9000/9001/9002), v2 (RFC 9369) and DATAGRAM (RFC 9221), sans-I/O |
+| `ech` | Encrypted Client Hello (RFC 9849), client and server |
 | `cert-compression` | RFC 8879 certificate compression (zlib, zstd; brotli with `std`), both directions |
 | `embedded-roots` | A curated root-certificate bundle (`RootCertStore::with_embedded_roots()`) |
 | `tls-legacy` | SSL 3.0 / TLS 1.0 / TLS 1.1 with CBC suites. **Deprecated and insecure**, off by default, for talking to legacy devices only |
@@ -281,13 +281,14 @@ rules for updating stateful keys.
 
 | Subcommand | Purpose | Example |
 | --- | --- | --- |
-| `hash` / `dgst` | Message digests | `purecrypto hash sha3-256 file` |
-| `mac` | HMAC, AES-CMAC, GMAC | `purecrypto mac -alg hmac-sha256 -keyfile k -in msg` |
+| `hash` / `dgst` | Streaming digests and extendable output (XOFs) | `purecrypto hash sha3-256 file` |
+| `mac` | Compute or verify HMAC, CMAC, GMAC, KMAC and keyed BLAKE2 | `purecrypto mac -alg hmac-sha256 -keyfile k -in msg` |
 | `kdf` | HKDF, PBKDF2, scrypt, Argon2, KBKDF | `purecrypto kdf argon2 -variant 2id -password-file - -salt HEX -t-cost 3 -m-cost 65536 -len 32` |
 | `enc` | AEAD encrypt/decrypt, AES key wrap | `purecrypto enc -alg AES-256-GCM -keyfile k -nonce HEX -in plain -out ct` |
 | `rand` | OS randomness | `purecrypto rand 32` |
-| `genpkey` | Keys: RSA, EC, SM2, Ed25519/448, ML-DSA, ML-KEM, SLH-DSA, LMS/HSS, XMSS | `purecrypto genpkey -algorithm EC -curve P-384 -out ec.pem` |
+| `genpkey` | Keys for RSA, EC, SM2, Ed25519/448, X25519/448, ML-DSA, ML-KEM, SLH-DSA, LMS/HSS, XMSS | `purecrypto genpkey -algorithm EC -curve P-384 -out ec.pem` |
 | `pkey` | Inspect or convert a key | `purecrypto pkey -in key.pem -pubout` |
+| `pkcs12` | Import and export PKCS#12 archives | `purecrypto pkcs12 -in id.p12 -passin file:password -info` |
 | `pkeyutl` | Sign, verify, encrypt, decrypt with any key | `purecrypto pkeyutl sign -inkey k.pem -in msg -out msg.sig` |
 | `kem` | ML-KEM keygen / encaps / decaps | `purecrypto kem encaps -peer ek.bin -out-ct ct -out-ss ss` |
 | `kex` | X25519, X448, ECDH shared secrets | `purecrypto kex -alg X25519 -key my.x25519 -peer their.x25519.pub -out ss.bin` |
@@ -295,9 +296,10 @@ rules for updating stateful keys.
 | `x509` | Self-signed certs, issue from CSR, inspect | `purecrypto x509 -req -in leaf.csr -CA ca.crt -CAkey ca.pem -san leaf.example -out leaf.crt` |
 | `ca` | A directory-backed development CA with revocation and CRLs | `purecrypto ca init -dir ./myca -cn "My CA"` |
 | `crl` | Parse, verify, query CRLs | `purecrypto crl -in x.crl -verify -CAfile ca.crt` |
+| `generate-ech` (feature `ech`) | Generate ECH keys and configuration | `purecrypto generate-ech -public-name example.com -out-ech-config-list list.bin -out-ech-config config.bin -out-private-key key.bin` |
 | `s_client`, `s_server` | TLS 1.3 / 1.2 test client and server (also DTLS and QUIC via flags) | `purecrypto s_client -connect example.com:443 -alpn h2` |
 | `s_dtls_client`, `s_dtls_server` | DTLS 1.2 / 1.3 | `purecrypto s_dtls_server -dtls1_3 -accept 0.0.0.0:5685 -cert c.pem -key k.pem` |
-| `q_client`, `q_server` | QUIC v1 | `purecrypto q_client -connect localhost:4434 -alpn h3` |
+| `q_client`, `q_server` | QUIC v1 and v2 | `purecrypto q_client -connect localhost:4434 -alpn h3` |
 
 Behaviours worth knowing: `s_client` verifies the server certificate by
 default (against the embedded roots or `-CAfile`) and prints a loud warning
@@ -480,13 +482,16 @@ cc app.c -I include target/release/libpurecrypto.a -lpthread -ldl -lm -o app
 The API is declared in [`include/purecrypto.h`](include/purecrypto.h):
 hashing, HMAC/CMAC/GMAC, KDFs, randomness, AEADs and key wrap, RSA, ECDSA,
 Ed25519/Ed448, X25519/X448, SM2, ML-KEM, ML-DSA, SLH-DSA, LMS/HSS, XMSS,
-CSRs, X.509 and CRLs, and sans-I/O TLS, DTLS and QUIC. Every function returns
-a `PcStatus` (`PC_OK` or a negative code, for example `PC_CLOSED` once the
-peer's `close_notify` has been processed, or `PC_KEY_MISMATCH` when a
-certificate is configured with the wrong key). Variable-length output uses
-an in/out length buffer; stateful objects are opaque handles freed by the
-library; panics never cross the boundary (they are caught by the unwinder and
-reported as `PC_INTERNAL`, so a `panic=abort` build aborts the process instead).
+CSRs, X.509 and CRLs, and sans-I/O TLS, DTLS and QUIC.
+
+Most operations return `pc_status` with `PC_OK` on success or a negative
+code such as `PC_KEY_MISMATCH` when a certificate is configured with the
+wrong key. Pointer-returning constructors return an opaque handle on success
+or `NULL` on failure. Release handles with the corresponding `void` free
+function. Some queries return scalar values directly. See the header for
+each return type and the in/out length convention for variable-length output.
+Status-returning functions report caught panics as `PC_INTERNAL`. A build
+with `panic=abort` aborts the process instead.
 
 The TLS surface mirrors OpenSSL's memory BIO: the caller pumps wire bytes
 through `pc_tls_feed` / `pc_tls_pop` and application bytes through

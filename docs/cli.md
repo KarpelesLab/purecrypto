@@ -317,10 +317,14 @@ PBKDF2-SHA256 and AES-256-CBC around the key, a SHA-256 MAC over the whole —
 and imports into macOS's Security framework and OpenSSL 3. Passwords come
 from `pass:STRING`, `env:VARIABLE` or `file:PATH` (first line); `pass:`
 puts the password on the command line, visible to every local user, so the
-tool warns and the other two forms are preferred. The
-`-passin` side also reads the legacy 3DES/SHA-1 archives `openssl pkcs12
--legacy` writes. Output holding a private key is written `0600`, never over
-an existing file.
+tool warns and the other two forms are preferred. Output holding a private key
+is written `0600`, never over an existing file.
+
+Import also supports legacy 3DES/SHA-1 archives. Depending on the OpenSSL
+build, `openssl pkcs12 -export -legacy` can use 3DES for the key and RC2-40
+for the certificates. Reading RC2 archives requires a build with
+`cargo build --release --features legacy-ciphers`. Without it, import
+reports `UnsupportedAlgorithm` for RC2.
 
 ## `pkeyutl`
 

@@ -51,6 +51,21 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+// Run the published examples in the normal doctest job without repeating
+// the full guides in the API documentation.
+#[cfg(all(
+    doctest,
+    feature = "std",
+    feature = "embedded-roots",
+    feature = "mldsa"
+))]
+#[doc = include_str!("../README.md")]
+mod readme_examples {}
+
+#[cfg(all(doctest, feature = "tls", feature = "mldsa"))]
+#[doc = include_str!("../docs/signature-registry.md")]
+mod signature_policy_examples {}
+
 pub mod ct;
 
 // Run-time CPU feature detection for the hardware backends (`no_std`-capable).

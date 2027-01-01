@@ -193,7 +193,7 @@ let cfg = Config::builder()
     )
     .build();
 
-// PQC-strict: only ML-DSA and Ed25519, refuse everything classical.
+// Mixed policy permitting ML-DSA-65, ML-DSA-87 and Ed25519 only.
 let cfg = Config::builder()
     .roots(RootCertStore::new())
     .signature_policy(

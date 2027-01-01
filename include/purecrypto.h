@@ -2,8 +2,8 @@
  * purecrypto C ABI.
  *
  * Build the library with, e.g.:
- *   cargo rustc --release --features ffi --crate-type staticlib   (-> libpurecrypto.a)
- *   cargo rustc --release --features ffi --crate-type cdylib      (-> libpurecrypto.so)
+ *   cargo rustc --lib --release --features ffi --crate-type staticlib   (-> libpurecrypto.a)
+ *   cargo rustc --lib --release --features ffi --crate-type cdylib      (-> libpurecrypto.so)
  *
  * Functional areas exposed by this header:
  *   - Hashing      — SHA-2/3, BLAKE2/3, Keccak, SM3, SHA-1, MD5, RIPEMD-160
@@ -32,8 +32,9 @@
  *   - TLS/DTLS     — 1.2/1.3 client + server, memory-BIO style (pc_tls_*)
  *
  * Conventions:
- *  - Functions return pc_status (0 = PC_OK, negative = error). Constructors
- *    instead return an opaque pointer that is NULL on failure.
+ *  - Most functions return pc_status (0 = PC_OK, negative = error).
+ *    Pointer-returning constructors return NULL on failure. Some queries
+ *    return a scalar directly. Handle release functions return void.
  *  - Variable-length output uses the in/out length convention: pass a buffer and
  *    set *out_len to its capacity; on return *out_len is the actual length, or
  *    (on PC_BUFFER_TOO_SMALL) the required length. Call with out_len capacity 0

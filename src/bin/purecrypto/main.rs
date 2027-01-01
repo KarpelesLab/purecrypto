@@ -43,20 +43,20 @@ USAGE:
     purecrypto <command> [options]
 
 COMMANDS:
-    hash <alg> [file]    Hash a file or stdin (sha256, sha3-256, blake3, …)
-    mac                  Compute a message authentication code (HMAC, CMAC, …)
+    hash <alg> [file]    Stream a digest or XOF over a file or stdin (-list)
+    mac                  Compute or verify a MAC (HMAC, CMAC, GMAC, KMAC, …)
     kdf <subcmd>         HKDF / PBKDF2 / scrypt / Argon2 key derivation
     enc                  AEAD encrypt/decrypt + AES-KW/KWP wrap/unwrap
     kem <subcmd>         ML-KEM keygen / encaps / decaps
     kex                  X25519 / X448 / ECDH key exchange (shared secret)
     pkeyutl <subcmd>     Generic asymmetric encrypt/decrypt/sign/verify
     rand <nbytes>        Emit cryptographically secure random bytes
-    genpkey              Generate an RSA, EC, EdDSA or post-quantum private key
-    pkey                 Inspect or convert a private key
+    genpkey              Generate RSA, EC, EdDSA, X25519, X448 or post-quantum keys
+    pkey                 Inspect, convert or export a key (-pubout, -rawout, -pkcs8)
     pkcs12               Build or unpack a PKCS#12 (.p12) key + certificate archive
     req                  Create or inspect a PKCS#10 certificate request
     x509                 Inspect, self-sign, or CA-sign a certificate
-    ca                   Manage a development CA on disk (init, issue, crl, ...)
+    ca                   Manage a development CA and its certificate templates
     crl                  Inspect or verify a CRL (-text, -CAfile -verify, -is-revoked)
     generate-ech         Generate an ECH key and ECHConfig (ech feature)
     s_client             Open a TLS 1.2 or 1.3 connection and report the result
