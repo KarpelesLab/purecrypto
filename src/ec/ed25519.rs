@@ -210,7 +210,7 @@ impl Ed25519PrivateKey {
         };
         let f = Field::new();
         let (mut a, mut prefix) = key.expand();
-        key.public = f.encode(&f.mul_base(&a));
+        key.public = mul_base_encoded(&f, &a);
         wipe(&mut a);
         wipe(&mut prefix);
         key
@@ -235,7 +235,7 @@ impl Ed25519PrivateKey {
         let mut r = scalar_reduce_wide(&r_hash);
         let mut r_bytes = [0u8; 32];
         r.write_le_bytes(&mut r_bytes);
-        let r_enc = f.encode(&f.mul_base(&r_bytes));
+        let r_enc = mul_base_encoded(&f, &r_bytes);
 
         // k = SHA-512(R ‖ A ‖ message) mod L; S = (r + k·a) mod L.
         let mut hk = Sha512::new();
@@ -262,6 +262,28 @@ impl Ed25519PrivateKey {
         crate::zeroize::Zeroize::zeroize(&mut a_scalar);
         Ed25519Signature(sig)
     }
+}
+
+/// The encoding of `[k]B` for a secret scalar `k` (the private scalar or a
+/// signing nonce).
+///
+/// The encoding is published, but the projective representative it comes from
+/// gives away information on the low digits of `k` (Naccache–Smart–Stern,
+/// "Projective coordinates leak"), so all four coordinates are wiped. So is
+/// `1/Z`, which gives them back from the affine point: this is why the point
+/// is normalized here and not by `Field::encode`, which verification shares.
+fn mul_base_encoded(f: &Field, k: &[u8; 32]) -> [u8; 32] {
+    use crate::zeroize::Zeroize;
+    let mut p = f.mul_base(k);
+    let mut z_inv = p.z.invert();
+    let x = p.x.mul(&z_inv);
+    let y = p.y.mul(&z_inv);
+    for v in [&mut p.x, &mut p.y, &mut p.z, &mut p.t, &mut z_inv] {
+        v.zeroize();
+    }
+    let mut out = y.to_bytes();
+    out[31] |= x.is_negative().unwrap_u8() << 7;
+    out
 }
 
 /// Best-effort wipe of a transient secret buffer via

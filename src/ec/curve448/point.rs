@@ -210,9 +210,12 @@ impl Field {
 
     /// Compresses a point to its 57-byte encoding (RFC 8032 §5.2.2).
     pub(crate) fn encode(&self, p: &Point) -> [u8; 57] {
-        let zinv = self.inv(p.z);
+        let mut zinv = self.inv(p.z);
         let x = self.mul(p.x, zinv);
         let y = self.mul(p.y, zinv);
+        // With the encoded point, `1/Z` gives back the projective one the
+        // caller may be about to wipe. (Verification does not come here.)
+        zinv.zeroize();
         let mut out = [0u8; 57];
         out[..56].copy_from_slice(&y.to_bytes());
         out[56] = x.is_negative().unwrap_u8() << 7;

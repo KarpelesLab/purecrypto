@@ -138,7 +138,11 @@ impl Ed448PrivateKey {
         };
         let f = Field::new();
         let (mut s, mut prefix) = key.expand();
-        key.public = f.encode(&f.mul_base(&s));
+        // The projective [s]B says something about `s`; only its encoding is
+        // public.
+        let mut sb = f.mul_base(&s);
+        key.public = f.encode(&sb);
+        crate::zeroize::Zeroize::zeroize(&mut sb);
         wipe(&mut s);
         wipe(&mut prefix);
         key
@@ -183,7 +187,12 @@ impl Ed448PrivateKey {
         let mut r_hash = shake_dom4(context, &[&prefix, message]);
         let mut r = scalar_reduce_wide(&r_hash);
         let mut r_scalar = fe_to_scalar_bytes(&r);
-        let r_enc = f.encode(&f.mul_base(&r_scalar));
+        // `R` is published, but its projective representative says something
+        // about the low digits of `r` (Naccache–Smart–Stern, "Projective
+        // coordinates leak"): wipe it once it is encoded.
+        let mut rb = f.mul_base(&r_scalar);
+        let r_enc = f.encode(&rb);
+        crate::zeroize::Zeroize::zeroize(&mut rb);
 
         // k = SHAKE256(dom4(0,ctx) ‖ R ‖ A ‖ M, 114) mod L; S = (r + k·s) mod L.
         let k_hash = shake_dom4(context, &[&r_enc, &a_enc, message]);
