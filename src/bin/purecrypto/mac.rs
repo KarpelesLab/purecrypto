@@ -1,131 +1,182 @@
-//! `purecrypto mac -alg ALG -key HEX|-keyfile FILE [in FILE] [-out FILE]`
-//! — emit an HMAC tag (mirrors `openssl dgst -mac hmac`).
-//!
-//! `-keyfile FILE` (raw bytes) is preferred over `-key HEX`: argv leaks to
-//! `/proc/<pid>/cmdline`, so the hex form emits a warning to stderr.
+//! Streaming message authentication and tag verification.
 
 use crate::util::{
-    Args, die, parse_hex_flag, read_input, read_secret_file, reject_extra_positionals, to_hex_line,
-    write_output, zero_buf,
+    Args, die, parse_hex_flag, parse_usize_flag, read_secret_file, reject_extra_positionals,
+    stream_input, to_hex_line, write_output,
 };
 use purecrypto::cipher::{Aes128, Aes256, AesCmac128, AesCmac256, AesGmac128, AesGmac256};
+use purecrypto::ct::ConstantTimeEq;
 use purecrypto::dispatch_digest;
-use purecrypto::hash::{HashAlgorithm, Hmac, Mac};
+use purecrypto::hash::{Blake2bMac, Blake2sMac, HashAlgorithm, Hmac, Kmac128, Kmac256, Mac};
+use purecrypto::zeroize::Zeroizing;
 
-/// Computes the AES-CMAC tag (RFC 4493), selecting AES-128 or AES-256 by key
-/// length. Exits with an error if the key is not 16 or 32 bytes.
-fn cmac_tag(key: &[u8], msg: &[u8]) -> Vec<u8> {
-    match key.len() {
-        16 => {
-            let k: [u8; 16] = key.try_into().unwrap();
-            let mut c = AesCmac128::new(Aes128::new(&k));
-            c.update(msg);
-            c.finalize().to_vec()
-        }
-        32 => {
-            let k: [u8; 32] = key.try_into().unwrap();
-            let mut c = AesCmac256::new(Aes256::new(&k));
-            c.update(msg);
-            c.finalize().to_vec()
-        }
-        _ => die("AES-CMAC key must be 16 bytes (AES-128) or 32 bytes (AES-256)"),
+const USAGE: &str =
+    "usage: purecrypto mac -alg ALG -keyfile FILE [-in FILE] [-verify HEX | -out FILE] [-binary]
+       purecrypto mac -list";
+
+fn list() {
+    let mut text = String::from("HMAC (hmac- prefix optional)\n");
+    for alg in HashAlgorithm::ALL {
+        let legacy = if alg.is_legacy() { " (legacy)" } else { "" };
+        text.push_str(&format!("  hmac-{}{legacy}\n", alg.name()));
     }
+    text.push_str("\nOther MACs\n  cmac gmac (-nonce HEX)\n  kmac128 kmac256 (-len N, -custom HEX)\n  blake2b-mac blake2s-mac (-len N)\n");
+    write_output(None, text.as_bytes());
 }
 
-/// Computes the GMAC tag (NIST SP 800-38D), selecting AES-128 or AES-256 by
-/// key length. The 12-byte `nonce` is required and MUST be unique per
-/// (key, message). Exits with an error if the key is not 16/32 bytes or the
-/// nonce is not 12 bytes.
-fn gmac_tag(key: &[u8], nonce: &[u8], msg: &[u8]) -> Vec<u8> {
-    let n: [u8; 12] = nonce
-        .try_into()
-        .unwrap_or_else(|_| die("GMAC nonce must be 12 bytes"));
-    match key.len() {
-        16 => {
-            let k: [u8; 16] = key.try_into().unwrap();
-            let mut g = AesGmac128::new(Aes128::new(&k), &n);
-            g.update(msg);
-            g.finalize().to_vec()
-        }
-        32 => {
-            let k: [u8; 32] = key.try_into().unwrap();
-            let mut g = AesGmac256::new(Aes256::new(&k), &n);
-            g.update(msg);
-            g.finalize().to_vec()
-        }
-        _ => die("GMAC key must be 16 bytes (AES-128) or 32 bytes (AES-256)"),
-    }
+fn tag<M: Mac>(mut mac: M, input: Option<&str>, len: usize) -> Vec<u8> {
+    stream_input(input, &mut |chunk| mac.update(chunk));
+    let mut result = vec![0; len];
+    mac.finalize_into(&mut result);
+    result
 }
 
-/// Returns the MAC tag (raw bytes) of `msg` under `key` for the named
-/// algorithm. Supported: `hmac-<hash>` (or a bare `<hash>`) for any digest
-/// `hash::HashAlgorithm` names — `hmac-sha256`, `hmac-sha3-256`, … — plus
-/// `cmac` / `aes-cmac` (AES-CMAC, RFC 4493). GMAC is handled separately in
-/// `run` since it also requires a nonce.
-fn mac_tag(alg: &str, key: &[u8], msg: &[u8]) -> Option<Vec<u8>> {
+fn compute(args: &Args, alg: &str, key: &[u8], input: Option<&str>) -> Vec<u8> {
     let lower = alg.to_ascii_lowercase();
-    if let "cmac" | "aes-cmac" = lower.as_str() {
-        return Some(cmac_tag(key, msg));
+    let alg = lower.as_str();
+    if args.value("-nonce").is_some() && !matches!(alg, "gmac" | "aes-gmac") {
+        die("-nonce requires GMAC");
     }
-    // One name table for hashes, shared with the `hash` subcommand: accept
-    // both `hmac-sha256` and the bare `sha256`.
-    let hash = lower.strip_prefix("hmac-").unwrap_or(&lower);
-    let alg = HashAlgorithm::from_name(hash)?;
-    let mut tag = [0u8; HashAlgorithm::MAX_OUTPUT_LEN];
-    let n = alg.output_len();
-    dispatch_digest!(alg, |D| {
-        let mut m = Hmac::<D>::new(key);
-        Mac::update(&mut m, msg);
-        Mac::finalize_into(m, &mut tag[..n]);
-    }, _ => return None);
-    Some(tag[..n].to_vec())
-}
-
-pub(crate) fn run(args: Args) {
-    let args = args.declare(&["-alg", "-key", "-keyfile", "-nonce", "-in", "-out"], &["-binary"], "usage: purecrypto mac -alg ALG -keyfile FILE [-nonce HEX] [-in FILE] [-out FILE] [-binary]");
-    let alg = args
-        .value("-alg")
-        .or_else(|| args.value("--alg"))
-        .unwrap_or_else(|| die("missing -alg (try -alg hmac-sha256)"));
-
-    // Key: prefer `-keyfile FILE` (raw bytes), fall back to `-key HEX` with a
-    // warning since argv is world-readable via /proc/<pid>/cmdline (same
-    // convention as `enc`).
-    let mut key = if let Some(hex) = args.value("-key").or_else(|| args.value("--key")) {
-        eprintln!(
-            "purecrypto: warning: -key HEX exposes the key via /proc/<pid>/cmdline; \
-             prefer -keyfile FILE (raw bytes)"
-        );
-        parse_hex_flag(hex, "-key")
-    } else if let Some(path) = args.value("-keyfile").or_else(|| args.value("--keyfile")) {
-        read_secret_file(path)
-    } else {
-        die("missing -key HEX or -keyfile FILE (raw bytes)");
+    if args.value("-custom").is_some() && !matches!(alg, "kmac128" | "kmac256") {
+        die("-custom requires KMAC");
+    }
+    if args.value("-len").is_some()
+        && !matches!(alg, "kmac128" | "kmac256" | "blake2b-mac" | "blake2s-mac")
+    {
+        die("-len requires KMAC or keyed BLAKE2");
+    }
+    let length = |default: usize, max: usize| {
+        let len = args
+            .value("-len")
+            .map(|s| parse_usize_flag(s, "-len"))
+            .unwrap_or(default);
+        if !(purecrypto::hash::MIN_VARIABLE_TAG_LEN..=max).contains(&len) {
+            die(format!(
+                "{alg} -len must be between {} and {max} bytes",
+                purecrypto::hash::MIN_VARIABLE_TAG_LEN
+            ));
+        }
+        len
     };
-
-    let pos = args.positionals();
-    let in_flag = args.value("-in").or_else(|| args.value("--in"));
-    // The message is `-in FILE` or a single positional, never both.
-    reject_extra_positionals(&pos, usize::from(in_flag.is_none()));
-    let in_path = in_flag.or_else(|| pos.first().copied());
-    let msg = read_input(in_path);
-
-    let tag = match alg.to_ascii_lowercase().as_str() {
+    match alg {
+        "cmac" | "aes-cmac" => match key.len() {
+            16 => tag(
+                AesCmac128::new(Aes128::new(key.try_into().unwrap())),
+                input,
+                16,
+            ),
+            32 => tag(
+                AesCmac256::new(Aes256::new(key.try_into().unwrap())),
+                input,
+                16,
+            ),
+            _ => die("AES-CMAC key must be 16 bytes (AES-128) or 32 bytes (AES-256)"),
+        },
         "gmac" | "aes-gmac" => {
             let nonce = args
                 .value("-nonce")
-                .or_else(|| args.value("--nonce"))
-                .map(|h| parse_hex_flag(h, "-nonce"))
+                .map(|s| parse_hex_flag(s, "-nonce"))
                 .unwrap_or_else(|| die("GMAC requires -nonce HEX (12 bytes)"));
-            gmac_tag(&key, &nonce, &msg)
+            let nonce = nonce
+                .as_slice()
+                .try_into()
+                .unwrap_or_else(|_| die("GMAC nonce must be 12 bytes"));
+            match key.len() {
+                16 => tag(
+                    AesGmac128::new(Aes128::new(key.try_into().unwrap()), nonce),
+                    input,
+                    16,
+                ),
+                32 => tag(
+                    AesGmac256::new(Aes256::new(key.try_into().unwrap()), nonce),
+                    input,
+                    16,
+                ),
+                _ => die("GMAC key must be 16 bytes (AES-128) or 32 bytes (AES-256)"),
+            }
         }
-        _ => mac_tag(alg, &key, &msg).unwrap_or_else(|| die(format!("unknown -alg: {alg}"))),
-    };
-    zero_buf(&mut key);
-    let dest = args.value("-out").or_else(|| args.value("--out"));
-    if args.flag("-binary") || args.flag("--binary") {
-        write_output(dest, &tag);
+        "kmac128" | "kmac256" => {
+            let custom = args
+                .value("-custom")
+                .map(|s| parse_hex_flag(s, "-custom"))
+                .unwrap_or_default();
+            if alg == "kmac128" {
+                tag(Kmac128::new(key, &custom), input, length(32, 65536))
+            } else {
+                tag(Kmac256::new(key, &custom), input, length(64, 65536))
+            }
+        }
+        "blake2b-mac" | "blake2s-mac" => {
+            if key.is_empty() {
+                die("keyed BLAKE2 requires a non-empty key");
+            }
+            if alg == "blake2b-mac" {
+                let n = length(64, 64);
+                let mac = Blake2bMac::try_new(key, n)
+                    .unwrap_or_else(|_| die("BLAKE2b key exceeds 64 bytes"));
+                tag(mac, input, n)
+            } else {
+                let n = length(32, 32);
+                let mac = Blake2sMac::try_new(key, n)
+                    .unwrap_or_else(|_| die("BLAKE2s key exceeds 32 bytes"));
+                tag(mac, input, n)
+            }
+        }
+        _ => {
+            let name = alg.strip_prefix("hmac-").unwrap_or(alg);
+            let hash = HashAlgorithm::from_name(name)
+                .unwrap_or_else(|| die(format!("unknown -alg: {alg}")));
+            dispatch_digest!(hash, |D| { tag(Hmac::<D>::new(key), input, hash.output_len()) }, _ => die(format!("unknown -alg: {alg}")))
+        }
+    }
+}
+
+pub(crate) fn run(args: Args) {
+    let args = args.declare(
+        &[
+            "-alg", "-key", "-keyfile", "-nonce", "-in", "-out", "-verify", "-len", "-custom",
+        ],
+        &["-binary", "-list"],
+        USAGE,
+    );
+    let pos = args.positionals();
+    if args.flag("-list") {
+        reject_extra_positionals(&pos, 0);
+        return list();
+    }
+    let alg = args
+        .value("-alg")
+        .unwrap_or_else(|| die("missing -alg (try -alg hmac-sha256)"));
+    let in_flag = args.value("-in");
+    reject_extra_positionals(&pos, usize::from(in_flag.is_none()));
+    let input = in_flag.or_else(|| pos.first().copied());
+    let expected = args.value("-verify").map(|s| parse_hex_flag(s, "-verify"));
+    if expected.is_some() && (args.flag("-binary") || args.value("-out").is_some()) {
+        die("-verify cannot be combined with -binary or -out");
+    }
+    let key = Zeroizing::new(match (args.value("-key"), args.value("-keyfile")) {
+        (Some(_), Some(_)) => die("use only one of -key and -keyfile"),
+        (Some(hex), None) => {
+            eprintln!(
+                "purecrypto: warning: -key HEX exposes the key via /proc/<pid>/cmdline; prefer -keyfile FILE (raw bytes)"
+            );
+            parse_hex_flag(hex, "-key")
+        }
+        (None, Some(path)) => read_secret_file(path),
+        (None, None) => die("missing -key HEX or -keyfile FILE (raw bytes)"),
+    });
+    let tag = compute(&args, alg, &key, input);
+    drop(key);
+    // Always use the algorithm's full configured length. A supplied
+    // verification tag cannot select a shorter output length.
+    if let Some(expected) = expected {
+        if !bool::from(tag.as_slice().ct_eq(&expected)) {
+            die("MAC verification failed");
+        }
+        write_output(None, b"OK\n");
+    } else if args.flag("-binary") {
+        write_output(args.value("-out"), &tag);
     } else {
-        write_output(dest, to_hex_line(&tag).as_bytes());
+        write_output(args.value("-out"), to_hex_line(&tag).as_bytes());
     }
 }

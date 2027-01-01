@@ -568,17 +568,47 @@ static STDIN_CONSUMED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// (`-keyfile - -in -`, or `-keyfile -` with the message left to default to
 /// stdin) would silently come back empty, so it is refused by name instead.
 pub(crate) fn read_stdin_once() -> Vec<u8> {
+    claim_stdin();
+    let mut buf = Vec::new();
+    std::io::stdin()
+        .read_to_end(&mut buf)
+        .unwrap_or_else(|e| die(format!("cannot read stdin: {e}")));
+    buf
+}
+
+fn claim_stdin() {
     if STDIN_CONSUMED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         die(
             "stdin (`-`) is already used by another input; only one input per \
              invocation can come from stdin",
         );
     }
-    let mut buf = Vec::new();
-    std::io::stdin()
-        .read_to_end(&mut buf)
-        .unwrap_or_else(|e| die(format!("cannot read stdin: {e}")));
-    buf
+}
+
+/// Feed a digest or MAC in bounded chunks without retaining the message.
+pub(crate) fn stream_input(path: Option<&str>, update: &mut dyn FnMut(&[u8])) {
+    match path {
+        Some(p) if p != "-" => std::fs::File::open(p)
+            .and_then(|mut f| read_chunks(&mut f, update))
+            .unwrap_or_else(|e| die(format!("cannot read {p}: {e}"))),
+        _ => {
+            claim_stdin();
+            read_chunks(&mut std::io::stdin().lock(), update)
+                .unwrap_or_else(|e| die(format!("cannot read stdin: {e}")));
+        }
+    }
+}
+
+fn read_chunks(input: &mut dyn Read, update: &mut dyn FnMut(&[u8])) -> std::io::Result<()> {
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        match input.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(n) => update(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Reads all input: from `path` if `Some` and not `"-"`, otherwise from stdin
@@ -698,13 +728,62 @@ pub(crate) fn write_output(path: Option<&str>, data: &[u8]) {
 ///   * `private = false` → behaves like `std::fs::write` (mode 0o644 with
 ///     the usual umask, truncate-on-overwrite).
 pub(crate) fn write_output_with_mode(path: Option<&str>, data: &[u8], private: bool) {
+    with_output(path, private, |w| w.write_all(data));
+}
+
+/// Write an XOF or random byte stream as binary or one line of hex.
+/// The final chunk, including a zero-length result, always gets the
+/// same framing as a one-shot digest.
+pub(crate) fn write_generated(
+    path: Option<&str>,
+    private: bool,
+    binary: bool,
+    len: usize,
+    mut fill: impl FnMut(&mut [u8]),
+) {
+    use purecrypto::zeroize::Zeroizing;
+    with_output(path, private, |w| {
+        let mut left = len;
+        let mut buf = Zeroizing::new(vec![0u8; len.min(32 * 1024)]);
+        let mut hex = Zeroizing::new(vec![0u8; if binary { 0 } else { 2 * buf.len() }]);
+        while left > 0 {
+            let n = left.min(buf.len());
+            let part = &mut buf[..n];
+            fill(part);
+            if binary {
+                w.write_all(part)?;
+            } else {
+                const DIGITS: &[u8] = b"0123456789abcdef";
+                for (&b, pair) in part.iter().zip(hex.as_chunks_mut::<2>().0) {
+                    pair[0] = DIGITS[(b >> 4) as usize];
+                    pair[1] = DIGITS[(b & 15) as usize];
+                }
+                w.write_all(&hex[..2 * n])?;
+            }
+            left -= n;
+        }
+        if !binary {
+            w.write_all(b"\n")?;
+        }
+        Ok(())
+    });
+}
+
+fn with_output(
+    path: Option<&str>,
+    private: bool,
+    emit: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+) {
     match path {
         Some(p) if p != "-" => {
-            if private {
-                write_private_file(p, data);
+            let mut file = if private {
+                create_private_file(p)
             } else {
-                std::fs::write(p, data).unwrap_or_else(|e| die(format!("cannot write {p}: {e}")));
-            }
+                std::fs::File::create(p).unwrap_or_else(|e| die(format!("cannot write {p}: {e}")))
+            };
+            emit(&mut file)
+                .and_then(|()| file.flush())
+                .unwrap_or_else(|e| die(format!("cannot write {p}: {e}")));
         }
         _ => {
             if private && std::io::IsTerminal::is_terminal(&std::io::stdout()) {
@@ -717,17 +796,15 @@ pub(crate) fn write_output_with_mode(path: Option<&str>, data: &[u8], private: b
             // Stdout is line-buffered. A short binary write can succeed
             // even when the device rejects the final flush.
             let mut stdout = std::io::stdout().lock();
-            stdout
-                .write_all(data)
+            emit(&mut stdout)
                 .and_then(|()| stdout.flush())
                 .unwrap_or_else(|e| die(format!("cannot write stdout: {e}")));
         }
     }
 }
 
-/// Opens `path` with `create_new` (refuses to overwrite) and Unix mode 0o600,
-/// then writes `data`. Used for any file that holds a private key.
-fn write_private_file(path: &str, data: &[u8]) {
+/// Opens `path` with `create_new` and Unix mode 0o600.
+fn create_private_file(path: &str) -> std::fs::File {
     use std::fs::OpenOptions;
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
@@ -736,16 +813,14 @@ fn write_private_file(path: &str, data: &[u8]) {
     opts.create_new(true).write(true);
     #[cfg(unix)]
     opts.mode(0o600);
-    let mut f = opts.open(path).unwrap_or_else(|e| {
+    opts.open(path).unwrap_or_else(|e| {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
             die(format!(
                 "refusing to overwrite existing file {path} (delete it first to issue a new private key)"
             ));
         }
         die(format!("cannot create {path}: {e}"));
-    });
-    f.write_all(data)
-        .unwrap_or_else(|e| die(format!("cannot write {path}: {e}")));
+    })
 }
 
 /// Creates `path` fresh with the explicit Unix `mode` and writes `data`.

@@ -234,6 +234,115 @@ fn hash_sha256_stdin() {
 }
 
 #[test]
+fn hash_streams_across_input_and_output_boundaries() {
+    use purecrypto::hash::{self, ExtendableOutput};
+    let dir = std::env::temp_dir().join(format!("pc_stream_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("message");
+    let dest = dir.join("digest");
+    let input: Vec<u8> = (0..(2 * 65536 + 13)).map(|i| i as u8).collect();
+    std::fs::write(&file, &input).unwrap();
+    let file = file.to_str().unwrap();
+    let dest = dest.to_str().unwrap();
+    let hex = |data: &[u8]| data.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    for name in [
+        "sha256",
+        "blake3",
+        "sha3-512",
+        "ascon-hash256",
+        "k12",
+        "m14",
+    ] {
+        let (out, err, ok) = run_capture(&["hash", name, file], b"");
+        assert!(ok, "{name}: {err}");
+        assert_eq!(run(&["dgst", name, "-"], &input), (out.clone(), true));
+        let expected = match name {
+            "m14" => hex(&hash::m14(&input)),
+            "k12" => hex(&hash::k12(&input)),
+            "ascon-hash256" => {
+                use purecrypto::hash::Digest;
+                hex(&purecrypto::ascon::AsconHash256::digest(&input))
+            }
+            _ => hex(hash::HashAlgorithm::from_name(name)
+                .unwrap()
+                .digest(&input)
+                .as_slice()),
+        };
+        assert_eq!(out.trim(), expected);
+    }
+    let mut expected = vec![0; 65539];
+    hash::Shake256::xof(&input, &mut expected);
+    let (_, err, ok) = run_capture(
+        &[
+            "hash", "shake256", file, "-len", "65539", "-binary", "-out", dest,
+        ],
+        b"",
+    );
+    assert!(ok, "{err}");
+    assert_eq!(std::fs::read(dest).unwrap(), expected);
+    let (out, ok) = run(&["hash", "cshake256", "-len", "65539"], &input);
+    assert!(ok && out == format!("{}\n", hex(&expected)));
+    assert_eq!(
+        run(&["hash", "shake128", "-len=0"], b""),
+        ("\n".into(), true)
+    );
+    for args in [
+        &["sha256", "-len", "4"][..],
+        &["shake128"],
+        &["shake256", "-len", "1073741825"],
+        &["shake128", "-len", "32", "-custom", "abcd"],
+    ] {
+        let mut cmd = vec!["hash"];
+        cmd.extend(args);
+        assert!(!run(&cmd, b"").1);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn mac_streams_and_checks_the_full_configured_tag() {
+    // NIST KMAC128 sample 1 and keyed BLAKE2s from Python hashlib.
+    let key = "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f";
+    for (alg, expected) in [
+        (
+            "kmac128",
+            "e5780b0d3ea6f7d3a429c5706aa43a00fadbd7d49628839e3187243f456ee14e",
+        ),
+        (
+            "blake2s-mac",
+            "e5c8b57518ca2ec5b7414065d8b8f3205920bd3948dc1761337a23788c8f2a80",
+        ),
+    ] {
+        let mut cmd = vec!["mac", "-alg", alg, "-key", key];
+        let msg = [0, 1, 2, 3];
+        assert_eq!(run(&cmd, &msg), (format!("{expected}\n"), true));
+        cmd.extend(["-verify", expected]);
+        assert_eq!(run(&cmd, &msg), ("OK\n".into(), true));
+        assert!(!run(&cmd, b"changed").1);
+        *cmd.last_mut().unwrap() = &expected[..32];
+        assert!(!run(&cmd, &msg).1);
+    }
+    let payload = vec![42; 131079];
+    for alg in ["hmac-sha256", "cmac", "gmac", "blake2b-mac", "kmac256"] {
+        let mut cmd = vec!["mac", "-alg", alg, "-key", key];
+        if alg == "gmac" {
+            cmd.extend(["-nonce", "000102030405060708090a0b"]);
+        }
+        let (out, err, ok) = run_capture(&cmd, &payload);
+        assert!(ok, "{alg}: {err}");
+        cmd.extend(["-verify", out.trim()]);
+        assert_eq!(run(&cmd, &payload), ("OK\n".into(), true));
+    }
+    for alg in ["blake2b-mac", "blake2s-mac", "kmac128", "kmac256"] {
+        assert!(!run(&["mac", "-alg", alg, "-key", key, "-len", "1"], b"").1);
+    }
+    let (hashes, ok) = run(&["hash", "-list"], b"");
+    assert!(ok && hashes.contains("m14") && hashes.contains("shake128"));
+    let (macs, ok) = run(&["mac", "-list"], b"");
+    assert!(ok && macs.contains("hmac-sha256") && !macs.contains("hmac-m14"));
+}
+
+#[test]
 fn hash_unknown_algorithm_fails() {
     let (out, err, ok) = run_capture(&["hash", "nope"], b"x");
     assert!(!ok);

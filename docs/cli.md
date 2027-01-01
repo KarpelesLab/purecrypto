@@ -74,29 +74,64 @@ filename that starts with a dash, as in `purecrypto hash sha256 -- -report`.
 ## `hash` / `dgst`
 
 ```sh
-purecrypto hash sha256 file.txt              # one-shot digest
-echo -n abc | purecrypto hash sha3-256       # any algorithm from the `hash` module
+purecrypto hash -list                         # names and digest sizes for this build
+purecrypto hash sha256 file.txt
+printf abc | purecrypto hash sha3-256
+purecrypto hash shake256 file.txt -len 64 -binary -out digest.bin
+purecrypto hash k12 file.txt -custom 617070 -len 32
 ```
 
-Algorithms: `sha224`, `sha256`, `sha384`, `sha512`, `sha512-224`,
-`sha512-256`, `sha3-224`, `sha3-256`, `sha3-384`, `sha3-512`, `keccak256`,
-`blake2b256`, `blake2b384`, `blake2b512`, `blake2s256`, `blake3`, `m14`,
-`sm3`, `whirlpool`, `streebog256`, `streebog512`, `ascon-hash256`, `sha1`,
-`md2`, `md4`, `md5`, `ripemd160`. Common spellings such as `sha-256` or
-`sha512/256` are accepted. Of the XOFs only `ascon-xof128` and
-`ascon-cxof128` (`-len N [-custom HEX]`) are exposed by the CLI; `shake128`,
-`shake256`, BLAKE2X, cSHAKE and KMAC are available through the Rust library.
+`hash` and its alias `dgst` stream a file or stdin in a single pass.
+The default output is one line of lowercase hexadecimal. Use `-binary`
+for raw bytes and `-out PATH` to write to a file. Input, XOF output and
+`rand` output use bounded buffers regardless of message or output size.
+
+`hash -list` includes the fixed-size digests in this build's
+[`HashAlgorithm` registry](../src/hash/algorithm.rs), plus Ascon-Hash256
+and the extendable-output functions below. Names are case-insensitive.
+Aliases such as `sha-256` and `sha512/256` also work.
+
+| Algorithm | Output in bytes | Customization |
+| --- | --- | --- |
+| `shake128`, `shake256` | `-len N` required | None |
+| `cshake128`, `cshake256` | `-len N` required | `-custom HEX`, empty function name |
+| `turboshake128`, `turboshake256` | `-len N` required | Domain byte 0x1f |
+| `ascon-xof128`, `ascon-cxof128` | `-len N` required | CXOF only, up to 256 bytes via `-custom HEX` |
+| `k12`, `m14` | 32 and 64 respectively, or `-len N` | `-custom HEX` |
+| `blake3` | 32 or `-len N` | None |
+
+XOF outputs are limited to 1 GiB per invocation. A customization value
+is a hex encoding of bytes, for example `617070` for the text `app`.
 
 ## `mac`
 
 ```sh
+purecrypto mac -list
 purecrypto mac -alg hmac-sha256 -keyfile k.bin -in msg.txt
-purecrypto mac -alg cmac        -keyfile aes.key -in msg.txt          # AES-CMAC, RFC 4493
-purecrypto mac -alg gmac        -keyfile aes.key -nonce HEX -in msg.txt   # GMAC, SP 800-38D
+purecrypto mac -alg cmac -keyfile aes.key -in msg.txt
+purecrypto mac -alg gmac -keyfile aes.key -nonce HEX -in msg.txt
+purecrypto mac -alg kmac128 -keyfile k.bin -custom 617070 -len 32 -in msg.txt
+purecrypto mac -alg blake2s-mac -keyfile k.bin -len 32 -in msg.txt
+purecrypto mac -alg hmac-sha256 -keyfile k.bin -in msg.txt -verify "$tag"
 ```
 
-`hmac-<hash>` (or a bare hash name) works for every digest `hash` knows.
-`-key HEX` is accepted but warns; `-binary` emits raw bytes.
+`mac` streams the message from `-in FILE`, a positional file, or stdin.
+The key file contains raw bytes. `-key HEX` emits a warning because the
+command line can expose secrets. Output is hex by default or raw bytes
+with `-binary`. `-verify HEX` compares the entire configured tag, prints
+`OK` on success and exits nonzero on mismatch. Supply the same `-len`
+when verifying as when generating a variable-length tag.
+
+- HMAC accepts each fixed digest in `HashAlgorithm` with or without the
+  `hmac-` prefix. This excludes Ascon-Hash256 and the XOFs. The
+  `hmac-blake3` form uses the 32-byte digest.
+- AES-CMAC and AES-GMAC accept 16- or 32-byte keys. GMAC also requires
+  a 12-byte nonce in hex. Use a fresh nonce for each message under a key.
+- `kmac128` and `kmac256` default to 32 and 64 bytes. The CLI accepts
+  `-len` from 16 through 65536 bytes and optional `-custom HEX`.
+- `blake2b-mac` and `blake2s-mac` select native keyed BLAKE2. The key must
+  contain 1–64 or 1–32 bytes respectively. Output defaults to 64 or 32
+  bytes and can be shortened to at least 16 bytes with `-len`.
 
 ## `kdf`
 
