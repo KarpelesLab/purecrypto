@@ -132,6 +132,30 @@ int main(void) {
       return fail("aead tamper not rejected");
   }
 
+  /* 7b. AES-128-SIV binds the associated data, not only the nonce. */
+  {
+    uint8_t key[32];
+    memset(key, 0x42, sizeof(key));
+    const uint8_t nonce[7] = {1, 2, 3, 4, 5, 6, 7};
+    const uint8_t pt[] = "siv from C";
+    uint8_t ct[64], rt[64];
+    size_t ct_len = sizeof(ct), rt_len = sizeof(rt);
+    if (pc_aead_encrypt(PC_AEAD_AES128_SIV, key, sizeof(key),
+                        nonce, sizeof(nonce), (const uint8_t *)"alice", 5,
+                        pt, sizeof(pt), ct, &ct_len) != PC_OK)
+      return fail("pc_aead_encrypt siv");
+    if (pc_aead_decrypt(PC_AEAD_AES128_SIV, key, sizeof(key),
+                        nonce, sizeof(nonce), (const uint8_t *)"bobby", 5,
+                        ct, ct_len, rt, &rt_len) != PC_VERIFICATION)
+      return fail("siv ignored the associated data");
+    rt_len = sizeof(rt);
+    if (pc_aead_decrypt(PC_AEAD_AES128_SIV, key, sizeof(key),
+                        nonce, sizeof(nonce), (const uint8_t *)"alice", 5,
+                        ct, ct_len, rt, &rt_len) != PC_OK
+        || rt_len != sizeof(pt) || memcmp(rt, pt, sizeof(pt)) != 0)
+      return fail("siv round trip");
+  }
+
   /* 8. ChaCha20-Poly1305 round trip. */
   {
     uint8_t key[32];

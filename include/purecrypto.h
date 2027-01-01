@@ -134,7 +134,7 @@ typedef enum {
   PC_AEAD_AES128_GCM_SIV = 8,
   PC_AEAD_AES256_GCM_SIV = 9,
   PC_AEAD_XCHACHA20_POLY1305 = 10,
-  PC_AEAD_AES128_SIV = 11,  /* nonce arg is the single AD; output is V||ct */
+  PC_AEAD_AES128_SIV = 11,  /* 32-byte key; any nonce length; output is V||ct */
   PC_AEAD_AES256_SIV = 12,  /* 64-byte key */
   PC_AEAD_AEGIS128L = 13,   /* 16-byte key, 16-byte nonce */
   PC_AEAD_AEGIS256 = 14,    /* 32-byte key, 32-byte nonce */
@@ -312,10 +312,16 @@ pc_status pc_hmac(int32_t alg, const uint8_t *key, size_t key_len,
  * pc_aead_decrypt verifies the tag before any plaintext is written and returns
  * PC_VERIFICATION on mismatch (CCM additionally wipes the working buffer).
  * A nonce length the algorithm does not accept (empty for AES-GCM, outside
- * 7..=13 bytes for AES-CCM, anything but the fixed size for the others) is
- * PC_UNSUPPORTED from both, with nothing written to the output buffer.
+ * 7..=13 bytes for AES-CCM, anything but the fixed size for the others;
+ * AES-SIV takes any length) is PC_UNSUPPORTED from both, with nothing written
+ * to the output buffer.
  * pc_aead_decrypt input shorter than the tag (for AES-SIV: the 16-byte
  * synthetic IV) is PC_BAD_ENCODING.
+ *
+ * AES-SIV (RFC 5297) authenticates a list of headers: here [aad, nonce], or
+ * [nonce] alone when aad_len == 0. Earlier releases ignored a non-empty `aad`
+ * for the two SIV ids, in both directions: ciphertexts they produced were
+ * never bound to it, and now open only with aad_len == 0.
  */
 pc_status pc_aead_encrypt(int32_t alg, const uint8_t *key, size_t key_len,
                           const uint8_t *nonce, size_t nonce_len,

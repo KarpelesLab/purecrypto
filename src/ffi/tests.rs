@@ -119,24 +119,28 @@ fn aead_decrypt_roundtrips_and_rejects_tampering() {
         };
         assert_eq!(st, PcStatus::Ok, "algorithm {alg} encrypt");
         assert_eq!(ct_len, ct.len());
-        let decrypt = |blob: &[u8], out: &mut [u8]| -> (PcStatus, usize) {
-            let mut out_len = out.len();
-            let st = unsafe {
-                pc_aead_decrypt(
-                    alg,
-                    key.as_ptr(),
-                    key.len(),
-                    nonce.as_ptr(),
-                    nonce.len(),
-                    aad.as_ptr(),
-                    aad.len(),
-                    blob.as_ptr(),
-                    blob.len(),
-                    out.as_mut_ptr(),
-                    &mut out_len,
-                )
+        let decrypt_with =
+            |nonce: &[u8], aad: &[u8], blob: &[u8], out: &mut [u8]| -> (PcStatus, usize) {
+                let mut out_len = out.len();
+                let st = unsafe {
+                    pc_aead_decrypt(
+                        alg,
+                        key.as_ptr(),
+                        key.len(),
+                        nonce.as_ptr(),
+                        nonce.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        blob.as_ptr(),
+                        blob.len(),
+                        out.as_mut_ptr(),
+                        &mut out_len,
+                    )
+                };
+                (st, out_len)
             };
-            (st, out_len)
+        let decrypt = |blob: &[u8], out: &mut [u8]| -> (PcStatus, usize) {
+            decrypt_with(&nonce, aad, blob, out)
         };
         let mut out = vec![0u8; pt.len()];
         assert_eq!(
@@ -159,6 +163,62 @@ fn aead_decrypt_roundtrips_and_rejects_tampering() {
                 "algorithm {alg} wrote on failure"
             );
         }
+        // The associated data and the nonce are authenticated too. The SIV
+        // ids used to drop `aad` in both directions, so every one of these
+        // returned `PC_OK` and the plaintext.
+        let mut bad_nonce = nonce.clone();
+        bad_nonce[0] ^= 1;
+        let cases: [(&str, &[u8], &[u8]); 5] = [
+            ("a flipped aad byte", &nonce, b"headeR"),
+            ("a truncated aad", &nonce, b"heade"),
+            ("an extended aad", &nonce, b"header\0"),
+            ("a dropped aad", &nonce, b""),
+            ("a flipped nonce byte", &bad_nonce, aad),
+        ];
+        for (what, nonce, aad) in cases {
+            let mut out = vec![0u8; pt.len()];
+            assert_eq!(
+                decrypt_with(nonce, aad, &ct, &mut out),
+                (PcStatus::Verification, 0),
+                "algorithm {alg} accepted {what}"
+            );
+            assert!(
+                out.iter().all(|b| *b == 0),
+                "algorithm {alg} wrote on failure"
+            );
+        }
+    }
+}
+
+/// The AES-SIV header vector is part of the wire format: `[aad, nonce]`, and
+/// `[nonce]` alone without associated data (what every release produced).
+#[test]
+fn aead_siv_header_vector_is_aad_then_nonce() {
+    use cipher::{aead_id, pc_aead_encrypt};
+    let pt = b"payload";
+    let (aad, nonce) = (b"context".as_slice(), b"nonce-1".as_slice());
+    for (alg, klen) in [(aead_id::AES128_SIV, 32), (aead_id::AES256_SIV, 64)] {
+        let key: Vec<u8> = (0..klen).collect();
+        let siv = crate::cipher::AesSiv::try_new(&key).unwrap();
+        let seal = |aad: &[u8]| {
+            read_out(|o, l| unsafe {
+                pc_aead_encrypt(
+                    alg,
+                    key.as_ptr(),
+                    key.len(),
+                    nonce.as_ptr(),
+                    nonce.len(),
+                    aad.as_ptr(),
+                    aad.len(),
+                    pt.as_ptr(),
+                    pt.len(),
+                    o,
+                    l,
+                )
+            })
+        };
+        assert_eq!(seal(aad), siv.try_seal(&[aad, nonce], pt).unwrap());
+        assert_eq!(seal(b""), siv.try_seal(&[nonce], pt).unwrap());
     }
 }
 

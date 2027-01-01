@@ -51,10 +51,11 @@ pub mod aead_id {
     pub const AES128_GCM_SIV: i32 = 8;
     pub const AES256_GCM_SIV: i32 = 9;
     pub const XCHACHA20_POLY1305: i32 = 10;
-    /// AES-128-SIV (RFC 5297). Single-AD form: the `nonce` argument is passed
-    /// as the (one) associated-data header; the output is `V ‖ ciphertext`.
+    /// AES-128-SIV (RFC 5297), 32-byte key. The `nonce` argument may have any
+    /// length and is the last S2V header, preceded by `aad` when there is
+    /// one; the output is `V ‖ ciphertext`.
     pub const AES128_SIV: i32 = 11;
-    /// AES-256-SIV (RFC 5297), 64-byte key, single-AD form.
+    /// AES-256-SIV (RFC 5297), 64-byte key; otherwise as [`AES128_SIV`].
     pub const AES256_SIV: i32 = 12;
     /// AEGIS-128L (draft-irtf-cfrg-aegis-aead). 16-byte key, 16-byte nonce.
     pub const AEGIS128L: i32 = 13;
@@ -91,6 +92,19 @@ fn is_siv(alg: i32) -> bool {
     matches!(alg, aead_id::AES128_SIV | aead_id::AES256_SIV)
 }
 
+/// The RFC 5297 header vector the SIV arms authenticate: the associated data
+/// (when there is any) followed by the nonce, each its own S2V component,
+/// with the nonce last as §3 of the RFC prescribes. An empty `aad` leaves the
+/// nonce alone, so AAD-less ciphertexts keep their encoding. This is the
+/// layout of the `purecrypto enc` command; the two must stay the same.
+fn siv_headers<'a>(aad: &'a [u8], nonce: &'a [u8]) -> Vec<&'a [u8]> {
+    if aad.is_empty() {
+        vec![nonce]
+    } else {
+        vec![aad, nonce]
+    }
+}
+
 fn aead_tag_size(alg: i32) -> usize {
     match alg {
         aead_id::AES128_CCM8 | aead_id::AES256_CCM8 => 8,
@@ -106,8 +120,8 @@ fn aead_tag_size(alg: i32) -> usize {
 /// AES-GCM and AES-CCM take a variable-length nonce slice and are not listed:
 /// their `try_encrypt` / `try_decrypt` report an unacceptable length as
 /// [`AeadError::InvalidNonceLength`], which the arms map to `PC_UNSUPPORTED`.
-/// AES-SIV is excluded too: there the `nonce` argument is an associated-data
-/// header of any length, not a nonce.
+/// AES-SIV is excluded too: there the `nonce` argument is an S2V header of any
+/// length.
 fn aead_nonce_ok(alg: i32, len: usize) -> bool {
     match alg {
         aead_id::AES128_GCM
@@ -120,7 +134,7 @@ fn aead_nonce_ok(alg: i32, len: usize) -> bool {
         aead_id::XCHACHA20_POLY1305 => len == 24,
         aead_id::AEGIS128L | aead_id::ASCON_AEAD128 => len == 16,
         aead_id::AEGIS256 => len == 32,
-        // AES-SIV's `nonce` argument is an AD header: any length goes.
+        // AES-SIV's `nonce` argument is an S2V header: any length goes.
         aead_id::AES128_SIV | aead_id::AES256_SIV => true,
         _ => false,
     }
@@ -194,8 +208,8 @@ pub unsafe extern "C" fn pc_aead_encrypt(
         if !aead_nonce_ok(alg, n.len()) {
             return PcStatus::Unsupported;
         }
-        // AES-SIV uses a single-AD form (the `nonce` argument is the AD header)
-        // and emits `V ‖ ciphertext`, so it does not fit the append-tag shape.
+        // AES-SIV authenticates a vector of headers and emits
+        // `V ‖ ciphertext`, so it does not fit the append-tag shape.
         if is_siv(alg) {
             // `aead_key_size` already matched the key length to the
             // algorithm id; `try_new` re-checks it so a table drift can
@@ -203,7 +217,7 @@ pub unsafe extern "C" fn pc_aead_encrypt(
             let Ok(siv) = AesSiv::try_new(k) else {
                 return PcStatus::Unsupported;
             };
-            let Ok(out) = siv.try_seal(&[n], p) else {
+            let Ok(out) = siv.try_seal(&siv_headers(a, n), p) else {
                 return PcStatus::Unsupported;
             };
             return unsafe { out_write(&out, ct_and_tag, ct_and_tag_len) };
@@ -360,7 +374,7 @@ pub unsafe extern "C" fn pc_aead_decrypt(
         if k.len() != expected_key {
             return PcStatus::Unsupported;
         }
-        // AES-SIV: input is `V ‖ ciphertext`; the `nonce` argument is the AD.
+        // AES-SIV: input is `V ‖ ciphertext`, under the same header vector.
         if is_siv(alg) {
             // An input shorter than the 16-byte synthetic IV is malformed,
             // reported like a too-short `ct ‖ tag` for the other modes.
@@ -370,7 +384,7 @@ pub unsafe extern "C" fn pc_aead_decrypt(
             let Ok(siv) = AesSiv::try_new(k) else {
                 return PcStatus::Unsupported;
             };
-            return match siv.try_open(&[n], blob) {
+            return match siv.try_open(&siv_headers(a, n), blob) {
                 Ok(pt_bytes) => {
                     // `AeadBuf` scrubs the recovered plaintext before its
                     // backing storage is returned to the allocator, on every
