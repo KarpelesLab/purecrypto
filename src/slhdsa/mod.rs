@@ -683,12 +683,19 @@ mod wots_shake_mb {
     }
 
     /// `lanes` one-shot SHAKE256 streams over `msgs[l][..msg_len]`, N output
-    /// bytes each. Lanes `>= lanes` are left zero.
+    /// bytes each into `out[l]`. What lanes `>= lanes` hold afterwards is
+    /// unspecified: the SIMD kernels hash all `L` of them, stale messages
+    /// included.
+    ///
+    /// The outputs go to a caller-provided buffer rather than being returned,
+    /// so that a caller whose outputs are secret has all of them in one place
+    /// to wipe.
     pub(super) fn shake_n<const N: usize, const L: usize>(
         msgs: &[[u8; RATE]; L],
         msg_len: usize,
         lanes: usize,
-    ) -> [[u8; N]; L] {
+        out: &mut [[u8; N]; L],
+    ) {
         const { assert!(N.is_multiple_of(8) && N <= MAX_N) };
         debug_assert!(msg_len < RATE);
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
@@ -701,20 +708,20 @@ mod wots_shake_mb {
                 let mut x = KeccakXn::<L>::new(RATE, refs, 0x1F);
                 let mut blocks = [[0u8; MAX_RATE]; L];
                 x.squeeze_blocks(&mut blocks);
-                let out: [[u8; N]; L] =
-                    core::array::from_fn(|l| blocks[l][..N].try_into().unwrap());
+                for (o, b) in out.iter_mut().zip(blocks.iter()) {
+                    o.copy_from_slice(&b[..N]);
+                }
                 // The absorbed messages carry SK.seed (PRF) or a secret chain
                 // value (F), so the sponge state and the squeezed rate blocks
                 // are secret too — the caller only ever keeps the first N
                 // bytes. `KeccakXn` wipes its own state in `Drop`; the
                 // squeezed blocks are wiped here.
                 super::wipe(blocks.as_flattened_mut());
-                return out;
+                return;
             }
         }
         // One permutation per lane: pad the block, load it as the fresh
         // state, permute, read N bytes.
-        let mut out = [[0u8; N]; L];
         let mut block = [0u8; RATE];
         let mut st = [0u64; 25];
         for (m, o) in msgs.iter().zip(out.iter_mut()).take(lanes) {
@@ -733,7 +740,6 @@ mod wots_shake_mb {
         }
         super::wipe(&mut block);
         crate::zeroize::Zeroize::zeroize(&mut st);
-        out
     }
 
     /// [`super::wots_prf_fill`] through the Keccak kernel.
@@ -760,6 +766,7 @@ mod wots_shake_mb {
     ) {
         let len = p.len as usize;
         let mut msgs = [[0u8; RATE]; L];
+        let mut outs = [[0u8; N]; L];
         let mut c0 = 0usize;
         while c0 < len {
             let lanes = (len - c0).min(L);
@@ -769,17 +776,16 @@ mod wots_shake_mb {
                 a.set_chain((c0 + l) as u32);
                 msg_len = fill_msg::<N>(m, pk_seed, a.bytes(), &[&sk_seed[..N]]);
             }
-            let mut outs = shake_n::<N, L>(&msgs, msg_len, lanes);
+            shake_n::<N, L>(&msgs, msg_len, lanes, &mut outs);
             for (l, o) in outs.iter().enumerate().take(lanes) {
                 out[(c0 + l) * N..(c0 + l) * N + N].copy_from_slice(o);
             }
-            // The outputs are the secret chain starts (the caller owns the
-            // copies in `out`).
-            super::wipe(outs.as_flattened_mut());
             c0 += lanes;
         }
-        // The lane messages embed SK.seed.
+        // The lane messages embed SK.seed, and the outputs are the secret
+        // chain starts (the caller owns the copies in `out`).
         super::wipe(msgs.as_flattened_mut());
+        super::wipe(outs.as_flattened_mut());
     }
 
     /// [`super::wots_chains`] through the Keccak kernel.
@@ -807,6 +813,7 @@ mod wots_shake_mb {
         end: &[u8],
     ) {
         let mut msgs = [[0u8; RATE]; L];
+        let mut outs = [[0u8; N]; L];
         mb::run_chains::<N, L>(tmp, pos, end, p.len as usize, |inout, chain, at, lanes| {
             let mut msg_len = 0;
             for l in 0..lanes {
@@ -815,11 +822,13 @@ mod wots_shake_mb {
                 a.set_hash(at[l] as u32);
                 msg_len = fill_msg::<N>(&mut msgs[l], pk_seed, a.bytes(), &[&inout[l]]);
             }
-            let outs = shake_n::<N, L>(&msgs, msg_len, lanes);
+            shake_n::<N, L>(&msgs, msg_len, lanes, &mut outs);
             inout[..lanes].copy_from_slice(&outs[..lanes]);
         });
-        // The lane messages carried every intermediate chain value.
+        // The lane messages and outputs carried every intermediate chain value,
+        // and an idle lane may still hold one from below the published digit.
         super::wipe(msgs.as_flattened_mut());
+        super::wipe(outs.as_flattened_mut());
     }
 }
 
@@ -1566,6 +1575,7 @@ mod fors_shake_mb {
         // Every lane message below embeds a secret (SK.seed, then the FORS
         // secret values); the buffer is wiped once the leaves are public.
         let mut msgs = [[0u8; RATE]; L];
+        let mut outs = [[0u8; N]; L];
         let mut sk_nodes = [[0u8; N]; 8];
         for first in (0..8).step_by(L) {
             let lanes = (8 - first).min(L);
@@ -1574,9 +1584,11 @@ mod fors_shake_mb {
                 sk_addr.set_tree_index(leaf0 + (first + l) as u32);
                 msg_len = fill_msg::<N>(m, pk_seed, sk_addr.bytes(), &[&sk_seed[..N]]);
             }
-            let outs = shake_n::<N, L>(&msgs, msg_len, lanes);
+            shake_n::<N, L>(&msgs, msg_len, lanes, &mut outs);
             sk_nodes[first..first + lanes].copy_from_slice(&outs[..lanes]);
         }
+        // The FORS secret values, of which a signature reveals one per tree.
+        super::wipe(outs.as_flattened_mut());
 
         addr.set_tree_height(0);
         let mut nodes = [[0u8; N]; 8];
@@ -1587,7 +1599,7 @@ mod fors_shake_mb {
                 addr.set_tree_index(leaf0 + (first + l) as u32);
                 msg_len = fill_msg::<N>(m, pk_seed, addr.bytes(), &[&sk_nodes[first + l]]);
             }
-            let outs = shake_n::<N, L>(&msgs, msg_len, lanes);
+            shake_n::<N, L>(&msgs, msg_len, lanes, &mut outs);
             nodes[first..first + lanes].copy_from_slice(&outs[..lanes]);
         }
         super::wipe(msgs.as_flattened_mut());
@@ -1618,7 +1630,8 @@ mod fors_shake_mb {
                 &[&nodes[2 * j], &nodes[2 * j + 1]],
             );
         }
-        let merged = shake_n::<N, L>(&msgs, msg_len, pairs);
+        let mut merged = [[0u8; N]; L];
+        shake_n::<N, L>(&msgs, msg_len, pairs, &mut merged);
         nodes[..pairs].copy_from_slice(&merged[..pairs]);
     }
 

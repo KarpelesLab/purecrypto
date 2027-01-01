@@ -145,6 +145,7 @@ fn wots_chain(
     // PUB_SEED is fixed across the whole chain, so precompute the PRF midstate
     // once and clone it per call (see `hash::prf_base`).
     let base = hash::prf_base(p, pub_seed);
+    let mut masked = [0u8; MAX_N];
     for i in start..end {
         addr.set_hash(i);
         // KEY = PRF(PUB_SEED, ADRS@keyAndMask=0); BM = PRF(.. keyAndMask=1).
@@ -154,12 +155,15 @@ fn wots_chain(
         hash::prf_with(p, &base, pub_seed, &addr.to_bytes(), &mut key);
         addr.set_key_and_mask(1);
         hash::prf_with(p, &base, pub_seed, &addr.to_bytes(), &mut bm);
-        let mut masked = [0u8; MAX_N];
         for j in 0..n {
             masked[j] = inout[j] ^ bm[j];
         }
         hash::f(p, &key, &masked, inout);
     }
+    // The bitmask is public, so `masked` gives away the chain value one step
+    // below the output, which when signing is secret. (Once per chain, not per
+    // step: verification runs through here too.)
+    wipe(&mut masked);
 }
 
 /// Advances every WOTS+ chain `i` of `vals` (`wots_len` values of `n` bytes,
@@ -529,7 +533,9 @@ mod wots_mb {
             kernel(&mut states, &b1, lanes);
             kernel(&mut states, &block2s, lanes);
             for (l, st) in states.iter().enumerate().take(lanes) {
-                out[(c0 + l) * N..(c0 + l) * N + N].copy_from_slice(&state_be(st));
+                let mut start = state_be(st);
+                out[(c0 + l) * N..(c0 + l) * N + N].copy_from_slice(&start);
+                super::wipe(&mut start);
             }
             c0 += lanes;
         }
@@ -1581,7 +1587,6 @@ fn validate_raw_sk(p: &Params, raw: &[u8]) -> Result<(), Error> {
 
 /// Wipes a secret byte buffer through [`crate::zeroize::Zeroize`]: volatile
 /// stores plus a compiler fence, so the writes cannot be elided as dead stores.
-#[cfg(any(feature = "alloc", target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline]
 fn wipe(v: &mut [u8]) {
     crate::zeroize::Zeroize::zeroize(v);
