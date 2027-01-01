@@ -81,7 +81,9 @@ impl AnyDecapsulationKey {
     /// Parses a PKCS#8 PEM (`-----BEGIN PRIVATE KEY-----`) ML-KEM decapsulation
     /// key. Plaintext only; see [`Self::from_pkcs8_der`].
     pub fn from_pkcs8_pem(pem: &str) -> Result<Self, Error> {
-        Self::from_pkcs8_der(&pem_decode(pem, "PRIVATE KEY")?)
+        // The decoded body is the whole plaintext key; wipe it on the way out.
+        let der = crate::zeroize::Zeroizing::new(pem_decode(pem, "PRIVATE KEY")?);
+        Self::from_pkcs8_der(&der)
     }
 
     /// The ML-KEM parameter set of this key.
