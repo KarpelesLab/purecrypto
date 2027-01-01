@@ -1217,7 +1217,7 @@ impl DsaSignature {
     /// Decodes the IEEE P1363 form `r ‖ s`, each half exactly `q_len` bytes
     /// (see [`DsaParams::q_len`]); any other length is [`Error::Malformed`].
     pub fn from_p1363(bytes: &[u8], q_len: usize) -> Result<Self, Error> {
-        if q_len == 0 || bytes.len() != 2 * q_len {
+        if q_len == 0 || q_len.checked_mul(2) != Some(bytes.len()) {
             return Err(Error::Malformed);
         }
         let (r, s) = bytes.split_at(q_len);
@@ -1743,6 +1743,11 @@ mod tests {
             Err(Error::Malformed)
         );
         assert_eq!(DsaSignature::from_p1363(&bytes, 0), Err(Error::Malformed));
+        // `2 * q_len` wraps to the (zero) input length; it used to panic.
+        assert_eq!(
+            DsaSignature::from_p1363(&[], 1 << (usize::BITS - 1)),
+            Err(Error::Malformed)
+        );
         // Wider target pads; narrower fails.
         assert_eq!(sig.to_p1363(32).unwrap().len(), 64);
         assert_eq!(sig.to_p1363(19), Err(Error::InvalidInput));
