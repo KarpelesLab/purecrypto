@@ -1,7 +1,7 @@
-# Keep the GitHub Actions used by the workflows current. Only the
-# `github-actions` ecosystem is enabled: Cargo dependencies are managed
-# by hand (see CHANGELOG / release-plz), and the web/ demo site's npm
-# lockfile is refreshed deliberately alongside site changes.
+# Keep current what nothing else refreshes: the GitHub Actions used by the
+# workflows, and the two committed lockfiles, `web/package-lock.json` (the
+# demo site) and `fuzz/Cargo.lock`. The root crate commits no Cargo.lock;
+# its Cargo dependencies are managed by hand (see CHANGELOG / release-plz).
 version: 2
 updates:
   - package-ecosystem: "github-actions"
@@ -21,3 +21,26 @@ updates:
       # The MSRV pin follows `rust-version` in Cargo.toml and is bumped by
       # hand; `@stable` / `@nightly` are moving tags and need no updates.
       - dependency-name: "dtolnay/rust-toolchain"
+
+  - package-ecosystem: "npm"
+    directory: "/web"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    groups:
+      # One PR for the week's minor and patch bumps; a major version gets a
+      # PR of its own, so a breaking one does not hold up the rest.
+      web:
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "cargo"
+    directory: "/fuzz"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    groups:
+      fuzz:
+        patterns:
+          - "*"
