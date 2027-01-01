@@ -3,7 +3,11 @@
 //! Covers the subset needed for cryptographic key and certificate encoding:
 //! `INTEGER`, `BIT STRING`, `OCTET STRING`, `NULL`, `OBJECT IDENTIFIER`, and
 //! `SEQUENCE`. The [`Reader`] borrows its input and is `no_std`/allocation
-//! free; the encoding helpers require the `alloc` feature.
+//! free. [`Base64`] works with caller buffers. DER and PEM writers require
+//! the `alloc` feature.
+
+mod base64;
+pub use base64::{Base64, Base64Error};
 
 #[cfg(feature = "alloc")]
 mod oid;

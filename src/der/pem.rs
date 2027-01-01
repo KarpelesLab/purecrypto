@@ -1,45 +1,12 @@
 //! Base64 and PEM encoding (RFC 4648 / RFC 7468).
 
-use super::Error;
+use super::{Base64, Error};
 use alloc::string::String;
 use alloc::vec::Vec;
 
-const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
 /// Base64-encodes `data` (standard alphabet, with `=` padding).
 pub fn base64_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = chunk.get(1).copied().unwrap_or(0);
-        let b2 = chunk.get(2).copied().unwrap_or(0);
-
-        out.push(ALPHABET[(b0 >> 2) as usize] as char);
-        out.push(ALPHABET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            ALPHABET[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            ALPHABET[(b2 & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-/// Maps a Base64 character to its 6-bit value.
-fn decode_char(c: u8) -> Option<u8> {
-    match c {
-        b'A'..=b'Z' => Some(c - b'A'),
-        b'a'..=b'z' => Some(c - b'a' + 26),
-        b'0'..=b'9' => Some(c - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
+    Base64::Standard.encode(data)
 }
 
 /// Base64-decodes `s`, treating ASCII whitespace as transparent and `=` only
@@ -56,71 +23,89 @@ fn decode_char(c: u8) -> Option<u8> {
 /// padding) is rejected, so two parsers reading the same PEM document
 /// agree on byte boundaries.
 pub fn base64_decode(s: &str) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::with_capacity(s.len() / 4 * 3);
-    let mut acc = 0u32;
-    let mut bits = 0u32;
-    let mut total_data: usize = 0;
-    let mut padding: u32 = 0;
-    for &c in s.as_bytes() {
-        if c.is_ascii_whitespace() {
-            continue;
-        }
-        if c == b'=' {
-            padding += 1;
-            // No data after padding.
-            total_data += 1;
-            continue;
-        }
-        if padding > 0 {
-            return Err(Error::Pem); // data byte after padding
-        }
-        let v = decode_char(c).ok_or(Error::Pem)?;
-        total_data += 1;
-        acc = (acc << 6) | v as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
+    let data = s.as_bytes().trim_ascii();
+    if !data.iter().any(u8::is_ascii_whitespace) {
+        return Base64::Standard.decode(data).map_err(|_| Error::Pem);
     }
-    if !total_data.is_multiple_of(4) {
-        return Err(Error::Pem); // not aligned to a Base64 quartet
-    }
-    if padding > 2 {
-        return Err(Error::Pem);
-    }
-    // Strict trailing-bit check: the remaining `bits` (always 4 if padding == 1
-    // or 2, and 0 if padding == 0) must be zero in `acc`.
-    if bits > 0 {
-        let mask = (1u32 << bits) - 1;
-        if acc & mask != 0 {
+
+    // Most PEM files contain complete quartets on each line. Decode
+    // straight into the final output. If a quartet spans whitespace,
+    // gather just that quartet on the stack.
+    let mut out = alloc::vec![0; data.len() / 4 * 3];
+    let mut used = 0;
+    let mut carry = [0; 4];
+    let mut n = 0;
+    let mut padded = false;
+    for mut run in data
+        .split(u8::is_ascii_whitespace)
+        .filter(|r| !r.is_empty())
+    {
+        if padded {
             return Err(Error::Pem);
         }
+        if n > 0 {
+            let take = run.len().min(4 - n);
+            carry[n..n + take].copy_from_slice(&run[..take]);
+            n += take;
+            if n < 4 {
+                continue;
+            }
+            let size = Base64::Standard
+                .decode_into(&carry, &mut out[used..])
+                .map_err(|_| Error::Pem)?
+                .len();
+            used += size;
+            padded = size < 3;
+            run = &run[take..];
+            if padded && !run.is_empty() {
+                return Err(Error::Pem);
+            }
+            n = 0;
+        }
+        if !run.is_empty() {
+            let (full, rest) = run.split_at(run.len() / 4 * 4);
+            let size = Base64::Standard
+                .decode_into(full, &mut out[used..])
+                .map_err(|_| Error::Pem)?
+                .len();
+            used += size;
+            padded = size < full.len() / 4 * 3;
+            if padded && !rest.is_empty() {
+                return Err(Error::Pem);
+            }
+            n = rest.len();
+            carry[..n].copy_from_slice(rest);
+        }
     }
+    if n != 0 {
+        return Err(Error::Pem);
+    }
+    out.truncate(used);
     Ok(out)
 }
 
 /// Wraps DER `der` bytes in a PEM document with the given `label`, e.g.
 /// `pem_encode("PRIVATE KEY", &der)`.
 pub fn pem_encode(label: &str, der: &[u8]) -> String {
-    let b64 = base64_encode(der);
-    let mut out = String::with_capacity(b64.len() + label.len() * 2 + 64);
-    out.push_str("-----BEGIN ");
-    out.push_str(label);
-    out.push_str("-----\n");
-    let bytes = b64.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let end = (i + 64).min(bytes.len());
-        // base64 output is ASCII, so byte slicing is valid UTF-8.
-        out.push_str(core::str::from_utf8(&bytes[i..end]).unwrap());
-        out.push('\n');
-        i = end;
+    // Encode each 48 bytes straight into a 64-column line of the
+    // final PEM. No intermediate Base64 string, even for large keys.
+    let body = Base64::Standard
+        .encoded_len(der.len())
+        .expect("encoded length overflows usize");
+    let mut out = Vec::with_capacity(body + body.div_ceil(64) + label.len() * 2 + 32);
+    out.extend_from_slice(b"-----BEGIN ");
+    out.extend_from_slice(label.as_bytes());
+    out.extend_from_slice(b"-----\n");
+    for chunk in der.chunks(48) {
+        let start = out.len();
+        out.resize(start + chunk.len().div_ceil(3) * 4, 0);
+        Base64::Standard.encode_bytes(chunk, &mut out[start..]);
+        out.push(b'\n');
     }
-    out.push_str("-----END ");
-    out.push_str(label);
-    out.push_str("-----\n");
-    out
+    out.extend_from_slice(b"-----END ");
+    out.extend_from_slice(label.as_bytes());
+    out.extend_from_slice(b"-----\n");
+    String::from_utf8(out).expect("label and Base64 are UTF-8")
 }
 
 /// Decodes a PEM document, verifying the `expected_label`, and returns the
@@ -175,6 +160,49 @@ mod tests {
     #[test]
     fn base64_rejects_invalid() {
         assert_eq!(base64_decode("****"), Err(Error::Pem));
+    }
+
+    #[test]
+    fn folded_base64_is_strict_across_line_breaks() {
+        for n in 0..=128 {
+            let input = (0..n).map(|i| i as u8).collect::<Vec<_>>();
+            let raw = base64_encode(&input);
+            for width in [1, 2, 3, 4, 5, 63, 64, 65, 76] {
+                let folded = raw
+                    .as_bytes()
+                    .chunks(width)
+                    .map(|line| core::str::from_utf8(line).unwrap())
+                    .collect::<Vec<_>>()
+                    .join(" \t\r\n");
+                assert_eq!(
+                    base64_decode(&folded).unwrap(),
+                    input,
+                    "n={n} width={width}"
+                );
+            }
+            let pem = pem_encode("TEST", &input);
+            assert_eq!(pem_decode(&pem, "TEST").unwrap(), input);
+            let body = pem
+                .lines()
+                .skip(1)
+                .take_while(|line| !line.starts_with('-'))
+                .collect::<String>();
+            assert_eq!(body, raw);
+        }
+        for bad in [
+            "Zg== Zg==",
+            "Zg= =A",
+            "Zg== Z",
+            "Zg == Z",
+            "Z g=",
+            "Z h= =",
+            "Z m9=",
+            "A A=A",
+            "A= == ",
+            "a b!d",
+        ] {
+            assert_eq!(base64_decode(bad), Err(Error::Pem), "{bad:?}");
+        }
     }
 
     #[test]

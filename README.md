@@ -197,7 +197,7 @@ known limitations for each row live in [docs/validation.md](docs/validation.md).
 | `aez` | AEZ v5 robust authenticated encryption |
 | `hpke` | RFC 9180: 4 KEMs, 3 KDFs, 3 AEADs, all four modes |
 | `key` | An `EVP_PKEY`-style `PrivateKey`/`PublicKey` facade over every asymmetric key, with generic PKCS#8/SPKI decoding |
-| `der` | DER reader/writer, base64, PEM |
+| `der` | DER reader/writer, Base64 and Base64url with caller buffers, PEM |
 | `x509` | Certificates, CSRs, CRLs, OCSP, SCTs, chain building with name constraints and policy processing, CA issuance |
 | `pkcs12` | PKCS#12 / PFX archives, both directions |
 | `tls` | TLS 1.2 and 1.3, client and server, sans-I/O; mTLS, ALPN, resumption, 0-RTT, KeyUpdate, exporters, raw public keys, the RFC 10024 ML-KEM hybrids |
@@ -249,6 +249,10 @@ that must size buffers at runtime (DH, X.509, TLS, the boxed RSA/EC paths);
 `ct`, `hash`, `cipher`, `kdf`, `mlkem`, `mldsa`, `slhdsa`, `lms`, `xmss`,
 `aez`, `rsa` and the fixed-curve half of `ec` build without it.
 Enable both `alloc` and `der` for ML-KEM, ML-DSA and SLH-DSA key codecs.
+The `der` feature alone provides `Base64::Standard` (padded) and
+`Base64::UrlSafe` (unpadded) with `encode_into` and `decode_into` methods
+that work without an allocator. Both reject whitespace when decoding.
+Use `der::base64_decode` with `alloc` to read folded standard Base64.
 
 ## Building
 
