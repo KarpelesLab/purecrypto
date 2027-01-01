@@ -274,7 +274,8 @@ pub(crate) struct AcceptedPsk13 {
     pub(crate) alpn: Vec<u8>,
     /// RFC 8446 §8.2: the client's reported ticket age agrees with the
     /// server's expected age within [`MAX_TICKET_AGE_DEVIATION_MS`]. `false`
-    /// refuses 0-RTT only. Always `false` when the ticket clock is not
+    /// refuses 0-RTT and the cookie skip ([`Self::same_address`]), not the
+    /// resumption. Always `false` when the ticket clock is not
     /// live (a pinned verification time, see [`ticket_clock`]): agreement
     /// with a clock that never advances says nothing about how old the
     /// flight is.
@@ -285,7 +286,7 @@ pub(crate) struct AcceptedPsk13 {
     pub(crate) suite: Option<CipherSuite>,
     /// Index of the selected identity (RFC 8446 §4.2.11).
     pub(crate) selected_identity: u16,
-    /// The binder of the identity that was selected — what the 0-RTT
+    /// The binder of the identity that was selected — what the
     /// [`ReplayWindow`](crate::tls::conn::ReplayWindow) is keyed on (only a
     /// `std` build has the window; the `no_std` server never reads this).
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
@@ -298,8 +299,9 @@ pub(crate) struct AcceptedPsk13 {
     /// was issued to ("the IP address matches one associated with the
     /// PSK" — see [`same_ip`]). Only then may the server skip the cookie
     /// exchange on resumption: return-routability to that address was
-    /// proven when the ticket was issued, and a replayed hello from it can
-    /// only cost the server what the genuine client already made it spend.
+    /// proven when the ticket was issued. Not sufficient by itself: a copy
+    /// of the hello sent with that source address matches too, so the
+    /// server also requires [`Self::age_fresh`] and an unseen binder.
     pub(crate) same_address: bool,
 }
 

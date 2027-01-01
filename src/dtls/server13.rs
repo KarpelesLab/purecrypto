@@ -120,6 +120,9 @@ const EXT_COOKIE: u16 = 0x002C;
 /// a client gives up after a handful of retransmissions. Bounded like the
 /// ACK queue itself ([`MAX_PENDING_ACKS`]).
 const MAX_FINAL_FLIGHT_RECORDS: usize = MAX_PENDING_ACKS;
+/// RFC 9147 §5.1: a server sends an address it has not validated at most
+/// three times the bytes that address sent it.
+const MAX_AMPLIFICATION: usize = 3;
 
 /// Configuration for a DTLS 1.3 server.
 ///
@@ -222,9 +225,10 @@ pub(crate) struct ServerConfig13Internal {
     /// refuses any 0-RTT flight, falling back to the 1-RTT handshake.
     /// Resumption itself is unaffected.
     pub max_early_data_size: u32,
-    /// Shared anti-replay set for 0-RTT binders (RFC 8446 §8), forwarded
-    /// from [`crate::tls::Config::replay_window`]. Without one, early data
-    /// is only defended by the ticket-age freshness window (§8.2). It does
+    /// Shared anti-replay set for the binders of resumption hellos that are
+    /// acted on without a cookie, 0-RTT ones included (RFC 8446 §8),
+    /// forwarded from [`crate::tls::Config::replay_window`]. Without one,
+    /// both are only defended by the ticket-age freshness window (§8.2). It does
     /// not replace that window: it only remembers a binder for the
     /// freshness horizon, so it does not enable 0-RTT under a pinned
     /// [`Self::verification_time`] either.
@@ -535,6 +539,15 @@ pub struct DtlsServerConnection13<R: RngCore> {
     open_dgram: Option<u16>,
     /// ACK-driven retransmit state.
     retransmit: Retransmit13,
+    /// The peer is known to receive at its address: it echoed a cookie, or
+    /// answered under the handshake keys. Also set when the cookie exchange
+    /// is disabled. Stays `false` while a resumption that skipped the
+    /// cookie is unanswered; retransmissions are then limited by the two
+    /// counters below (see [`Self::retransmission_allowed`]).
+    address_validated: bool,
+    /// Bytes received from, and sent to, the peer before that.
+    unvalidated_rx: usize,
+    unvalidated_tx: usize,
     last_now: Duration,
     /// True once the caller has driven the clock via [`Self::set_now`] /
     /// [`Self::on_timeout`], i.e. once `last_now` means anything.
@@ -542,6 +555,9 @@ pub struct DtlsServerConnection13<R: RngCore> {
     /// Overrides the cookie clock (see [`Self::cookie_now_minutes`]).
     #[cfg(test)]
     cookie_minutes_for_test: Option<u32>,
+    /// Overrides the live ticket clock (see [`Self::ticket_clock`]).
+    #[cfg(test)]
+    ticket_clock_for_test: Option<u64>,
 
     /// Connection-ID state once the extension is negotiated (RFC 9146 §3,
     /// RFC 9147 §9); `None` when no CIDs are in use.
@@ -657,10 +673,15 @@ impl<R: RngCore> DtlsServerConnection13<R> {
             ack_deadline: None,
             open_dgram: None,
             retransmit: Retransmit13::new(),
+            address_validated: false,
+            unvalidated_rx: 0,
+            unvalidated_tx: 0,
             last_now: Duration::from_secs(0),
             clock_driven: false,
             #[cfg(test)]
             cookie_minutes_for_test: None,
+            #[cfg(test)]
+            ticket_clock_for_test: None,
             cid: None,
             cid_reply_owed: 0,
             psk_used: false,
@@ -722,7 +743,31 @@ impl<R: RngCore> DtlsServerConnection13<R> {
     /// clock) rather than a pinned `verification_time` (see
     /// `ticket::ticket_clock`).
     fn ticket_clock(&self) -> Option<(u64, bool)> {
+        #[cfg(test)]
+        if let Some(now) = self.ticket_clock_for_test {
+            return Some((now, true));
+        }
         ticket_clock(self.config.verification_time.as_ref())
+    }
+
+    /// Test-only: sets the (live) ticket clock to unix time `now`.
+    #[cfg(test)]
+    pub(crate) fn set_ticket_clock_for_test(&mut self, now: u64) {
+        self.ticket_clock_for_test = Some(now);
+    }
+
+    /// Records the binder of an accepted PSK in the configured
+    /// `ReplayWindow`. `false` when the window has seen it — this is a
+    /// replay of an earlier ClientHello — or has no room to remember it;
+    /// always `true` without a window.
+    fn binder_is_new(&self, psk: &AcceptedPsk13) -> bool {
+        #[cfg(feature = "std")]
+        if let Some(window) = self.config.replay_window.as_ref() {
+            return window.check_and_insert(&psk.selected_binder);
+        }
+        #[cfg(not(feature = "std"))]
+        let _ = psk;
+        true
     }
 
     /// Whether 0-RTT can be accepted at all: a budget is configured and
@@ -1116,7 +1161,9 @@ impl<R: RngCore> DtlsServerConnection13<R> {
         }
         match self.retransmit.on_timeout(now) {
             super::reliability::Action::Retransmit => {
-                self.retransmit_in_flight();
+                if self.retransmission_allowed() {
+                    self.retransmit_in_flight();
+                }
                 // Handshake retransmit: if nothing of the peer's flight
                 // arrived since the last timer fire, drop the half-assembled
                 // inbound handshake messages — evicting any poisoned
@@ -1153,8 +1200,35 @@ impl<R: RngCore> DtlsServerConnection13<R> {
         }
     }
 
+    /// Whether the flight in the air may be sent once more. Always, except
+    /// for one sent to an address nothing has validated (a resumption that
+    /// skipped the cookie exchange, still unanswered): that one may take the
+    /// total sent there to [`MAX_AMPLIFICATION`] times what was received
+    /// from it. A genuine client that missed the flight retransmits its
+    /// ClientHello, which raises the limit by more than the flight needs.
+    fn retransmission_allowed(&self) -> bool {
+        if self.address_validated {
+            return true;
+        }
+        // What framing adds to a fragment, at most: the unified header (one
+        // byte, the CID, a 16-bit sequence number, the length), the inner
+        // content type and the AEAD tag — more than a plaintext header.
+        let overhead = 1 + self.cid.as_ref().map_or(0, |c| c.peer().len()) + 2 + 2 + 1 + 16;
+        let flight = self
+            .retransmit
+            .in_flight()
+            .iter()
+            .map(|r| r.fragment.len() + overhead)
+            .sum();
+        self.unvalidated_tx.saturating_add(flight)
+            <= self.unvalidated_rx.saturating_mul(MAX_AMPLIFICATION)
+    }
+
     /// Feeds one incoming UDP datagram.
     pub fn feed_datagram(&mut self, datagram: &[u8]) -> Result<(), Error> {
+        if !self.address_validated {
+            self.unvalidated_rx = self.unvalidated_rx.saturating_add(datagram.len());
+        }
         let result = self.feed_datagram_records(datagram);
         if result.is_ok() {
             self.schedule_acks();
@@ -1188,6 +1262,9 @@ impl<R: RngCore> DtlsServerConnection13<R> {
     /// goes through `push_datagram`, which ends the datagram being built;
     /// so does draining the queue, so a flight never spans two drains.
     fn push_handshake_record(&mut self, epoch: u16, record: Vec<u8>) {
+        if !self.address_validated {
+            self.unvalidated_tx = self.unvalidated_tx.saturating_add(record.len());
+        }
         if self.open_dgram == Some(epoch)
             && let Some(last) = self.out_dgrams.last_mut()
             && last.len() + record.len() <= self.config.max_record_size
@@ -1414,6 +1491,9 @@ impl<R: RngCore> DtlsServerConnection13<R> {
         // sit in the in-flight set forever and the GiveUp cap would tear
         // down a healthy connection minutes after it was established.
         self.retransmit.release_epoch(0);
+        // The same proof validates the client's address (early data does
+        // not: an epoch-1 record can be replayed along with its hello).
+        self.address_validated = true;
         // Schedule an ACK for handshake records only (RFC 9147 §7): alerts
         // are not handshake messages, and ACK records themselves MUST NOT
         // be acknowledged — ACKing an ACK provokes the peer's ACK in
@@ -2090,9 +2170,16 @@ impl<R: RngCore> DtlsServerConnection13<R> {
         // RFC 9147 §5.1: the cookie exchange MAY be skipped when the
         // handshake resumes a PSK and the source address matches the one
         // the ticket was issued to — the return-routability the cookie
-        // proves was proven when the ticket was issued, and a replay from
-        // that address costs the server only what the genuine client
-        // already made it spend. This is also the only path on which 0-RTT
+        // proves was proven when the ticket was issued. The hello itself is
+        // plaintext, though, and its binder verifies for whoever sends it:
+        // a captured copy, sent with its source address, would make the
+        // server run a handshake towards that address for as long as the
+        // ticket lives. So the skip is for hellos that are not replays as
+        // far as the server can tell: the reported ticket age is right
+        // (RFC 8446 §8.2, which a copy is not for long; never so under a
+        // pinned clock) and the binder is new to the `ReplayWindow`, if
+        // there is one. Any other resumption takes the cookie exchange and
+        // resumes after it. This is also the only path on which 0-RTT
         // can be accepted (a HelloRetryRequest rejects early data, RFC 8446
         // §4.2.10). We skip only when no group-change HRR is needed either
         // (the client shared our preferred group); otherwise the HRR would
@@ -2104,7 +2191,7 @@ impl<R: RngCore> DtlsServerConnection13<R> {
             && preferred_share.is_some()
             && self
                 .accept_ticket_psk(&ch, &raw_ch, &[], suite.hash)?
-                .is_some_and(|s| s.same_address);
+                .is_some_and(|s| s.same_address && s.age_fresh && self.binder_is_new(&s));
         let do_cookie = cookie_required && !resume_skip_cookie;
 
         if do_cookie && presented_cookie.is_none() {
@@ -2443,6 +2530,9 @@ impl<R: RngCore> DtlsServerConnection13<R> {
         self.transcript = new_transcript;
         self.client_random = Some(ch.random);
         self.psk_used = psk_state.is_some();
+        // The cookie proved the address, or the operator does not ask for
+        // proof; a resumption that skipped it has yet to answer.
+        self.address_validated = !resume_skip_cookie;
 
         // 0-RTT: accept only when a PSK was taken, the client offered early
         // data, no HRR intervened (RFC 8446 §4.2.10), our policy is
@@ -2462,12 +2552,11 @@ impl<R: RngCore> DtlsServerConnection13<R> {
         // Anti-replay (RFC 8446 §8): key the window on the *selected*
         // binder, not identity 0 — an attacker could otherwise park junk at
         // index 0 and vary it to replay a victim's early data at a later
-        // index. A repeat refuses 0-RTT but still resumes (1-RTT).
-        #[cfg(feature = "std")]
+        // index. A repeat refuses 0-RTT but still resumes (1-RTT). A hello
+        // that skipped the cookie exchange went through the window for that.
         if accept_early
-            && let Some(window) = self.config.replay_window.as_ref()
-            && let Some(s) = psk_state.as_ref()
-            && !window.check_and_insert(&s.selected_binder)
+            && !resume_skip_cookie
+            && !psk_state.as_ref().is_some_and(|s| self.binder_is_new(s))
         {
             accept_early = false;
         }

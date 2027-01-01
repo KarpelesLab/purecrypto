@@ -34,7 +34,9 @@
 //!   8446 §2.2); the server issues one after the handshake as its own
 //!   post-handshake flight (retransmitted until ACKed, RFC 9147 §5.8.4).
 //!   Resumption may skip the cookie exchange for the address the ticket
-//!   was issued to (RFC 9147 §5.1), the only path that carries 0-RTT early
+//!   was issued to (RFC 9147 §5.1), if the hello is not recognisably a
+//!   replay (fresh ticket age, RFC 8446 §8.2, and a binder new to the
+//!   replay window): the only path that carries 0-RTT early
 //!   data (epoch 1, RFC 9147 §6.1; no `EndOfEarlyData`, §5.6). DTLS 1.2 has
 //!   no post-handshake handshake messages (anything after `Finished` is
 //!   fatal); it resumes by RFC 5077 session ticket, the `NewSessionTicket`

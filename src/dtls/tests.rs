@@ -2752,6 +2752,7 @@ mod dtls13 {
         let srng = HmacDrbg::<Sha256>::new(b"dtls13-pskhash-s3", b"nonce", &[]);
         let mut control =
             DtlsServerConnection13::new(Arc::new(server_cfg), b"client-addr".to_vec(), srng);
+        control.set_ticket_clock_for_test(ticket_epoch());
         control.feed_datagram(&hello).unwrap();
         assert!(
             control.psk_used(),
@@ -2762,11 +2763,166 @@ mod dtls13 {
         let srng = HmacDrbg::<Sha256>::new(b"dtls13-pskhash-s4", b"nonce", &[]);
         let mut server =
             DtlsServerConnection13::new(Arc::new(server_cfg), b"client-addr".to_vec(), srng);
+        server.set_ticket_clock_for_test(ticket_epoch());
         server.feed_datagram(&hello).unwrap();
         assert!(!server.psk_used());
         let out = server.pop_outbound_datagrams();
         assert_eq!(out.len(), 1, "just the HelloRetryRequest");
         assert_eq!(out[0][0], 22, "a plaintext handshake record");
+    }
+
+    /// The time [`make_ticket_server13`] and its clients are pinned to, for
+    /// servers whose ticket clock has to be live (the cookie skip needs it).
+    fn ticket_epoch() -> u64 {
+        Time::utc(2026, 6, 1, 0, 0, 0).to_unix()
+    }
+
+    /// A client resuming `session`, its ClientHello ready to be popped.
+    fn resuming_client13(
+        cert: &[u8],
+        session: crate::tls::conn::StoredSession,
+    ) -> DtlsClientConnection13 {
+        let mut roots = RootCertStore::new();
+        roots.add_der(cert.to_vec()).unwrap();
+        let mut cfg = PcClientConfig13::new(roots, "dtls.example")
+            .with_verification_time(Time::utc(2026, 6, 1, 0, 0, 0));
+        cfg.session = Some(session);
+        let mut crng = HmacDrbg::<Sha256>::new(b"dtls13-resuming", b"nonce", &[]);
+        DtlsClientConnection13::new(cfg, b"client-addr".to_vec(), &mut crng)
+    }
+
+    /// A cookie-requiring server whose ticket clock reads `now`.
+    fn server13_at(cfg: PcServerConfig13, now: u64) -> DtlsServerConnection13<HmacDrbg<Sha256>> {
+        let rng = HmacDrbg::<Sha256>::new(b"dtls13-resuming-srv", b"nonce", &[]);
+        let mut server = DtlsServerConnection13::new(Arc::new(cfg), b"client-addr".to_vec(), rng);
+        server.set_ticket_clock_for_test(now);
+        server
+    }
+
+    /// Regression: a resumption skips the cookie exchange (RFC 9147 §5.1)
+    /// only while its reported ticket age is right (RFC 8446 §8.2). The
+    /// ClientHello is plaintext and its binder verifies for whoever sends
+    /// it, so a captured one used to make the server run a handshake
+    /// towards its source address for the whole ticket lifetime. Later
+    /// copies get the stateless HelloRetryRequest, after which a genuine
+    /// client still resumes.
+    #[test]
+    fn stale_resumption_hello_takes_the_cookie_exchange_13() {
+        let (cfg, cert) = make_ticket_server13(true, 0);
+        let session = first_handshake_for_session(cfg, &cert, b"dtls13-stale-c1");
+        let mut client = resuming_client13(&cert, session);
+        let hello = client.pop_outbound_datagrams();
+
+        let mut first = server13_at(make_ticket_server13(true, 0).0, ticket_epoch());
+        for dg in &hello {
+            first.feed_datagram(dg).unwrap();
+        }
+        assert!(first.psk_used(), "a fresh hello skips the cookie");
+
+        let mut later = server13_at(make_ticket_server13(true, 0).0, ticket_epoch() + 30);
+        for dg in &hello {
+            later.feed_datagram(dg).unwrap();
+        }
+        assert!(!later.psk_used(), "a 30 s old copy must not");
+        let hrr = later.pop_outbound_datagrams();
+        assert_eq!(hrr.len(), 1, "just the HelloRetryRequest");
+        assert_eq!(later.next_timeout(), None, "no flight to retransmit");
+
+        // The client behind the hello answers the cookie and resumes.
+        for dg in &hrr {
+            client.feed_datagram(dg).unwrap();
+        }
+        assert!(pump_handshake_13(&mut client, &mut later));
+        assert!(client.hello_retry_request_seen());
+        assert!(later.psk_used() && client.psk_accepted());
+    }
+
+    /// Within the freshness window, a configured `ReplayWindow` tells a
+    /// copy of a resumption hello from the original: the copy takes the
+    /// cookie exchange. The original goes through the window once, so its
+    /// 0-RTT is still accepted.
+    #[cfg(feature = "std")]
+    #[test]
+    fn replayed_resumption_hello_takes_the_cookie_exchange_13() {
+        let window = crate::tls::conn::ReplayWindow::new();
+        let (cfg, cert) = make_live_ticket_server13(true, 4096);
+        let session = first_handshake_for_session(cfg, &cert, b"dtls13-replay-c1");
+        let mut client = resuming_client13(&cert, session);
+        client.write_early_data(b"once").unwrap();
+        let hello = client.pop_outbound_datagrams();
+
+        let new_server = || {
+            let (cfg, _) = make_live_ticket_server13(true, 4096);
+            let rng = HmacDrbg::<Sha256>::new(b"dtls13-replay-srv", b"nonce", &[]);
+            DtlsServerConnection13::new(
+                Arc::new(cfg.with_replay_window(window.clone())),
+                b"client-addr".to_vec(),
+                rng,
+            )
+        };
+        let mut original = new_server();
+        for dg in &hello {
+            original.feed_datagram(dg).unwrap();
+        }
+        assert!(original.psk_used() && original.early_data_accepted());
+        assert_eq!(original.take_early_data(), b"once");
+
+        let mut copy = new_server();
+        for dg in &hello {
+            copy.feed_datagram(dg).unwrap();
+        }
+        assert!(!copy.psk_used() && !copy.early_data_accepted());
+        assert_eq!(
+            copy.pop_outbound_datagrams().len(),
+            1,
+            "just the HelloRetryRequest"
+        );
+    }
+
+    /// RFC 9147 §5.1: a flight sent without a cookie exchange is not
+    /// retransmitted past three times what its destination sent, as long as
+    /// nothing has come back under the handshake keys.
+    #[test]
+    fn unanswered_cookie_less_flight_is_not_amplified_13() {
+        let (cfg, cert) = make_ticket_server13(true, 0);
+        let session = first_handshake_for_session(cfg, &cert, b"dtls13-amp-c1");
+        let mut client = resuming_client13(&cert, session);
+        let hello = client.pop_outbound_datagrams();
+        let mut server = server13_at(make_ticket_server13(true, 0).0, ticket_epoch());
+        for dg in &hello {
+            server.feed_datagram(dg).unwrap();
+        }
+        assert!(server.psk_used());
+        let received: usize = hello.iter().map(Vec::len).sum();
+        let mut sent: usize = server.pop_outbound_datagrams().iter().map(Vec::len).sum();
+        assert!(sent > 0);
+        while let Some(t) = server.next_timeout() {
+            server.on_timeout(t);
+            sent += server
+                .pop_outbound_datagrams()
+                .iter()
+                .map(Vec::len)
+                .sum::<usize>();
+        }
+        assert!(sent <= 3 * received, "{sent} bytes for {received}");
+
+        // A genuine client whose flight was lost retransmits its hello,
+        // which pays for the server's next retransmission.
+        let (cfg, _) = make_ticket_server13(true, 0);
+        let session = first_handshake_for_session(cfg, &cert, b"dtls13-amp-c2");
+        let mut client = resuming_client13(&cert, session);
+        let mut server = server13_at(make_ticket_server13(true, 0).0, ticket_epoch());
+        for _ in 0..3 {
+            for dg in client.pop_outbound_datagrams() {
+                server.feed_datagram(&dg).unwrap();
+            }
+            // Lost.
+            assert!(!server.pop_outbound_datagrams().is_empty());
+            client.on_timeout(client.next_timeout().unwrap());
+            server.on_timeout(server.next_timeout().unwrap());
+        }
+        assert!(pump_handshake_13(&mut client, &mut server));
+        assert!(server.psk_used() && client.psk_accepted());
     }
 
     /// RFC 8446 §4.2.10 / RFC 9147 §5.6 0-RTT over DTLS 1.3: with the cookie
