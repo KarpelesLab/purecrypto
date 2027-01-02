@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.11](https://github.com/KarpelesLab/purecrypto/compare/v0.10.10...v0.10.11) - 2027-01-02
+
+### Fixed
+
+- *(sdith)* separate the Arm limb product from the loop flags
+
+### Other
+
+- *(cli)* tolerate one missed DTLS shutdown on loopback
+
 ## [0.10.10](https://github.com/KarpelesLab/purecrypto/compare/v0.10.9...v0.10.10) - 2027-01-01
 
 ### Added
