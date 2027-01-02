@@ -41,7 +41,13 @@ fn bmul64(x: u64, y: u64) -> u64 {
 }
 
 /// Software carry-less product `(lo, hi)`.
-#[inline(always)]
+// On 32-bit Arm the final shift uses the carry flag (RRX). Inlining it
+// into mul_wide lets LLVM follow it with TST on the public loop counter.
+// TST preserves carry here, and Valgrind 3.22 then attributes the loop's
+// BNE to the product even though it reads only the zero flag. Keep the
+// product separate so Memcheck can track the loop condition precisely.
+#[cfg_attr(target_arch = "arm", inline(never))]
+#[cfg_attr(not(target_arch = "arm"), inline(always))]
 fn clmul_soft(a: u64, b: u64) -> (u64, u64) {
     let lo = bmul64(a, b);
     let hi = bmul64(a.reverse_bits(), b.reverse_bits()).reverse_bits() >> 1;

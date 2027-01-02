@@ -288,9 +288,11 @@ jobs:
             armv7-*) objdump=arm-linux-gnueabihf-objdump ;;
             *) objdump=objdump ;;
           esac
-          cat memcheck.log memcheck-sqisign.log 2>/dev/null \
-            | grep -E '^==[0-9]+==\s+at 0x[0-9A-Fa-f]+:' \
-            | sed -E 's/^==[0-9]+==\s+at 0x([0-9A-Fa-f]+):.*/\1/' | sort -u | head -n 60 \
+          # Only the two jobs with extra SQIsign levels produce a second log.
+          logs=(memcheck.log)
+          if [ -f memcheck-sqisign.log ]; then logs+=(memcheck-sqisign.log); fi
+          sed -nE 's/^==[0-9]+==\s+at 0x([0-9A-Fa-f]+):.*/\1/p' "${logs[@]}" \
+            | sort -u | sed -n '1,60p' \
             | while read -r addr; do
                 echo "::group::0x$addr"
                 # The binary is PIE; Valgrind maps it at a fixed bias (0x108000
